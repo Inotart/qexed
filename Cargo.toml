@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = []
+[workspace.package]
+version = "0.0.1"
+authors = ["InotArt"]
+description = "A Rust-based Minecraft server"
+documentation = "https://qexed.qexed.com"
+edition = "2024"
