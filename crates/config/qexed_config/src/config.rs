@@ -1,6 +1,7 @@
 //! `Config` trait：定义配置文件的位置、名称、机密字段规则，
 //! 并提供 create / load / save 三个模板方法。
 
+#[cfg(feature = "secrets")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -215,19 +216,22 @@ pub trait Config: Serialize + for<'de> Deserialize<'de> + Default + Sized {
 
         let config_documentmut = load_file(&path)?;
 
-        let mut config_load = qexed_toml::merge(
+        let config_load = qexed_toml::merge(
             &qexed_toml::to_document(&Self::default())?,
             &config_documentmut,
         )?;
 
+        // 再把 secrets 回填进来（占位符被真实值替换）
         #[cfg(feature = "secrets")]
-        {
+        let config_load = {
+            let mut config_load = config_load;
             let secret_path = secret_file_at(base, Self::PATH, Self::NAME)?;
             if qexed_toml::has_file(&secret_path)? {
                 let secret_documentmut = load_file_secret(&secret_path)?;
                 config_load = qexed_toml::merge_secrets(&config_load, &secret_documentmut)?;
             }
-        }
+            config_load
+        };
 
         let config: Self = qexed_toml::from_document(config_load)?;
         if save {
