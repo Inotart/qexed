@@ -1,7 +1,9 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/*"
+    "crates/macros/*",
+    "crates/config/*",
+    
 ]
 [workspace.package]
 version = "0.0.1"
@@ -10,8 +12,9 @@ description = "A Rust-based Minecraft server"
 documentation = "https://qexed.qexed.com"
 edition = "2024"
 [workspace.dependencies]
-qexed_toml.path = "crates/qexed_toml"
-qexed_config = { path = "crates/qexed_config", features = ["global-root"] }
+qexed_toml.path = "crates/config/qexed_toml"
+qexed_config = { path = "crates/config/qexed_config", features = ["global-root"] }
+qexed_config_macros.path = "crates/macros/qexed_config_macros"
 
 serde = "1.0.229"
 serde_json = "1"
