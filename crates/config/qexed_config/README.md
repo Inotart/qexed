@@ -16,7 +16,7 @@
 
 ## 特性
 
-- **声明式** — 一个 trait、三个关联常量，模板方法全部自带默认实现
+- **声明式** — 一个 trait、四个关联常量（`ROOT`/`PATH`/`NAME`/`SECRETS`），模板方法全部自带默认实现
 - **默认值合并** — 加载时先与 `Default` 合并，配置文件缺字段自动补齐（升级不炸）
 - **未知字段保留** — 保存时与磁盘旧文件合并，用户手写的字段和注释不丢
 - **机密自动拆分** — `SECRETS` 声明的字段写入 `.secrets/<NAME>.toml`，主文件留占位符；支持 `auth.password` 嵌套与 `servers.*.api_key` 通配
@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-qexed_config = "0.1"
+qexed_config = "0.3"
 
 # 如需兼容历史的进程级全局根目录（init_config_path / config_path）：
 # qexed_config = {  features = ["global-root"] }

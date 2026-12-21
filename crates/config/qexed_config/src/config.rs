@@ -1,6 +1,7 @@
 //! `Config` trait：定义配置文件的位置、名称、机密字段规则，
 //! 并提供 create / load / save 三个模板方法。
 
+#[cfg(feature = "secrets")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -34,9 +35,9 @@ fn create_file(
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
     #[cfg(not(feature = "secrets"))]
-    return qexed_toml::create_file(&path, &config);
+    return qexed_toml::create_file(path, config);
     #[cfg(feature = "secrets")]
-    return qexed_toml::create_file(&path, &config, false);
+    return qexed_toml::create_file(path, config, false);
 }
 
 #[cfg(feature = "secrets")]
@@ -44,21 +45,21 @@ fn create_file_secret(
     path: &std::path::Path,
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
-    return qexed_toml::create_file(&path, &config, true);
+    return qexed_toml::create_file(path, config, true);
 }
 
 fn load_file(path: &std::path::Path) -> Result<toml_edit::DocumentMut, qexed_toml::TomlError> {
     #[cfg(not(feature = "secrets"))]
-    return qexed_toml::load_file(&path);
+    return qexed_toml::load_file(path);
     #[cfg(feature = "secrets")]
-    return qexed_toml::load_file(&path, false);
+    return qexed_toml::load_file(path, false);
 }
 
 #[cfg(feature = "secrets")]
 fn load_file_secret(
     path: &std::path::Path,
 ) -> Result<toml_edit::DocumentMut, qexed_toml::TomlError> {
-    return qexed_toml::load_file(&path, true);
+    return qexed_toml::load_file(path, true);
 }
 
 fn save_file(
@@ -66,9 +67,9 @@ fn save_file(
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
     #[cfg(not(feature = "secrets"))]
-    return qexed_toml::save_file(&path, &config);
+    return qexed_toml::save_file(path, config);
     #[cfg(feature = "secrets")]
-    return qexed_toml::save_file(&path, &config, false);
+    return qexed_toml::save_file(path, config, false);
 }
 
 #[cfg(feature = "secrets")]
@@ -76,7 +77,7 @@ fn save_file_secret(
     path: &std::path::Path,
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
-    return qexed_toml::save_file(&path, &config, true);
+    return qexed_toml::save_file(path, config, true);
 }
 
 /// 原子写入：先写同目录临时文件，再 rename 覆盖目标。
@@ -215,19 +216,22 @@ pub trait Config: Serialize + for<'de> Deserialize<'de> + Default + Sized {
 
         let config_documentmut = load_file(&path)?;
 
-        let mut config_load = qexed_toml::merge(
+        let config_load = qexed_toml::merge(
             &qexed_toml::to_document(&Self::default())?,
             &config_documentmut,
         )?;
 
+        // 再把 secrets 回填进来（占位符被真实值替换）
         #[cfg(feature = "secrets")]
-        {
+        let config_load = {
+            let mut config_load = config_load;
             let secret_path = secret_file_at(base, Self::PATH, Self::NAME)?;
             if qexed_toml::has_file(&secret_path)? {
                 let secret_documentmut = load_file_secret(&secret_path)?;
                 config_load = qexed_toml::merge_secrets(&config_load, &secret_documentmut)?;
             }
-        }
+            config_load
+        };
 
         let config: Self = qexed_toml::from_document(config_load)?;
         if save {

@@ -13,9 +13,9 @@ documentation = "https://qexed.qexed.com"
 edition = "2024"
 [workspace.dependencies]
 # 工作区成员
-qexed_toml = { path = "crates/config/qexed_toml"}
-qexed_config = { path = "crates/config/qexed_config", features = ["global-root","secrets"] }
-qexed_config_macros={ path = "crates/macros/qexed_config_macros",features =[]}
+qexed_toml = { version = "0.2.0", path = "crates/config/qexed_toml" }
+qexed_config = { version = "0.3.0", path = "crates/config/qexed_config", features = ["global-root","secrets"] }
+qexed_config_macros = { version = "0.1.1", path = "crates/macros/qexed_config_macros", features = [] }
 
 
 serde = "1"
