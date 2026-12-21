@@ -4,6 +4,7 @@
 //! 因此这里用一个全局 `setup()` 初始化根目录，各测试通过不同的 `Config::PATH`
 //! 落到不同子目录，互不干扰。
 
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -56,7 +57,7 @@ fn read(p: &Path) -> Option<String> {
 // ---------------------------------------------------------------------------
 // 基本往返
 // ---------------------------------------------------------------------------
-
+#[cfg(feature = "secrets")]
 #[test]
 fn roundtrip_basic_secret() {
     setup();
@@ -91,7 +92,7 @@ fn roundtrip_basic_secret() {
     let loaded = Cfg::load_file(false).unwrap();
     assert_eq!(loaded, cfg);
 }
-
+#[cfg(feature = "secrets")]
 #[test]
 fn roundtrip_nested_secret() {
     setup();
@@ -130,7 +131,7 @@ fn roundtrip_nested_secret() {
 
     assert_eq!(Cfg::load_file(false).unwrap(), cfg);
 }
-
+#[cfg(feature = "secrets")]
 #[test]
 fn roundtrip_array_wildcard_secret() {
     setup();
@@ -181,7 +182,7 @@ fn roundtrip_array_wildcard_secret() {
 // ---------------------------------------------------------------------------
 // 文件创建 / 清理
 // ---------------------------------------------------------------------------
-
+#[cfg(feature = "secrets")]
 #[test]
 fn load_and_create_default_creates_files() {
     setup();
@@ -208,6 +209,7 @@ fn load_and_create_default_creates_files() {
 }
 
 #[test]
+#[cfg(feature = "secrets")]
 fn no_secret_fields_no_secret_file() {
     setup();
 
@@ -241,6 +243,7 @@ fn no_secret_fields_no_secret_file() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(feature = "secrets")]
 fn save_preserves_unknown_fields_in_main_file() {
     setup();
 
@@ -276,6 +279,7 @@ fn save_preserves_unknown_fields_in_main_file() {
 }
 
 #[test]
+#[cfg(feature = "secrets")]
 fn previously_secret_field_stays_secret_after_rule_change() {
     setup();
 
@@ -335,6 +339,7 @@ fn previously_secret_field_stays_secret_after_rule_change() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(feature = "secrets")]
 fn load_with_placeholder_but_missing_secret_file_does_not_panic() {
     setup();
 
@@ -365,6 +370,7 @@ fn load_with_placeholder_but_missing_secret_file_does_not_panic() {
 }
 
 #[test]
+#[cfg(feature = "secrets")]
 fn load_overrides_placeholder_with_secret_value() {
     setup();
 
@@ -401,6 +407,7 @@ fn load_overrides_placeholder_with_secret_value() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[cfg(feature = "secrets")]
 fn root_const_override_writes_to_own_directory() {
     setup();
 
@@ -434,6 +441,7 @@ fn root_const_override_writes_to_own_directory() {
 }
 
 #[test]
+#[cfg(feature = "secrets")]
 fn explicit_root_at_apis_do_not_need_init() {
     // 该测试故意不调用 setup()：*_at API 不依赖 init_config_path。
     // 但 OnceLock 是进程级的，其他测试可能已初始化；这里用独立临时目录验证语义即可。
@@ -465,4 +473,259 @@ fn explicit_root_at_apis_do_not_need_init() {
     assert!(tmp.join("deep/dir").join("config.toml").exists());
 
     std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 新版行为：create 拒绝已存在文件 + 不动 secret；孤儿 secret 保留；原子写
+// ---------------------------------------------------------------------------
+
+#[test]
+#[cfg(feature = "secrets")]
+fn create_rejects_existing_and_preserves_secret() {
+    setup();
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Cfg {
+        token: String,
+        name: String,
+    }
+    impl Config for Cfg {
+        const PATH: &'static str = "create_rejects_existing_and_preserves_secret";
+        const NAME: &'static str = "config";
+        const SECRETS: &'static [&'static str] = &["token"];
+    }
+
+    let cfg = Cfg {
+        token: "sk-keep".into(),
+        name: "alice".into(),
+    };
+    Cfg::create_file(Some(&cfg)).unwrap();
+    let secret_before = read(&secret_file(Cfg::PATH, Cfg::NAME)).unwrap();
+
+    // 新版 create 对已存在主文件返回 Io(AlreadyExists)，
+    // 且因为「先检查、后写 secret」，旧 secret 不应被新值覆盖。
+    let err = Cfg::create_file(Some(&Cfg {
+        token: "sk-new".into(),
+        name: "bob".into(),
+    }))
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            qexed_config::error::ConfigError::Io(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    let secret_after = read(&secret_file(Cfg::PATH, Cfg::NAME)).unwrap();
+    assert_eq!(secret_before, secret_after, "secret must not be modified");
+    assert!(secret_after.contains("sk-keep"));
+    assert!(!secret_after.contains("sk-new"));
+}
+
+#[test]
+#[cfg(feature = "secrets")]
+fn create_preserves_orphan_secret_as_secret() {
+    setup();
+
+    // 阶段一：token 在 SECRETS 中，落盘主文件 + secret 文件
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct CfgA {
+        token: String,
+        name: String,
+    }
+    impl Config for CfgA {
+        const PATH: &'static str = "create_preserves_orphan_secret_as_secret";
+        const NAME: &'static str = "config";
+        const SECRETS: &'static [&'static str] = &["token"];
+    }
+
+    let a = CfgA {
+        token: "sk-orphan".into(),
+        name: "alice".into(),
+    };
+    CfgA::create_file(Some(&a)).unwrap();
+
+    // 删除主文件、保留 secret 文件，制造「孤儿 secret」
+    std::fs::remove_file(main_file(CfgA::PATH, CfgA::NAME)).unwrap();
+    assert!(secret_file(CfgA::PATH, CfgA::NAME).exists());
+
+    // 阶段二：SECRETS 不再声明 token，但旧 secret 文件里仍有 token。
+    // 新版 create 读取旧 secret 扩展规则 → token 仍被抽出，明文不泄漏到主文件。
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct CfgB {
+        token: String,
+        name: String,
+    }
+    impl Config for CfgB {
+        const PATH: &'static str = "create_preserves_orphan_secret_as_secret";
+        const NAME: &'static str = "config";
+        const SECRETS: &'static [&'static str] = &[];
+    }
+
+    let b = CfgB {
+        token: "sk-orphan".into(),
+        name: "alice".into(),
+    };
+    CfgB::create_file(Some(&b)).unwrap();
+
+    let main = read(&main_file(CfgB::PATH, CfgB::NAME)).unwrap();
+    assert!(main.contains(PLACEHOLDER), "main should keep placeholder: {main}");
+    assert!(!main.contains("sk-orphan"), "secret leaked into main: {main}");
+    assert!(
+        read(&secret_file(CfgB::PATH, CfgB::NAME))
+            .unwrap()
+            .contains("sk-orphan")
+    );
+    assert_eq!(CfgB::load_file(false).unwrap(), b);
+}
+
+#[test]
+#[cfg(feature = "secrets")]
+fn atomic_write_leaves_no_temp_files() {
+    setup();
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Cfg {
+        token: String,
+        name: String,
+    }
+    impl Config for Cfg {
+        const PATH: &'static str = "atomic_write_leaves_no_temp_files";
+        const NAME: &'static str = "config";
+        const SECRETS: &'static [&'static str] = &["token"];
+    }
+
+    let cfg = Cfg {
+        token: "sk-tmp".into(),
+        name: "alice".into(),
+    };
+    Cfg::create_file(Some(&cfg)).unwrap();
+    Cfg::save_file(&cfg).unwrap();
+
+    for dir in [
+        config_path().unwrap().join(Cfg::PATH),
+        config_path().unwrap().join(Cfg::PATH).join(".secrets"),
+    ] {
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.ends_with(".tmp"))
+            })
+            .collect();
+        assert!(temps.is_empty(), "temp files left behind: {temps:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 机密文件权限限制
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn secret_file_created_with_restricted_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    setup();
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Cfg {
+        token: String,
+        name: String,
+    }
+    impl Config for Cfg {
+        const PATH: &'static str = "secret_file_created_with_restricted_permissions";
+        const NAME: &'static str = "config";
+        const SECRETS: &'static [&'static str] = &["token"];
+    }
+
+    let cfg = Cfg {
+        token: "sk-perm".into(),
+        name: "alice".into(),
+    };
+    Cfg::create_file(Some(&cfg)).unwrap();
+
+    let mode = std::fs::metadata(secret_file(Cfg::PATH, Cfg::NAME))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "secret file mode = {mode:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_secret_file_permissions_are_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    setup();
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Cfg {
+        token: String,
+        name: String,
+    }
+    impl Config for Cfg {
+        const PATH: &'static str = "legacy_secret_file_permissions_are_tightened";
+        const NAME: &'static str = "config";
+        const SECRETS: &'static [&'static str] = &["token"];
+    }
+
+    let cfg = Cfg {
+        token: "sk-legacy".into(),
+        name: "alice".into(),
+    };
+    Cfg::create_file(Some(&cfg)).unwrap();
+
+    // 模拟旧版文件：权限过宽（0644）
+    let sp = secret_file(Cfg::PATH, Cfg::NAME);
+    std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let before = std::fs::metadata(&sp).unwrap().permissions().mode() & 0o777;
+    assert_eq!(before, 0o644);
+
+    // 读取时修正权限
+    assert_eq!(Cfg::load_file(false).unwrap().token, "sk-legacy");
+    let after_load = std::fs::metadata(&sp).unwrap().permissions().mode() & 0o777;
+    assert_eq!(after_load, 0o600, "mode after load = {after_load:o}");
+
+    // 保存时也应收紧（先放宽，再 save）
+    std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o644)).unwrap();
+    Cfg::save_file(&cfg).unwrap();
+    let after_save = std::fs::metadata(&sp).unwrap().permissions().mode() & 0o777;
+    assert_eq!(after_save, 0o600, "mode after save = {after_save:o}");
+}
+
+#[cfg(unix)]
+#[test]
+fn normal_file_permissions_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    setup();
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    struct Cfg {
+        name: String,
+    }
+    impl Config for Cfg {
+        const PATH: &'static str = "normal_file_permissions_untouched";
+        const NAME: &'static str = "config";
+    }
+
+    let cfg = Cfg {
+        name: "alice".into(),
+    };
+    Cfg::create_file(Some(&cfg)).unwrap();
+
+    let mode = std::fs::metadata(main_file(Cfg::PATH, Cfg::NAME))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    // 普通文件走默认 umask，不应被强制改成 0600
+    assert_ne!(mode, 0o600, "normal file mode = {mode:o}");
 }

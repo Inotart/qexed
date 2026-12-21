@@ -12,42 +12,18 @@ description = "A Rust-based Minecraft server"
 documentation = "https://qexed.qexed.com"
 edition = "2024"
 [workspace.dependencies]
-qexed_toml.path = "crates/config/qexed_toml"
-qexed_config = { path = "crates/config/qexed_config", features = ["global-root"] }
-qexed_config_macros.path = "crates/macros/qexed_config_macros"
+# 工作区成员
+qexed_toml = { path = "crates/config/qexed_toml"}
+qexed_config = { path = "crates/config/qexed_config", features = ["global-root","secrets"] }
+qexed_config_macros={ path = "crates/macros/qexed_config_macros",features =[]}
 
-serde = "1.0.229"
-serde_json = "1"
-clap = { version = "4", features = ["derive"] }
-thiserror = "2.0.20"
-tokio = "1.53.1"
-toml_edit = "0.25.13"
-proc-macro2 = "1.0"
-quote = "1.0"
-syn = "2.0"
 
-shadow-rs = "2.0.0"
-chrono = "0.4.45"
-colored = "3.1.1"
-tklog = "0.3.0"
-anyhow = "1.0.104"
-log = "0.4.34"
-axum = "0.8"
-base64 = "0.22"
-hex = "0.4"
-openssl = "0.10.81"
-rand = "0.8"
-reqwest = { version = "0.12", default-features = false }
-sha1 = "0.10"
-sha2 = "0.10"
-tar = "0.4"
-tempfile = "3"
-zip = { version = "2.4", default-features = false }
-async-stream = "0.3.6"
-libloading = "0.9"
-async-trait = "0.1"
-futures = "0.3"
-tokio-stream = "0.1.19"
+serde = "1"
+thiserror = "2"
+toml_edit = "0.25"
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
 
 [profile.dev]
 opt-level = 2

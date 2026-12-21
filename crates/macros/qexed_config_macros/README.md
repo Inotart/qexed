@@ -41,18 +41,39 @@ impl ::qexed_config::Config for LogConfig {
 
 ```toml
 [dependencies]
-qexed_config = "0.1"
+qexed_config = "0.3"
 qexed_config_macros = "0.1"
 ```
+
+> 未启用 `qexed_config` 的 `global-root` 特征（默认关闭）时，用 `ROOT = "..."` 指定根目录，
+> 或改用 `*_at` 方法；见下方“参数”。
 
 ## 参数
 
 ```rust
-#[app_config(PATH, NAME)]   // 恰好两个位置参数，都是字符串字面量
+#[app_config(PATH, NAME)]                                        // 位置形式
+#[app_config(ROOT = "./cfg", PATH = "/", NAME = "log")]          // 命名形式
+#[app_config(ROOT = "./cfg", "/", "log")]                        // 两者可混用
 ```
 
-- `PATH`：文件所在子目录（相对配置根目录，`"/"` 表示根）
-- `NAME`：文件名（自动补 `.toml` 后缀，仅允许字母数字与 `_`）
+- `PATH`：文件所在子目录（相对配置根目录，`"/"` 表示根），必填
+- `NAME`：文件名（自动补 `.toml` 后缀，仅允许字母数字与 `_`），必填
+- `ROOT`：可选，覆写 `Config::ROOT`。写了就生成 `const ROOT: Option<&'static str> = Some("...")`，
+  **未启用 `global-root` 特征也能直接调用 `load_file` / `save_file` 等无根方法**；
+  不写则沿用 trait 默认的 `None`（此时需 `global-root` 全局根目录，或改用 `*_at` 方法）。
+
+```rust
+#[qexed_config_macros::app_config(ROOT = "./my_config", PATH = "log", NAME = "log")]
+struct LogConfig { /* ... */ }
+
+// 等价于同时手写：
+// impl ::qexed_config::Config for LogConfig {
+//     const ROOT: Option<&'static str> = Some("./my_config");
+//     const PATH: &'static str = "log";
+//     const NAME: &'static str = "log";
+//     const SECRETS: &'static [&'static str] = &[];
+// }
+```
 
 ## MSRV
 

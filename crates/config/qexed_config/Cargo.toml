@@ -1,6 +1,6 @@
 [package]
 name = "qexed_config"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Trait-based TOML configuration framework: implement one trait to get create/load/save with default merging, unknown-field preservation, and automatic secret splitting into .secrets/."
 license = "MIT"
@@ -14,6 +14,7 @@ categories = ["config"]
 # 默认关闭：新项目用 Config::ROOT 覆写或 *_at 方法。
 # 启用后恢复 init_config_path / config_path 全局 API。
 global-root = []
+secrets = ["qexed_toml/secrets"]
 
 [dependencies]
 qexed_toml = { workspace = true }
