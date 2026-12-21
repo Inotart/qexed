@@ -1,8 +1,0 @@
-modLoader="minecraft"
-license="Minecraft EULA"
-[[mods]]
-modId="minecraft"
-version="26.1"
-displayName="Minecraft"
-authors="Mojang Studios"
-description=""
