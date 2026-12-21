@@ -1,30 +1,39 @@
 [workspace]
 resolver = "3"
-members = [
-    "crates/macros/*",
-    "crates/config/*",
-    
-]
+members = ["crates/macros/*", "crates/config/*", "crates/data_analysis/*"]
 [workspace.package]
 version = "0.0.1"
 authors = ["InotArt"]
 description = "A Rust-based Minecraft server"
 documentation = "https://qexed.qexed.com"
+repository = "https://github.com/qexed/qexed"
 edition = "2024"
 [workspace.dependencies]
 # 工作区成员
 qexed_toml = { version = "0.2.0", path = "crates/config/qexed_toml" }
-qexed_config = { version = "0.3.0", path = "crates/config/qexed_config", features = ["global-root","secrets"] }
-qexed_config_macros = { version = "0.1.1", path = "crates/macros/qexed_config_macros", features = [] }
+qexed_config = { version = "0.3.0", path = "crates/config/qexed_config", features = [
+    "global-root",
+    "secrets",
+] }
+qexed_config_macros = { version = "0.1.1", path = "crates/macros/qexed_config_macros", features = [
+] }
 
+qexed_nbt.path = "crates/data_analysis/qexed_nbt"
+qexed_packet.path = "crates/data_analysis/qexed_packet"
 
-serde = "1"
+serde = { "version" = "1", features = ["derive"] }
+serde_json = { "version" = "1" }
 thiserror = "2"
 toml_edit = "0.25"
 proc-macro2 = "1"
 quote = "1"
 syn = "2"
-
+flate2 = "1"
+byteorder = "1"
+bytes = "1"
+uuid = { version = "1", features = ["v4"] }
+# tokio = "1"
+# tklog = "0.3.0"
 [profile.dev]
 opt-level = 2
 

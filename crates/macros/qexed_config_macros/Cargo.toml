@@ -5,7 +5,7 @@ edition = "2024"
 description = "Proc-macro attribute #[app_config(PATH, NAME)] that implements qexed_config::Config for a struct, deriving SECRETS from <Secret>/<Secrets> autodoc tags."
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/qexed/Qexed"
+repository.workspace = true
 keywords = ["config", "proc-macro", "macro", "toml", "qexed"]
 categories = ["config", "development-tools::procedural-macro-helpers"]
 

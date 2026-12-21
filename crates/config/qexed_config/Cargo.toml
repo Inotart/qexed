@@ -5,7 +5,7 @@ edition = "2024"
 description = "Trait-based TOML configuration framework: implement one trait to get create/load/save with default merging, unknown-field preservation, and automatic secret splitting into .secrets/."
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/qexed/Qexed"
+repository.workspace = true
 keywords = ["config", "toml", "settings", "secrets", "configuration"]
 categories = ["config"]
 
