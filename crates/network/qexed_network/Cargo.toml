@@ -1,0 +1,26 @@
+[package]
+name = "qexed_network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace= true
+documentation.workspace= true
+repository.workspace= true
+[dependencies]
+qexed_config = { workspace = true, features = ["global-root"] }
+qexed_config_macros.workspace = true
+qexed_doc.workspace = true
+qexed_doc_macros.workspace = true
+
+tokio.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+
+# 下面的库自己写
+qexed_packet.workspace = true
+openssl = { workspace = true, features = ["vendored"] }
+flate2.workspace = true
+bytes.workspace = true
+tokio-stream = { workspace = true }
+async-stream = { workspace = true }

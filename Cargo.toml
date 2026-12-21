@@ -1,12 +1,19 @@
 [workspace]
 resolver = "3"
-members = ["crates/macros/*", "crates/config/*", "crates/data_analysis/*"]
+members = [
+    "crates/doc/*",
+    "crates/config/*",
+    "crates/data_analysis/*",
+    "crates/network/*",
+    "crates/language/*"
+]
 [workspace.package]
 version = "0.0.1"
 authors = ["InotArt"]
 description = "A Rust-based Minecraft server"
 documentation = "https://qexed.qexed.com"
 repository = "https://github.com/qexed/qexed"
+license = "MIT"
 edition = "2024"
 [workspace.dependencies]
 # 工作区成员
@@ -15,11 +22,16 @@ qexed_config = { version = "0.3.0", path = "crates/config/qexed_config", feature
     "global-root",
     "secrets",
 ] }
-qexed_config_macros = { version = "0.1.1", path = "crates/macros/qexed_config_macros", features = [
+qexed_config_macros = { version = "0.1.1", path = "crates/config/qexed_config_macros", features = [
 ] }
 
 qexed_nbt.path = "crates/data_analysis/qexed_nbt"
 qexed_packet.path = "crates/data_analysis/qexed_packet"
+
+qexed_doc.path = "crates/doc/qexed_doc"
+qexed_doc_macros.path = "crates/doc/qexed_doc_macros"
+
+qexed_language.path = "crates/language/qexed_language"
 
 serde = { "version" = "1", features = ["derive"] }
 serde_json = { "version" = "1" }
@@ -32,8 +44,13 @@ flate2 = "1"
 byteorder = "1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
-# tokio = "1"
-# tklog = "0.3.0"
+tokio-stream = "0.1"
+async-stream = "0.3"
+openssl = { version = "0.10", features = ["vendored"] }
+log = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
+tklog = "0.3"
 [profile.dev]
 opt-level = 2
 
