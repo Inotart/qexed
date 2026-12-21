@@ -5,7 +5,7 @@ edition = "2024"
 description = "TOML utilities on top of toml_edit: format-preserving deep merge, document-level serde, and secret field splitting (main file for git, secrets in .secrets/)."
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/qexed/Qexed"
+repository.workspace = true
 keywords = ["toml", "config", "merge", "secrets", "toml_edit"]
 categories = ["config", "encoding"]
 [features]
