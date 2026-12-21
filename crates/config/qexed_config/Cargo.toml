@@ -22,7 +22,8 @@ serde.workspace = true
 thiserror = { workspace = true }
 toml_edit = { workspace = true, features = ["serde"] }
 
-# 现有测试基于全局根目录（setup 里 init_config_path），仅在该特征下编译运行
+# 现有测试基于全局根目录（setup 里 init_config_path），且验证 secrets 拆分，
+# 需同时启用 global-root 与 secrets 才编译运行。
 [[test]]
 name = "config_secrets"
-required-features = ["global-root"]
+required-features = ["global-root", "secrets"]

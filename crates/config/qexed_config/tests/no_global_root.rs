@@ -3,17 +3,37 @@
 //! - 未覆写 `ROOT` 的实现调用无根方法返回 `NotInitialized`
 //! - 新版 `create_file` 拒绝已存在文件；`save_file` 经 atomic_write 落盘且无临时文件残留
 
+// Cargo 的 required-features 只能表达“需要某特征”，无法表达“不能有某特征”；
+// 这里在测试文件级门控，启用 global-root 时整个测试文件不参与编译运行。
+#![cfg(not(feature = "global-root"))]
+
 use qexed_config::{Config, error::ConfigError};
 use serde::{Deserialize, Serialize};
 
-const TMP: &str = "no_global_root_tmp";
+/// 集成测试编译期由 Cargo 提供的目标临时目录，避免污染 crate 工作目录。
+const TMP: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/no_global_root_tmp");
+
+/// 在系统临时目录下建一个唯一目录，避免并行/重复运行时的冲突。
+fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "qexed_config_nofeature_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 struct WithRoot {
     name: String,
 }
 impl Config for WithRoot {
-    const ROOT: Option<&'static str> = Some("no_global_root_tmp");
+    const ROOT: Option<&'static str> = Some(TMP);
     const PATH: &'static str = "sub";
     const NAME: &'static str = "config";
 }
@@ -64,9 +84,7 @@ fn root_override_works_without_feature() {
 
 #[test]
 fn at_apis_work_without_feature() {
-    let base = std::env::temp_dir().join("qexed_cfg_nofeature_at");
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
+    let base = unique_temp_dir("at");
     let cfg = NoRoot { name: "y".into() };
     NoRoot::save_file_at(&base, &cfg).unwrap();
     assert_eq!(NoRoot::load_file_at(&base, false).unwrap().name, "y");
@@ -88,8 +106,7 @@ fn missing_root_reports_not_initialized() {
 #[test]
 fn create_rejects_existing_file() {
     // 新版行为：create 不再静默覆盖已存在文件，而是返回 Io(AlreadyExists)
-    let base = std::env::temp_dir().join(format!("qexed_cfg_create_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = unique_temp_dir("create");
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
     struct Cfg {
@@ -116,8 +133,7 @@ fn create_rejects_existing_file() {
 fn load_and_create_default_keeps_existing_file() {
     // load_and_create_default 在文件已存在时只加载，
     // 不会触发 create 的 AlreadyExists（与新版 create 语义兼容）
-    let base = std::env::temp_dir().join(format!("qexed_cfg_lacd_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = unique_temp_dir("lacd");
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
     struct Cfg {

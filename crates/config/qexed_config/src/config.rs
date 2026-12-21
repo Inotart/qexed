@@ -35,9 +35,9 @@ fn create_file(
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
     #[cfg(not(feature = "secrets"))]
-    return qexed_toml::create_file(&path, &config);
+    return qexed_toml::create_file(path, config);
     #[cfg(feature = "secrets")]
-    return qexed_toml::create_file(&path, &config, false);
+    return qexed_toml::create_file(path, config, false);
 }
 
 #[cfg(feature = "secrets")]
@@ -45,21 +45,21 @@ fn create_file_secret(
     path: &std::path::Path,
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
-    return qexed_toml::create_file(&path, &config, true);
+    return qexed_toml::create_file(path, config, true);
 }
 
 fn load_file(path: &std::path::Path) -> Result<toml_edit::DocumentMut, qexed_toml::TomlError> {
     #[cfg(not(feature = "secrets"))]
-    return qexed_toml::load_file(&path);
+    return qexed_toml::load_file(path);
     #[cfg(feature = "secrets")]
-    return qexed_toml::load_file(&path, false);
+    return qexed_toml::load_file(path, false);
 }
 
 #[cfg(feature = "secrets")]
 fn load_file_secret(
     path: &std::path::Path,
 ) -> Result<toml_edit::DocumentMut, qexed_toml::TomlError> {
-    return qexed_toml::load_file(&path, true);
+    return qexed_toml::load_file(path, true);
 }
 
 fn save_file(
@@ -67,9 +67,9 @@ fn save_file(
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
     #[cfg(not(feature = "secrets"))]
-    return qexed_toml::save_file(&path, &config);
+    return qexed_toml::save_file(path, config);
     #[cfg(feature = "secrets")]
-    return qexed_toml::save_file(&path, &config, false);
+    return qexed_toml::save_file(path, config, false);
 }
 
 #[cfg(feature = "secrets")]
@@ -77,7 +77,7 @@ fn save_file_secret(
     path: &std::path::Path,
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
-    return qexed_toml::save_file(&path, &config, true);
+    return qexed_toml::save_file(path, config, true);
 }
 
 /// 原子写入：先写同目录临时文件，再 rename 覆盖目标。

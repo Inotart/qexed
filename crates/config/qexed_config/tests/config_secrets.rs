@@ -16,18 +16,25 @@ const PLACEHOLDER: &str = "<stored in .secrets>";
 
 static INIT: OnceLock<PathBuf> = OnceLock::new();
 
+/// 在系统临时目录下建一个唯一目录，避免污染工作目录或测试间冲突。
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "qexed_config_test_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    dir
+}
+
 /// 进程内第一次调用时初始化一个唯一的临时配置根目录。
 fn setup() -> &'static PathBuf {
     INIT.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "qexed_config_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("create test dir");
+        let dir = unique_temp_dir("global");
         init_config_path(dir.clone()).expect("init config path");
         dir
     })
@@ -208,8 +215,8 @@ fn load_and_create_default_creates_files() {
     assert!(main_path.exists(), "main file should have been created");
 }
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn no_secret_fields_no_secret_file() {
     setup();
 
@@ -242,8 +249,8 @@ fn no_secret_fields_no_secret_file() {
 // 未知字段 / 规则变更
 // ---------------------------------------------------------------------------
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn save_preserves_unknown_fields_in_main_file() {
     setup();
 
@@ -278,8 +285,8 @@ fn save_preserves_unknown_fields_in_main_file() {
     );
 }
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn previously_secret_field_stays_secret_after_rule_change() {
     setup();
 
@@ -338,8 +345,8 @@ fn previously_secret_field_stays_secret_after_rule_change() {
 // 加载边界
 // ---------------------------------------------------------------------------
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn load_with_placeholder_but_missing_secret_file_does_not_panic() {
     setup();
 
@@ -369,8 +376,8 @@ fn load_with_placeholder_but_missing_secret_file_does_not_panic() {
     assert_eq!(loaded.token, PLACEHOLDER);
 }
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn load_overrides_placeholder_with_secret_value() {
     setup();
 
@@ -406,20 +413,27 @@ fn load_overrides_placeholder_with_secret_value() {
 // 根目录覆写（ROOT）与显式根目录（*_at）
 // ---------------------------------------------------------------------------
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn root_const_override_writes_to_own_directory() {
     setup();
+
+    // ROOT 是 const，无法在运行期拼唯一目录名；这里用 Cargo 为集成测试
+    // 提供的编译期目标临时目录（target/tmp），再配合固定子目录名并在测试前后清理。
+    const ROOT_SUBDIR: &str = "root_override_dir";
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
     struct Cfg {
         name: String,
     }
     impl Config for Cfg {
-        const ROOT: Option<&'static str> = Some("root_override_dir");
-        const PATH: &'static str = "sub";
+        const ROOT: Option<&'static str> = Some(env!("CARGO_TARGET_TMPDIR"));
+        const PATH: &'static str = "root_override_dir/sub";
         const NAME: &'static str = "config";
     }
+
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(ROOT_SUBDIR);
+    let _ = std::fs::remove_dir_all(&base);
 
     let cfg = Cfg {
         name: "own-root".into(),
@@ -427,26 +441,26 @@ fn root_const_override_writes_to_own_directory() {
     Cfg::save_file(&cfg).unwrap();
 
     // 落在 ROOT 覆写的目录，而不是全局根目录
-    let in_override = std::path::Path::new("root_override_dir")
-        .join("sub")
-        .join("config.toml");
+    let in_override = base.join("sub").join("config.toml");
     assert!(in_override.exists());
-    let global = config_path().unwrap().join("sub").join("config.toml");
+    let global = config_path()
+        .unwrap()
+        .join("root_override_dir/sub")
+        .join("config.toml");
     assert!(!global.exists());
 
     // 从覆写目录加载回来
     assert_eq!(Cfg::load_file(false).unwrap().name, "own-root");
 
-    std::fs::remove_dir_all("root_override_dir").unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn explicit_root_at_apis_do_not_need_init() {
     // 该测试故意不调用 setup()：*_at API 不依赖 init_config_path。
     // 但 OnceLock 是进程级的，其他测试可能已初始化；这里用独立临时目录验证语义即可。
-    let tmp = std::env::temp_dir().join(format!("qexed_config_at_test_{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = unique_temp_dir("at");
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
     struct CfgAt {
@@ -479,8 +493,8 @@ fn explicit_root_at_apis_do_not_need_init() {
 // 新版行为：create 拒绝已存在文件 + 不动 secret；孤儿 secret 保留；原子写
 // ---------------------------------------------------------------------------
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn create_rejects_existing_and_preserves_secret() {
     setup();
 
@@ -524,8 +538,8 @@ fn create_rejects_existing_and_preserves_secret() {
     assert!(!secret_after.contains("sk-new"));
 }
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn create_preserves_orphan_secret_as_secret() {
     setup();
 
@@ -581,8 +595,8 @@ fn create_preserves_orphan_secret_as_secret() {
     assert_eq!(CfgB::load_file(false).unwrap(), b);
 }
 
-#[test]
 #[cfg(feature = "secrets")]
+#[test]
 fn atomic_write_leaves_no_temp_files() {
     setup();
 
@@ -626,7 +640,7 @@ fn atomic_write_leaves_no_temp_files() {
 // 机密文件权限限制
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "secrets"))]
 #[test]
 fn secret_file_created_with_restricted_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -658,7 +672,7 @@ fn secret_file_created_with_restricted_permissions() {
     assert_eq!(mode, 0o600, "secret file mode = {mode:o}");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "secrets"))]
 #[test]
 fn legacy_secret_file_permissions_are_tightened() {
     use std::os::unix::fs::PermissionsExt;
