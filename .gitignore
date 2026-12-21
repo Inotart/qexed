@@ -10,3 +10,4 @@
 *.log.gz
 /.tmp
 /mc-worldgen
+/.devcontainer/codelldb-linux-x64.vsix

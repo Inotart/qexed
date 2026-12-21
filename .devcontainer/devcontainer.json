@@ -1,0 +1,66 @@
+// For format details, see https://aka.ms/devcontainer.json. For config options, see the
+// README at: https://github.com/devcontainers/templates/tree/main/src/rust
+{
+	"name": "Rust",
+	// Or use a Dockerfile or Docker Compose file. More info: https://containers.dev/guide/dockerfile
+
+	"build": { "dockerfile": "Dockerfile" },
+	"features": {
+		"81c00bf271ed52fa2501e575b3721927.d.1ms.run/devcontainers/features/rust:1": {
+			"version": "latest",
+			"profile": "complete",
+			"targets": "x86_64-unknown-redox,x86_64-unknown-uefi",
+			"components": "rust-analyzer,rust-src,rustfmt,clippy"
+		}
+	},
+
+	"containerEnv": {
+		"RUSTUP_DIST_SERVER": "https://rsproxy.cn",
+		"RUSTUP_UPDATE_ROOT": "https://rsproxy.cn/rustup"
+	},
+
+
+	"postCreateCommand": [
+		"sh", "-c",
+		"printf '%s\\n' '[source.crates-io]' \"replace-with = 'rsproxy-sparse'\" '[source.rsproxy-sparse]' 'registry = \"sparse+https://rsproxy.cn/index/\"' '[net]' 'git-fetch-with-cli = true' > /usr/local/cargo/config.toml && git config --global --add safe.directory /workspaces/rust_redis"
+	],
+
+	// Use 'mounts' to make the cargo cache persistent in a Docker Volume.
+	"mounts": [
+		{
+			"source": "devcontainer-cargo-cache-${devcontainerId}",
+			"target": "/usr/local/cargo",
+			"type": "volume"
+		}
+	],
+
+	// Features to add to the dev container. More info: https://containers.dev/features.
+	// "features": {},
+
+	// Use 'forwardPorts' to make a list of ports inside the container available locally.
+	"forwardPorts": [25565],
+
+	"customizations": {
+		"vscode": {
+			"extensions": [
+				"rust-lang.rust-analyzer",
+				"tamasfe.even-better-toml"
+			],
+			"settings": {
+				"explorer.fileNesting.enabled": true,
+				"explorer.fileNesting.patterns": {
+					"Cargo.toml": "Cargo.lock"
+				}
+			}
+		}
+	}
+
+	// Use 'postCreateCommand' to run commands after the container is created.
+	// "postCreateCommand": "rustc --version",
+
+	// Configure tool-specific properties.
+	// "customizations": {},
+
+	// Uncomment to connect as root instead. More info: https://aka.ms/dev-containers-non-root.
+	// "remoteUser": "root"
+}
