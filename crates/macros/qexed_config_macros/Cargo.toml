@@ -18,5 +18,5 @@ quote = { workspace = true }
 syn = { workspace = true, features = ["full"] }
 
 [dev-dependencies]
-serde.workspace = true
+serde = { workspace = true, features = ["derive"] }
 qexed_config.workspace = true

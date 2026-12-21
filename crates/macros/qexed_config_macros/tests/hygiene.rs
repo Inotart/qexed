@@ -36,6 +36,8 @@ fn generated_impl_targets_real_crate() {
     // （本地模块的 Config trait 没有这些常量；若 impl 被劫持会直接编译失败）
     assert_eq!(HygieneConfig2::PATH, "/");
     assert_eq!(HygieneConfig2::NAME, "hygiene");
+    // 不写 ROOT 时沿用 trait 默认 None（保持旧版两参数写法兼容）
+    assert_eq!(HygieneConfig2::ROOT, None);
 }
 
 #[test]
