@@ -1,0 +1,77 @@
+//! qexed_door 可运行入口：监听 TCP，按全版本流程处理 status / login，
+//! 对 764..=779 在进入 Configuration 阶段后立即踢出；对 4..=763 在 Login 阶段原地断开。
+//!
+//! 环境变量：
+//! - `QEXED_BIND`（默认 `0.0.0.0:25565`）
+//! - `QEXED_MOTD`（默认 `A Qexed Server`）
+//! - `QEXED_ONLINE_MODE`（默认 `false`；`true`/`1` 启用正版校验）
+//! - `QEXED_COMPRESSION_THRESHOLD`（默认 `256`；负数关闭压缩）
+//! - `QEXED_KICK_MESSAGE`（默认 `This server is not accepting players yet.`）
+//! - `QEXED_MIN_PROTOCOL`（默认 `4`）
+//! - `QEXED_MAX_PROTOCOL`（默认 `779`）
+
+use std::error::Error;
+use std::sync::Arc;
+
+use qexed_auth::{AuthConfig, Authenticator};
+use qexed_door::Door;
+use qexed_status::ServerSettings;
+use tokio::sync::watch;
+
+fn env_string(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn env_i32(name: &str, default: i32) -> Result<i32, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<i32>()
+            .map_err(|err| format!("invalid {name} `{raw}`: {err}").into()),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" | "" => Ok(false),
+            other => Err(format!("invalid {name} `{other}` (expected true/false)").into()),
+        },
+        Err(_) => Ok(default),
+    }
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let defaults = ServerSettings::default();
+    let bind = env_string("QEXED_BIND", "0.0.0.0:25565");
+    let motd = env_string("QEXED_MOTD", &defaults.motd);
+    let online_mode = env_bool("QEXED_ONLINE_MODE", false)?;
+    let compression_threshold =
+        env_i32("QEXED_COMPRESSION_THRESHOLD", defaults.compression_threshold)?;
+    let kick_message = env_string("QEXED_KICK_MESSAGE", &defaults.kick_message);
+    let min_protocol = env_i32("QEXED_MIN_PROTOCOL", 4)?;
+    let max_protocol = env_i32("QEXED_MAX_PROTOCOL", 779)?;
+
+    let settings = ServerSettings {
+        motd,
+        online_mode,
+        compression_threshold,
+        supported_protocols: min_protocol..=max_protocol,
+        kick_message,
+        ..defaults
+    };
+
+    // Mojang 认证器：即使 online_mode=false 也构造（只生成 RSA 密钥，不发网络请求）。
+    let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
+    let door = Door::bind(&bind, settings, authenticator).await?;
+    let local_addr = door.local_addr()?;
+    println!("qexed_door listening on {local_addr}");
+
+    // 发送端保持存活：服务一直运行直到进程被终止。
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    door.run(shutdown_rx).await?;
+    Ok(())
+}

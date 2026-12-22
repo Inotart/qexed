@@ -19,6 +19,7 @@ serde.workspace = true
 
 # 下面的库自己写
 qexed_packet.workspace = true
+qexed_packet_id_table.workspace = true
 openssl = { workspace = true, features = ["vendored"] }
 flate2.workspace = true
 bytes.workspace = true

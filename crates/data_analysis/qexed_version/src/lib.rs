@@ -95,4 +95,44 @@ mod tests {
         );
         assert!(versions_in_range("1.21", "1.21.11").is_empty());
     }
+
+    // 规则8 扩展：end = "-1" 表示最新正式版（LATEST_RELEASE_VERSION = 26.4.1）
+    #[test]
+    fn rule8_range_to_latest_release() {
+        assert_eq!(LATEST_RELEASE_VERSION, "26.4.1");
+
+        // 三段粒度：从 1.21.1 一直到最新正式版 26.4.1
+        let v = versions_in_range("1.21.1", "-1");
+        assert!(!v.is_empty());
+        assert_eq!(v.first(), Some(&"1.21.1"));
+        assert_eq!(v.last(), Some(&"26.4.1"));
+        // 与显式写上界等价
+        assert_eq!(v, versions_in_range("1.21.1", "26.4.1"));
+        // 允许 "-1" 带空白
+        assert_eq!(v, versions_in_range("1.21.1", " -1 "));
+
+        // 二段粒度：跟随 start，取到最新 minor 26.4
+        let m = versions_in_range("26.1", "-1");
+        assert_eq!(m, vec!["26.1", "26.2", "26.3", "26.4"]);
+        assert_eq!(m, versions_in_range("26.1", "26.4"));
+    }
+
+    // "-1" 展开结果只含正式版，不含 snapshot / pre / rc 等开发版本
+    #[test]
+    fn rule8_latest_range_excludes_dev_versions() {
+        let v = versions_in_range("1.7.2", "-1");
+        assert!(!v.is_empty());
+        assert_eq!(v.first(), Some(&"1.7.2"));
+        assert_eq!(v.last(), Some(&"26.4.1"));
+        for x in &v {
+            let lower = x.to_ascii_lowercase();
+            assert!(
+                !["snapshot", "pre", "rc", "alpha", "beta", "preview", "dev", "nightly"]
+                    .iter()
+                    .any(|m| lower.contains(m)),
+                "dev version leaked into range: {}",
+                x
+            );
+        }
+    }
 }

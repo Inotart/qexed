@@ -455,6 +455,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -468,9 +477,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "js-sys"
-version = "0.3.107"
+version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+checksum = "0e0c1080212aad755ea003d18543e8768dd432c48819efd73a7bf1e39b7a5a3a"
 dependencies = [
  "cfg-if",
  "futures-util",
@@ -618,6 +627,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_auth"
+version = "0.0.1"
+dependencies = [
+ "openssl",
+ "qexed_packet",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "qexed_config"
 version = "0.3.0"
 dependencies = [
@@ -639,9 +662,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_configuration"
+version = "0.0.1"
+dependencies = [
+ "qexed_nbt",
+ "qexed_network",
+ "qexed_protocol",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "qexed_doc"
 version = "0.1.0"
 dependencies = [
+ "inventory",
+ "qexed_config",
  "qexed_doc_macros",
  "serde",
  "serde_json",
@@ -654,6 +691,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "qexed_door"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "openssl",
+ "qexed_auth",
+ "qexed_configuration",
+ "qexed_login",
+ "qexed_nbt",
+ "qexed_network",
+ "qexed_packet",
+ "qexed_packet_id_table",
+ "qexed_protocol",
+ "qexed_status",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -670,6 +728,23 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "qexed_login"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_auth",
+ "qexed_network",
+ "qexed_packet",
+ "qexed_packet_id_table",
+ "qexed_protocol",
+ "qexed_status",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -695,6 +770,7 @@ dependencies = [
  "qexed_doc",
  "qexed_doc_macros",
  "qexed_packet",
+ "qexed_packet_id_table",
  "serde",
  "thiserror",
  "tokio",
@@ -711,6 +787,58 @@ dependencies = [
  "serde_json",
  "thiserror",
  "uuid",
+]
+
+[[package]]
+name = "qexed_packet_id_table"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qexed_packet_macros"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "proc-macro2",
+ "qexed_packet",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "qexed_protocl_test"
+version = "0.0.1"
+
+[[package]]
+name = "qexed_protocol"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_nbt",
+ "qexed_packet",
+ "qexed_packet_macros",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "qexed_status"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_network",
+ "qexed_packet",
+ "qexed_packet_id_table",
+ "qexed_protocol",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1346,11 +1474,12 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+checksum = "1b70935747edd64d89de3efa29d73789b806c15798f8e7dca4d8ac356b50ce70"
 dependencies = [
  "cfg-if",
+ "once_cell",
  "rustversion",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
@@ -1358,20 +1487,19 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.80"
+version = "0.4.77"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
+checksum = "6b7777d5cc23d0e91404e53ce2d5e8ec7acae3026b16233dba62cd3246457950"
 dependencies = [
  "js-sys",
- "tokio",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+checksum = "77775f8f3f7217702089053b94958f8f54061a3f663417df76e19cbdcca29bc1"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -1379,31 +1507,31 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+checksum = "e11d33f857dc2fb11b8bc75aee111aa9cbeb12cd9f25efd3d4c2a3dd4e235284"
 dependencies = [
  "bumpalo",
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
  "wasm-bindgen-shared",
 ]
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.130"
+version = "0.2.127"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+checksum = "7ef64dbcc55df09c7e5a46182d181c2cfa3e925f3da937ea764728b4bbb9dcbf"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "web-sys"
-version = "0.3.107"
+version = "0.3.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
+checksum = "c435338968042f4f59a557f690a253676d47ce13ceb55d70100e7facf6620a30"
 dependencies = [
  "js-sys",
  "wasm-bindgen",

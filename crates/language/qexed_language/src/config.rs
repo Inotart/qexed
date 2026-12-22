@@ -47,6 +47,8 @@ pub struct LanguageConfig {
     pub plugin_server_url: HashMap<String, HashMap<String, String>>,
 }
 
+qexed_doc::register_doc_config!(LanguageConfig, 10);
+
 impl Default for LanguageConfig {
     fn default() -> Self {
         Self {
@@ -62,6 +64,19 @@ impl Default for LanguageConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qexed_config::Config;
+
+    #[test]
+    fn registered_in_doc_export() {
+        let items = qexed_doc::export_items().expect("export_items should succeed");
+        let item = items
+            .iter()
+            .find(|it| it.path == LanguageConfig::PATH && it.name == "language")
+            .expect("LanguageConfig must be registered for doc export");
+        assert_eq!(item.name, "language");
+        assert!(!item.schema.fields.is_empty(), "schema must be non-empty");
+        assert!(!item.data.is_empty(), "data must be non-empty");
+    }
 
     #[test]
     fn plugin_server_url_map_schema() {
