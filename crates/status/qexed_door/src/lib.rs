@@ -1,0 +1,309 @@
+//! qexed_door：TCP 入口与流程编排。
+//!
+//! 每连接流程（共享一个 [`ConnectionState`]，读写两侧同步协议号 / 压缩 / 加密）：
+//! 1. 读 `minecraft:intention` 握手（proxy 状态，handshake 包 ID 按参考协议查表）；
+//! 2. 校验 `protocol_version` 是否在 `settings.supported_protocols` 内：
+//!    - 不支持：`next_state == 2|3` 时按客户端协议发 `login_disconnect` 后关闭；
+//!      `next_state == 1` 直接关闭；
+//!    - 支持：`accept_client_protocol` 后读写两侧立即按该协议查表；
+//! 3. 分流：
+//!    - `next_state == 1` → [`qexed_status::handle_status`]；
+//!    - `next_state == 2|3` → [`qexed_login::handle_login`] 成功后在 Configuration 阶段
+//!      [`qexed_configuration::kick_player`] 踢出（不进 Play）；
+//!    - 其它 → 关闭并返回错误。
+//!
+//! 所有错误路径仅关闭当前连接，不影响 accept 循环。
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use qexed_auth::Authenticator;
+use qexed_network::error::TcpConnectError;
+use qexed_network::{ConnectionState, Direction, PacketSink, PacketStream, Stage};
+use qexed_packet::error::PacketError;
+use qexed_packet::{PacketCodec, PacketReader};
+use qexed_status::ServerSettings;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// 握手包 `minecraft:intention` 在全部受支持协议（4..=779）中包 ID 均为 0；
+/// proxy 状态下无法按当前协议查表，用固定的参考协议（1.20.2=764）从数据表查询。
+const HANDSHAKE_REFERENCE_PROTOCOL: u32 = 764;
+
+// ─────────────────────────── 错误 ───────────────────────────
+
+/// 入口层错误（单个连接的失败只影响该连接）。
+#[derive(Debug, thiserror::Error)]
+pub enum DoorError {
+    #[error("network error: {0}")]
+    Network(#[from] TcpConnectError),
+    #[error(transparent)]
+    ProtocolVersion(#[from] qexed_network::ProtocolVersionError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("decode error: {0}")]
+    Decode(#[from] PacketError),
+    #[error("timed out waiting for {0}")]
+    Timeout(&'static str),
+    #[error("connection closed while waiting for {0}")]
+    Closed(&'static str),
+    #[error("unexpected packet while waiting for {expected_name}: expected id {expected}, got {actual}")]
+    UnexpectedPacket {
+        expected_name: &'static str,
+        expected: i32,
+        actual: i32,
+    },
+    #[error("unsupported next_state: {0}")]
+    UnsupportedNextState(i32),
+    #[error("handshake packet id lookup failed")]
+    HandshakeLookup,
+    #[error("malformed packet frame (invalid packet id VarInt)")]
+    MalformedFrame,
+    #[error(transparent)]
+    Status(#[from] qexed_status::StatusError),
+    #[error(transparent)]
+    Login(#[from] qexed_login::LoginError),
+    #[error(transparent)]
+    Configuration(#[from] qexed_configuration::ConfigurationError),
+}
+
+// ─────────────────────────── 帧解析辅助 ───────────────────────────
+
+fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), DoorError> {
+    let bytes: &[u8] = frame.as_ref();
+    let mut value: i32 = 0;
+    for (pos, byte) in bytes.iter().take(5).enumerate() {
+        value |= ((*byte & 0x7f) as i32) << (7 * pos);
+        if *byte & 0x80 == 0 {
+            return Ok((value, &bytes[pos + 1..]));
+        }
+    }
+    Err(DoorError::MalformedFrame)
+}
+
+fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, DoorError> {
+    let mut slice = payload;
+    let mut reader = PacketReader::new(&mut slice);
+    Ok(reader.deserialize::<T>()?)
+}
+
+async fn read_frame_timeout<R: tokio::io::AsyncRead + Unpin>(
+    packets: &mut PacketStream<R>,
+    dur: Duration,
+    what: &'static str,
+) -> Result<Option<BytesMut>, DoorError> {
+    match tokio::time::timeout(dur, packets.read_packet()).await {
+        Err(_) => Err(DoorError::Timeout(what)),
+        Ok(Ok(frame)) => Ok(frame),
+        Ok(Err(err)) => Err(DoorError::Network(err)),
+    }
+}
+
+// ─────────────────────────── Door ───────────────────────────
+
+/// 监听入口：持有 TcpListener 与共享配置 / 认证器。
+pub struct Door {
+    listener: TcpListener,
+    settings: Arc<ServerSettings>,
+    authenticator: Arc<Authenticator>,
+}
+
+impl Door {
+    /// 绑定监听地址（如 `"127.0.0.1:0"`，随后可用 [`Self::local_addr`] 取实际端口）。
+    pub async fn bind(
+        addr: &str,
+        settings: ServerSettings,
+        authenticator: Arc<Authenticator>,
+    ) -> Result<Self, DoorError> {
+        let listener = qexed_network::bind(addr).await?;
+        Ok(Self {
+            listener,
+            settings: Arc::new(settings),
+            authenticator,
+        })
+    }
+
+    /// 实际监听地址（测试传 `127.0.0.1:0` 时可取系统分配端口）。
+    pub fn local_addr(&self) -> Result<SocketAddr, DoorError> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// 运行 accept 循环直到 `shutdown` 收到 `true`（或发送端被丢弃）。
+    ///
+    /// 每条连接 `tokio::spawn(handle_connection)`；单连接失败被忽略，不会让服务退出。
+    /// 退出时 abort 仍存活的连接任务。
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), DoorError> {
+        let Door {
+            listener,
+            settings,
+            authenticator,
+        } = self;
+
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
+        let mut handles: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, peer)) => {
+                            let settings = settings.clone();
+                            let authenticator = authenticator.clone();
+                            handles.retain(|handle| !handle.is_finished());
+                            handles.push(tokio::spawn(async move {
+                                let _ = handle_connection(stream, peer, settings, authenticator).await;
+                            }));
+                        }
+                        Err(_err) => {
+                            // 单次 accept 失败不让服务退出。
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        for handle in handles {
+            handle.abort();
+        }
+        Ok(())
+    }
+}
+
+/// 处理一条客户端连接：handshake → status / (login → configuration kick) → 关闭。
+///
+/// 连接内所有错误路径只会关闭当前连接并返回错误，不会 panic。
+pub async fn handle_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    settings: Arc<ServerSettings>,
+    authenticator: Arc<Authenticator>,
+) -> Result<(), DoorError> {
+    use qexed_protocol::packets::intention::IntentionLayout1;
+
+    let _ = stream.set_nodelay(true);
+    let (reader, writer) = tokio::io::split(stream);
+
+    // 读、写两侧必须共享同一个 ConnectionState（协议号 / 压缩 / 加密 / 最大包长）。
+    let state = ConnectionState::proxy();
+    let mut packets = PacketStream::with_connection_state(reader, state.clone());
+    let mut sink = PacketSink::with_connection_state(writer, state.clone());
+
+    // ── 1) Handshake（minecraft:intention）──
+    let expected_handshake_id = qexed_packet_id_table::protocol_id_of_packet(
+        HANDSHAKE_REFERENCE_PROTOCOL,
+        Stage::Handshake,
+        Direction::Serverbound,
+        "minecraft:intention",
+    )
+    .ok_or(DoorError::HandshakeLookup)?;
+
+    let frame = read_frame_timeout(&mut packets, settings.io_timeout, "intention")
+        .await?
+        .ok_or(DoorError::Closed("intention"))?;
+    let (id, payload) = split_frame(&frame)?;
+    if id != expected_handshake_id {
+        return Err(DoorError::UnexpectedPacket {
+            expected_name: "minecraft:intention",
+            expected: expected_handshake_id,
+            actual: id,
+        });
+    }
+    let intention: IntentionLayout1 = decode_payload(payload)?;
+    let protocol = intention.protocol_version.0;
+    let next_state = intention.next_state.0;
+
+    // ── 2) 协议支持检查 ──
+    if !settings.supported_protocols.contains(&protocol) {
+        match next_state {
+            // Status 没有断开包：不支持时直接关闭。
+            1 => return Ok(()),
+            // Login：先把共享 state 绑定到客户端协议，再按该协议查表发送 login_disconnect。
+            2 | 3 => {
+                state.accept_client_protocol(protocol)?;
+                let _ = qexed_login::send_login_disconnect(&mut sink, "Unsupported protocol version").await;
+                let _ = sink.flush().await;
+                let _ = sink.shutdown().await;
+                return Ok(());
+            }
+            other => return Err(DoorError::UnsupportedNextState(other)),
+        }
+    }
+
+    // 绑定客户端协议：共享 state 立即生效，之后所有查表 / 压缩 / 加密都按该协议。
+    state.accept_client_protocol(protocol)?;
+
+    // ── 3) 分流 ──
+    match next_state {
+        1 => {
+            qexed_status::handle_status(&mut packets, &mut sink, &settings).await?;
+            let _ = sink.flush().await;
+            let _ = sink.shutdown().await;
+            Ok(())
+        }
+        2 | 3 => {
+            let outcome = qexed_login::handle_login(
+                &mut packets,
+                &mut sink,
+                &settings,
+                &authenticator,
+                Some(peer.ip()),
+            )
+            .await;
+
+            match outcome {
+                // 764..=779：Login 完成（收到 login_acknowledged）后进入 Configuration：立即踢出，不进入 Play。
+                Ok(qexed_login::LoginOutcome::EnteredConfiguration(_profile)) => {
+                    qexed_configuration::kick_player(&mut sink, protocol, &settings.kick_message)
+                        .await?;
+                }
+                // 4..=763：handle_login 已在 Login 阶段发送 login_disconnect，直接关闭。
+                Ok(qexed_login::LoginOutcome::Disconnected) => {}
+                // 失败路径：handle_login 已尽力发送 login_disconnect；关闭当前连接并上报错误。
+                Err(err) => {
+                    let _ = sink.flush().await;
+                    let _ = sink.shutdown().await;
+                    return Err(DoorError::Login(err));
+                }
+            }
+
+            let _ = sink.flush().await;
+            let _ = sink.shutdown().await;
+            Ok(())
+        }
+        other => Err(DoorError::UnsupportedNextState(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_frame_reads_varint_id() {
+        let frame = BytesMut::from(&[0x00_u8, 0x7F][..]);
+        let (id, payload) = split_frame(&frame).unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(payload, &[0x7F]);
+
+        assert!(matches!(
+            split_frame(&BytesMut::from(&[0x80_u8; 5][..])),
+            Err(DoorError::MalformedFrame)
+        ));
+    }
+}

@@ -31,6 +31,16 @@ fn as_u32(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
+/// 判断是否为正式版：排除 snapshot / pre / rc 等开发版本。
+/// 正式版形如 "26.4.1" / "1.21.11"，区间如 "26.1-26.1.2"（连字符是范围符，非开发标记）。
+fn is_release_version(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    const DEV_MARKERS: &[&str] = &[
+        "snapshot", "pre", "rc", "alpha", "beta", "preview", "dev", "nightly", "experimental",
+    ];
+    !DEV_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=version.json");
@@ -58,6 +68,9 @@ fn main() {
             .get(0)
             .and_then(Value::as_str)
             .expect("version must be a string");
+        if !is_release_version(g) {
+            continue; // 排除 snapshot / pre / rc 等开发版本
+        }
         let p = pair.get(1).and_then(as_u32).expect("protocol must be u32");
         let t = parse_version(g).unwrap_or_else(|| panic!("bad version string: {}", g));
         patches.insert(t);
@@ -84,8 +97,37 @@ fn main() {
             .and_then(Value::as_str)
             .expect("version must be a string")
             .to_string();
+        if !is_release_version(&g) {
+            continue; // 排除开发版本所在的协议映射
+        }
         p2g.push((p, g));
     }
+
+    // "最新正式版"：以 last-version 为准，并用 game-protocol-version 的语义最大值交叉校验
+    let last_version = json
+        .get("last-version")
+        .and_then(Value::as_str)
+        .expect("last-version must be a string");
+    assert!(
+        is_release_version(last_version),
+        "last-version must be a release version"
+    );
+    let last_trip = parse_version(last_version)
+        .unwrap_or_else(|| panic!("bad last-version: {}", last_version));
+    let max_trip = patches
+        .iter()
+        .next_back()
+        .copied()
+        .expect("game-protocol-version must contain at least one release version");
+    assert_eq!(
+        last_trip, max_trip,
+        "last-version ({}) != max semantic release version ({}.{}.{})",
+        last_version, max_trip.0, max_trip.1, max_trip.2
+    );
+    let latest_release_lit = format!(
+        "{:?}",
+        format!("{}.{}.{}", last_trip.0, last_trip.1, last_trip.2)
+    );
 
     let patches_lit = patches
         .iter()
@@ -125,6 +167,10 @@ fn main() {
     out.push_str(&format!(
         "pub static PROTOCOL_TO_GAME: &[(u32, &str)] = &[{}];\n",
         p2g_lit
+    ));
+    out.push_str(&format!(
+        "pub static LATEST_RELEASE_VERSION: &str = {};\n",
+        latest_release_lit
     ));
     out.push('\n');
     out.push_str(LOGIC);
@@ -244,12 +290,29 @@ pub fn minor_versions_of_v_major(v: &str) -> Vec<&'static str> {
 
 // ---------- 规则8：start/end（粒度一致）返回连续区间 ----------
 
+/// 返回 [start, end] 区间内实际存在的连续版本列表（start/end 粒度须一致）。
+/// 特殊地：end 传字面量 "-1" 表示最新正式版（LATEST_RELEASE_VERSION，编译期确定），
+/// 此时上界粒度自动跟随 start（x.y -> 最新 minor；x.y.z -> 最新 patch）。
 pub fn versions_in_range(start: &str, end: &str) -> Vec<&'static str> {
     let Some((s_trip, s_gran)) = parse_version(start) else {
         return Vec::new();
     };
-    let Some((e_trip, e_gran)) = parse_version(end) else {
-        return Vec::new();
+    let (e_trip, e_gran) = if end.trim() == "-1" {
+        let Some((latest, _)) = parse_version(LATEST_RELEASE_VERSION) else {
+            return Vec::new();
+        };
+        // x.y 取到最新 minor（patch 置 0）；x.y.z 取到最新 patch
+        let trip = if s_gran == 2 {
+            (latest.0, latest.1, 0)
+        } else {
+            latest
+        };
+        (trip, s_gran)
+    } else {
+        let Some(parsed) = parse_version(end) else {
+            return Vec::new();
+        };
+        parsed
     };
     if s_gran != e_gran {
         return Vec::new();

@@ -12,3 +12,22 @@ use serde::{Deserialize, Serialize};
 #[qexed_config_macros::app_config("/", "tcp_connect")]
 #[derive(Debug, Default, Serialize, Deserialize, Doc)]
 pub struct TcpConnectConfig {}
+
+qexed_doc::register_doc_config!(TcpConnectConfig, 20);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qexed_config::Config;
+
+    #[test]
+    fn registered_in_doc_export() {
+        let items = qexed_doc::export_items().expect("export_items should succeed");
+        let item = items
+            .iter()
+            .find(|it| it.path == TcpConnectConfig::PATH && it.name == "tcp_connect")
+            .expect("TcpConnectConfig must be registered for doc export");
+        assert_eq!(item.path, TcpConnectConfig::PATH);
+        assert_eq!(item.name, "tcp_connect");
+    }
+}

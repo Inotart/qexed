@@ -2,6 +2,8 @@ use std::io;
 
 use qexed_packet::error::PacketError;
 
+use crate::protocol::ProtocolVersionError;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TcpConnectError {
     #[error("io error: {0}")]
@@ -40,6 +42,17 @@ pub enum TcpConnectError {
     CryptoError(String),
     #[error("invalid encryption key length: {length}")]
     InvalidEncryptionKeyLength { length: usize },
+
+    // ---------------- protocol version / packet id ----------------
+    #[error(transparent)]
+    ProtocolVersion(#[from] ProtocolVersionError),
+    #[error("packet id not found: protocol = {protocol}, stage = {stage}, direction = {direction}, name = {name}")]
+    PacketIdNotFound {
+        protocol: u32,
+        stage: String,
+        direction: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -1,0 +1,965 @@
+//! qexed_login：Login 阶段全版本流程（协议 4..=779，1.7.2..26.4.1）。
+//!
+//! 按协议分三段：
+//!
+//! - **4..=763（无 Configuration 阶段）**：读 `minecraft:hello` 解出用户名；
+//!   离线模式直接、在线模式先走旧 RSA 加密握手 + 会话校验，然后原地发送
+//!   `minecraft:login_disconnect`（`settings.kick_message`）并关闭，返回
+//!   [`LoginOutcome::Disconnected`]（不发送 `login_finished` / `login_compression`）。
+//! - **764..=777（Configuration 阶段旧登录流程）**：
+//!   `hello` →（在线：`hello` CB 加密请求 → `key` SB → RSA 解密 → 双向 AES → 会话校验）
+//!   → 可选 `login_compression` → `login_finished` → `login_acknowledged`；
+//!   成功后返回 [`LoginOutcome::EnteredConfiguration`]，由调用方在 Configuration 阶段踢出。
+//! - **778..=779（26.4 X25519/HKDF 新登录流程）**：
+//!   `hello` → `key` CB（salt/server_name/X25519 公钥/should_authenticate）→
+//!   `key` SB（client_key + integrity signature）→ 派生会话密钥并校验签名 →
+//!   在线校验 `authentication_digest` → `apply_options{ENCRYPTION}` → `options_applied` →
+//!   分方向 AES 加密 → 可选 `setup_compression`（仅宣告阈值）→
+//!   `login_finished{game_profile, session_id, options}` → `login_acknowledged` →
+//!   若启用压缩则在 ack 之后才激活压缩，返回 [`LoginOutcome::EnteredConfiguration`]。
+//!
+//! 所有错误路径都会尽力发送 `minecraft:login_disconnect`（JSON 文本 `{"text": reason}`，
+//! 走当前连接的明文/加密/压缩状态）后返回 [`LoginError`]。
+//!
+//! 各版本线格式布局统一取自 `qexed_protocol::packets` 的生成布局结构（`HelloLayout*` /
+//! `KeyLayout*` / `LoginFinishedLayout*`），包 ID 全部经 `PacketSink::packet_id` 按协议查表。
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use qexed_auth::{
+    AuthError, Authenticator, DEFAULT_SERVER_NAME, SessionKeyPair, create_salt,
+    derive_server_session, offline_profile, random_verify_token,
+};
+use qexed_network::error::TcpConnectError;
+use qexed_network::{ConnectionState, Direction, PacketSink, PacketStream, Stage};
+use qexed_packet::error::PacketError;
+use qexed_packet::net_types::{ByteArray, Either, GameProfile, VarInt};
+use qexed_packet::{PacketCodec, PacketReader};
+use qexed_protocol::net_extra::ShortByteArray;
+use qexed_status::ServerSettings;
+use tokio::io::{AsyncRead, AsyncWrite};
+use uuid::Uuid;
+
+// ─────────────────────────── 错误 / 返回 ───────────────────────────
+
+/// Login 阶段错误。
+#[derive(Debug, thiserror::Error)]
+pub enum LoginError {
+    #[error("network error: {0}")]
+    Network(#[from] TcpConnectError),
+    #[error(transparent)]
+    ProtocolVersion(#[from] qexed_network::ProtocolVersionError),
+    #[error("decode error: {0}")]
+    Decode(#[from] PacketError),
+    #[error("timed out waiting for {0}")]
+    Timeout(&'static str),
+    #[error("connection closed while waiting for {0}")]
+    Closed(&'static str),
+    #[error("unexpected packet while waiting for {expected_name}: expected id {expected}, got {actual}")]
+    UnexpectedPacket {
+        expected_name: &'static str,
+        expected: i32,
+        actual: i32,
+    },
+    #[error("authentication failed: {0}")]
+    Auth(#[from] AuthError),
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedProtocol(i32),
+    #[error("malformed packet frame (invalid packet id VarInt)")]
+    MalformedFrame,
+    /// 26.4 `key` SB 中的 `signature` 与派生的 `integrity_digest` 不一致。
+    #[error("Invalid key signature")]
+    InvalidKeySignature,
+    /// 1.19/1.19.2 `key` SB 的 `crypto` 选择了 `LegacySignature` 分支（无 verify_token，无法完成登录）。
+    #[error("unsupported key exchange: signed challenge is not supported")]
+    UnsupportedKeyExchange,
+    /// 内部状态提交点拒绝非法跃迁或底层加密安装失败（正常情况下不可达）。
+    #[error(transparent)]
+    StateCommit(#[from] LoginStateError),
+}
+
+impl LoginError {
+    /// 发送给客户端的断开文案（`login_disconnect.reason` 的 `{"text": ...}` 内容）。
+    pub fn disconnect_text(&self) -> String {
+        match self {
+            LoginError::UnsupportedProtocol(_) => "Unsupported protocol version".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// Login 阶段正常结束时的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginOutcome {
+    /// 764..=779：已收到 `login_acknowledged`，进入 Configuration 阶段（调用方负责踢出）。
+    EnteredConfiguration(GameProfile),
+    /// 4..=763：已在 Login 阶段发送 `login_disconnect` 并应关闭连接。
+    Disconnected,
+}
+
+// ─────────────────────────── 单一状态提交点（防御性加固） ───────────────────────────
+//
+// 所有对共享 `ConnectionState` 的压缩/加密写操作都收敛到 [`LoginStateCommit`]，
+// 由它按「声明—确认—生效」的阶段机统一提交，避免未来出现「一边发 sink.send、
+// 一边另行 set_*」导致的状态不一致。提交点**不改变任何时序**：
+//
+// | 流程 | 提交方法 | 发生时机（与加固前逐字一致） |
+// |---|---|---|
+// | 4..=777 在线 | `enable_legacy_encryption` | 收到 `key` SB、RSA 解密并校验 verify_token 之后 |
+// | 764..=777 压缩 | `activate_legacy_compression` | 发出 `login_compression` 之后立即设置阈值 |
+// | 778..=779 加密 | `on_options_applied` → `enable_directional_encryption` | 收到 `options_applied` 之后启用分方向 AES |
+// | 778..=779 压缩宣告 | `declare_26_4_compression` | 发出 `setup_compression` 之后，**不修改** ConnectionState |
+// | 778..=779 压缩生效 | `activate_26_4_compression` | 收到 `login_acknowledged` 之后才设置阈值 |
+
+/// 登录流程的协议阶段（用于约束压缩/加密状态提交的合法跃迁）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginPhase {
+    /// 明文、无压缩（登录阶段起点）。
+    Plain,
+    /// 旧 RSA 双向加密已生效（4..=777 在线模式）。
+    LegacyEncrypted,
+    /// 旧流程 `login_compression` 发出后立即激活压缩（764..=777）。
+    LegacyCompressionActive,
+    /// 26.4 已收到 `options_applied`，尚未安装分方向加密。
+    OptionsApplied,
+    /// 26.4 分方向 AES 已生效（`options_applied` 之后）。
+    DirectionalEncrypted,
+    /// 26.4 `setup_compression` 已宣告，但共享状态阈值仍为 `None`（仍走非压缩帧）。
+    CompressionDeclared,
+    /// 26.4 收到 `login_acknowledged` 后压缩阈值才激活。
+    CompressionActive,
+}
+
+/// 状态提交点拒绝的非法操作。
+#[derive(Debug, thiserror::Error)]
+pub enum LoginStateError {
+    #[error("invalid login state transition: {from:?} -> {to:?}")]
+    InvalidTransition { from: LoginPhase, to: LoginPhase },
+    #[error("compression threshold must be >= 0: {0}")]
+    NegativeCompressionThreshold(i32),
+    #[error("network error: {0}")]
+    Network(#[from] TcpConnectError),
+}
+
+/// 登录期间压缩/加密状态的唯一提交入口。
+///
+/// 持有与 `PacketStream`/`PacketSink` 共享的 [`ConnectionState`] 句柄，每个方法先校验
+/// 当前 [`LoginPhase`] 是否允许跃迁，再执行（若需要）唯一一次 `ConnectionState` 写操作，
+/// 成功后才推进阶段；非法跃迁返回 [`LoginStateError::InvalidTransition`] 且不改动共享状态。
+/// 通过 [`Self::phase`] 可查询当前阶段供测试与日志使用（不影响 `PacketSink` / `ConnectionState` API）。
+#[derive(Debug)]
+pub struct LoginStateCommit {
+    state: ConnectionState,
+    phase: LoginPhase,
+}
+
+impl LoginStateCommit {
+    /// 以登录连接当前的共享状态创建提交点，初始阶段为 [`LoginPhase::Plain`]。
+    pub fn new(state: ConnectionState) -> Self {
+        Self {
+            state,
+            phase: LoginPhase::Plain,
+        }
+    }
+
+    /// 当前协议阶段（供测试/日志查询）。
+    pub fn phase(&self) -> LoginPhase {
+        self.phase
+    }
+
+    /// 关联的共享连接状态（只读句柄，供测试/日志查询）。
+    pub fn connection_state(&self) -> &ConnectionState {
+        &self.state
+    }
+
+    fn check(&self, allowed: &[LoginPhase], to: LoginPhase) -> Result<(), LoginStateError> {
+        if allowed.contains(&self.phase) {
+            Ok(())
+        } else {
+            Err(LoginStateError::InvalidTransition {
+                from: self.phase,
+                to,
+            })
+        }
+    }
+
+    /// 4..=777 在线模式：RSA 解密并校验 `verify_token` 后启用旧双向 AES。
+    pub fn enable_legacy_encryption(
+        &mut self,
+        shared_secret: &[u8],
+    ) -> Result<(), LoginStateError> {
+        self.check(&[LoginPhase::Plain], LoginPhase::LegacyEncrypted)?;
+        self.state.enable_encryption(shared_secret)?;
+        self.phase = LoginPhase::LegacyEncrypted;
+        Ok(())
+    }
+
+    /// 764..=777：发送 `login_compression` 后立即激活压缩（沿用现状时机）。
+    pub fn activate_legacy_compression(&mut self, threshold: i32) -> Result<(), LoginStateError> {
+        self.check(
+            &[LoginPhase::Plain, LoginPhase::LegacyEncrypted],
+            LoginPhase::LegacyCompressionActive,
+        )?;
+        if threshold < 0 {
+            return Err(LoginStateError::NegativeCompressionThreshold(threshold));
+        }
+        self.state.set_compression_threshold(threshold);
+        self.phase = LoginPhase::LegacyCompressionActive;
+        Ok(())
+    }
+
+    /// 26.4：收到 `options_applied` 的记录（不修改共享状态）。
+    pub fn on_options_applied(&mut self) -> Result<(), LoginStateError> {
+        self.check(&[LoginPhase::Plain], LoginPhase::OptionsApplied)?;
+        self.phase = LoginPhase::OptionsApplied;
+        Ok(())
+    }
+
+    /// 26.4：在 `options_applied` 之后安装分方向 AES 密钥。
+    #[allow(clippy::too_many_arguments)]
+    pub fn enable_directional_encryption(
+        &mut self,
+        outbound_key: &[u8],
+        outbound_iv: &[u8],
+        inbound_key: &[u8],
+        inbound_iv: &[u8],
+    ) -> Result<(), LoginStateError> {
+        self.check(
+            &[LoginPhase::OptionsApplied],
+            LoginPhase::DirectionalEncrypted,
+        )?;
+        self.state.enable_encryption_directional(
+            outbound_key,
+            outbound_iv,
+            inbound_key,
+            inbound_iv,
+        )?;
+        self.phase = LoginPhase::DirectionalEncrypted;
+        Ok(())
+    }
+
+    /// 26.4：发出 `setup_compression` 后仅记录「已宣告」，**不设置压缩阈值**。
+    pub fn declare_26_4_compression(&mut self) -> Result<(), LoginStateError> {
+        self.check(
+            &[LoginPhase::DirectionalEncrypted],
+            LoginPhase::CompressionDeclared,
+        )?;
+        self.phase = LoginPhase::CompressionDeclared;
+        Ok(())
+    }
+
+    /// 26.4：收到 `login_acknowledged` 之后才真正激活压缩阈值。
+    pub fn activate_26_4_compression(&mut self, threshold: i32) -> Result<(), LoginStateError> {
+        self.check(
+            &[LoginPhase::CompressionDeclared],
+            LoginPhase::CompressionActive,
+        )?;
+        if threshold < 0 {
+            return Err(LoginStateError::NegativeCompressionThreshold(threshold));
+        }
+        self.state.set_compression_threshold(threshold);
+        self.phase = LoginPhase::CompressionActive;
+        Ok(())
+    }
+}
+
+// ─────────────────────────── 帧解析辅助 ───────────────────────────
+
+fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), LoginError> {
+    let bytes: &[u8] = frame.as_ref();
+    let mut value: i32 = 0;
+    for (pos, byte) in bytes.iter().take(5).enumerate() {
+        value |= ((*byte & 0x7f) as i32) << (7 * pos);
+        if *byte & 0x80 == 0 {
+            return Ok((value, &bytes[pos + 1..]));
+        }
+    }
+    Err(LoginError::MalformedFrame)
+}
+
+fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, LoginError> {
+    let mut slice = payload;
+    let mut reader = PacketReader::new(&mut slice);
+    Ok(reader.deserialize::<T>()?)
+}
+
+async fn read_frame_timeout<R: AsyncRead + Unpin>(
+    packets: &mut PacketStream<R>,
+    dur: Duration,
+    what: &'static str,
+) -> Result<Option<BytesMut>, LoginError> {
+    match tokio::time::timeout(dur, packets.read_packet()).await {
+        Err(_) => Err(LoginError::Timeout(what)),
+        Ok(Ok(frame)) => Ok(frame),
+        Ok(Err(err)) => Err(LoginError::Network(err)),
+    }
+}
+
+/// 读取下一帧并校验包 ID（按当前协议查表），成功时返回包体（去掉包 ID VarInt）。
+async fn read_expected<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &PacketSink<W>,
+    settings: &ServerSettings,
+    name: &'static str,
+    stage: Stage,
+    direction: Direction,
+    what: &'static str,
+) -> Result<BytesMut, LoginError> {
+    let expected = sink.packet_id(name, stage, direction)?;
+    let frame = read_frame_timeout(packets, settings.io_timeout, what)
+        .await?
+        .ok_or(LoginError::Closed(what))?;
+    let (id, payload) = split_frame(&frame)?;
+    if id != expected {
+        return Err(LoginError::UnexpectedPacket {
+            expected_name: name,
+            expected,
+            actual: id,
+        });
+    }
+    Ok(BytesMut::from(payload))
+}
+
+/// 常量时间比较 32 字节摘要。
+fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0_u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ─────────────────────────── 断开包 ───────────────────────────
+
+/// 发送 `minecraft:login_disconnect`（`reason` 为 JSON 文本组件 `{"text": reason}`）并 flush。
+///
+/// 包 ID 与压缩/加密状态均取自 `sink` 当前共享状态；连接已断时返回网络错误，调用方可忽略。
+pub async fn send_login_disconnect<W: AsyncWrite + Unpin>(
+    sink: &mut PacketSink<W>,
+    reason: &str,
+) -> Result<(), LoginError> {
+    use qexed_protocol::packets::login_disconnect::LoginDisconnectLayout1;
+
+    let reason_json = serde_json::json!({ "text": reason }).to_string();
+    sink.send_by_name(
+        "minecraft:login_disconnect",
+        Stage::Login,
+        Direction::Clientbound,
+        LoginDisconnectLayout1 {
+            reason: reason_json,
+        },
+    )
+    .await?;
+    sink.flush().await?;
+    Ok(())
+}
+
+// ─────────────────────────── Login 流程入口 ───────────────────────────
+
+/// 处理一次 Login 阶段会话。
+///
+/// - `sink`/`packets` 共享的协议号必须已由调用方设置（`effective_protocol` 可用）；
+/// - 4..=763：发送 `login_disconnect`（`settings.kick_message`）后返回 [`LoginOutcome::Disconnected`]；
+/// - 764..=779：完成登录（压缩/加密视配置与协议而定）后返回
+///   [`LoginOutcome::EnteredConfiguration`]；
+/// - 协议不在 `settings.supported_protocols` 内或任一步失败：尽力发送 `login_disconnect`
+///   后返回 [`LoginError`]。
+pub async fn handle_login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+) -> Result<LoginOutcome, LoginError> {
+    match handle_login_inner(packets, sink, settings, authenticator, peer_ip).await {
+        Ok(outcome) => Ok(outcome),
+        Err(err) => {
+            // 走当前连接状态（明文 / 已启用加密；压缩若有）通知客户端，失败则忽略。
+            let _ = send_login_disconnect(sink, &err.disconnect_text()).await;
+            Err(err)
+        }
+    }
+}
+
+async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+) -> Result<LoginOutcome, LoginError> {
+    let protocol = sink.effective_protocol()? as i32;
+    if !settings.supported_protocols.contains(&protocol) {
+        return Err(LoginError::UnsupportedProtocol(protocol));
+    }
+
+    // 单一状态提交点：与 sink/packets 共享同一 ConnectionState，阶段从 Plain 起。
+    let mut commit = LoginStateCommit::new(sink.connection_state());
+
+    match protocol {
+        4..=763 => {
+            handle_login_immediate_kick(
+                packets,
+                sink,
+                &mut commit,
+                settings,
+                authenticator,
+                peer_ip,
+                protocol,
+            )
+            .await
+        }
+        764..=777 => {
+            handle_login_with_configuration(
+                packets,
+                sink,
+                &mut commit,
+                settings,
+                authenticator,
+                peer_ip,
+                protocol,
+            )
+            .await
+        }
+        778..=779 => {
+            handle_login_26_4(
+                packets,
+                sink,
+                &mut commit,
+                settings,
+                authenticator,
+                peer_ip,
+                protocol,
+            )
+            .await
+        }
+        other => Err(LoginError::UnsupportedProtocol(other)),
+    }
+}
+
+// ─────────────────────────── 读取 hello / 上限 ───────────────────────────
+
+/// 读取 `login_start`（`minecraft:hello` Serverbound）并按协议布局解出用户名。
+async fn read_hello_username<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &PacketSink<W>,
+    settings: &ServerSettings,
+    protocol: i32,
+) -> Result<String, LoginError> {
+    use qexed_protocol::packets::hello::{
+        HelloLayout4, HelloLayout5, HelloLayout6, HelloLayout7, HelloLayout8,
+    };
+
+    let payload = read_expected(
+        packets,
+        sink,
+        settings,
+        "minecraft:hello",
+        Stage::Login,
+        Direction::Serverbound,
+        "login_start",
+    )
+    .await?;
+
+    let username = match protocol {
+        // 1.7.2..1.18.2：仅 username
+        4..=758 => decode_payload::<HelloLayout4>(&payload)?.username,
+        // 1.19：username + signature
+        759 => decode_payload::<HelloLayout5>(&payload)?.username,
+        // 1.19.1/1.19.2：username + signature + optional playerUUID
+        760 => decode_payload::<HelloLayout6>(&payload)?.username,
+        // 1.19.3..1.20.1：username + optional playerUUID
+        761..=763 => decode_payload::<HelloLayout7>(&payload)?.username,
+        // 1.20.2..26.4.1：username + player_uuid
+        764..=779 => decode_payload::<HelloLayout8>(&payload)?.username,
+        other => return Err(LoginError::UnsupportedProtocol(other)),
+    };
+    Ok(username)
+}
+
+// ─────────────────────────── 4..=763：原地断开 ───────────────────────────
+
+async fn handle_login_immediate_kick<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    commit: &mut LoginStateCommit,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+    protocol: i32,
+) -> Result<LoginOutcome, LoginError> {
+    let username = read_hello_username(packets, sink, settings, protocol).await?;
+
+    if settings.online_mode {
+        // 旧 RSA 流程：发送加密请求 → 读 key 响应 → 启用加密 → 会话校验。
+        let _profile = online_rsa_auth(
+            packets,
+            sink,
+            commit,
+            settings,
+            authenticator,
+            peer_ip,
+            protocol,
+            &username,
+        )
+        .await?;
+    }
+
+    // 没有 Configuration 阶段：直接在 Login 阶段发断开包并关闭，不发 login_finished。
+    send_login_disconnect(sink, &settings.kick_message).await?;
+    Ok(LoginOutcome::Disconnected)
+}
+
+// ─────────────────────────── 764..=777：旧登录 → Configuration ───────────────────────────
+
+async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    commit: &mut LoginStateCommit,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+    protocol: i32,
+) -> Result<LoginOutcome, LoginError> {
+    let username = read_hello_username(packets, sink, settings, protocol).await?;
+
+    let profile = if settings.online_mode {
+        online_rsa_auth(
+            packets,
+            sink,
+            commit,
+            settings,
+            authenticator,
+            peer_ip,
+            protocol,
+            &username,
+        )
+        .await?
+    } else {
+        offline_profile(&username)
+    };
+
+    // 压缩：`login_compression` 本身不压缩，发送后共享状态才启用压缩。
+    let threshold = settings.compression_threshold;
+    if threshold >= 0 {
+        use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
+        sink.send_by_name(
+            "minecraft:login_compression",
+            Stage::Login,
+            Direction::Clientbound,
+            LoginCompressionLayout1 {
+                threshold: VarInt(threshold),
+            },
+        )
+        .await?;
+        commit.activate_legacy_compression(threshold)?;
+    }
+
+    send_login_finished_legacy(sink, protocol, &profile).await?;
+    sink.flush().await?;
+    read_login_acknowledged(packets, sink, settings).await?;
+    Ok(LoginOutcome::EnteredConfiguration(profile))
+}
+
+/// 发送 764..=777 的 `login_finished`（按协议选布局）。
+async fn send_login_finished_legacy<W: AsyncWrite + Unpin>(
+    sink: &mut PacketSink<W>,
+    protocol: i32,
+    profile: &GameProfile,
+) -> Result<(), LoginError> {
+    use qexed_protocol::packets::login_finished::{
+        LoginFinishedLayout3, LoginFinishedLayout4, LoginFinishedLayout5,
+    };
+
+    match protocol {
+        764..=765 | 768..=775 => {
+            sink.send_by_name(
+                "minecraft:login_finished",
+                Stage::Login,
+                Direction::Clientbound,
+                LoginFinishedLayout3 {
+                    game_profile: profile.clone(),
+                },
+            )
+            .await?;
+        }
+        766..=767 => {
+            sink.send_by_name(
+                "minecraft:login_finished",
+                Stage::Login,
+                Direction::Clientbound,
+                LoginFinishedLayout4 {
+                    game_profile: profile.clone(),
+                    strict_error_handling: false,
+                },
+            )
+            .await?;
+        }
+        776..=777 => {
+            sink.send_by_name(
+                "minecraft:login_finished",
+                Stage::Login,
+                Direction::Clientbound,
+                LoginFinishedLayout5 {
+                    game_profile: profile.clone(),
+                    session_id: Uuid::new_v4(),
+                },
+            )
+            .await?;
+        }
+        other => return Err(LoginError::UnsupportedProtocol(other)),
+    }
+    Ok(())
+}
+
+/// 读取 `login_acknowledged`（空包）；收到即完成 Login 阶段。
+async fn read_login_acknowledged<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &PacketSink<W>,
+    settings: &ServerSettings,
+) -> Result<(), LoginError> {
+    use qexed_protocol::packets::login_acknowledged::LoginAcknowledgedLayout1;
+
+    let payload = read_expected(
+        packets,
+        sink,
+        settings,
+        "minecraft:login_acknowledged",
+        Stage::Login,
+        Direction::Serverbound,
+        "login_acknowledged",
+    )
+    .await?;
+    let _ack: LoginAcknowledgedLayout1 = decode_payload(&payload)?;
+    Ok(())
+}
+
+// ─────────────────────────── 旧 RSA 在线认证（4..=777） ───────────────────────────
+
+/// 旧版在线认证：发送加密请求（`minecraft:hello` CB，按协议选 1.7 短数组 / 1.8+ ByteArray /
+/// 1.20.5+ `should_authenticate`）→ 读 `minecraft:key` SB（按协议解码）→ RSA 解密 →
+/// 共享状态启用双向 AES-128-CFB8 → 带超时的会话校验。
+#[allow(clippy::too_many_arguments)]
+async fn online_rsa_auth<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    commit: &mut LoginStateCommit,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+    protocol: i32,
+    username: &str,
+) -> Result<GameProfile, LoginError> {
+    use qexed_protocol::packets::hello::{HelloLayout1, HelloLayout2, HelloLayout3};
+    use qexed_protocol::packets::key::{KeyLayout2, KeyLayout3, KeyLayout4, KeyLayout5};
+
+    let verify_token = random_verify_token();
+    let public_key_der = authenticator.public_key_der().to_vec();
+
+    // 1) 加密请求（minecraft:hello Clientbound）
+    match protocol {
+        4..=5 => {
+            sink.send_by_name(
+                "minecraft:hello",
+                Stage::Login,
+                Direction::Clientbound,
+                HelloLayout1 {
+                    server_id: String::new(),
+                    public_key_short: ShortByteArray(public_key_der),
+                    verify_token_short: ShortByteArray(verify_token.clone()),
+                },
+            )
+            .await?;
+        }
+        47..=765 => {
+            sink.send_by_name(
+                "minecraft:hello",
+                Stage::Login,
+                Direction::Clientbound,
+                HelloLayout2 {
+                    server_id: String::new(),
+                    public_key: ByteArray(public_key_der),
+                    verify_token: ByteArray(verify_token.clone()),
+                },
+            )
+            .await?;
+        }
+        766..=777 => {
+            sink.send_by_name(
+                "minecraft:hello",
+                Stage::Login,
+                Direction::Clientbound,
+                HelloLayout3 {
+                    server_id: String::new(),
+                    public_key: ByteArray(public_key_der),
+                    verify_token: ByteArray(verify_token.clone()),
+                    should_authenticate: true,
+                },
+            )
+            .await?;
+        }
+        other => return Err(LoginError::UnsupportedProtocol(other)),
+    }
+    sink.flush().await?;
+
+    // 2) 客户端加密响应（minecraft:key Serverbound），按协议布局解码出加密的 secret/token
+    let payload = read_expected(
+        packets,
+        sink,
+        settings,
+        "minecraft:key",
+        Stage::Login,
+        Direction::Serverbound,
+        "encryption_response",
+    )
+    .await?;
+
+    let (encrypted_secret, encrypted_token) = match protocol {
+        4..=5 => {
+            let key: KeyLayout2 = decode_payload(&payload)?;
+            (key.shared_secret_short.0, key.verify_token_short.0)
+        }
+        47..=758 => {
+            let key: KeyLayout3 = decode_payload(&payload)?;
+            (key.shared_secret.0, key.verify_token_legacy.0)
+        }
+        759..=760 => {
+            let key: KeyLayout4 = decode_payload(&payload)?;
+            match key.crypto {
+                Either::Left(verify) => (key.shared_secret.0, verify.verify_token.0),
+                Either::Right(_) => return Err(LoginError::UnsupportedKeyExchange),
+            }
+        }
+        761..=777 => {
+            let key: KeyLayout5 = decode_payload(&payload)?;
+            (key.shared_secret.0, key.verify_token.0)
+        }
+        other => return Err(LoginError::UnsupportedProtocol(other)),
+    };
+
+    // 3) RSA 解密并校验 verify_token / shared_secret 长度（失败时尚未启用加密）
+    let shared_secret =
+        authenticator.decrypt_login_key(&encrypted_secret, &encrypted_token, &verify_token)?;
+
+    // 4) 通过单一提交点启用双向加密（读侧与写侧共享同一 ConnectionState）
+    commit.enable_legacy_encryption(&shared_secret)?;
+
+    // 5) 会话校验（带超时）；失败时断开包将走已启用的加密发送
+    match tokio::time::timeout(
+        settings.session_verify_timeout,
+        authenticator.verify_session(username, &shared_secret, peer_ip),
+    )
+    .await
+    {
+        Err(_) => Err(LoginError::Timeout("session_verify")),
+        Ok(Err(err)) => Err(LoginError::Auth(err)),
+        Ok(Ok(profile)) => Ok(profile),
+    }
+}
+
+// ─────────────────────────── 778..=779：26.4 新登录流程 ───────────────────────────
+
+async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    commit: &mut LoginStateCommit,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+    protocol: i32,
+) -> Result<LoginOutcome, LoginError> {
+    use qexed_protocol::packets::apply_options::ApplyOptionsLayout1;
+    use qexed_protocol::packets::key::{KeyLayout1, KeyLayout6};
+    use qexed_protocol::packets::login_finished::LoginFinishedLayout6;
+    use qexed_protocol::packets::options_applied::OptionsAppliedLayout1;
+    use qexed_protocol::packets::setup_compression::SetupCompressionLayout1;
+
+    // 1) hello（username + player_uuid）
+    let username = read_hello_username(packets, sink, settings, protocol).await?;
+
+    // 2) 生成 X25519 会话密钥对与盐，发送 key CB（明文）
+    let key_pair = SessionKeyPair::generate()?;
+    let salt = create_salt();
+    let server_name = DEFAULT_SERVER_NAME;
+    let should_authenticate = settings.online_mode;
+
+    sink.send_by_name(
+        "minecraft:key",
+        Stage::Login,
+        Direction::Clientbound,
+        KeyLayout1 {
+            salt,
+            server_name: server_name.to_string(),
+            public_key: ByteArray(key_pair.public_key_der().to_vec()),
+            should_authenticate,
+        },
+    )
+    .await?;
+    sink.flush().await?;
+
+    // 3) 读 key SB（client_key + integrity signature），派生会话并校验签名
+    let payload = read_expected(
+        packets,
+        sink,
+        settings,
+        "minecraft:key",
+        Stage::Login,
+        Direction::Serverbound,
+        "encryption_response",
+    )
+    .await?;
+    let response: KeyLayout6 = decode_payload(&payload)?;
+    let derived = derive_server_session(
+        &key_pair,
+        server_name,
+        &username,
+        &response.client_key.0,
+        protocol,
+        salt,
+        should_authenticate,
+    )?;
+    if !constant_time_eq(&derived.integrity_digest, &response.signature) {
+        // 此时尚未启用加密：外层以明文发送 login_disconnect("Invalid key signature")。
+        return Err(LoginError::InvalidKeySignature);
+    }
+
+    // 4) 离线档案 / 在线校验 authentication_digest（此时仍未启用加密，失败为明文断开）
+    let profile = if should_authenticate {
+        match tokio::time::timeout(
+            settings.session_verify_timeout,
+            authenticator.verify_session_with_hash(
+                &username,
+                &derived.authentication_digest,
+                peer_ip,
+            ),
+        )
+        .await
+        {
+            Err(_) => return Err(LoginError::Timeout("session_verify")),
+            Ok(Err(err)) => return Err(LoginError::Auth(err)),
+            Ok(Ok(profile)) => profile,
+        }
+    } else {
+        offline_profile(&username)
+    };
+
+    // 5) apply_options{ENCRYPTION}（明文）→ 读 options_applied（明文）→ 启用分方向加密。
+    sink.send_by_name(
+        "minecraft:apply_options",
+        Stage::Login,
+        Direction::Clientbound,
+        ApplyOptionsLayout1 { options: 1 },
+    )
+    .await?;
+    sink.flush().await?;
+
+    let payload = read_expected(
+        packets,
+        sink,
+        settings,
+        "minecraft:options_applied",
+        Stage::Login,
+        Direction::Serverbound,
+        "options_applied",
+    )
+    .await?;
+    let _applied: OptionsAppliedLayout1 = decode_payload(&payload)?;
+    commit.on_options_applied()?;
+
+    // 服务端 outbound = server_to_client，inbound = client_to_server。
+    commit.enable_directional_encryption(
+        &derived.server_to_client_key,
+        &derived.server_to_client_iv,
+        &derived.client_to_server_key,
+        &derived.client_to_server_iv,
+    )?;
+
+    // 6) setup_compression：仅宣告阈值（加密、未压缩），此帧不启用压缩。
+    let compression_enabled = settings.compression_threshold >= 0;
+    if compression_enabled {
+        sink.send_by_name(
+            "minecraft:setup_compression",
+            Stage::Login,
+            Direction::Clientbound,
+            SetupCompressionLayout1 {
+                threshold: VarInt(settings.compression_threshold),
+            },
+        )
+        .await?;
+        // 只记录宣告阶段：共享状态压缩阈值仍为 None。
+        commit.declare_26_4_compression()?;
+    }
+
+    // 7) login_finished{game_profile, session_id, options}（加密、未压缩）。
+    sink.send_by_name(
+        "minecraft:login_finished",
+        Stage::Login,
+        Direction::Clientbound,
+        LoginFinishedLayout6 {
+            game_profile: profile.clone(),
+            session_id: Uuid::new_v4(),
+            options: if compression_enabled { 2 } else { 0 },
+        },
+    )
+    .await?;
+    sink.flush().await?;
+
+    // 8) 读 login_acknowledged（加密、未压缩）；之后才启用压缩。
+    read_login_acknowledged(packets, sink, settings).await?;
+    if compression_enabled {
+        commit.activate_26_4_compression(settings.compression_threshold)?;
+    }
+
+    Ok(LoginOutcome::EnteredConfiguration(profile))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_frame_reads_varint_id() {
+        let frame = BytesMut::from(&[0x00_u8, 0x0A, 0x0B][..]);
+        let (id, payload) = split_frame(&frame).unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(payload, &[0x0A, 0x0B]);
+
+        let frame = BytesMut::from(&[0x80_u8, 0x01, 0x42][..]);
+        let (id, payload) = split_frame(&frame).unwrap();
+        assert_eq!(id, 128);
+        assert_eq!(payload, &[0x42]);
+
+        assert!(matches!(
+            split_frame(&BytesMut::from(&[0x80_u8; 5][..])),
+            Err(LoginError::MalformedFrame)
+        ));
+    }
+
+    #[test]
+    fn send_login_disconnect_is_callable_with_any_writer() {
+        fn _assert_sig<W: AsyncWrite + Unpin>() {
+            let _ = send_login_disconnect::<W>;
+        }
+    }
+
+    #[test]
+    fn constant_time_eq_matches() {
+        let a = [7_u8; 32];
+        assert!(constant_time_eq(&a, &a));
+        let mut b = a;
+        b[31] ^= 1;
+        assert!(!constant_time_eq(&a, &b));
+    }
+
+    #[test]
+    fn disconnect_text_uses_stable_messages() {
+        assert_eq!(
+            LoginError::UnsupportedProtocol(1).disconnect_text(),
+            "Unsupported protocol version"
+        );
+        assert_eq!(LoginError::InvalidKeySignature.disconnect_text(), "Invalid key signature");
+    }
+}

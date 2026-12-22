@@ -1,7 +1,6 @@
 use bytes::{Bytes, BytesMut};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use openssl::symm::{Cipher, Crypter, Mode};
 use qexed_packet::PacketCodec;
 use std::io::Write;
 use std::ops::{Deref, DerefMut};
@@ -10,14 +9,13 @@ use tokio::net::TcpStream;
 
 use crate::error::TcpConnectError;
 use crate::packet_read::{varint_len, write_varint};
-
-const MAX_PACKET_SIZE: usize = 8 * 1024 * 1024;
+use crate::protocol::{ProtocolVersion, ProtocolVersionError};
+use crate::state::ConnectionState;
+use qexed_packet_id_table::{Direction, Stage};
 
 pub struct PacketSink<W> {
     writer: W,
-    compression_threshold: Option<i32>,
-    encrypter: Option<Crypter>,
-    max_packet_size: usize,
+    state: ConnectionState,
 }
 
 pub struct PacketSend {
@@ -40,86 +38,157 @@ impl PacketSink<tokio::io::Sink> {
 
 impl<W: AsyncWrite + Unpin> PacketSink<W> {
     pub fn new(writer: W) -> Self {
-        Self {
-            writer,
-            compression_threshold: None,
-            encrypter: None,
-            max_packet_size: MAX_PACKET_SIZE,
-        }
+        Self::with_connection_state(writer, ConnectionState::server_default())
+    }
+
+    /// 使用共享 [`ConnectionState`] 创建写侧。
+    ///
+    /// 与另一个持有同一 state 的 [`crate::PacketStream`] / [`crate::PacketSink`] 共享
+    /// 协议版本、压缩阈值、加密状态与最大包长：任意一侧修改配置，另一侧立即生效。
+    pub fn with_connection_state(writer: W, state: ConnectionState) -> Self {
+        Self { writer, state }
     }
 
     pub fn with_compression_threshold(writer: W, threshold: i32) -> Self {
-        let mut sink = Self::new(writer);
-        sink.set_compression_threshold(threshold);
+        let sink = Self::new(writer);
+        sink.state.set_compression_threshold(threshold);
         sink
     }
 
+    pub fn with_protocol_version(mut self, version: ProtocolVersion) -> Self {
+        self.set_protocol_version(version);
+        self
+    }
+
+    /// 返回与当前写侧共享同一状态的 [`ConnectionState`] 句柄。
+    ///
+    /// 上层可把它交给另一侧（如 [`crate::PacketStream`]）或下一阶段，无需两侧分别 set。
+    pub fn connection_state(&self) -> ConnectionState {
+        self.state.clone()
+    }
+
+    /// 返回与当前 sink 共享同一状态的协议版本 handle。
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        self.state.protocol_version()
+    }
+
+    /// 替换 state 中的协议版本 handle（经 [`ConnectionState::set_protocol_version`]）。
+    pub fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        self.state.set_protocol_version(version);
+    }
+
+    /// 接受客户端在 handshake 中声明的协议版本（见 [`ProtocolVersion::accept_client`]）。
+    pub fn accept_client_protocol(&self, client: i32) -> Result<i32, ProtocolVersionError> {
+        self.state.accept_client_protocol(client)
+    }
+
+    /// 当前有效协议号；代理模式未解析时返回错误。
+    pub fn effective_protocol(&self) -> Result<u32, ProtocolVersionError> {
+        self.state.effective_protocol()
+    }
+
     pub fn set_compression_threshold(&mut self, threshold: i32) {
-        self.compression_threshold = (threshold >= 0).then_some(threshold);
+        self.state.set_compression_threshold(threshold);
     }
 
     pub fn set_compression(&mut self, enabled: bool) {
-        self.compression_threshold = enabled.then_some(0);
+        self.state.set_compression(enabled);
     }
 
     pub fn disable_compression(&mut self) {
-        self.compression_threshold = None;
+        self.state.disable_compression();
     }
 
     pub fn is_compression_enabled(&self) -> bool {
-        self.compression_threshold.is_some()
+        self.state.is_compression_enabled()
     }
 
     pub fn compression_threshold(&self) -> Option<i32> {
-        self.compression_threshold
+        self.state.compression_threshold()
     }
 
     pub fn enable_encryption(&mut self, shared_secret: &[u8]) -> Result<(), TcpConnectError> {
-        if shared_secret.len() != 16 {
-            return Err(TcpConnectError::InvalidEncryptionKeyLength {
-                length: shared_secret.len(),
-            });
-        }
-
-        let mut encrypter = Crypter::new(
-            Cipher::aes_128_cfb8(),
-            Mode::Encrypt,
-            shared_secret,
-            Some(shared_secret),
-        )
-        .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        encrypter.pad(false);
-        self.encrypter = Some(encrypter);
-        Ok(())
+        self.state.enable_encryption(shared_secret)
     }
 
     pub fn set_encryption(&mut self, shared_secret: &[u8]) -> Result<(), TcpConnectError> {
-        self.enable_encryption(shared_secret)
+        self.state.set_encryption(shared_secret)
     }
 
     pub fn disable_encryption(&mut self) {
-        self.encrypter = None;
+        self.state.disable_encryption();
     }
 
     pub fn is_encryption_enabled(&self) -> bool {
-        self.encrypter.is_some()
+        self.state.is_encryption_enabled()
     }
 
     pub fn set_max_packet_size(&mut self, max_packet_size: usize) {
-        self.max_packet_size = max_packet_size;
+        self.state.set_max_packet_size(max_packet_size);
     }
 
-    pub async fn send<T: qexed_packet::Packet>(
+    pub fn max_packet_size(&self) -> usize {
+        self.state.max_packet_size()
+    }
+
+    /// 按 `(protocol, stage, direction, name)` 查询包 ID。
+    ///
+    /// 协议版本为代理模式（`-1`）且尚未通过 handshake 解析时返回协议版本错误；
+    /// 表中不存在该包名时返回 [`TcpConnectError::PacketIdNotFound`]。
+    pub fn packet_id(
+        &self,
+        name: &str,
+        stage: Stage,
+        direction: Direction,
+    ) -> Result<i32, TcpConnectError> {
+        let protocol = self.effective_protocol()?;
+        qexed_packet_id_table::protocol_id_of_packet(protocol, stage, direction, name).ok_or_else(
+            || TcpConnectError::PacketIdNotFound {
+                protocol,
+                stage: stage.as_str().to_string(),
+                direction: direction.as_str().to_string(),
+                name: name.to_string(),
+            },
+        )
+    }
+
+    /// 按显式包 ID 发送数据包。
+    pub async fn send_with_id<T: qexed_packet::Packet>(
         &mut self,
+        id: i32,
         packet: T,
     ) -> Result<(), TcpConnectError> {
-        self.send_raw(Self::build_send_packet(packet)?).await
+        self.send_raw(Self::build_send_packet(id, packet)?).await
     }
 
-    pub fn build_send_packet<T: qexed_packet::Packet>(packet: T) -> Result<Bytes, TcpConnectError> {
+    /// 按包名查询当前协议版本对应的 ID 后发送数据包。
+    pub async fn send_by_name<T: qexed_packet::Packet>(
+        &mut self,
+        name: &str,
+        stage: Stage,
+        direction: Direction,
+        packet: T,
+    ) -> Result<(), TcpConnectError> {
+        let id = self.packet_id(name, stage, direction)?;
+        self.send_with_id(id, packet).await
+    }
+
+    /// [`Self::send_with_id`] 的别名：第一个参数为当前协议版本下的包 ID。
+    pub async fn send<T: qexed_packet::Packet>(
+        &mut self,
+        id: i32,
+        packet: T,
+    ) -> Result<(), TcpConnectError> {
+        self.send_with_id(id, packet).await
+    }
+
+    pub fn build_send_packet<T: qexed_packet::Packet>(
+        id: i32,
+        packet: T,
+    ) -> Result<Bytes, TcpConnectError> {
         let mut buf = BytesMut::new();
         let mut writer = qexed_packet::PacketWriter::new(&mut buf);
-        qexed_packet::net_types::VarInt(T::ID).serialize(&mut writer)?;
+        qexed_packet::net_types::VarInt(id).serialize(&mut writer)?;
         packet.serialize(&mut writer)?;
         Ok(buf.freeze())
     }
@@ -169,24 +238,25 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
     }
 
     fn encode_frame(&self, payload: &[u8]) -> Result<BytesMut, TcpConnectError> {
-        if payload.len() > self.max_packet_size {
+        let max_packet_size = self.state.max_packet_size();
+        if payload.len() > max_packet_size {
             return Err(TcpConnectError::PacketTooLarge {
                 size: payload.len(),
-                max: self.max_packet_size,
+                max: max_packet_size,
             });
         }
 
         let mut body = BytesMut::new();
 
-        match self.compression_threshold {
+        match self.state.compression_threshold() {
             Some(threshold) => self.write_compressed_body(payload, threshold, &mut body)?,
             None => body.extend_from_slice(payload),
         }
 
-        if body.len() > self.max_packet_size {
+        if body.len() > max_packet_size {
             return Err(TcpConnectError::PacketTooLarge {
                 size: body.len(),
-                max: self.max_packet_size,
+                max: max_packet_size,
             });
         }
 
@@ -222,38 +292,107 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
     }
 
     fn encrypt_frame(&mut self, frame: &BytesMut) -> Result<BytesMut, TcpConnectError> {
-        let Some(encrypter) = self.encrypter.as_mut() else {
-            return Ok(frame.clone());
-        };
-
-        let mut encrypted = vec![0_u8; frame.len()];
-        let len = encrypter
-            .update(frame, &mut encrypted)
-            .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        encrypted.truncate(len);
-        Ok(BytesMut::from(encrypted.as_slice()))
+        match self.state.encrypt_outgoing(frame)? {
+            Some(encrypted) => Ok(BytesMut::from(encrypted.as_slice())),
+            None => Ok(frame.clone()),
+        }
     }
 }
 
 impl PacketSend {
     pub fn new(socket_write: WriteHalf<TcpStream>, compression_threshold: isize) -> Self {
+        Self::with_connection_state(
+            socket_write,
+            compression_threshold,
+            ConnectionState::server_default(),
+        )
+    }
+
+    /// 使用共享 [`ConnectionState`] 创建写半连接。
+    ///
+    /// `compression_threshold` 仅作为 `set_compression(true)` 时恢复的默认阈值保存
+    /// （与改造前 `PacketSend::new` 一致，构造时不立即开启压缩）；当前生效的
+    /// 压缩/加密/协议/最大包长均来自 `state`。
+    pub fn with_connection_state(
+        socket_write: WriteHalf<TcpStream>,
+        compression_threshold: isize,
+        state: ConnectionState,
+    ) -> Self {
         Self {
-            inner: PacketSink::new(socket_write),
+            inner: PacketSink::with_connection_state(socket_write, state),
             compression_threshold: normalize_threshold(compression_threshold),
         }
     }
 
-    pub async fn send<T: qexed_packet::Packet>(
+    /// 返回与当前写半连接共享同一状态的 [`ConnectionState`] 句柄。
+    pub fn connection_state(&self) -> ConnectionState {
+        self.inner.connection_state()
+    }
+
+    pub fn with_protocol_version(mut self, version: ProtocolVersion) -> Self {
+        self.inner.set_protocol_version(version);
+        self
+    }
+
+    /// 返回与当前写半连接共享同一状态的协议版本 handle。
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        self.inner.protocol_version()
+    }
+
+    pub fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        self.inner.set_protocol_version(version);
+    }
+
+    /// 接受客户端在 handshake 中声明的协议版本（见 [`ProtocolVersion::accept_client`]）。
+    pub fn accept_client_protocol(&self, client: i32) -> Result<i32, ProtocolVersionError> {
+        self.inner.accept_client_protocol(client)
+    }
+
+    pub fn effective_protocol(&self) -> Result<u32, ProtocolVersionError> {
+        self.inner.effective_protocol()
+    }
+
+    pub fn packet_id(
+        &self,
+        name: &str,
+        stage: Stage,
+        direction: Direction,
+    ) -> Result<i32, TcpConnectError> {
+        self.inner.packet_id(name, stage, direction)
+    }
+
+    pub async fn send_with_id<T: qexed_packet::Packet>(
         &mut self,
+        id: i32,
         packet: T,
     ) -> Result<(), TcpConnectError> {
-        self.inner.send(packet).await
+        self.inner.send_with_id(id, packet).await
+    }
+
+    pub async fn send_by_name<T: qexed_packet::Packet>(
+        &mut self,
+        name: &str,
+        stage: Stage,
+        direction: Direction,
+        packet: T,
+    ) -> Result<(), TcpConnectError> {
+        self.inner.send_by_name(name, stage, direction, packet).await
+    }
+
+    /// [`Self::send_with_id`] 的别名：第一个参数为当前协议版本下的包 ID。
+    pub async fn send<T: qexed_packet::Packet>(
+        &mut self,
+        id: i32,
+        packet: T,
+    ) -> Result<(), TcpConnectError> {
+        self.inner.send(id, packet).await
     }
 
     pub async fn build_send_packet<T: qexed_packet::Packet>(
+        id: i32,
         packet: T,
     ) -> Result<Bytes, TcpConnectError> {
-        PacketSink::<WriteHalf<TcpStream>>::build_send_packet(packet)
+        PacketSink::<WriteHalf<TcpStream>>::build_send_packet(id, packet)
     }
 
     pub async fn send_raw<B: AsRef<[u8]>>(&mut self, payload: B) -> Result<(), TcpConnectError> {
@@ -282,7 +421,7 @@ impl PacketSend {
     }
 
     pub fn set_encryption(&mut self, shared_secret: &[u8]) -> Result<(), TcpConnectError> {
-        self.enable_encryption(shared_secret)
+        self.inner.set_encryption(shared_secret)
     }
 
     pub fn disable_encryption(&mut self) {

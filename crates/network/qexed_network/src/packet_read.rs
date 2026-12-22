@@ -1,6 +1,5 @@
 use bytes::{Buf, BytesMut};
 use flate2::read::ZlibDecoder;
-use openssl::symm::{Cipher, Crypter, Mode};
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::pin::Pin;
@@ -9,80 +8,109 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio_stream::Stream;
 
 use crate::error::{PacketReadVarIntParseError, TcpConnectError};
+use crate::protocol::{ProtocolVersion, ProtocolVersionError};
+use crate::state::ConnectionState;
 
 const READ_BUFFER_SIZE: usize = 4096;
-const MAX_PACKET_SIZE: usize = 8 * 1024 * 1024;
 
 pub struct PacketStream<R> {
     reader: R,
     buffer: BytesMut,
     pending: VecDeque<BytesMut>,
-    compression_threshold: Option<i32>,
-    decrypter: Option<Crypter>,
-    max_packet_size: usize,
+    state: ConnectionState,
 }
 
 impl<R: AsyncRead + Unpin> PacketStream<R> {
     pub fn new(reader: R) -> Self {
+        Self::with_connection_state(reader, ConnectionState::server_default())
+    }
+
+    /// 使用共享 [`ConnectionState`] 创建读侧。
+    ///
+    /// 与持有同一 state 的 [`crate::PacketSink`] / [`crate::PacketSend`] 共享协议版本、
+    /// 压缩阈值、加密状态与最大包长：任意一侧修改配置，另一侧立即生效。
+    pub fn with_connection_state(reader: R, state: ConnectionState) -> Self {
         Self {
             reader,
             buffer: BytesMut::with_capacity(READ_BUFFER_SIZE),
             pending: VecDeque::new(),
-            compression_threshold: None,
-            decrypter: None,
-            max_packet_size: MAX_PACKET_SIZE,
+            state,
         }
+    }
+
+    pub fn with_protocol_version(reader: R, version: ProtocolVersion) -> Self {
+        Self::with_connection_state(reader, ConnectionState::from_protocol_version(version))
+    }
+
+    /// 返回与当前读侧共享同一状态的 [`ConnectionState`] 句柄。
+    ///
+    /// 上层可把它交给另一侧（如 [`crate::PacketSink`]）或下一阶段，无需两侧分别 set。
+    pub fn connection_state(&self) -> ConnectionState {
+        self.state.clone()
+    }
+
+    /// 返回与当前读半连接共享同一状态的协议版本 handle。
+    pub fn protocol_version(&self) -> ProtocolVersion {
+        self.state.protocol_version()
+    }
+
+    /// 替换 state 中的协议版本 handle（经 [`ConnectionState::set_protocol_version`]）。
+    pub fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        self.state.set_protocol_version(version);
+    }
+
+    /// 接受客户端在 handshake 中声明的协议版本（见 [`ProtocolVersion::accept_client`]）。
+    pub fn accept_client_protocol(&self, client: i32) -> Result<i32, ProtocolVersionError> {
+        self.state.accept_client_protocol(client)
+    }
+
+    /// 当前有效协议号；代理模式未解析时返回错误。
+    pub fn effective_protocol(&self) -> Result<u32, ProtocolVersionError> {
+        self.state.effective_protocol()
     }
 
     pub fn set_compression_threshold(&mut self, threshold: i32) {
-        self.compression_threshold = (threshold >= 0).then_some(threshold);
+        self.state.set_compression_threshold(threshold);
     }
 
     pub fn set_compression(&mut self, enabled: bool) {
-        self.compression_threshold = enabled.then_some(0);
+        self.state.set_compression(enabled);
     }
 
     pub fn disable_compression(&mut self) {
-        self.compression_threshold = None;
+        self.state.disable_compression();
     }
 
     pub fn is_compression_enabled(&self) -> bool {
-        self.compression_threshold.is_some()
+        self.state.is_compression_enabled()
+    }
+
+    pub fn compression_threshold(&self) -> Option<i32> {
+        self.state.compression_threshold()
     }
 
     pub fn enable_encryption(&mut self, shared_secret: &[u8]) -> Result<(), TcpConnectError> {
-        if shared_secret.len() != 16 {
-            return Err(TcpConnectError::InvalidEncryptionKeyLength {
-                length: shared_secret.len(),
-            });
-        }
-
-        let mut decrypter = Crypter::new(
-            Cipher::aes_128_cfb8(),
-            Mode::Decrypt,
-            shared_secret,
-            Some(shared_secret),
-        )
-        .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        decrypter.pad(false);
-        self.decrypter = Some(decrypter);
-        Ok(())
+        self.state.enable_encryption(shared_secret)
     }
 
     pub fn set_encryption(&mut self, shared_secret: &[u8]) -> Result<(), TcpConnectError> {
-        self.enable_encryption(shared_secret)
+        self.state.set_encryption(shared_secret)
     }
 
     pub fn disable_encryption(&mut self) {
-        self.decrypter = None;
+        self.state.disable_encryption();
     }
 
     pub fn is_encryption_enabled(&self) -> bool {
-        self.decrypter.is_some()
+        self.state.is_encryption_enabled()
     }
 
     pub fn set_max_packet_size(&mut self, max_packet_size: usize) {
-        self.max_packet_size = max_packet_size;
+        self.state.set_max_packet_size(max_packet_size);
+    }
+
+    pub fn max_packet_size(&self) -> usize {
+        self.state.max_packet_size()
     }
 
     pub async fn read_packet(&mut self) -> Result<Option<BytesMut>, TcpConnectError> {
@@ -113,14 +141,9 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
     }
 
     fn push_read_bytes(&mut self, bytes: &[u8]) -> Result<(), TcpConnectError> {
-        if let Some(decrypter) = self.decrypter.as_mut() {
-            let mut decrypted = vec![0_u8; bytes.len()];
-            let len = decrypter
-                .update(bytes, &mut decrypted)
-                .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-            self.buffer.extend_from_slice(&decrypted[..len]);
-        } else {
-            self.buffer.extend_from_slice(bytes);
+        match self.state.decrypt_incoming(bytes)? {
+            Some(decrypted) => self.buffer.extend_from_slice(&decrypted),
+            None => self.buffer.extend_from_slice(bytes),
         }
 
         Ok(())
@@ -135,11 +158,12 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
             return Err(TcpConnectError::InvalidPacketLength(packet_len));
         }
 
+        let max_packet_size = self.state.max_packet_size();
         let packet_len = packet_len as usize;
-        if packet_len > self.max_packet_size {
+        if packet_len > max_packet_size {
             return Err(TcpConnectError::PacketTooLarge {
                 size: packet_len,
-                max: self.max_packet_size,
+                max: max_packet_size,
             });
         }
 
@@ -154,7 +178,7 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
     }
 
     fn decode_frame(&self, frame: BytesMut) -> Result<BytesMut, TcpConnectError> {
-        let Some(threshold) = self.compression_threshold else {
+        let Some(threshold) = self.state.compression_threshold() else {
             return Ok(frame);
         };
 
@@ -177,11 +201,12 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
             });
         }
 
+        let max_packet_size = self.state.max_packet_size();
         let expected_len = data_len as usize;
-        if expected_len > self.max_packet_size {
+        if expected_len > max_packet_size {
             return Err(TcpConnectError::PacketTooLarge {
                 size: expected_len,
-                max: self.max_packet_size,
+                max: max_packet_size,
             });
         }
 

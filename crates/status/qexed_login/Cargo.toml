@@ -1,0 +1,25 @@
+[package]
+name = "qexed_login"
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_auth.workspace = true
+qexed_network.workspace = true
+qexed_packet.workspace = true
+qexed_protocol.workspace = true
+qexed_status.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+qexed_packet_id_table.workspace = true
+tokio.workspace = true

@@ -1,9 +1,27 @@
+//! `qexed_doc`：配置 schema 数据类型 + 派生宏运行时 + 基于 [`inventory`] 的自注册导出。
+//!
+//! # 从手工清单到自注册
+//!
+//! 旧版文档生成器用手工 `export_items()` 列出全部配置类型（每新增一个配置 crate
+//! 都要改清单），且依赖清单顺序稳定来渲染「应用列表」。现在各配置 crate 用一行
+//! `qexed_doc::register_doc_config!(MyConfig, order);` 在编译期自注册，生成器直接
+//! 调用 [`export_items()`](export::export_items) 即可拿到按 `(order, path, name)`
+//! 稳定排序的全部导出项，无需再维护手工清单。
+
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 // schema 不携带 description：文本由 key 查 i18n 得模板，再用 values 做 %{name} 插值。
 pub use serde_json;
+
+/// 重导出 `inventory`，使下游仅依赖 `qexed_doc` 即可使用
+/// `$crate::inventory::submit!`（由 [`register_doc_config!`](crate::register_doc_config) 使用）。
+pub use inventory;
+
+/// 基于 `inventory` 的配置文档自注册与导出 API。
+pub mod export;
+pub use export::{DocExport, ExportError, ExportItem, export_items, registrations};
 
 /// <Tip>/<Warn> 的值载体：i18n 键或直接文本，二者取其一。
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]

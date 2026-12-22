@@ -1,0 +1,1475 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""gen_packets.py — 生成 qexed_protocol 全版本（1.7.2..26.4.1 / 协议 4..779）数据包定义。
+
+生成对象：
+- ``src/packets/<module>.rs``：每个包名一个模块，模块内每个 (stage, direction) 组合（或手工合并的
+  多组合）对应一个 ``versioned!`` 声明；版本布局差异用字段级 ``#[packet(..., version(start, end))]``
+  区间表达。
+- ``src/packets_manifest.rs``：全部 305 个组合的 tier 清单（typed / empty / opaque），供 verify 统计。
+
+数据来源：
+- 协议 4..775（1.7.2..26.1.2）：minecraft-data ``protocol.json``（随工具保存在 ``tools/md_data.zip``，
+  也可用 ``--md-dir`` 指向解包目录）。版本 -> minecraft-data 目录的选择与 ``gen_packet_id_tables.py``
+  一致：108/316/485/753/754 复用相邻 md 协议目录，4/5 复用 1.7；包名经 ``name_bridge_26_1.json`` +
+  ``context_overrides`` 桥接到官方包名；字段解析合并根 ``types`` 与 state 级 ``types``，解析命名别名、
+  array/option/buffer/switch 等。
+- 协议 776..779（26.2..26.4.1）：minecraft-data 没有字段。默认沿用 775 的布局，再按 ``PATCHES``
+  逐包覆盖；新包 / 改名的组合必须在 ``PATCHES`` 或 ``OVERRIDES`` 中显式给出，否则生成失败。
+  这些补丁依据 ViaVersion 26.x 协议代码、NeoForge 26.x javadoc、minecraft-data 形态与社区协议库
+  推导，**未经官方包格式验证**。
+- 14 个流程常用模块（hello / key / keep_alive / disconnect / intention / login_* / status_* /
+  ping_request / pong_response / setup_compression）由 ``OVERRIDE_STRUCTS`` 手写字段区间，
+  保留既有 struct 名与字段名（crates/status 依赖的公开 API），并把覆盖范围扩展到 1.7.2..26.4.1。
+
+用法::
+
+    python tools/gen_packets.py                 # 只打印统计，不写文件
+    python tools/gen_packets.py --apply         # 写入 src/packets/*.rs 与 src/packets_manifest.rs
+    python tools/gen_packets.py --check         # 对比磁盘内容；有漂移则 exit 1
+    python tools/gen_packets.py --report-json out.json
+
+纯标准库、不依赖网络；重复运行结果一致（幂等）。
+"""
+
+import argparse
+import io
+import json
+import re
+import sys
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+# ───────────────────────────── 常量 ─────────────────────────────
+
+STAGES = ("handshake", "status", "login", "configuration", "play")
+DIRS = ("clientbound", "serverbound")
+STAGE_PASCAL = {
+    "handshake": "Handshake",
+    "status": "Status",
+    "login": "Login",
+    "configuration": "Configuration",
+    "play": "Play",
+}
+DIR_PASCAL = {"clientbound": "Clientbound", "serverbound": "Serverbound"}
+
+MD_STATE_MAP = {"handshaking": "handshake"}
+MD_DIR_MAP = {"toClient": "clientbound", "toServer": "serverbound"}
+
+# 与 gen_packet_id_tables.py 的 PATCH_PROTOCOL_MAP 保持一致：这些协议复用相邻 md 目录。
+MD_PATCH_PROTOCOL_MAP = {
+    4: "1.7",
+    5: "1.7",
+    108: "1.9",
+    316: "1.11",
+    485: "1.14.1",
+    753: "1.16.2",
+    754: "1.16.2",
+}
+
+# 无 minecraft-data 字段的协议（26.2 / 26.3 / 26.4 / 26.4.1）。
+NO_MD_PROTOCOLS = (776, 777, 778, 779)
+
+RUST_KEYWORDS = {
+    "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+    "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+    "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+    "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final",
+    "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "union",
+}
+
+# 由 qexed_packet::net_types 提供的类型。
+NET_TYPE_IMPORTS = {
+    "VarInt", "VarLong", "OptionalVarInt", "ByteArray", "RestBuffer", "Position", "Bitset",
+    "OptionalNbt", "AnyNbt", "GameProfile", "ProfileProperty", "Either",
+}
+# 由本 crate net_extra 提供的补充类型。
+EXTRA_TYPE_IMPORTS = {
+    "Vec3f", "Vec3f64", "Vec2f", "Vec4f", "Vec3i", "Vec3i32", "Vec3i16", "PackedChunkPos",
+    "LegacyPosition", "ShortByteArray", "GameRule", "GameRuleById", "GameRuleByKey",
+    "ChatSignature", "LegacyVerifyToken", "LegacySignature", "StringMap", "LowPrecisionVector",
+}
+BUILTIN_TYPE_WORDS = {"Option", "Vec", "String", "Box", "Result"}
+
+# ───────────────────── minecraft-data 类型 -> Rust 类型 ─────────────────────
+
+PRIM = {
+    "varint": "VarInt",
+    "varlong": "VarLong",
+    "optvarint": "VarInt",
+    "u8": "u8",
+    "u16": "u16",
+    "u32": "u32",
+    "u64": "u64",
+    "i8": "i8",
+    "i16": "i16",
+    "i32": "i32",
+    "i64": "i64",
+    "f32": "f32",
+    "f64": "f64",
+    "bool": "bool",
+    "UUID": "uuid::Uuid",
+    "string": "String",
+    "ContainerID": "VarInt",
+    "anonymousNbt": "AnyNbt",
+    "anonNbt": "AnyNbt",
+    "optionalNbt": "OptionalNbt",
+    "anonOptionalNbt": "OptionalNbt",
+    "restBuffer": "RestBuffer",
+}
+INT_PRIM = {"u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "varint", "varlong", "optvarint"}
+
+
+class Unmapped(Exception):
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _resolve_alias(t, types, depth=0):
+    seen = set()
+    while isinstance(t, str) and t in types and t not in PRIM and t != "position" and t != "GameRule":
+        if t in seen or depth > 16:
+            break
+        seen.add(t)
+        t = types[t]
+        depth += 1
+    return t
+
+
+def map_type(t, types, depth=0):
+    """把 minecraft-data 类型表达式映射成 Rust 类型字符串；无法可靠映射时抛 Unmapped。"""
+    if depth > 16:
+        raise Unmapped("嵌套过深")
+    if isinstance(t, str):
+        if t in PRIM:
+            return PRIM[t]
+        if t == "position":
+            d = _resolve_alias(types.get("position"), types)
+            if isinstance(d, list) and d and d[0] == "bitfield":
+                sig = [(f.get("name"), f.get("size"), bool(f.get("signed"))) for f in d[1]]
+                if sig == [("x", 26, True), ("z", 26, True), ("y", 12, True)]:
+                    return "Position"
+                if sig == [("x", 26, True), ("y", 12, True), ("z", 26, True)]:
+                    return "LegacyPosition"
+            raise Unmapped("position 布局未知")
+        if t == "GameRule":
+            d = _resolve_alias(types.get("GameRule"), types)
+            if isinstance(d, list) and d and d[0] == "container":
+                fs = d[1]
+                if [(f.get("name"), f.get("type")) for f in fs] == [("name", "string"), ("value", "string")]:
+                    return "GameRule"
+            raise Unmapped("GameRule 布局不是 {name, value}")
+        if t in types:
+            return map_type(types[t], types, depth + 1)
+        raise Unmapped("命名类型 `%s` 未定义" % t)
+    if isinstance(t, list) and t:
+        op = t[0]
+        arg = t[1] if len(t) > 1 else None
+        if op == "native":
+            raise Unmapped("native 原生类型")
+        if op == "pstring":
+            if isinstance(arg, dict) and arg.get("countType") == "varint":
+                return "String"
+            raise Unmapped("pstring 长度前缀不是 varint")
+        if op == "buffer":
+            if isinstance(arg, dict):
+                ct = arg.get("countType")
+                if ct == "varint":
+                    return "ByteArray"
+                if ct == "i16" and "count" not in arg:
+                    return "ShortByteArray"
+                if "count" in arg and isinstance(arg["count"], int):
+                    return "[u8; %d]" % arg["count"]
+            raise Unmapped("buffer 形态无法映射")
+        if op == "array":
+            if isinstance(arg, dict) and arg.get("countType") == "varint":
+                inner = map_type(arg.get("type"), types, depth + 1)
+                return "Vec<%s>" % inner
+            raise Unmapped("array 计数类型不是 varint（或是 countFor）")
+        if op == "option":
+            inner = map_type(arg, types, depth + 1)
+            return "Option<%s>" % inner
+        if op == "mapper":
+            if isinstance(arg, dict):
+                return map_type(arg.get("type"), types, depth + 1)
+            raise Unmapped("mapper 形态无法映射")
+        if op == "bitflags":
+            if isinstance(arg, dict):
+                bt = arg.get("type")
+                if isinstance(bt, str) and bt in INT_PRIM and bt != "varint" and PRIM[bt] in ("u8", "u16", "u32", "u64"):
+                    return PRIM[bt]
+            raise Unmapped("bitflags 形态无法映射")
+        if op == "bitfield":
+            if isinstance(arg, list):
+                total = sum(int(f.get("size", 0)) for f in arg)
+                if total in (8, 16, 32, 64):
+                    return {8: "u8", 16: "u16", 32: "u32", 64: "u64"}[total]
+                sig = [(f.get("name"), f.get("size"), bool(f.get("signed"))) for f in arg]
+                if sig == [("x", 26, True), ("z", 26, True), ("y", 12, True)]:
+                    return "Position"
+                if sig == [("x", 26, True), ("y", 12, True), ("z", 26, True)]:
+                    return "LegacyPosition"
+            raise Unmapped("bitfield 位宽/布局无法映射")
+        if op == "container":
+            if isinstance(arg, list):
+                names = tuple(f.get("name") for f in arg)
+                if names in (("x", "y", "z"), ("x", "y", "z", "w")):
+                    ts = tuple(map_type(f.get("type"), types, depth + 1) for f in arg)
+                    tbl = {
+                        ("f32", "f32", "f32"): "Vec3f",
+                        ("f64", "f64", "f64"): "Vec3f64",
+                        ("f32", "f32", "f32", "f32"): "Vec4f",
+                        ("VarInt", "VarInt", "VarInt"): "Vec3i",
+                        ("i32", "i32", "i32"): "Vec3i32",
+                        ("i16", "i16", "i16"): "Vec3i16",
+                    }
+                    if ts in tbl:
+                        return tbl[ts]
+                if names == ("x", "y") and tuple(map_type(f.get("type"), types, depth + 1) for f in arg) == ("f32", "f32"):
+                    return "Vec2f"
+                if names == ("z", "x") and [f.get("type") for f in arg] == ["i32", "i32"]:
+                    return "PackedChunkPos"
+            raise Unmapped("container 内联结构")
+        if op == "switch":
+            raise Unmapped("switch 分支结构")
+        if op == "void":
+            raise Unmapped("void 字段")
+        raise Unmapped("未知类型算子 `%s`" % op)
+    raise Unmapped("未知类型形态 %r" % (type(t),))
+
+
+# ───────────────────────────── 生成器 ─────────────────────────────
+
+
+def trip(s):
+    p = [int(x) for x in s.split(".")]
+    while len(p) < 3:
+        p.append(0)
+    return tuple(p[:3])
+
+
+def v3(t):
+    return "%d.%d.%d" % t
+
+
+def is_release(s):
+    lower = s.lower()
+    return not any(m in lower for m in ("snapshot", "pre", "rc", "alpha", "beta", "preview", "dev", "nightly", "experimental"))
+
+
+def to_snake(s):
+    if not isinstance(s, str):
+        return ""
+    s = re.sub(r"[^0-9A-Za-z_]+", "_", s)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
+    s = re.sub(r"_+", "_", s).strip("_").lower()
+    return s
+
+
+def pascal_of(module):
+    out = []
+    for part in module.split("_"):
+        if part:
+            out.append(part[0].upper() + part[1:])
+    return "".join(out)
+
+
+def module_of(name):
+    base = name.split(":", 1)[1] if ":" in name else name
+    return base.replace("/", "_")
+
+
+class MdSource:
+    """minecraft-data protocol.json 读取器：zip（默认）或目录。"""
+
+    def __init__(self, zip_path=None, dir_path=None):
+        self.zip_path = zip_path
+        self.dir_path = dir_path
+        self._cache = {}
+        self._names = None
+        if self.zip_path is not None:
+            with zipfile.ZipFile(self.zip_path) as z:
+                self._names = set(z.namelist())
+
+    def _read(self, fname):
+        if self.dir_path is not None:
+            p = Path(self.dir_path) / fname
+            if not p.exists():
+                return None
+            return p.read_text(encoding="utf-8")
+        if self._names is None or fname not in self._names:
+            return None
+        with zipfile.ZipFile(self.zip_path) as z:
+            return z.read(fname).decode("utf-8")
+
+    def json(self, fname):
+        if fname not in self._cache:
+            text = self._read(fname)
+            self._cache[fname] = None if text is None else json.loads(text)
+        return self._cache[fname]
+
+    def md_versions(self):
+        prefix, suffix = "md_", "_protocol.json"
+        if self.dir_path is not None:
+            names = [p.name for p in Path(self.dir_path).glob("md_*_protocol.json")]
+        else:
+            names = [n for n in self._names if n.startswith(prefix) and n.endswith(suffix)]
+        return sorted(n[len(prefix):-len(suffix)] for n in names)
+
+
+class Generator:
+    def __init__(self, repo_root, data_dir, md_source):
+        self.repo_root = Path(repo_root)
+        self.data_dir = Path(data_dir)
+        self.md = md_source
+        self.errors = []
+        self._load_axis()
+        self._load_data()
+        self._load_md_mapping()
+        self._extract_md_layouts()
+        self._build_layouts()
+
+    # ---- 版本轴与包 ID 表 ----
+
+    def _load_axis(self):
+        vj = json.loads((self.repo_root / "crates/data_analysis/qexed_version/version.json").read_text(encoding="utf-8"))
+        g2p = {}
+        for g, p in vj["game-protocol-version"]:
+            if not is_release(g):
+                continue
+            g2p[trip(g)] = int(p)
+        self.axis = sorted(g2p.keys())
+        self.axis_idx = {t: i for i, t in enumerate(self.axis)}
+        self.axis_str = [v3(t) for t in self.axis]
+        self.v2p = g2p
+        last = vj["last-version"]
+        self.latest = trip(last)
+
+    def _load_data(self):
+        p2vs = {}
+        combos = defaultdict(list)
+        for f in sorted(self.data_dir.glob("*.json"), key=lambda p: int(p.stem)):
+            j = json.loads(f.read_text(encoding="utf-8"))
+            pid = int(j["protocol_id"])
+            vs = sorted({trip(v) for v in j["versions"]}, key=lambda t: self.axis_idx[t])
+            p2vs[pid] = vs
+            for st in STAGES:
+                for d in DIRS:
+                    for it in j["states"][st][d]:
+                        key = (it["name"], st, d)
+                        if pid not in combos[key]:
+                            combos[key].append(pid)
+        for k in combos:
+            combos[k].sort()
+        self.p2vs = p2vs
+        self.p_first = {p: self.axis_idx[vs[0]] for p, vs in p2vs.items()}
+        self.p_last = {p: self.axis_idx[vs[-1]] for p, vs in p2vs.items()}
+        for p, vs in p2vs.items():
+            idxs = [self.axis_idx[v] for v in vs]
+            if idxs != list(range(idxs[0], idxs[-1] + 1)):
+                raise SystemExit("protocol %d 的版本在版本轴上不连续：%r" % (p, vs))
+            for v in vs:
+                if self.v2p.get(v) != p:
+                    raise SystemExit("版本 %s 在数据表里属于协议 %d，但 version.json 为 %r" % (v3(v), p, self.v2p.get(v)))
+        self.combos = dict(combos)
+        self.combo_vidx = {
+            k: sorted({self.axis_idx[v] for p in ps for v in p2vs[p]}) for k, ps in self.combos.items()
+        }
+
+    # ---- minecraft-data 来源映射 ----
+
+    def _load_md_mapping(self):
+        if self.md.zip_path is not None and self.md.dir_path is None and self.md.json("protocolVersions.json") is None:
+            raise SystemExit("md_data.zip 缺少 protocolVersions.json")
+        pv = self.md.json("protocolVersions.json") or []
+        self.bridge = self.md.json("name_bridge_26_1.json") or {}
+        stats = self.md.json("name_bridge_26_1_stats.json") or {}
+        self.ctx = stats.get("context_overrides", {})
+        avail = set(self.md.md_versions())
+        proto_mdver = defaultdict(list)
+        for e in pv:
+            v, g = e.get("version"), e.get("minecraftVersion")
+            if isinstance(v, int) and isinstance(g, str) and is_release(g):
+                proto_mdver[v].append(g)
+        self.proto_md = {}
+        for pid in sorted(self.p2vs):
+            if pid in MD_PATCH_PROTOCOL_MAP and MD_PATCH_PROTOCOL_MAP[pid] in avail:
+                self.proto_md[pid] = MD_PATCH_PROTOCOL_MAP[pid]
+                continue
+            for ver in proto_mdver.get(pid, []):
+                if ver in avail:
+                    self.proto_md[pid] = ver
+                    break
+
+    # ---- md 字段抽取 ----
+
+    @staticmethod
+    def _packet_entries(node, types):
+        p = types.get("packet")
+        out = []
+        if not isinstance(p, list) or len(p) < 2 or p[0] != "container":
+            return out
+        name_map, params = {}, {}
+        for f in p[1]:
+            if f.get("name") == "name":
+                mt = f.get("type")
+                if isinstance(mt, list) and mt[0] == "mapper":
+                    name_map = mt[1].get("mappings") or {}
+            if f.get("name") == "params":
+                st = f.get("type")
+                if isinstance(st, list) and st[0] == "switch":
+                    params = st[1].get("fields") or {}
+        for _hex_id, raw_name in name_map.items():
+            body = params.get(raw_name, params.get("default"))
+            out.append((raw_name, body))
+        return out
+
+    @staticmethod
+    def _top_fields(body, types):
+        seen = set()
+        t = body
+        while isinstance(t, str) and t in types and t not in seen:
+            seen.add(t)
+            t = types[t]
+        if t == "void" or t is None:
+            return ("void", [])
+        if isinstance(t, list) and t and t[0] == "container":
+            return ("container", [(f.get("name"), f.get("type"), bool(f.get("anon"))) for f in t[1]])
+        return ("other", [("$", t, False)])
+
+    def _extract_md_layouts(self):
+        """raw[key][proto] = (kind, fields[(md_name, type_expr, anon)])，仅 md 覆盖的协议。"""
+        self.raw = defaultdict(dict)
+        for pid in sorted(self.proto_md):
+            ver = self.proto_md[pid]
+            j = self.md.json("md_%s_protocol.json" % ver)
+            root_types = j.get("types") or {}
+            for raw_st, dirs in j.items():
+                if not isinstance(dirs, dict):
+                    continue
+                st = MD_STATE_MAP.get(raw_st, raw_st)
+                if st not in STAGES:
+                    continue
+                for raw_d, node in dirs.items():
+                    d = MD_DIR_MAP.get(raw_d, raw_d)
+                    if d not in DIRS or not isinstance(node, dict):
+                        continue
+                    types = dict(root_types)
+                    types.update(node.get("types") or {})
+                    for raw_name, body in self._packet_entries(node, types):
+                        bare = raw_name.split(":", 1)[1] if ":" in raw_name else raw_name
+                        official = self.ctx.get("%s/%s/%s" % (st, d, bare)) or self.bridge.get(bare) or bare
+                        name = official if ":" in official else "minecraft:" + official
+                        key = (name, st, d)
+                        if key not in self.combos or pid not in self.combos[key]:
+                            continue
+                        kind, fields = self._top_fields(body, types)
+                        self.raw[key][pid] = (kind, fields, types)
+
+    # ---- 单个 md 包体 -> 布局 ----
+
+    def _md_analyze(self, kind, fields, types):
+        """返回 ('empty'|'opaque'|'typed', fields, reason)。fields: [(rust_name, rust_ty, doc)]。"""
+        if kind == "void":
+            return ("empty", (), None)
+        if kind == "other":
+            if fields and fields[0][1] == "native":
+                return ("empty", (), None)
+            return ("opaque", (), "包体不是 container（minecraft-data 原生/未知形态）")
+        out = []
+        used = Counter()
+        for i, (md_name, t, anon) in enumerate(fields):
+            base = to_snake(md_name) if isinstance(md_name, str) else ""
+            if anon or md_name in (None, "$", "None") or base == "none":
+                base = "anon_%d" % i
+            if not base:
+                base = "field_%d" % i
+            if base[0].isdigit():
+                base = "_" + base
+            if base in RUST_KEYWORDS:
+                base = base + "_"
+            orig = base
+            n = used[orig]
+            used[orig] += 1
+            if n:
+                base = "%s_%d" % (orig, n + 1)
+            try:
+                rt = map_type(t, types)
+            except Unmapped as e:
+                return ("opaque", (), "字段 `%s` 无法自动映射：%s" % (md_name, e.reason))
+            doc = None
+            if isinstance(md_name, str) and md_name != base and md_name not in ("None", "$"):
+                doc = "minecraft-data: `%s`" % md_name
+            out.append((base, rt, doc))
+        return ("typed", tuple(out), None)
+
+    # ---- 覆盖与补丁 ----
+
+    def _build_layouts(self):
+        """输出 self.layouts[key][proto] = (tier, fields, reason)；tier ∈ typed/empty/opaque。"""
+        self.layouts = {}
+        self.tiers = {}
+        self.reasons = {}
+        self.sources = {}  # key -> dict(proto -> 'md'|'inherit'|'patch'|'override')
+        self.partial_opaque = []
+
+        override_combo = {}
+        for spec in OVERRIDE_STRUCTS:
+            for (stage, d), fdefs in spec["variants"].items():
+                key = (spec["packet"], stage, d)
+                if key in override_combo:
+                    self.errors.append("OVERRIDE 重复定义组合 %r" % (key,))
+                override_combo[key] = (spec, fdefs)
+
+        for key in sorted(self.combos):
+            protos = self.combos[key]
+            src = {}
+            if key in override_combo:
+                spec, fdefs = override_combo[key]
+                lay = {}
+                for p in protos:
+                    active = []
+                    for (fname, ty, vstart, vend, doc) in fdefs:
+                        lo = 0 if vstart is None else self._axis_idx_checked(vstart)
+                        hi = len(self.axis) - 1 if vend is None else self._axis_idx_checked(vend)
+                        pf, pl = self.p_first[p], self.p_last[p]
+                        inside = pf >= lo and pl <= hi
+                        outside = pl < lo or pf > hi
+                        if not inside and not outside:
+                            self.errors.append(
+                                "OVERRIDE %s 字段 `%s` 的版本区间 [%s, %s] 切割了协议 %d，禁止"
+                                % (spec["name"], fname, vstart, vend, p)
+                            )
+                        if inside:
+                            active.append((fname, ty, doc))
+                    lay[p] = ("typed", tuple(active), None)
+                    src[p] = "override"
+                self.layouts[key] = lay
+                self.sources[key] = src
+                has_fields = any(len(v[1]) > 0 for v in lay.values())
+                self.tiers[key] = "typed" if has_fields else "empty"
+                self.reasons[key] = None
+                continue
+
+            # md 覆盖的协议
+            mapped = {}
+            raw_key = self.raw.get(key, {})
+            for p in protos:
+                if p in raw_key:
+                    kind, fields, types = raw_key[p]
+                    mapped[p] = self._md_analyze(kind, fields, types) + (types,)
+                    src[p] = "md"
+            # 776..779：继承 775 或应用补丁
+            for p in protos:
+                if p in mapped:
+                    continue
+                if p not in NO_MD_PROTOCOLS:
+                    self.errors.append("组合 %r 的协议 %d 既没有 md 布局也没有补丁" % (key, p))
+                    continue
+                if key in PATCHES.get(p, {}):
+                    spec = PATCHES[p][key]
+                    kind = spec[0]
+                    if kind == "fields":
+                        mapped[p] = ("typed", tuple(spec[1]), None) + (None,)
+                    elif kind == "empty":
+                        mapped[p] = ("empty", (), None) + (None,)
+                    elif kind == "opaque":
+                        mapped[p] = ("opaque", (), spec[1]) + (None,)
+                    else:
+                        raise SystemExit("bad patch kind %r" % (kind,))
+                    src[p] = "patch"
+                else:
+                    earlier = [q for q in protos if q < p and q in mapped]
+                    if earlier and (775 in mapped or earlier[-1] >= 776):
+                        mapped[p] = mapped[earlier[-1]]
+                        src[p] = "inherit"
+                        continue
+
+                    self.errors.append(
+                        "组合 %r 在协议 %d 新增/改名（或 775 无 md 布局），但 PATCHES 没有给出布局（禁止静默留空）" % (key, p)
+                    )
+                    mapped[p] = ("opaque", (), "缺少补丁") + (None,)
+            self.sources[key] = src
+            # 组合级 tier：任一协议 opaque -> 整组合 opaque
+            tiers = {mapped[p][0] for p in mapped}
+            opaque_reason = None
+            if "opaque" in tiers:
+                tier = "opaque"
+                for p in protos:
+                    if p in mapped and mapped[p][0] == "opaque":
+                        opaque_reason = "协议 %d：%s" % (p, mapped[p][2])
+                        break
+                # 776+ 补丁显式给出的 OPAQUE 原因（26.x 布局变更）追加在注释里
+                extra = []
+                for p in protos:
+                    if src.get(p) == "patch" and mapped[p][0] == "opaque":
+                        extra.append("协议 %d 补丁：%s" % (p, mapped[p][2]))
+                if extra:
+                    opaque_reason = (opaque_reason + "；" if opaque_reason else "") + "；".join(extra)
+            elif all(len(mapped[p][1]) == 0 for p in mapped):
+                tier = "empty"
+            else:
+                tier = "typed"
+            lay = {}
+            for p in protos:
+                if tier == "opaque":
+                    lay[p] = ("opaque", (), opaque_reason)
+                elif tier == "empty":
+                    lay[p] = ("empty", (), None)
+                else:
+                    k, f, _r = mapped[p][0], mapped[p][1], mapped[p][2]
+                    lay[p] = (k, f, None)
+            self.layouts[key] = lay
+            self.tiers[key] = tier
+            self.reasons[key] = opaque_reason
+
+    def _axis_idx_checked(self, s):
+        t = trip(s)
+        if t not in self.axis_idx:
+            self.errors.append("版本 %s 不在版本轴上" % s)
+            return 0
+        return self.axis_idx[t]
+
+
+# ───────────────────────────── 手写覆盖（14 个流程模块） ─────────────────────────────
+#
+# 每个 override struct：name = struct 名（合并多组合时沿用既有名字），variants: {(stage, dir): fields}。
+# 字段 = (rust 字段名, rust 类型, 起始版本 | None, 结束版本 | None, 注释 | None)。
+# 版本区间映射到版本轴上的协议区间（必须整协议覆盖）；区间内字段按声明顺序出现在 wire 上。
+# 所有字段名/类型都经过与 minecraft-data / ViaVersion / NeoForge javadoc 的核对，见字段注释。
+
+OVERRIDE_STRUCTS = [
+    {
+        "name": "Hello",
+        "variants": {
+            ("login", "serverbound"): [
+                ("username", "String", None, None, "minecraft-data 1.7..26.4.1：`username: string`"),
+                ("signature", "Option<ChatSignature>", "1.19.0", "1.19.2",
+                 "minecraft-data 1.19/1.19.2：`signature: option<{timestamp i64, publicKey buffer, signature buffer}>`"),
+                ("player_uuid_opt", "Option<uuid::Uuid>", "1.19.1", "1.20.1",
+                 "minecraft-data 1.19.2..1.20.1：`playerUUID: option<UUID>`（1.20.2 起为必填 `player_uuid: UUID`）"),
+                ("player_uuid", "uuid::Uuid", "1.20.2", None, "minecraft-data 1.20.2+：`playerUUID: UUID`"),
+            ],
+            ("login", "clientbound"): [
+                ("server_id", "String", None, None, "minecraft-data 1.7..26.3：`serverId: string`"),
+                ("public_key_short", "ShortByteArray", None, "1.7.10", "minecraft-data 1.7：`publicKey: buffer{i16}`"),
+                ("verify_token_short", "ShortByteArray", None, "1.7.10", "minecraft-data 1.7：`verifyToken: buffer{i16}`"),
+                ("public_key", "ByteArray", "1.8.0", None, "minecraft-data 1.8+：`publicKey: buffer{varint}`"),
+                ("verify_token", "ByteArray", "1.8.0", None, "minecraft-data 1.8+：`verifyToken: buffer{varint}`"),
+                ("should_authenticate", "bool", "1.20.5", None, "minecraft-data 1.20.5+：`shouldAuthenticate: bool`"),
+            ],
+        },
+    },
+    {
+        "name": "Key",
+        "variants": {
+            ("login", "serverbound"): [
+                ("shared_secret_short", "ShortByteArray", None, "1.7.10", "minecraft-data 1.7：`sharedSecret: buffer{i16}`"),
+                ("verify_token_short", "ShortByteArray", None, "1.7.10", "minecraft-data 1.7：`verifyToken: buffer{i16}`"),
+                ("shared_secret", "ByteArray", "1.8.0", "26.3.0", "minecraft-data 1.8..26.3：`sharedSecret: buffer{varint}`"),
+                ("verify_token_legacy", "ByteArray", "1.8.0", "1.18.2",
+                 "minecraft-data 1.8..1.18.2：`verifyToken: buffer{varint}`（1.19 起该槽位改由 has_verify_token/crypto 表达，1.19.3 起恢复为 `verify_token`）"),
+                ("crypto", "Either<LegacyVerifyToken, LegacySignature>", "1.19.0", "1.19.2",
+                 "minecraft-data 1.19/1.19.2：`hasVerifyToken: bool` + switch(hasVerifyToken) 合并为一个 Either：Left 写 true + verifyToken ByteArray；Right 写 false + salt i64 + messageSignature ByteArray"),
+                ("verify_token", "ByteArray", "1.19.3", "26.3.0", "minecraft-data 1.19.3..26.3：`verifyToken: buffer{varint}`"),
+                ("client_key", "ByteArray", "26.4.0", None,
+                 "26.4 新密钥交换：ServerboundKeyPacket(PublicKey clientKey, byte[] signature)；DER 公钥 = ByteArray（ViaVersion BYTE_ARRAY_PRIMITIVE）"),
+                ("signature", "[u8; 32]", "26.4.0", None,
+                 "26.4：32 字节签名（ViaVersion KEY_SIGNATURE_BYTES = FixedByteArrayType(32)）"),
+            ],
+            ("login", "clientbound"): [
+                ("salt", "i64", "26.4.0", None, "26.4：ClientboundKeyPacket(long salt, ...)（ViaVersion LONG）"),
+                ("server_name", "String", "26.4.0", None,
+                 "26.4：ClientboundKeyPacket(..., String serverId, ...)；服务端常量为 \"server\"（ViaVersion DEFAULT_SERVER_NAME）"),
+                ("public_key", "ByteArray", "26.4.0", None, "26.4：DER SPKI 公钥（ViaVersion BYTE_ARRAY_PRIMITIVE）"),
+                ("should_authenticate", "bool", "26.4.0", None, "26.4：ClientboundKeyPacket(..., boolean shouldAuthenticate)"),
+            ],
+        },
+    },
+    {
+        "name": "KeepAlive",
+        "variants": {
+            (st, d): [
+                ("id", "i32", None, "1.7.10", "minecraft-data 1.7：`keepAliveId: i32`"),
+                ("id", "VarInt", "1.8.0", "1.12.1", "minecraft-data 1.8..1.12.1：`keepAliveId: varint`"),
+                ("id", "i64", "1.12.2", None, "minecraft-data 1.12.2+：`keepAliveId: i64`"),
+            ]
+            for st, d in [
+                ("play", "clientbound"),
+                ("play", "serverbound"),
+                ("configuration", "clientbound"),
+                ("configuration", "serverbound"),
+            ]
+        },
+    },
+    {
+        "name": "Disconnect",
+        "variants": {
+            (st, "clientbound"): [
+                ("reason", "String", None, "1.20.2", "minecraft-data 1.7..1.20.2：`reason: string`（JSON 文本组件）"),
+                ("reason", "AnyNbt", "1.20.3", None, "minecraft-data 1.20.3+：`reason: anonymousNbt`（network NBT 文本组件）"),
+            ]
+            for st in ("configuration", "play")
+        },
+    },
+    {
+        "name": "Intention",
+        "variants": {
+            ("handshake", "serverbound"): [
+                ("protocol_version", "VarInt", None, None, "minecraft-data：`protocolVersion: varint`"),
+                ("server_address", "String", None, None,
+                 "minecraft-data：`serverHost: string`（26.4 起 host 可带 `?query` 参数，wire 仍为 String）"),
+                ("server_port", "u16", None, None, "minecraft-data：`serverPort: u16`"),
+                ("next_state", "VarInt", None, None, "minecraft-data：`nextState: varint`"),
+            ]
+        },
+    },
+    {
+        "name": "LoginAcknowledged",
+        "variants": {("login", "serverbound"): []},
+    },
+    {
+        "name": "LoginCompression",
+        "variants": {
+            ("login", "clientbound"): [
+                ("threshold", "VarInt", None, None, "minecraft-data 1.8..26.3：`threshold: varint`"),
+            ]
+        },
+    },
+    {
+        "name": "LoginDisconnect",
+        "variants": {
+            ("login", "clientbound"): [
+                ("reason", "String", None, None, "minecraft-data 1.7..26.4.1：`reason: string`（JSON 文本组件）"),
+            ]
+        },
+    },
+    {
+        "name": "LoginFinished",
+        "variants": {
+            ("login", "clientbound"): [
+                ("uuid_str", "String", None, "1.15.2",
+                 "minecraft-data 1.7..1.15.2：`uuid: string`（旧版为字符串；1.16 起为 UUID，见 `uuid`）"),
+                ("uuid", "uuid::Uuid", "1.16.0", "1.18.2", "minecraft-data 1.16..1.18.2：`uuid: UUID`（1.18.2 后并入 game_profile）"),
+                ("username", "String", None, "1.18.2", "minecraft-data 1.7..1.18.2：`username: string`"),
+                ("game_profile", "GameProfile", "1.19.0", None,
+                 "minecraft-data 1.19+：uuid + username + properties（`GameProfile`）；26.4 javadoc：gameProfile"),
+                ("strict_error_handling", "bool", "1.20.5", "1.21.1",
+                 "minecraft-data 1.20.5/1.20.6/1.21/1.21.1：`strictErrorHandling: bool`"),
+                ("session_id", "uuid::Uuid", "26.2.0", None,
+                 "26.2+：尾部追加 session_id（ViaVersion Protocol26_1To26_2 :105-110；26.4 javadoc sessionId）"),
+                ("options", "u8", "26.4.0", None,
+                 "26.4+：尾部再追加 options 字节（ViaVersion Protocol26_3To26_4 :240-246 写 BYTE；javadoc byte options）"),
+            ]
+        },
+    },
+    {
+        "name": "PingRequest",
+        "variants": {
+            ("status", "serverbound"): [("time", "i64", None, None, "minecraft-data（Status）：`time: i64`")],
+            ("play", "serverbound"): [
+                ("id", "i64", None, None, "minecraft-data（Play，1.20.2+）：`id: i64`（与 status 的 time 同为 i64，字段名不同）")
+            ],
+        },
+    },
+    {
+        "name": "PongResponse",
+        "variants": {
+            ("status", "clientbound"): [("time", "i64", None, None, "minecraft-data（Status）：`time: i64`")],
+            ("play", "clientbound"): [
+                ("id", "i64", None, None, "minecraft-data（Play，1.20.2+）：`id: i64`（与 status 的 time 同为 i64，字段名不同）")
+            ],
+        },
+    },
+    {
+        "name": "SetupCompression",
+        "variants": {
+            ("login", "clientbound"): [
+                ("threshold", "VarInt", None, None,
+                 "26.4+（minecraft:login_compression 改名）：ClientboundSetupCompressionPacket(int compressionThreshold)；ViaVersion 26.3→26.4 passthrough VAR_INT"),
+            ]
+        },
+    },
+    {
+        "name": "StatusRequest",
+        "variants": {("status", "serverbound"): []},
+    },
+    {
+        "name": "StatusResponse",
+        "variants": {
+            ("status", "clientbound"): [
+                ("json_response", "String", None, None, "minecraft-data：`response: string`（JSON 状态文本）")
+            ]
+        },
+    },
+]
+
+
+OVERRIDE_PACKET_NAMES = {
+    "Hello": "minecraft:hello",
+    "Key": "minecraft:key",
+    "KeepAlive": "minecraft:keep_alive",
+    "Disconnect": "minecraft:disconnect",
+    "Intention": "minecraft:intention",
+    "LoginAcknowledged": "minecraft:login_acknowledged",
+    "LoginCompression": "minecraft:login_compression",
+    "LoginDisconnect": "minecraft:login_disconnect",
+    "LoginFinished": "minecraft:login_finished",
+    "PingRequest": "minecraft:ping_request",
+    "PongResponse": "minecraft:pong_response",
+    "SetupCompression": "minecraft:setup_compression",
+    "StatusRequest": "minecraft:status_request",
+    "StatusResponse": "minecraft:status_response",
+}
+for _spec in OVERRIDE_STRUCTS:
+    _spec["packet"] = OVERRIDE_PACKET_NAMES[_spec["name"]]
+
+
+# ───────────────────────────── 776..779 补丁表 ─────────────────────────────
+#
+# PATCHES[(proto, key)] 的值：
+#   ("fields", [(rust 字段名, rust 类型, 注释), ...])   —— 该协议下整个包体的字段列表（按 wire 顺序）
+#   ("empty", None)                                      —— 真空包
+#   ("opaque", 原因字符串)                                 —— 整包 OPAQUE（payload: RestBuffer）
+# 未列出的 776..779 组合默认继承 775 的布局（仅当该组合在 775 已存在）。
+# 依据：ViaVersion 26.x protocol 代码、NeoForge 26.x javadoc（aldak0.ru/javadoc）、minecraft-data 同形包。
+
+PATCHES = {
+    # ── 776 / 26.2 ──
+    776: {
+        ("minecraft:spectator_action", "play", "serverbound"): ("fields", [
+            ("spectate_entity_id", "OptionalVarInt",
+             "26.2 改名 spectate_entity→spectator_action，字段由 int 改为 OptionalInt spectateEntityId：NeoForge 26.2 javadoc ServerboundSpectatorActionPacket(OptionalInt spectateEntityId)（26.3/26.4 同）；26.2 ByteBufCodecs 中唯一的 OptionalInt codec 为 OPTIONAL_VAR_INT；mcproto-network protocol 777(26.3) 实现 SpectatorAction.entity_id 文档「0 = 未指向实体，否则目标 entityId + 1」→ qexed OptionalVarInt（None→0，Some(v)→v+1）。注：ViaVersion 26_1→26_2 / 26_2→26_3 / 26_3→26_4 均无 spectator 重写 handler（该包在 VV 26.x 中整体未做重写），故以官方反编译 javadoc + 独立协议实现为准，不以 VV 缺 handler 推断未变；26.1 旧包 spectate_entity 为裸 entityId VarInt"),
+        ]),
+        # login_finished 的 session_id 追加已由 OVERRIDE_STRUCTS["LoginFinished"] 覆盖。
+        ("minecraft:set_player_team", "play", "clientbound"): ("opaque",
+         "26.2（ViaVersion Protocol26_1To26_2 :84-103）改布局：color 改为 BOOL_OPTIONAL_VAR_INT、flags(u8) 挪到末尾、prefix/suffix 仍紧随 display_name；以 mode 为判别值的 switch 结构在 26.1 已判 OPAQUE，整个组合（含 776+）以 payload 承载"),
+    },
+    # ── 777 / 26.3 ──
+    777: {
+        ("minecraft:post_effects", "configuration", "clientbound"): ("fields", [
+            ("post_effects", "Vec<String>",
+             "26.3 新包（config/cb）。NeoForge 26.3 javadoc ClientboundPostEffectsPacket(List<Identifier> postEffects)；Identifier wire = String，列表 = VarInt 计数"),
+        ]),
+        ("minecraft:post_effects", "play", "clientbound"): ("fields", [
+            ("post_effects", "Vec<String>",
+             "26.3 新包（play/cb，与 config/cb 同形）。NeoForge 26.3 javadoc ClientboundPostEffectsPacket(List<Identifier> postEffects)"),
+        ]),
+        ("minecraft:add_transient_block", "play", "clientbound"): ("fields", [
+            ("pos", "Position",
+             "26.3 新包。NeoForge 26.3 javadoc ClientboundAddTransientBlockPacket(BlockPos pos, BlockState blockState)；BlockPos = Position(64bit)"),
+            ("block_state", "VarInt",
+             "BlockState = VarInt 注册表 id（与 ClientboundBlockUpdatePacket 同形：minecraft-data block_change = `location: position, type: varint`）"),
+        ]),
+        ("minecraft:swing_animation", "play", "clientbound"): ("fields", [
+            ("entity_id", "VarInt",
+             "26.3 新包（取代 clientbound 的 animate/swing 语义）。NeoForge 26.3 javadoc ClientboundSwingAnimationPacket(int entityId, InteractionHand hand, SwingAnimation animation)；entityId = VarInt"),
+            ("hand", "VarInt", "InteractionHand = VarInt（与 26.1 `swing` 的 `hand: VarInt` 同编码）"),
+            ("animation", "RestBuffer",
+             "OPAQUE 尾字段：SwingAnimation{type, duration}（NeoForge 26.3 javadoc SwingAnimation record）的 wire 编码未经确认，整段尾字节原样保存"),
+        ]),
+        ("minecraft:punch", "play", "serverbound"): ("empty", None),
+        # punch：26.3 新包（取代 serverbound `swing`，后者 26.3 删除）；ServerboundPunchPacket() 无任何字段
+        # （NeoForge 26.3/26.4 javadoc：record ServerboundPunchPacket() / INSTANCE；mcproto-network: pub struct Punch;）。
+        ("minecraft:player_chat", "play", "clientbound"): ("opaque",
+         "26.3（ViaVersion Protocol26_2To26_3 :167-193）把 filterType==2 的 filterTypeMask 由 i64[] 改为 BitSet（wire 同为 varint 计数 + i64 数组），其余字段顺序不变；该包因 previousMessages 等内联容器在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
+        ("minecraft:update_recipes", "play", "clientbound"): ("opaque",
+         "26.3（ViaVersion Protocol26_2To26_3 :219-238）服务端额外下发 2 条配方（brewing_input / brewing_reagent），wire 结构不变；该包因 recipe 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
+        ("minecraft:level_event", "play", "clientbound"): ("opaque",
+         "26.3（ViaVersion Protocol26_2To26_3 :198-216）药水喷洒声改走独立 level_event（id 1053/1054），包格式不变；该包因 1.7 position 等历史变体判 OPAQUE，整个组合以 payload 承载"),
+    },
+    # ── 778 / 26.4 ──
+    778: {
+        ("minecraft:apply_options", "login", "clientbound"): ("fields", [
+            ("options", "u8",
+             "26.4 新包。NeoForge 26.4 javadoc ClientboundApplyOptionsPacket(byte options)；位：1=ENCRYPTION、2=COMPRESSION（ViaVersion Protocol26_3To26_4 :95-96）"),
+        ]),
+        ("minecraft:options_applied", "login", "serverbound"): ("empty", None),
+        ("minecraft:add_entity_motion", "play", "clientbound"): ("fields", [
+            ("id", "VarInt",
+             "26.4 新包。NeoForge 26.4 javadoc ClientboundAddEntityMotionPacket(int id, Vec3 impulse)；entity id = VarInt"),
+            ("impulse", "LowPrecisionVector",
+             "26.4 LOW_PRECISION_VECTOR（ViaVersion LowPrecisionVectorType / Types.LOW_PRECISION_VECTOR）；wire：首字节 0 = 零向量(1B)，否则 first u8 + second u8 + u32 BE remaining = 6 字节，first&0x04 时再跟 VarInt 扩展；以原始 wire 字节保存以保证无损往返"),
+        ]),
+        ("minecraft:transfer", "configuration", "clientbound"): ("fields", [
+            ("host", "String", "minecraft-data 1.20.5..26.3：`host: string`"),
+            ("port", "VarInt", "minecraft-data：`port: varint`"),
+            ("properties", "StringMap",
+             "26.4+ 追加 properties：Map<String,String>（NeoForge 26.4 javadoc ClientboundTransferPacket(String host, int port, Map<String,String> properties)；Java版26.4 wiki：字符串到字符串的映射；ViaVersion :371-375 写 VAR_INT count；编码 = VarInt 计数 + 每项 key/value 两个 String）"),
+        ]),
+        ("minecraft:transfer", "play", "clientbound"): ("fields", [
+            ("host", "String", "minecraft-data 1.20.5..26.3：`host: string`"),
+            ("port", "VarInt", "minecraft-data：`port: varint`"),
+            ("properties", "StringMap",
+             "26.4+ 追加 properties：Map<String,String>（同 config/cb transfer；ViaVersion :56-57 两者共用 handleTransfer）"),
+        ]),
+        ("minecraft:commands", "configuration", "clientbound"): ("opaque",
+         "26.4 新包（config/cb）：与 play commands 同一 command_node 结构（且 26.4 改了参数类型与 suggestionType 编码），无法自动映射"),
+        ("minecraft:set_game_rule", "play", "serverbound"): ("fields", [
+            ("entries", "Vec<GameRuleByKey>",
+             "26.4：VarInt 计数 + 每项 {rule_key: String, value: String}。依据：ViaVersion Protocol26_4To26_4_1 :44-62 的 registerServerbound 读新客户端(26.4.1) VAR_INT rule_id、写旧服务端(26.4) STRING rule_key（GameRules26_4_1.idToKey 把 26.4.1 的注册表 id 换回 26.4 的字符串键）；26.1 md 的 {name, value} 与 26.4 同形，26.1→26.4 无需该包 handler。NeoForge 26.4 javadoc Entry(Holder<GameRule<?>> gameRule, String value)"),
+        ]),
+        ("minecraft:explode", "play", "clientbound"): ("opaque",
+         "26.4（ViaVersion Protocol26_3To26_4 :172-211）重排：center(x,y,z f64) + radius(f32) + blockCount(i32) + 移除 playerKnockback（改发 add_entity_motion）+ explosionParticle 改 optional(bool+Particle) + explosionSound optional sound + blockParticles(varint 计数 + 每项 Particle/缩放/速度/权重)；Particle/ItemSoundHolder 无法自动映射，26.1 已判 OPAQUE，整个组合以 payload 承载"),
+        ("minecraft:commands", "play", "clientbound"): ("opaque",
+         "26.4（ViaVersion Protocol26_3To26_4 :118-170）改参数类型编码（time flags/minimum、vec2/vec3 auto_center、loot_* 等 VarInt context、brigadier:string 改 stringType、suggestionType 改 VarInt 注册表 id）；command_node 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
+    },
+    # ── 779 / 26.4.1 ──
+    779: {
+        ("minecraft:set_game_rule", "play", "serverbound"): ("fields", [
+            ("entries", "Vec<GameRuleById>",
+             "26.4.1：VarInt 计数 + 每项 {rule_id: VarInt, value: String}。依据：ViaVersion Protocol26_4To26_4_1 :44-62 的 registerServerbound 读自新客户端(26.4.1) 的 VAR_INT rule_id + STRING value，再写成旧服务端(26.4) 的 STRING rule_key + STRING value；NeoForge 26.4/26.4.1 javadoc Entry(Holder<GameRule<?>> gameRule, String value)"),
+        ]),
+    },
+}
+
+
+# ───────────────────────────── 声明编译与渲染 ─────────────────────────────
+
+
+class StructOut:
+    def __init__(self, name, combos):
+        self.name = name
+        self.combos = combos  # [(stage, dir)]
+        self.decls = []       # list of dict(name, ty, doc, start, end, stages, dirs)
+        self.tier = "typed"
+        self.reason = None
+        self.opaque_note = None
+        self.override_fields = None  # override struct: [(fname, ty, vstart, vend, doc)]
+
+
+def compile_decls(gen, structs):
+    """为每个 struct 生成字段声明（decl），并校验 ``versioned!`` 的同名槽位规则。
+
+    - override struct：直接按 OVERRIDE_STRUCTS 的声明顺序/版本区间生成（保留手写字段名）；
+    - 其余 struct：按组合内协议 run（布局签名相同的连续协议段）贪心合并声明：
+      同名同型且版本相邻的声明合并成一条，否则新建声明；随后若某同名槽位不能覆盖组合的
+      全部版本（macro 要求同名多声明在每个版本恰好命中一个），把多余的声明改名为 ``<name>_vN``。
+    """
+    for s in structs:
+        ms = len({c[0] for c in s.combos}) > 1
+        md = len({c[1] for c in s.combos}) > 1
+        all_decls = []
+        if s.override_fields is not None:
+            for (stage, d) in s.combos:
+                key = (s.packet_name, stage, d)
+                c_first, c_last = gen.p_first[gen.combos[key][0]], gen.p_last[gen.combos[key][-1]]
+                for (fname, ty, vstart, vend, doc) in s.override_fields[(stage, d)]:
+                    lo = 0 if vstart is None else gen.axis_idx[trip(vstart)]
+                    hi = len(gen.axis) - 1 if vend is None else gen.axis_idx[trip(vend)]
+                    start, end = max(lo, c_first), min(hi, c_last)
+                    if start > end:
+                        continue  # 该字段区间与本组合不相交（合并 struct 的另一组合才需要它）
+                    all_decls.append({
+                        "name": fname, "ty": ty, "doc": doc,
+                        "start": start, "end": end,
+                        "stages": [stage] if ms else [], "dirs": [d] if md else [],
+                        "combo_first": c_first, "combo_last": c_last,
+                    })
+        else:
+            for (stage, d) in s.combos:
+                key = (s.packet_name, stage, d)
+                protos = gen.combos[key]
+                lay = gen.layouts[key]
+                runs = []
+                for p in protos:
+                    sig = tuple((f[0], f[1]) for f in lay[p][1])
+                    if runs and runs[-1][2] == sig:
+                        runs[-1][1] = p
+                    else:
+                        runs.append([p, p, sig, lay[p][1]])
+                decls = []
+                for p_a, p_b, _sig, fields in runs:
+                    vstart, vend = gen.p_first[p_a], gen.p_last[p_b]
+                    last = -1
+                    for (fn, ty, doc) in fields:
+                        found = None
+                        for i in range(last + 1, len(decls)):
+                            dd = decls[i]
+                            if dd["name"] == fn and dd["ty"] == ty and dd["end"] + 1 == vstart:
+                                found = i
+                                break
+                        if found is None:
+                            decls.append({"name": fn, "ty": ty, "doc": doc, "start": vstart, "end": vend})
+                            last = len(decls) - 1
+                        else:
+                            decls[found]["end"] = vend
+                            if decls[found]["doc"] is None and doc is not None:
+                                decls[found]["doc"] = doc
+                            last = found
+                c_first, c_last = gen.p_first[protos[0]], gen.p_last[protos[-1]]
+                vidx = gen.combo_vidx[key]
+                _fix_slot_names(decls, vidx)
+                for dd in decls:
+                    dd["stages"] = [stage] if ms else []
+                    dd["dirs"] = [d] if md else []
+                    dd["combo_first"] = c_first
+                    dd["combo_last"] = c_last
+                all_decls.extend(decls)
+        s.decls = all_decls
+        _validate_slots(gen, s)
+
+
+def _decl_active_version_count(dd, vidx):
+    return sum(1 for v in vidx if dd["start"] <= v <= dd["end"])
+
+
+def _fix_slot_names(decls, vidx):
+    """同名多声明若不覆盖组合全部版本：保留覆盖最多的一条，其余改名 ``<name>_vN``。"""
+    by_name = defaultdict(list)
+    for i, dd in enumerate(decls):
+        by_name[dd["name"]].append(i)
+    for name, idxs in by_name.items():
+        if len(idxs) < 2:
+            continue
+        bad = False
+        for v in vidx:
+            hits = sum(1 for i in idxs if decls[i]["start"] <= v <= decls[i]["end"])
+            if hits != 1:
+                bad = True
+                break
+        if not bad:
+            continue
+        keeper = sorted(idxs, key=lambda i: (-_decl_active_version_count(decls[i], vidx), decls[i]["start"]))[0]
+        n = 2
+        for i in sorted(idxs):
+            if i == keeper:
+                continue
+            new_name = "%s_v%d" % (name, n)
+            n += 1
+            dd = decls[i]
+            dd["name"] = new_name
+            note = "同一 wire 槽位的另一版本段声明（原名 `%s`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）" % name
+            dd["doc"] = note if not dd.get("doc") else dd["doc"] + "；" + note
+
+
+def _validate_slots(gen, s):
+    """模拟 versioned! 的同名槽位校验：同名多声明须在每个 (version, combo) 恰好命中一个。"""
+    by_name = defaultdict(list)
+    for dd in s.decls:
+        by_name[dd["name"]].append(dd)
+    for name, dds in by_name.items():
+        if len(dds) < 2:
+            continue
+        for (stage, d) in s.combos:
+            key = (s.packet_name, stage, d)
+            for v in gen.combo_vidx[key]:
+                hits = 0
+                for dd in dds:
+                    if not (dd["start"] <= v <= dd["end"]):
+                        continue
+                    if dd["stages"] and stage not in dd["stages"]:
+                        continue
+                    if dd["dirs"] and d not in dd["dirs"]:
+                        continue
+                    hits += 1
+                if hits != 1:
+                    gen.errors.append(
+                        "struct %s 的字段槽 `%s` 在 %s/%s @ %s 命中 %d 个声明（要求恰好 1 个）"
+                        % (s.name, name, stage, d, gen.axis_str[v], hits)
+                    )
+
+
+def render_packet_file(gen, module, structs, name):
+    """渲染一个 src/packets/<module>.rs 文件内容。"""
+    lines = []
+    # 组合与 tier 摘要
+    combo_lines = []
+    for s in structs:
+        for (stage, d) in s.combos:
+            key = (s.packet_name, stage, d)
+            protos = gen.combos[key]
+            a = v3(gen.axis[gen.p_first[protos[0]]])
+            b = v3(gen.axis[gen.p_last[protos[-1]]])
+            tier = s.tier
+            extra = ""
+            if tier == "opaque" and s.reason:
+                extra = "；OPAQUE 原因：%s" % s.reason
+            combo_lines.append(
+                "//!   - %s / %s：协议 %d..%d（%s..%s），tier = %s%s"
+                % (STAGE_PASCAL[stage], DIR_PASCAL[d], protos[0], protos[-1], a, b, tier, extra)
+            )
+    stages_txt = "、".join(sorted({STAGE_PASCAL[c[0]] for s in structs for c in s.combos}))
+    dirs_txt = "、".join(sorted({DIR_PASCAL[c[1]] for s in structs for c in s.combos}))
+    lines.append("//! `%s`：%s / %s。" % (name, stages_txt, dirs_txt))
+    lines.append("//!")
+    lines.append("//! 组合：")
+    lines.extend(combo_lines)
+    lines.append("//!")
+    any_high = any(max(gen.combos[(s.packet_name, st, d)]) >= 776 for s in structs for (st, d) in s.combos)
+    lines.append("//! 数据来源：")
+    lines.append("//! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；")
+    lines.append("//!   包名经 name_bridge_26_1 / context_overrides 桥接；108/316/485/753/754 复用 gen_packet_id_tables.py 的补丁目录）。")
+    if any_high:
+        lines.append("//! - 协议 776..779（26.2–26.4.1）：minecraft-data 无字段；默认沿用 775 布局，并按 ViaVersion 26.x 协议代码 +")
+        lines.append("//!   NeoForge 26.x javadoc + 同形包推理逐包打补丁（**推导，未官方验证**；详见 tools/gen_packets.py 的 PATCHES / OVERRIDE_STRUCTS）。")
+    else:
+        lines.append("//! - 本包在 776..779（26.2–26.4.1）不存在或布局与 775 相同（无 ViaVersion 记录的 wire 变化）。")
+    lines.append("//! - 字段名 = minecraft-data 字段名的 snake_case；camelCase 等被转换的字段用 `minecraft-data: <原字段名>` 注释保留原名。")
+    lines.append("//! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。")
+    lines.append("")
+
+    # 收集用到的类型
+    used = set()
+    if any(s.tier == "opaque" for s in structs):
+        used.add("RestBuffer")
+    for s in structs:
+        for dd in s.decls:
+            for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", dd["ty"].replace("uuid::Uuid", "")):
+                used.add(tok)
+    net = sorted(t for t in used if t in NET_TYPE_IMPORTS)
+    extra = sorted(t for t in used if t in EXTRA_TYPE_IMPORTS)
+    unknown = sorted(t for t in used if t not in NET_TYPE_IMPORTS and t not in EXTRA_TYPE_IMPORTS
+                     and t not in BUILTIN_TYPE_WORDS and t not in ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "uuid"))
+    if unknown:
+        raise SystemExit("模块 %s 出现未登记的类型名：%r" % (module, unknown))
+
+    lines.append("use qexed_packet_macros::versioned;")
+    def use_line(path, names):
+        if len(names) == 1:
+            return "use %s::%s;" % (path, names[0])
+        return "use %s::{%s};" % (path, ", ".join(names))
+
+    if net:
+        lines.append(use_line("qexed_packet::net_types", net))
+    if extra:
+        lines.append(use_line("crate::net_extra", extra))
+    lines.append("")
+    lines.append("versioned! {")
+
+    for s in structs:
+        lines.append("    // ── %s：%s（tier = %s）──" % (
+            s.name,
+            " + ".join("%s/%s" % (STAGE_PASCAL[st], DIR_PASCAL[d]) for (st, d) in s.combos),
+            s.tier,
+        ))
+        if s.tier == "opaque":
+            lines.append("    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节")
+            if s.reason:
+                lines.append("    // 原因：%s" % s.reason.replace("*/", "* /"))
+            lines.append("    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。")
+        if s.tier == "empty":
+            lines.append("    // 真空包：所有存在版本均无包体字段。")
+        if s.opaque_note:
+            lines.append("    // OPAQUE FIELD: %s" % s.opaque_note)
+        if s.tier == "typed" and any(dd["ty"] == "RestBuffer" and dd.get("doc") and "OPAQUE" in dd["doc"] for dd in s.decls):
+            tail_fields = [dd["name"] for dd in s.decls if dd["ty"] == "RestBuffer" and dd.get("doc") and "OPAQUE" in dd["doc"]]
+            lines.append("    // 注意：本 struct 含 OPAQUE 尾字段 %s（RestBuffer 原样承载）；其余字段为强类型。" % "、".join("`%s`" % f for f in tail_fields))
+        stages = sorted({c[0] for c in s.combos}, key=STAGES.index)
+        dirs = sorted({c[1] for c in s.combos}, key=DIRS.index)
+        stage_txt = STAGE_PASCAL[stages[0]] if len(stages) == 1 else "[%s]" % ", ".join(STAGE_PASCAL[x] for x in stages)
+        dir_txt = DIR_PASCAL[dirs[0]] if len(dirs) == 1 else "[%s]" % ", ".join(DIR_PASCAL[x] for x in dirs)
+        lines.append("    #[packet(name = \"%s\", stage = %s, direction = %s)]" % (s.packet_name, stage_txt, dir_txt))
+        if s.tier in ("opaque",):
+            lines.append("    pub struct %s {" % s.name)
+            lines.append("        payload: RestBuffer,")
+            lines.append("    }")
+        elif s.tier == "empty":
+            lines.append("    pub struct %s {}" % s.name)
+        else:
+            lines.append("    pub struct %s {" % s.name)
+            for dd in s.decls:
+                if dd.get("doc"):
+                    lines.append("        /// %s" % dd["doc"])
+                args = []
+                args.extend(DIR_PASCAL[x] for x in dd["dirs"])
+                args.extend(STAGE_PASCAL[x] for x in dd["stages"])
+                vparts = []
+                if dd["start"] != dd["combo_first"]:
+                    vparts.append('start = "%s"' % gen.axis_str[dd["start"]])
+                if dd["end"] != dd["combo_last"]:
+                    vparts.append('end = "%s"' % gen.axis_str[dd["end"]])
+                if vparts:
+                    args.append("version(%s)" % ", ".join(vparts))
+                if args:
+                    lines.append("        #[packet(%s)]" % ", ".join(args))
+                lines.append("        %s: %s," % (dd["name"], dd["ty"]))
+            lines.append("    }")
+        if s is not structs[-1]:
+            lines.append("")
+    lines.append("}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_manifest(gen, order):
+    lines = []
+    lines.append("//! 全量组合的 layout tier 清单：由 `tools/gen_packets.py` 生成，请勿手工编辑。")
+    lines.append("//!")
+    lines.append("//! - `typed`：每个版本都有真实字段声明（`FIELDS_DECLARED = true`，实现 `Packet` / `PacketCodec`）；")
+    lines.append("//!   少数 typed 组合带 `RestBuffer` 尾字段（见 `PARTIAL_OPAQUE`），但字段名与前置字段仍是强类型。")
+    lines.append("//! - `empty`：真空包（全部存在版本均无包体字段）。")
+    lines.append("//! - `opaque`：未完全类型化——整包以 `payload: RestBuffer` 无损承载原始字节。")
+    lines.append("")
+    lines.append("/// 一个 (name, stage, direction) 组合的 layout 分档。")
+    lines.append("#[derive(Debug, Clone, Copy, PartialEq, Eq)]")
+    lines.append("pub struct PacketTier {")
+    lines.append("    pub name: &'static str,")
+    lines.append("    pub stage: &'static str,")
+    lines.append("    pub direction: &'static str,")
+    lines.append("    /// `typed` | `empty` | `opaque`")
+    lines.append("    pub tier: &'static str,")
+    lines.append("}")
+    lines.append("")
+    lines.append("/// 全部 305 个 (name, stage, direction) 组合的 tier。")
+    lines.append("pub static PACKET_TIERS: &[PacketTier] = &[")
+    for key in order:
+        tier = gen.tiers[key]
+        lines.append('    PacketTier { name: "%s", stage: "%s", direction: "%s", tier: "%s" },' % (key[0], key[1], key[2], tier))
+    lines.append("];")
+    lines.append("")
+    lines.append("/// 带 `RestBuffer` 尾字段（部分 OPAQUE）的 typed 组合及字段名：`(name, stage, direction, field)`。")
+    lines.append("pub static PARTIAL_OPAQUE: &[(&str, &str, &str, &str)] = &[")
+    for (name, stage, d, field) in gen.partial_opaque:
+        lines.append('    ("%s", "%s", "%s", "%s"),' % (name, stage, d, field))
+    lines.append("];")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ───────────────────────────── 主流程 ─────────────────────────────
+
+
+def build_all(gen):
+    # 1) 命名与 struct 分组
+    by_module = defaultdict(list)
+    for key in sorted(gen.combos):
+        by_module[module_of(key[0])].append(key)
+
+    override_by_key = {}
+    for spec in OVERRIDE_STRUCTS:
+        for (stage, d) in spec["variants"]:
+            override_by_key[(spec["packet"], stage, d)] = spec
+
+    structs_by_module = {}
+    order = []  # 组合输出顺序（按模块、stage、direction）
+    for module in sorted(by_module):
+        keys = by_module[module]
+        name = keys[0][0]
+        for k in keys:
+            if k[0] != name:
+                gen.errors.append("模块 %s 对应多个包名：%s vs %s" % (module, name, k[0]))
+        if not re.match(r"^[a-z_][a-z0-9_]*$", module) or module in RUST_KEYWORDS:
+            gen.errors.append("模块名 %s 不是合法 Rust 标识符" % module)
+        for k in keys:
+            order.append(k)
+        # 是否全部组合属于 override（合并 struct）
+        specs = []
+        seen_specs = []
+        plain = []
+        for k in keys:
+            spec = override_by_key.get(k)
+            if spec is not None:
+                if spec not in seen_specs:
+                    seen_specs.append(spec)
+                continue
+            plain.append(k)
+        if seen_specs and plain:
+            gen.errors.append("模块 %s 混用 override 与生成组合" % module)
+        for spec in seen_specs:
+            specs.append(spec)
+        out = []
+        if specs:
+            if len(specs) != 1:
+                gen.errors.append("模块 %s 有多个 override struct" % module)
+            spec = specs[0]
+            combos = [(st, d) for (st, d) in spec["variants"] if (spec["packet"], st, d) in gen.combos]
+            if len(combos) != len(spec["variants"]):
+                gen.errors.append("override struct %s 声明的组合在数据表并集里不存在" % spec["name"])
+            so = StructOut(spec["name"], combos)
+            so.packet_name = spec["packet"]
+            so.override_fields = spec["variants"]
+            tiers = {gen.tiers[(spec["packet"], st, d)] for (st, d) in combos}
+            so.tier = "typed" if "typed" in tiers else ("empty" if tiers == {"empty"} else "opaque")
+            out.append(so)
+        else:
+            p = pascal_of(module)
+            for k in plain:
+                if len(plain) == 1:
+                    sname = p
+                else:
+                    sname = p + STAGE_PASCAL[k[1]] + DIR_PASCAL[k[2]]
+                so = StructOut(sname, [(k[1], k[2])])
+                so.packet_name = k[0]
+                so.tier = gen.tiers[k]
+                so.reason = gen.reasons[k]
+                out.append(so)
+        structs_by_module[module] = out
+
+    # 2) 编译字段声明
+    for module, structs in structs_by_module.items():
+        compile_decls(gen, structs)
+    return structs_by_module, order
+
+
+def main(argv=None):
+    here = Path(__file__).resolve()
+    default_proto = here.parent.parent  # crates/protocol/qexed_protocol
+    default_repo = default_proto.parent.parent.parent
+
+    ap = argparse.ArgumentParser(description="Generate qexed_protocol packet definitions for 1.7.2..26.4.1.")
+    ap.add_argument("--repo-root", default=str(default_repo))
+    ap.add_argument("--data-dir", default=None, help="qexed_packet_id_table/data（默认 <repo>/crates/data_analysis/qexed_packet_id_table/data）")
+    ap.add_argument("--md-source", default=None, help="minecraft-data 数据 zip（默认 tools/md_data.zip）")
+    ap.add_argument("--md-dir", default=None, help="解包后的 minecraft-data 数据目录（优先于 --md-source）")
+    ap.add_argument("--out-dir", default=None, help="输出目录（默认 crates/protocol/qexed_protocol/src/packets）")
+    ap.add_argument("--manifest", default=None, help="tier 清单输出路径（默认 src/packets_manifest.rs）")
+    ap.add_argument("--apply", action="store_true", help="写入文件")
+    ap.add_argument("--check", action="store_true", help="检查磁盘与生成结果是否一致；有漂移 exit 1")
+    ap.add_argument("--report-json", default=None, help="输出统计 JSON")
+    ap.add_argument("--no-write", action="store_true", help="同默认：只打印统计（与 --apply 互斥）")
+    args = ap.parse_args(argv)
+
+    repo = Path(args.repo_root)
+    data_dir = Path(args.data_dir) if args.data_dir else repo / "crates/data_analysis/qexed_packet_id_table/data"
+    out_dir = Path(args.out_dir) if args.out_dir else default_proto / "src/packets"
+    manifest_path = Path(args.manifest) if args.manifest else default_proto / "src/packets_manifest.rs"
+    if args.md_dir:
+        md = MdSource(dir_path=args.md_dir)
+    else:
+        md = MdSource(zip_path=Path(args.md_source) if args.md_source else here.parent / "md_data.zip")
+
+    gen = Generator(repo, data_dir, md)
+    if gen.errors:
+        print("生成前校验失败：", file=sys.stderr)
+        for e in gen.errors:
+            print("  - " + e, file=sys.stderr)
+        return 2
+
+    structs_by_module, order = build_all(gen)
+
+    # partial opaque 统计（typed 组合里的 RestBuffer 字段）
+    gen.partial_opaque = []
+    for module, structs in structs_by_module.items():
+        for s in structs:
+            for (st, d) in s.combos:
+                key = (s.packet_name, st, d)
+                if gen.tiers[key] != "typed":
+                    continue
+                for dd in s.decls:
+                    if dd["ty"] == "RestBuffer" and (not dd["stages"] or st in dd["stages"]) and (not dd["dirs"] or d in dd["dirs"]):
+                        # 仅统计补丁/覆盖里显式标 OPAQUE 的 RestBuffer 尾字段（md 的 restBuffer 是正常类型化字段）
+                        if dd.get("doc") and "OPAQUE" in dd["doc"]:
+                            gen.partial_opaque.append((key[0], st, d, dd["name"]))
+
+    if gen.errors:
+        print("生成校验失败：", file=sys.stderr)
+        for e in gen.errors:
+            print("  - " + e, file=sys.stderr)
+        return 2
+
+    # 渲染
+    rendered = {}
+    for module, structs in structs_by_module.items():
+        name = structs[0].packet_name
+        try:
+            rendered[module] = render_packet_file(gen, module, structs, name)
+        except SystemExit as e:
+            gen.errors.append(str(e))
+    rendered_manifest = render_manifest(gen, order)
+    if gen.errors:
+        print("渲染失败：", file=sys.stderr)
+        for e in gen.errors:
+            print("  - " + e, file=sys.stderr)
+        return 2
+
+    # 统计
+    tier_count = Counter(gen.tiers.values())
+    opaque = sorted(k for k, t in gen.tiers.items() if t == "opaque")
+    empty = sorted(k for k, t in gen.tiers.items() if t == "empty")
+    typed = sorted(k for k, t in gen.tiers.items() if t == "typed")
+    per_proto = {}
+    for p in sorted(gen.p2vs):
+        c = Counter()
+        for k, ps in gen.combos.items():
+            if p in ps:
+                c[gen.tiers[k]] += 1
+        per_proto[p] = dict(c)
+    total_fields = sum(len(s.decls) for ss in structs_by_module.values() for s in ss)
+    total_lines = sum(len(t.splitlines()) for t in rendered.values()) + len(rendered_manifest.splitlines())
+
+    report = {
+        "combos": len(gen.combos),
+        "modules": len(structs_by_module),
+        "tiers": dict(tier_count),
+        "typed_list": typed,
+        "empty_list": empty,
+        "opaque_list": opaque,
+        "opaque_reasons": {("%s/%s/%s" % k): gen.reasons[k] for k in opaque},
+        "partial_opaque": gen.partial_opaque,
+        "per_protocol": {str(p): per_proto[p] for p in sorted(per_proto)},
+        "field_decls": total_fields,
+        "generated_lines": total_lines,
+        "patches_used": sorted("%d:%s/%s/%s" % (p, k[0], k[1], k[2]) for p in PATCHES for k in PATCHES[p]),
+        "override_structs": [s["name"] for s in OVERRIDE_STRUCTS],
+    }
+    if args.report_json:
+        Path(args.report_json).write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    print("=== gen_packets ===")
+    print("协议: %d..%d（版本轴 %d 个）" % (min(gen.p2vs), max(gen.p2vs), len(gen.axis)))
+    print("组合总数: %d，模块（文件）数: %d" % (len(gen.combos), len(structs_by_module)))
+    print("tier: typed=%d empty=%d opaque=%d" % (tier_count.get("typed", 0), tier_count.get("empty", 0), tier_count.get("opaque", 0)))
+    print("字段声明总数: %d，生成代码行数: %d" % (total_fields, total_lines))
+    print("empty 组合: %d 个" % len(empty))
+    print("partial opaque（typed 组合里的 RestBuffer 字段）: %d" % len(gen.partial_opaque))
+    for x in gen.partial_opaque:
+        print("  - %s (%s/%s).%s" % x)
+    print("opaque 组合: %d 个" % len(opaque))
+    for k in opaque:
+        print("  - %s (%s/%s) @ %s" % (k[0], k[1], k[2], gen.reasons[k]))
+    print("每协议组合数（proto: total/typed/empty/opaque）:")
+    for p in sorted(per_proto):
+        c = per_proto[p]
+        print("  %3d: %3d  typed=%3d empty=%2d opaque=%3d" % (p, sum(c.values()), c.get("typed", 0), c.get("empty", 0), c.get("opaque", 0)))
+
+    # 写盘 / 校验
+    expected = {("%s.rs" % m): txt for m, txt in rendered.items()}
+    expected[manifest_path.name] = rendered_manifest
+    targets = [(out_dir / ("%s.rs" % m), txt) for m, txt in sorted(rendered.items())]
+    targets.append((manifest_path, rendered_manifest))
+
+    drift = []
+    existing = set()
+    if out_dir.is_dir():
+        existing = {p.name for p in out_dir.glob("*.rs")}
+    for fn in sorted(set(expected) - existing - {manifest_path.name}):
+        drift.append("missing: %s" % fn)
+    for fn in sorted(existing - set("%s.rs" % m for m in rendered)):
+        drift.append("stale: %s（磁盘存在但数据表并集里没有对应模块）" % fn)
+    for path, txt in targets:
+        cur = path.read_text(encoding="utf-8") if path.exists() else None
+        if cur != txt:
+            drift.append("changed: %s" % path.name)
+
+    if args.check:
+        if drift:
+            print("\nFAIL (--check): 生成结果与磁盘不一致，共 %d 处：" % len(drift))
+            for d in drift:
+                print("  - " + d)
+            print("修复：python tools/gen_packets.py --apply")
+            return 1
+        print("\nOK (--check): %d 个文件与生成结果一致。" % len(targets))
+        return 0
+
+    if args.apply:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        for path, txt in targets:
+            path.write_bytes(txt.encode("utf-8"))
+        print("\n已写入 %d 个文件（%s）。" % (len(targets), out_dir))
+    else:
+        if drift:
+            print("\n漂移（未写入；用 --apply 写入）：%d 处" % len(drift))
+            for d in drift[:40]:
+                print("  - " + d)
+        else:
+            print("\n无漂移（未写入）。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
