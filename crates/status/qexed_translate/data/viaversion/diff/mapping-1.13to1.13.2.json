@@ -1,0 +1,21 @@
+{
+  "blockstates": {
+    "tnt": "tnt[unstable=false]",
+    "sign": "oak_sign[",
+    "wall_sign": "oak_wall_sign[",
+    "stone_slab": "smooth_stone_slab[",
+    "tube_coral": "tube_coral[waterlogged=true]",
+    "brain_coral": "brain_coral[waterlogged=true]",
+    "bubble_coral": "bubble_coral[waterlogged=true]",
+    "fire_coral": "fire_coral[waterlogged=true]",
+    "horn_coral": "horn_coral[waterlogged=true]",
+    "conduit": "conduit[waterlogged=true]"
+  },
+  "items": {
+    "stone_slab": "smooth_stone_slab",
+    "sign": "oak_sign",
+    "rose_red": "red_dye",
+    "cactus_green": "green_dye",
+    "dandelion_yellow": "yellow_dye"
+  }
+}

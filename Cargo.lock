@@ -665,9 +665,13 @@ dependencies = [
 name = "qexed_configuration"
 version = "0.0.1"
 dependencies = [
+ "bytes",
  "qexed_nbt",
  "qexed_network",
+ "qexed_packet",
+ "qexed_packet_id_table",
  "qexed_protocol",
+ "qexed_status",
  "serde_json",
  "thiserror",
  "tokio",
@@ -706,8 +710,10 @@ dependencies = [
  "qexed_network",
  "qexed_packet",
  "qexed_packet_id_table",
+ "qexed_play",
  "qexed_protocol",
  "qexed_status",
+ "qexed_translate",
  "serde_json",
  "thiserror",
  "tokio",
@@ -811,8 +817,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "qexed_protocl_test"
+name = "qexed_play"
 version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_network",
+ "qexed_packet",
+ "qexed_packet_id_table",
+ "qexed_status",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "qexed_protocol"
@@ -826,6 +841,10 @@ dependencies = [
  "serde_json",
  "uuid",
 ]
+
+[[package]]
+name = "qexed_protocol_test"
+version = "0.0.1"
 
 [[package]]
 name = "qexed_status"
@@ -848,6 +867,17 @@ dependencies = [
  "serde",
  "thiserror",
  "toml_edit",
+]
+
+[[package]]
+name = "qexed_translate"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_network",
+ "qexed_packet_id_table",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

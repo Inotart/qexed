@@ -1,0 +1,63 @@
+{
+  "blockstates": {
+    "creaking_heart[active=true,natural=true]": "creaking_heart[creaking=active]",
+    "creaking_heart[active=true,natural=false]": "creaking_heart[creaking=active]",
+    "creaking_heart[active=false,natural=true]": "creaking_heart[creaking=dormant]",
+    "creaking_heart[active=false,natural=false]": "creaking_heart[creaking=disabled]",
+    "resin_clump": "glow_lichen[",
+    "resin_block": "cut_copper",
+    "resin_bricks": "bricks",
+    "resin_brick_stairs": "brick_stairs[",
+    "resin_brick_slab": "brick_slab[",
+    "resin_brick_wall": "brick_wall[",
+    "chiseled_resin_bricks": "chiseled_copper",
+    "open_eyeblossom": "torchflower",
+    "closed_eyeblossom": "cornflower",
+    "potted_open_eyeblossom": "potted_torchflower",
+    "potted_closed_eyeblossom": "potted_cornflower"
+  },
+  "items": {
+    "open_eyeblossom": "torchflower",
+    "closed_eyeblossom": "cornflower",
+    "resin_clump": "raw_copper",
+    "resin_block": "cut_copper",
+    "resin_bricks": "red_nether_bricks",
+    "resin_brick_stairs": "red_sandstone_stairs",
+    "resin_brick_slab": "red_sandstone_slab",
+    "resin_brick_wall": "red_sandstone_wall",
+    "chiseled_resin_bricks": "chiseled_copper",
+    "resin_brick": "copper_ingot"
+  },
+  "sounds": {
+    "entity.creaking.twitch": "entity.creaking.sway",
+    "block.eyeblossom.open_long": "",
+    "block.eyeblossom.open": "",
+    "block.eyeblossom.close_long": "",
+    "block.eyeblossom.close": "",
+    "block.eyeblossom.idle": "",
+    "block.resin.break": "block.frogspawn.break",
+    "block.resin.fall": "block.nether_gold_ore.fall",
+    "block.resin.place": "block.moss.place",
+    "block.resin.step": "block.slime_block.step",
+    "block.resin_bricks.break": "block.tuff_bricks.break",
+    "block.resin_bricks.fall": "block.tuff_bricks.fall",
+    "block.resin_bricks.hit": "block.deepslate_tiles.hit",
+    "block.resin_bricks.place": "block.deepslate_bricks.place",
+    "block.resin_bricks.step": "block.deepslate_tiles.step"
+  },
+  "particles": {
+    "pale_oak_leaves": "cherry_leaves"
+  },
+  "custom_model_data": {
+    "open_eyeblossom": 703,
+    "closed_eyeblossom": 704,
+    "resin_clump": 705,
+    "resin_block": 706,
+    "resin_bricks": 707,
+    "resin_brick_stairs": 708,
+    "resin_brick_slab": 709,
+    "resin_brick_wall": 710,
+    "chiseled_resin_bricks": 711,
+    "resin_brick": 712
+  }
+}

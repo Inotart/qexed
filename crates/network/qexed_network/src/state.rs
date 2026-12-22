@@ -10,10 +10,12 @@ use std::fmt;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use bytes::BytesMut;
 use openssl::symm::{Cipher, Crypter, Mode};
 
 use crate::error::TcpConnectError;
 use crate::protocol::{ProtocolVersion, ProtocolVersionError};
+use crate::translator::PacketTranslator;
 
 /// 默认最大包长（8 MiB），与改造前读写两侧的默认值一致。
 pub const MAX_PACKET_SIZE: usize = 8 * 1024 * 1024;
@@ -45,6 +47,9 @@ struct Inner {
     max_packet_size: AtomicUsize,
     /// 加解密状态。只在同步方法内短暂加锁，绝不在 `.await` 期间持有。
     encryption: Mutex<EncryptionState>,
+    /// 可选的包转译插件：由上层在 Configuration 入口安装、进入 Play 时保持、退出时清除。
+    /// 只同步短持有 `RwLock` 取出 `Arc`，绝不跨 `.await`。
+    translator: RwLock<Option<Arc<dyn PacketTranslator>>>,
 }
 
 /// 单条连接的共享状态。
@@ -64,7 +69,8 @@ pub struct ConnectionState {
 }
 
 // `ConnectionState` 需要 Send + Sync；`Inner` 中的 `ProtocolVersion`、原子变量、
-// `Mutex<EncryptionState>`（`Crypter` 内含的 `CipherCtx` 为 Send + Sync）均满足。
+// `Mutex<EncryptionState>`（`Crypter` 内含的 `CipherCtx` 为 Send + Sync）以及
+// `RwLock<Option<Arc<dyn PacketTranslator>>>`（trait 要求 Send + Sync）均满足。
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ConnectionState>();
@@ -95,6 +101,7 @@ impl ConnectionState {
                 compression_threshold: AtomicI32::new(COMPRESSION_DISABLED),
                 max_packet_size: AtomicUsize::new(MAX_PACKET_SIZE),
                 encryption: Mutex::new(EncryptionState::default()),
+                translator: RwLock::new(None),
             }),
         }
     }
@@ -209,6 +216,61 @@ impl ConnectionState {
         self.inner
             .max_packet_size
             .store(max_packet_size, Ordering::SeqCst);
+    }
+
+    // ---------------- optional packet translator ----------------
+
+    /// 返回当前注册的包转译插件（未注册时为 `None`）。
+    pub fn translator(&self) -> Option<Arc<dyn PacketTranslator>> {
+        let guard = self
+            .inner
+            .translator
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    }
+
+    /// 安装或替换包转译插件（`None` 等价于 [`Self::clear_translator`]）。
+    ///
+    /// 共享同一 `ConnectionState` 的读写两侧立即可见；锁仅在此同步调用内短暂持有。
+    pub fn set_translator(&self, translator: Option<Arc<dyn PacketTranslator>>) {
+        let mut guard = self
+            .inner
+            .translator
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = translator;
+    }
+
+    /// 清除包转译插件（恢复默认直通行为）。
+    pub fn clear_translator(&self) {
+        self.set_translator(None);
+    }
+
+    /// 写侧出站转译钩子入口（压缩与加密之前）；`Ok(None)` 表示跳过该帧。
+    pub(crate) fn translate_outbound(
+        &self,
+        frame: BytesMut,
+    ) -> Result<Option<BytesMut>, TcpConnectError> {
+        match self.translator() {
+            Some(translator) => translator
+                .translate_outbound(frame)
+                .map_err(|err| TcpConnectError::Translation(err.to_string())),
+            None => Ok(Some(frame)),
+        }
+    }
+
+    /// 读侧入站转译钩子入口（解密与解压之后）；`Ok(None)` 表示跳过该帧。
+    pub(crate) fn translate_inbound(
+        &self,
+        frame: BytesMut,
+    ) -> Result<Option<BytesMut>, TcpConnectError> {
+        match self.translator() {
+            Some(translator) => translator
+                .translate_inbound(frame)
+                .map_err(|err| TcpConnectError::Translation(err.to_string())),
+            None => Ok(Some(frame)),
+        }
     }
 
     // ---------------- encryption ----------------
@@ -409,6 +471,7 @@ impl fmt::Debug for ConnectionState {
             .field("compression_threshold", &self.compression_threshold())
             .field("max_packet_size", &self.max_packet_size())
             .field("encryption_enabled", &self.is_encryption_enabled())
+            .field("translator", &self.translator().is_some())
             .finish()
     }
 }

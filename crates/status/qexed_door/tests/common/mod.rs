@@ -775,14 +775,10 @@ pub async fn run_offline_protocol(
         return;
     }
 
-    // 778/779：26.4 新流程
+    // 778/779：26.4 新流程 → 779 基准配置 → Play
     let outcome = client_26_4_login(&mut client, TEST_USERNAME, settings.online_mode, threshold, &expected_profile).await;
-    let frame = client
-        .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
-        .await;
-    assert_config_disconnect(&frame, protocol, &settings.kick_message);
+    complete_configuration_and_enter_play(&mut client).await;
     assert_eq!(outcome.options, if threshold >= 0 { 2 } else { 0 });
-    client.expect_closed().await;
 }
 
 /// 在线模式（Mock 校验通过）全协议流程（online_mode=true）。
@@ -845,11 +841,7 @@ pub async fn run_online_protocol(
         "protocol {protocol}: authentication_digest length"
     );
     verifier.assert_called_with(protocol, TEST_USERNAME, &outcome.derived.authentication_digest);
-    let frame = client
-        .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
-        .await;
-    assert_config_disconnect(&frame, protocol, &settings.kick_message);
-    client.expect_closed().await;
+    complete_configuration_and_enter_play(&mut client).await;
 }
 
 /// 在线模式认证失败（Mock 返回错误）全协议流程（online_mode=true）。
@@ -921,4 +913,263 @@ pub async fn run_auth_failure_protocol(
         verifier.calls() > calls_before,
         "protocol {protocol}: mock verifier should have been called"
     );
+}
+
+// ─────────────────────────── 779 基准 Configuration → Play 驱动 ───────────────────────────
+
+fn read_varint(payload: &[u8], cursor: &mut usize) -> i32 {
+    let mut value = 0_i32;
+    for position in 0..5 {
+        let byte = payload[*cursor];
+        *cursor += 1;
+        value |= ((byte & 0x7f) as i32) << (7 * position);
+        if byte & 0x80 == 0 {
+            return value;
+        }
+    }
+    panic!("malformed VarInt in configuration payload");
+}
+
+fn read_string(payload: &[u8], cursor: &mut usize) -> String {
+    let len = read_varint(payload, cursor) as usize;
+    let text = String::from_utf8(payload[*cursor..*cursor + len].to_vec()).expect("valid UTF-8");
+    *cursor += len;
+    text
+}
+
+fn read_bool(payload: &[u8], cursor: &mut usize) -> bool {
+    let byte = payload[*cursor];
+    *cursor += 1;
+    assert!(byte <= 1, "invalid bool byte {byte:#x} at {}", *cursor - 1);
+    byte == 1
+}
+
+/// 按 26.4.1 `ClientboundLoginPacket.STREAM_CODEC` 与 `CommonPlayerSpawnInfo.STREAM_CODEC`
+/// 逐字段解码 Play login 负载，断言恰好消费完所有字节（余 0）。
+fn assert_26_4_1_play_login(body: &[u8], expected_max_players: i32) {
+    assert_eq!(body.len(), 61, "26.4.1 Play login payload must be 61 bytes");
+    let mut cur = 0;
+    assert_eq!(
+        i32::from_be_bytes(body[cur..cur + 4].try_into().unwrap()),
+        1,
+        "playerId"
+    );
+    cur += 4;
+    assert!(!read_bool(body, &mut cur), "hardcore");
+    assert_eq!(read_varint(body, &mut cur), 1, "levels count");
+    assert_eq!(read_string(body, &mut cur), "minecraft:overworld", "levels[0]");
+    assert_eq!(read_varint(body, &mut cur), expected_max_players, "maxPlayers");
+    assert_eq!(read_varint(body, &mut cur), 10, "chunkRadius");
+    assert_eq!(read_varint(body, &mut cur), 10, "simulationDistance");
+    assert!(!read_bool(body, &mut cur), "reducedDebugInfo");
+    assert!(read_bool(body, &mut cur), "showDeathScreen");
+    assert!(!read_bool(body, &mut cur), "doLimitedCrafting");
+    // CommonPlayerSpawnInfo.STREAM_CODEC
+    assert_eq!(read_varint(body, &mut cur), 0, "dimensionType");
+    assert_eq!(read_string(body, &mut cur), "minecraft:overworld", "dimension");
+    assert_eq!(read_varint(body, &mut cur), 1, "gameType");
+    assert_eq!(read_varint(body, &mut cur), 0, "previousGameType");
+    assert!(!read_bool(body, &mut cur), "isFlat");
+    assert!(!read_bool(body, &mut cur), "lastDeathLocation");
+    assert_eq!(read_varint(body, &mut cur), 0, "portalCooldown");
+    assert_eq!(read_varint(body, &mut cur), 63, "seaLevel");
+    assert!(read_bool(body, &mut cur), "onlineMode");
+    assert!(!read_bool(body, &mut cur), "enforcesSecureChat");
+    assert_eq!(cur, body.len(), "26.4.1 Play login must consume all bytes");
+}
+
+/// 客户端按 779 基准配置序列驱动：读 brand/features/select_known_packs → 回 core →
+/// 读 34 个 registry_data 与 update_tags → 回 finish_configuration（夹带 mod_list）→
+/// 断言收到 Play 第一包且连接保持。
+pub async fn complete_configuration_and_enter_play(client: &mut Client) {
+    use qexed_packet::net_types::RestBuffer;
+    use qexed_protocol::packets::custom_payload::{
+        CustomPayloadConfigurationClientboundLayout1, CustomPayloadConfigurationServerboundLayout1,
+    };
+    use qexed_protocol::packets::finish_configuration::FinishConfigurationConfigurationServerboundLayout1;
+    use qexed_protocol::packets::update_enabled_features::UpdateEnabledFeaturesConfigurationClientboundLayout1;
+
+    let protocol = client.protocol;
+    assert!(protocol == 778 || protocol == 779, "expected 778/779, got {protocol}");
+
+    // 1) brand
+    let frame = client
+        .recv("minecraft:custom_payload", Stage::Configuration, Direction::Clientbound)
+        .await;
+    let brand: CustomPayloadConfigurationClientboundLayout1 = decode(&frame);
+    assert_eq!(brand.channel, "minecraft:brand", "protocol {protocol}");
+    assert_eq!(brand.data.0, b"\x05qexed", "protocol {protocol}: brand payload");
+
+    // 2) update_enabled_features
+    let frame = client
+        .recv("minecraft:update_enabled_features", Stage::Configuration, Direction::Clientbound)
+        .await;
+    let features: UpdateEnabledFeaturesConfigurationClientboundLayout1 = decode(&frame);
+    assert_eq!(features.features, ["minecraft:vanilla"], "protocol {protocol}");
+
+    // 3) select_known_packs（服务端声明）
+    let frame = client
+        .recv("minecraft:select_known_packs", Stage::Configuration, Direction::Clientbound)
+        .await;
+    let payload = split_id(&frame).1;
+    let mut cursor = 0;
+    let count = read_varint(payload, &mut cursor);
+    assert_eq!(count, 1, "protocol {protocol}");
+    assert_eq!(read_string(payload, &mut cursor), "minecraft");
+    assert_eq!(read_string(payload, &mut cursor), "core");
+    assert_eq!(read_string(payload, &mut cursor), "26.4.1");
+    assert_eq!(cursor, payload.len());
+
+    // 4) 客户端回 select_known_packs(minecraft:core/26.4.1)
+    let mut known = Vec::new();
+    known.push(1);
+    for text in ["minecraft", "core", "26.4.1"] {
+        known.push(text.len() as u8);
+        known.extend_from_slice(text.as_bytes());
+    }
+    client
+        .send(
+            "minecraft:select_known_packs",
+            Stage::Configuration,
+            Direction::Serverbound,
+            qexed_protocol::packets::select_known_packs::SelectKnownPacksConfigurationServerboundLayout1 {
+                payload: RestBuffer(known),
+            },
+        )
+        .await;
+
+    // 5) 34 个 registry_data（与 data/779/registries.json 一致；core 路径只发 entry_id，bool=false）
+    let mut registries = std::collections::BTreeMap::new();
+    for _ in 0..34 {
+        let frame = client
+            .recv("minecraft:registry_data", Stage::Configuration, Direction::Clientbound)
+            .await;
+        let payload = split_id(&frame).1;
+        let mut cursor = 0;
+        let id = read_string(payload, &mut cursor);
+        let entry_count = read_varint(payload, &mut cursor);
+        assert!(entry_count > 0, "protocol {protocol}: {id} has no entries");
+        let mut entries = Vec::new();
+        for _ in 0..entry_count {
+            let entry_id = read_string(payload, &mut cursor);
+            let has_nbt = payload[cursor];
+            cursor += 1;
+            assert_eq!(has_nbt, 0, "protocol {protocol}: core path must omit NBT");
+            entries.push(entry_id);
+        }
+        assert_eq!(cursor, payload.len(), "protocol {protocol}: {id} trailing bytes");
+        assert!(registries.insert(id, entries).is_none(), "duplicate registry");
+    }
+    for required in [
+        "minecraft:dimension_type",
+        "minecraft:worldgen/biome",
+        "minecraft:damage_type",
+        "minecraft:chat_type",
+        // 26.4 新增动态注册表（客户端 Item$Properties.initDefault 强依赖 dispense_behavior/default）
+        "minecraft:block_sound_set",
+        "minecraft:dispense_behavior",
+        "minecraft:decorated_pot_pattern",
+        "minecraft:block_transformer",
+        "minecraft:sulfur_cube_archetype",
+        "minecraft:worldgen/block_state_provider",
+    ] {
+        assert!(registries.contains_key(required), "protocol {protocol}: missing {required}");
+        assert!(
+            !registries[required].is_empty(),
+            "protocol {protocol}: {required} has no entries"
+        );
+    }
+    assert!(
+        registries["minecraft:dispense_behavior"]
+            .contains(&"minecraft:default".to_string()),
+        "protocol {protocol}: dispense_behavior missing minecraft:default"
+    );
+    assert_eq!(registries["minecraft:block_sound_set"].len(), 138);
+
+    // 6) update_tags（含 damage_type/is_fire、dialog 与 block_sound_set）
+    let frame = client
+        .recv("minecraft:update_tags", Stage::Configuration, Direction::Clientbound)
+        .await;
+    let payload = split_id(&frame).1;
+    let mut cursor = 0;
+    let group_count = read_varint(payload, &mut cursor);
+    assert!(group_count > 0);
+    let mut is_fire = None;
+    let mut dialog_tags = std::collections::BTreeMap::new();
+    let mut sound_tags = std::collections::BTreeMap::new();
+    for _ in 0..group_count {
+        let registry = read_string(payload, &mut cursor);
+        let tag_count = read_varint(payload, &mut cursor);
+        for _ in 0..tag_count {
+            let tag_name = read_string(payload, &mut cursor);
+            let ids = read_varint(payload, &mut cursor);
+            let mut values = Vec::new();
+            for _ in 0..ids {
+                values.push(read_varint(payload, &mut cursor));
+            }
+            if registry == "minecraft:damage_type" && tag_name == "minecraft:is_fire" {
+                is_fire = Some(values.clone());
+            }
+            if registry == "minecraft:dialog" {
+                dialog_tags.insert(tag_name, values);
+            } else if registry == "minecraft:block_sound_set" {
+                sound_tags.insert(tag_name, values);
+            }
+        }
+    }
+    assert_eq!(cursor, payload.len());
+    assert!(
+        is_fire.as_ref().is_some_and(|v| !v.is_empty()),
+        "protocol {protocol}: missing damage_type/is_fire tag"
+    );
+    for required in ["minecraft:pause_screen_additions", "minecraft:quick_actions"] {
+        let ids = dialog_tags.get(required).unwrap_or_else(|| {
+            panic!("protocol {protocol}: update_tags missing minecraft:dialog/{required}")
+        });
+        assert!(
+            ids.iter().all(|&id| (0..3).contains(&id)),
+            "protocol {protocol}: dialog tag {required} entries out of range: {ids:?}"
+        );
+    }
+    let wood_ids = sound_tags.get("minecraft:sounds_wooden").unwrap_or_else(|| {
+        panic!("protocol {protocol}: update_tags missing minecraft:block_sound_set/minecraft:sounds_wooden")
+    });
+    assert!(
+        !wood_ids.is_empty()
+            && wood_ids
+                .iter()
+                .all(|&id| (0..registries["minecraft:block_sound_set"].len() as i32).contains(&id)),
+        "protocol {protocol}: block_sound_set sounds_wooden out of range: {wood_ids:?}"
+    );
+
+    // 7) finish_configuration + 客户端夹带 mod_list 旁路包再回 ack
+    let _ = client
+        .recv("minecraft:finish_configuration", Stage::Configuration, Direction::Clientbound)
+        .await;
+    client
+        .send(
+            "minecraft:custom_payload",
+            Stage::Configuration,
+            Direction::Serverbound,
+            CustomPayloadConfigurationServerboundLayout1 {
+                channel: "minecraft:mod_list".to_string(),
+                data: RestBuffer(vec![0x00]),
+            },
+        )
+        .await;
+    client
+        .send(
+            "minecraft:finish_configuration",
+            Stage::Configuration,
+            Direction::Serverbound,
+            FinishConfigurationConfigurationServerboundLayout1 {},
+        )
+        .await;
+
+    // 8) Play 第一包：minecraft:login，连接保持（不读到 configuration disconnect）。
+    let frame = client
+        .recv("minecraft:login", Stage::Play, Direction::Clientbound)
+        .await;
+    let (_, body) = split_id(&frame);
+    assert_26_4_1_play_login(body, 42);
 }

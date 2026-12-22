@@ -1,0 +1,25 @@
+{
+  "blockstates": {
+    "lantern": "lantern[",
+    "soul_lantern": "soul_lantern[",
+    "chain": "chain["
+  },
+  "items": {
+    "piglin_brute_spawn_egg": "piglin_spawn_egg"
+  },
+  "sounds": {
+    "entity.parrot.imitate.piglin_brute": "entity.parrot.imitate.piglin",
+    "entity.piglin_brute.ambient": "entity.piglin.ambient",
+    "entity.piglin_brute.angry": "entity.piglin.angry",
+    "entity.piglin_brute.death": "entity.piglin.death",
+    "entity.piglin_brute.hurt": "entity.piglin.hurt",
+    "entity.piglin_brute.step": "entity.piglin.step",
+    "entity.piglin_brute.converted_to_zombified": "entity.piglin.converted_to_zombified"
+  },
+  "entities": {
+    "piglin_brute": "piglin"
+  },
+  "custom_model_data": {
+    "piglin_brute_spawn_egg": 298
+  }
+}

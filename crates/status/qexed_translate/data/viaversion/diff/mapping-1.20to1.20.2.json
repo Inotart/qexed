@@ -1,0 +1,68 @@
+{
+  "blockstates": {
+    "barrier": "barrier[waterlogged=false]",
+    "skeleton_skull": "skeleton_skull[powered=false]",
+    "skeleton_wall_skull": "skeleton_wall_skull[powered=false]",
+    "wither_skeleton_skull": "wither_skeleton_skull[powered=false]",
+    "wither_skeleton_wall_skull": "wither_skeleton_wall_skull[powered=false]",
+    "zombie_head": "zombie_head[powered=false]",
+    "zombie_wall_head": "zombie_wall_head[powered=false]",
+    "player_head": "player_head[powered=false]",
+    "player_wall_head": "player_wall_head[powered=false]",
+    "creeper_head": "creeper_head[powered=false]",
+    "creeper_wall_head": "creeper_wall_head[powered=false]",
+    "dragon_head": "dragon_head[powered=false]",
+    "dragon_wall_head": "dragon_wall_head[powered=false]",
+    "piglin_head": "piglin_head[powered=false]",
+    "piglin_wall_head": "piglin_wall_head[powered=false]"
+  },
+  "tags": {
+    "block": {
+      "camel_sand_step_sound_blocks": [
+        "black_concrete_powder",
+        "blue_concrete_powder",
+        "brown_concrete_powder",
+        "cyan_concrete_powder",
+        "gray_concrete_powder",
+        "green_concrete_powder",
+        "light_blue_concrete_powder",
+        "light_gray_concrete_powder",
+        "lime_concrete_powder",
+        "magenta_concrete_powder",
+        "orange_concrete_powder",
+        "pink_concrete_powder",
+        "purple_concrete_powder",
+        "red_concrete_powder",
+        "red_sand",
+        "sand",
+        "suspicious_sand",
+        "white_concrete_powder",
+        "yellow_concrete_powder"
+      ],
+      "concrete_powder": [
+        "black_concrete_powder",
+        "blue_concrete_powder",
+        "brown_concrete_powder",
+        "cyan_concrete_powder",
+        "gray_concrete_powder",
+        "green_concrete_powder",
+        "light_blue_concrete_powder",
+        "light_gray_concrete_powder",
+        "lime_concrete_powder",
+        "magenta_concrete_powder",
+        "orange_concrete_powder",
+        "pink_concrete_powder",
+        "purple_concrete_powder",
+        "red_concrete_powder",
+        "white_concrete_powder",
+        "yellow_concrete_powder"
+      ]
+    },
+    "entity_type": {
+      "non_controlling_rider": [
+        "magma_cube",
+        "slime"
+      ]
+    }
+  }
+}

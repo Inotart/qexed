@@ -94,7 +94,8 @@ impl LoginError {
 /// Login 阶段正常结束时的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginOutcome {
-    /// 764..=779：已收到 `login_acknowledged`，进入 Configuration 阶段（调用方负责踢出）。
+    /// 764..=779：已收到 `login_acknowledged`，进入 Configuration 阶段；
+    /// 调用方按协议分流：778/779 走完 Configuration 进 Play，764..=777 踢出。
     EnteredConfiguration(GameProfile),
     /// 4..=763：已在 Login 阶段发送 `login_disconnect` 并应关闭连接。
     Disconnected,
@@ -269,15 +270,9 @@ impl LoginStateCommit {
 // ─────────────────────────── 帧解析辅助 ───────────────────────────
 
 fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), LoginError> {
-    let bytes: &[u8] = frame.as_ref();
-    let mut value: i32 = 0;
-    for (pos, byte) in bytes.iter().take(5).enumerate() {
-        value |= ((*byte & 0x7f) as i32) << (7 * pos);
-        if *byte & 0x80 == 0 {
-            return Ok((value, &bytes[pos + 1..]));
-        }
-    }
-    Err(LoginError::MalformedFrame)
+    let (id, header_len) = qexed_network::split_packet_id(frame)
+        .map_err(|_| LoginError::MalformedFrame)?;
+    Ok((id, &frame[header_len..]))
 }
 
 fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, LoginError> {
@@ -936,6 +931,24 @@ mod tests {
             split_frame(&BytesMut::from(&[0x80_u8; 5][..])),
             Err(LoginError::MalformedFrame)
         ));
+    }
+
+    #[test]
+    fn split_frame_rejects_fifth_byte_overflow() {
+        for bad in [
+            &[0xff_u8, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f][..],
+        ] {
+            assert!(matches!(
+                split_frame(&BytesMut::from(bad)),
+                Err(LoginError::MalformedFrame)
+            ));
+        }
+        // 第 5 字节低 4 位合法边界：0xffffffff == -1
+        let frame = BytesMut::from(&[0xff_u8, 0xff, 0xff, 0xff, 0x0f][..]);
+        let (id, payload) = split_frame(&frame).unwrap();
+        assert_eq!(id, -1);
+        assert!(payload.is_empty());
     }
 
     #[test]

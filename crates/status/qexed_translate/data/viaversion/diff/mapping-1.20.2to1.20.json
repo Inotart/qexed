@@ -1,0 +1,32 @@
+{
+  "blockstates": {
+    "barrier": "barrier[",
+    "skeleton_skull": "skeleton_skull[",
+    "skeleton_wall_skull": "skeleton_wall_skull[",
+    "wither_skeleton_skull": "wither_skeleton_skull[",
+    "wither_skeleton_wall_skull": "wither_skeleton_wall_skull[",
+    "zombie_head": "zombie_head[",
+    "zombie_wall_head": "zombie_wall_head[",
+    "player_head": "player_head[",
+    "player_wall_head": "player_wall_head[",
+    "creeper_head": "creeper_head[",
+    "creeper_wall_head": "creeper_wall_head[",
+    "dragon_head": "dragon_head[",
+    "dragon_wall_head": "dragon_wall_head[",
+    "piglin_head": "piglin_head[",
+    "piglin_wall_head": "piglin_wall_head["
+  },
+  "sounds": {
+    "block.sponge.absorb": "",
+    "block.sponge.break": "block.grass.break",
+    "block.sponge.fall": "block.grass.fall",
+    "block.sponge.hit": "block.grass.hit",
+    "block.sponge.place": "block.grass.place",
+    "block.sponge.step": "block.grass.step",
+    "block.wet_sponge.break": "block.grass.break",
+    "block.wet_sponge.fall": "block.grass.fall",
+    "block.wet_sponge.hit": "block.grass.hit",
+    "block.wet_sponge.place": "block.grass.place",
+    "block.wet_sponge.step": "block.grass.step"
+  }
+}

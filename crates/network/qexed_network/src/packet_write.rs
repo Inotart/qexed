@@ -194,10 +194,18 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
     }
 
     pub async fn send_raw<B: AsRef<[u8]>>(&mut self, payload: B) -> Result<(), TcpConnectError> {
-        let frame = self.encode_frame(payload.as_ref())?;
+        // 明文 `VarInt(id) + body` 先经出站转译钩子，再走压缩 + 长度前缀 + CFB8 加密。
+        let Some(payload) = self
+            .state
+            .translate_outbound(BytesMut::from(payload.as_ref()))?
+        else {
+            return Ok(());
+        };
+        let frame = self.encode_frame(&payload)?;
         self.send_encoded_frame(frame).await
     }
 
+    /// 直接发送已编码帧（长度前缀 + 可选压缩，仅剩加密）：**已编码帧不经转译**。
     pub async fn send_encoded_frame<B: AsRef<[u8]>>(
         &mut self,
         frame: B,

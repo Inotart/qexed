@@ -1,0 +1,11 @@
+[package]
+name = "qexed_protocol_test"
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]

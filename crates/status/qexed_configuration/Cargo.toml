@@ -9,9 +9,13 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+bytes.workspace = true
 qexed_nbt.workspace = true
 qexed_network.workspace = true
+qexed_packet.workspace = true
+qexed_packet_id_table.workspace = true
 qexed_protocol.workspace = true
+qexed_status.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

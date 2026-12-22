@@ -1,0 +1,60 @@
+{
+  "blockstates": {
+    "creaking_heart[active=true]": "creaking_heart[creaking_heart_state=awake]",
+    "creaking_heart[active=false]": "creaking_heart[creaking_heart_state=dormant]"
+  },
+  "entities": {
+    "potion": "splash_potion"
+  },
+  "data_component_type": {
+    "hide_additional_tooltip": "",
+    "hide_tooltip": ""
+  },
+  "sounds": {
+    "entity.wolf.howl": "entity.wolf_angry.ambient"
+  },
+  "tags": {
+    "block": {
+      "sword_instantly_mines": [
+        "bamboo",
+        "bamboo_sapling"
+      ],
+      "plays_ambient_desert_block_sounds": [
+        "terracotta",
+        "white_terracotta",
+        "orange_terracotta",
+        "magenta_terracotta",
+        "light_blue_terracotta",
+        "yellow_terracotta",
+        "lime_terracotta",
+        "pink_terracotta",
+        "gray_terracotta",
+        "light_gray_terracotta",
+        "cyan_terracotta",
+        "purple_terracotta",
+        "blue_terracotta",
+        "brown_terracotta",
+        "green_terracotta",
+        "red_terracotta",
+        "black_terracotta",
+        "sand",
+        "red_sand"
+      ]
+    },
+    "entity_type": {
+      "can_equip_saddle": [
+        "horse",
+        "skeleton_horse",
+        "zombie_horse",
+        "donkey",
+        "mule",
+        "pig",
+        "strider",
+        "camel"
+      ],
+      "can_wear_horse_armor": [
+        "horse"
+      ]
+    }
+  }
+}

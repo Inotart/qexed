@@ -1,0 +1,855 @@
+{
+  "materials": {
+    "warped": {
+      "to": "dark_oak",
+      "words": {
+        "stem": "log",
+        "hyphae": "wood"
+      }
+    },
+    "crimson": {
+      "to": "acacia",
+      "words": {
+        "stem": "log",
+        "hyphae": "wood"
+      }
+    },
+    "netherite": "diamond",
+    "polished_blackstone": "red_nether"
+  },
+  "blockstates": {
+    "soul_fire": "fire[age=0,east=false,north=false,south=false,up=false,west=false]",
+    "soul_soil": "dirt",
+    "basalt": "gray_glazed_terracotta[facing=north]",
+    "soul_torch": "torch",
+    "soul_wall_torch": "wall_torch[",
+    "cobblestone_wall": {
+      "to": "cobblestone_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "mossy_cobblestone_wall": {
+      "to": "mossy_cobblestone_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "brick_wall": {
+      "to": "brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "prismarine_wall": {
+      "to": "prismarine_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "red_sandstone_wall": {
+      "to": "red_sandstone_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "mossy_stone_brick_wall": {
+      "to": "mossy_stone_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "granite_wall": {
+      "to": "granite_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "stone_brick_wall": {
+      "to": "stone_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "nether_brick_wall": {
+      "to": "nether_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "andesite_wall": {
+      "to": "andesite_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "red_nether_brick_wall": {
+      "to": "red_nether_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "sandstone_wall": {
+      "to": "sandstone_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "end_stone_brick_wall": {
+      "to": "end_stone_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "diorite_wall": {
+      "to": "diorite_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "blackstone_wall": {
+      "to": "nether_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "polished_blackstone_brick_wall": {
+      "to": "red_nether_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "polished_blackstone_wall": {
+      "to": "red_nether_brick_wall[",
+      "remap": {
+        "east": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "north": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "south": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        },
+        "west": {
+          "none": "false",
+          "low": "true",
+          "tall": "true"
+        }
+      }
+    },
+    "soul_lantern": "lantern[",
+    "warped_nylium": "mycelium[snowy=false]",
+    "warped_fungus": "brown_mushroom",
+    "warped_wart_block": "cyan_wool",
+    "warped_roots": "nether_wart[age=3]",
+    "nether_sprouts": "grass",
+    "crimson_nylium": "mycelium[snowy=false]",
+    "crimson_fungus": "red_mushroom",
+    "shroomlight": "jack_o_lantern[facing=north]",
+    "weeping_vines": "vine[east=true,north=true,south=true,up=false,west=true]",
+    "weeping_vines_plant": "vine[east=true,north=true,south=true,up=false,west=true]",
+    "crimson_roots": "nether_wart[age=3]",
+    "netherite_block": "obsidian",
+    "ancient_debris": "obsidian",
+    "crying_obsidian": "obsidian",
+    "target": "hay_block[axis=y]",
+    "potted_crimson_fungus": "potted_red_mushroom",
+    "potted_warped_fungus": "potted_brown_mushroom",
+    "potted_crimson_roots": "potted_poppy",
+    "potted_warped_roots": "potted_blue_orchid",
+    "crimson_hyphae": "acacia_wood[axis=x]",
+    "nether_gold_ore": "gold_ore",
+    "twisting_vines": "vine[east=true,north=true,south=true,up=false,west=true]",
+    "twisting_vines_plant": "vine[east=true,north=true,south=true,up=false,west=true]",
+    "polished_basalt": "gray_glazed_terracotta[facing=north]",
+    "respawn_anchor": "obsidian[",
+    "jigsaw[orientation=down_east]": "jigsaw[facing=down]",
+    "jigsaw[orientation=down_north]": "jigsaw[facing=down]",
+    "jigsaw[orientation=down_south]": "jigsaw[facing=down]",
+    "jigsaw[orientation=down_west]": "jigsaw[facing=down]",
+    "jigsaw[orientation=up_east]": "jigsaw[facing=up]",
+    "jigsaw[orientation=up_north]": "jigsaw[facing=up]",
+    "jigsaw[orientation=up_south]": "jigsaw[facing=up]",
+    "jigsaw[orientation=up_west]": "jigsaw[facing=up]",
+    "jigsaw[orientation=west_up]": "jigsaw[facing=west]",
+    "jigsaw[orientation=east_up]": "jigsaw[facing=east]",
+    "jigsaw[orientation=north_up]": "jigsaw[facing=north]",
+    "jigsaw[orientation=south_up]": "jigsaw[facing=south]",
+    "lodestone": "chiseled_quartz_block",
+    "soul_campfire": "campfire[",
+    "blackstone": "nether_bricks",
+    "blackstone_stairs": "nether_brick_stairs[",
+    "blackstone_slab": "nether_brick_slab[",
+    "polished_blackstone": "red_nether_bricks",
+    "cracked_polished_blackstone_bricks": "red_nether_bricks",
+    "chiseled_polished_blackstone": "red_nether_bricks",
+    "gilded_blackstone": "red_nether_bricks",
+    "polished_blackstone_stairs": "red_nether_brick_stairs[",
+    "polished_blackstone_slab": "red_nether_brick_slab[",
+    "polished_blackstone_pressure_plate": "stone_pressure_plate[",
+    "polished_blackstone_button": "stone_button[",
+    "chiseled_nether_bricks": "nether_bricks",
+    "cracked_nether_bricks": "nether_bricks",
+    "quartz_bricks": "quartz_block",
+    "chain": "iron_bars[east=false,north=false,south=false,west=false]"
+  },
+  "items": {
+    "crimson_nylium": "mycelium",
+    "warped_nylium": "mycelium",
+    "crimson_fungus": "red_mushroom",
+    "warped_fungus": "brown_mushroom",
+    "crimson_roots": "grass",
+    "warped_roots": "grass",
+    "nether_sprouts": "grass",
+    "weeping_vines": "vine",
+    "soul_soil": "soul_sand",
+    "basalt": "gray_glazed_terracotta",
+    "soul_torch": "torch",
+    "warped_wart_block": "cyan_wool",
+    "hoglin_spawn_egg": "zombie_pigman_spawn_egg",
+    "zoglin_spawn_egg": "zombie_pigman_spawn_egg",
+    "piglin_spawn_egg": "zombie_pigman_spawn_egg",
+    "strider_spawn_egg": "salmon_spawn_egg",
+    "soul_lantern": "lantern",
+    "shroomlight": "glowstone",
+    "netherite_block": "iron_block",
+    "ancient_debris": "obsidian",
+    "netherite_ingot": "iron_ingot",
+    "netherite_scrap": "brick",
+    "crying_obsidian": "obsidian",
+    "target": "hay_block",
+    "zombified_piglin_spawn_egg": "zombie_pigman_spawn_egg",
+    "nether_gold_ore": "gold_ore",
+    "twisting_vines": "vine",
+    "respawn_anchor": "obsidian",
+    "polished_basalt": "gray_glazed_terracotta",
+    "lodestone": "chiseled_quartz_block",
+    "warped_fungus_on_a_stick": "carrot_on_a_stick",
+    "cracked_nether_bricks": "nether_bricks",
+    "chiseled_nether_bricks": "nether_bricks",
+    "quartz_bricks": "quartz_block",
+    "piglin_banner_pattern": "flower_banner_pattern",
+    "soul_campfire": "campfire",
+    "blackstone": "nether_bricks",
+    "blackstone_slab": "nether_brick_slab",
+    "blackstone_stairs": "nether_brick_stairs",
+    "blackstone_wall": "nether_brick_wall",
+    "gilded_blackstone": "red_nether_bricks",
+    "polished_blackstone": "red_nether_bricks",
+    "polished_blackstone_slab": "red_nether_brick_slab",
+    "polished_blackstone_stairs": "red_nether_brick_stairs",
+    "polished_blackstone_wall": "red_nether_brick_wall",
+    "polished_blackstone_button": "stone_button",
+    "polished_blackstone_pressure_plate": "stone_pressure_plate",
+    "chiseled_polished_blackstone": "red_nether_bricks",
+    "cracked_polished_blackstone_bricks": "red_nether_bricks",
+    "chain": "iron_bars",
+    "music_disc_pigstep": "music_disc_13"
+  },
+  "sounds": {
+    "block.ancient_debris.break": "block.metal.break",
+    "block.ancient_debris.step": "block.metal.step",
+    "block.ancient_debris.place": "block.metal.place",
+    "block.ancient_debris.hit": "block.metal.hit",
+    "block.ancient_debris.fall": "block.metal.fall",
+    "item.armor.equip_netherite": "item.armor.equip_iron",
+    "block.basalt.break": "block.gravel.break",
+    "block.basalt.step": "block.gravel.step",
+    "block.basalt.place": "block.gravel.place",
+    "block.basalt.hit": "block.gravel.hit",
+    "block.basalt.fall": "block.gravel.fall",
+    "block.bone_block.break": "block.lantern.break",
+    "block.bone_block.fall": "block.lantern.fall",
+    "block.bone_block.hit": "block.lantern.hit",
+    "block.bone_block.place": "block.lantern.place",
+    "block.bone_block.step": "block.lantern.step",
+    "block.roots.break": "block.crop.break",
+    "block.roots.step": "block.grass.step",
+    "block.roots.place": "block.grass.place",
+    "block.roots.hit": "block.grass.hit",
+    "block.roots.fall": "block.grass.fall",
+    "block.nether_bricks.break": "block.metal.break",
+    "block.nether_bricks.step": "block.metal.step",
+    "block.nether_bricks.place": "block.metal.place",
+    "block.nether_bricks.hit": "block.metal.hit",
+    "block.nether_bricks.fall": "block.metal.fall",
+    "block.stem.break": "block.wood.break",
+    "block.stem.step": "block.wood.step",
+    "block.stem.place": "block.wood.place",
+    "block.stem.hit": "block.wood.hit",
+    "block.stem.fall": "block.wood.fall",
+    "block.nylium.break": "block.wet_grass.break",
+    "block.nylium.step": "block.wet_grass.step",
+    "block.nylium.place": "block.wet_grass.place",
+    "block.nylium.hit": "block.wet_grass.hit",
+    "block.nylium.fall": "block.wet_grass.fall",
+    "block.nether_sprouts.break": "block.sand.break",
+    "block.nether_sprouts.step": "block.sand.step",
+    "block.nether_sprouts.place": "block.sand.place",
+    "block.nether_sprouts.hit": "block.sand.hit",
+    "block.nether_sprouts.fall": "block.sand.fall",
+    "block.fungus.break": "block.grass.break",
+    "block.fungus.step": "block.grass.step",
+    "block.fungus.place": "block.grass.place",
+    "block.fungus.hit": "block.grass.hit",
+    "block.fungus.fall": "block.grass.fall",
+    "block.weeping_vines.break": "block.wet_grass.break",
+    "block.weeping_vines.step": "block.wet_grass.step",
+    "block.weeping_vines.place": "block.wet_grass.place",
+    "block.weeping_vines.hit": "block.wet_grass.hit",
+    "block.weeping_vines.fall": "block.wet_grass.fall",
+    "block.wart_block.break": "block.gravel.break",
+    "block.wart_block.step": "block.gravel.step",
+    "block.wart_block.place": "block.gravel.place",
+    "block.wart_block.hit": "block.gravel.hit",
+    "block.wart_block.fall": "block.gravel.fall",
+    "block.netherite_block.break": "block.metal.break",
+    "block.netherite_block.step": "block.metal.step",
+    "block.netherite_block.place": "block.metal.place",
+    "block.netherite_block.hit": "block.metal.hit",
+    "block.netherite_block.fall": "block.metal.fall",
+    "block.netherrack.break": "block.stone.break",
+    "block.netherrack.step": "block.stone.step",
+    "block.netherrack.place": "block.stone.place",
+    "block.netherrack.hit": "block.stone.hit",
+    "block.netherrack.fall": "block.stone.fall",
+    "block.nether_ore.break": "block.metal.break",
+    "block.nether_ore.fall": "block.metal.fall",
+    "block.nether_ore.hit": "block.metal.hit",
+    "block.nether_ore.place": "block.metal.place",
+    "block.nether_ore.step": "block.metal.step",
+    "block.shroomlight.break": "block.coral_block.break",
+    "block.shroomlight.step": "block.coral_block.step",
+    "block.shroomlight.place": "block.coral_block.place",
+    "block.shroomlight.hit": "block.coral_block.hit",
+    "block.shroomlight.fall": "block.coral_block.fall",
+    "block.soul_sand.break": "block.sand.break",
+    "block.soul_sand.step": "block.sand.step",
+    "block.soul_sand.place": "block.sand.place",
+    "block.soul_sand.hit": "block.sand.hit",
+    "block.soul_sand.fall": "block.sand.fall",
+    "block.soul_soil.break": "block.sand.break",
+    "block.soul_soil.step": "block.sand.step",
+    "block.soul_soil.place": "block.sand.place",
+    "block.soul_soil.hit": "block.sand.hit",
+    "block.soul_soil.fall": "block.sand.fall",
+    "entity.hoglin.ambient": "entity.ravager.ambient",
+    "entity.hoglin.angry": "entity.zombie_pigman.angry",
+    "entity.hoglin.attack": "entity.ravager.attack",
+    "entity.hoglin.death": "entity.ravager.death",
+    "entity.hoglin.hurt": "entity.ravager.hurt",
+    "entity.hoglin.retreat": "entity.ravager.hurt",
+    "entity.hoglin.step": "entity.ravager.step",
+    "entity.zoglin.ambient": "entity.ravager.ambient",
+    "entity.zoglin.angry": "entity.zombie_pigman.angry",
+    "entity.zoglin.attack": "entity.ravager.attack",
+    "entity.zoglin.death": "entity.ravager.death",
+    "entity.zoglin.hurt": "entity.ravager.hurt",
+    "entity.zoglin.step": "entity.ravager.step",
+    "entity.zombified_piglin.ambient": "entity.zombie_pigman.ambient",
+    "entity.zombified_piglin.angry": "entity.zombie_pigman.angry",
+    "entity.zombified_piglin.death": "entity.zombie_pigman.death",
+    "entity.zombified_piglin.hurt": "entity.zombie_pigman.hurt",
+    "entity.piglin.admiring_item": "entity.zombie_pigman.ambient",
+    "entity.piglin.ambient": "entity.zombie_pigman.ambient",
+    "entity.piglin.angry": "entity.zombie_pigman.angry",
+    "entity.piglin.celebrate": "entity.pillager.celebrate",
+    "entity.piglin.death": "entity.zombie_pigman.death",
+    "entity.piglin.jealous": "entity.zombie_pigman.ambient",
+    "entity.piglin.hurt": "entity.zombie_pigman.hurt",
+    "entity.piglin.retreat": "entity.zombie_pigman.hurt",
+    "entity.piglin.step": "entity.zombie.step",
+    "entity.piglin.converted_to_zombified": "entity.husk.converted_to_zombie",
+    "entity.snow_golem.shear": "entity.sheep.shear",
+    "ambient.crimson_forest.additions": "",
+    "ambient.crimson_forest.loop": "",
+    "ambient.crimson_forest.mood": "",
+    "ambient.nether_wastes.additions": "",
+    "ambient.nether_wastes.loop": "",
+    "ambient.nether_wastes.mood": "",
+    "ambient.soul_sand_valley.additions": "",
+    "ambient.soul_sand_valley.loop": "",
+    "ambient.soul_sand_valley.mood": "",
+    "ambient.warped_forest.additions": "",
+    "ambient.warped_forest.loop": "",
+    "ambient.warped_forest.mood": "",
+    "block.smithing_table.use": "block.anvil.use",
+    "particle.soul_escape": "",
+    "block.vine.step": "block.wet_grass.step",
+    "block.respawn_anchor.ambient": "block.beacon.ambient",
+    "block.respawn_anchor.charge": "block.beacon.activate",
+    "block.respawn_anchor.deplete": "block.beacon.deactivate",
+    "block.respawn_anchor.set_spawn": "block.beacon.power_select",
+    "block.lodestone.break": "block.stone.break",
+    "block.lodestone.step": "block.stone.step",
+    "block.lodestone.place": "block.stone.place",
+    "block.lodestone.hit": "block.stone.hit",
+    "block.lodestone.fall": "block.stone.fall",
+    "item.lodestone_compass.lock": "item.trident.return",
+    "entity.strider.ambient": "entity.drowned.ambient",
+    "entity.strider.happy": "",
+    "entity.strider.retreat": "",
+    "entity.strider.death": "entity.drowned.death",
+    "entity.strider.hurt": "entity.drowned.hurt",
+    "entity.strider.step": "entity.drowned.step",
+    "entity.strider.step_lava": "entity.drowned.step",
+    "entity.strider.eat": "entity.horse.eat",
+    "entity.hoglin.converted_to_zombified": "entity.husk.converted_to_zombie",
+    "ambient.basalt_deltas.additions": "",
+    "ambient.basalt_deltas.loop": "",
+    "ambient.basalt_deltas.mood": "",
+    "music.nether.basalt_deltas": "music.nether",
+    "music.nether.nether_wastes": "music.nether",
+    "music.nether.soul_sand_valley": "music.nether",
+    "music.nether.crimson_forest": "music.nether",
+    "music.nether.warped_forest": "music.nether",
+    "entity.strider.saddle": "entity.horse.saddle",
+    "music_disc.pigstep": "",
+    "block.chain.break": "block.metal.break",
+    "block.chain.fall": "block.metal.fall",
+    "block.chain.hit": "block.metal.hit",
+    "block.chain.place": "block.metal.place",
+    "block.chain.step": "block.metal.step",
+    "block.gilded_blackstone.break": "block.metal.break",
+    "block.gilded_blackstone.fall": "block.metal.fall",
+    "block.gilded_blackstone.hit": "block.metal.hit",
+    "block.gilded_blackstone.place": "block.metal.place",
+    "block.gilded_blackstone.step": "block.metal.step",
+    "block.nether_gold_ore.break": "block.metal.break",
+    "block.nether_gold_ore.fall": "block.metal.fall",
+    "block.nether_gold_ore.hit": "block.metal.hit",
+    "block.nether_gold_ore.place": "block.metal.place",
+    "block.nether_gold_ore.step": "block.metal.step",
+    "entity.donkey.eat": "entity.horse.eat",
+    "entity.fox.teleport": "entity.enderman.teleport",
+    "entity.mule.angry": "entity.donkey.angry",
+    "entity.mule.eat": "entity.horse.eat",
+    "entity.parrot.imitate.hoglin": "entity.ravager.ambient",
+    "entity.parrot.imitate.piglin": "entity.zombie_pigman.ambient",
+    "entity.parrot.imitate.zoglin": "entity.ravager.ambient"
+  },
+  "particles": {
+    "soul_fire_flame": "flame",
+    "soul": "smoke",
+    "ash": "mycelium",
+    "crimson_spore": "mycelium",
+    "warped_spore": "mycelium",
+    "dripping_obsidian_tear": "dripping_lava",
+    "falling_obsidian_tear": "falling_lava",
+    "landing_obsidian_tear": "landing_lava",
+    "reverse_portal": "portal",
+    "white_ash": "mycelium"
+  },
+  "entities": {
+    "hoglin": "cow",
+    "zoglin": "cow",
+    "piglin": "zombie_pigman",
+    "zombified_piglin": "zombie_pigman",
+    "strider": "magma_cube"
+  },
+  "custom_model_data": {
+    "crimson_nylium": 206,
+    "warped_nylium": 207,
+    "crimson_planks": 208,
+    "warped_planks": 209,
+    "crimson_stem": 210,
+    "warped_stem": 211,
+    "stripped_crimson_stem": 212,
+    "stripped_warped_stem": 213,
+    "crimson_fungus": 214,
+    "warped_fungus": 215,
+    "crimson_roots": 216,
+    "warped_roots": 217,
+    "nether_sprouts": 218,
+    "weeping_vines": 219,
+    "crimson_slab": 220,
+    "warped_slab": 221,
+    "crimson_pressure_plate": 222,
+    "warped_pressure_plate": 223,
+    "crimson_fence": 224,
+    "warped_fence": 225,
+    "soul_soil": 226,
+    "basalt": 227,
+    "soul_torch": 228,
+    "crimson_trapdoor": 229,
+    "warped_trapdoor": 230,
+    "crimson_fence_gate": 231,
+    "warped_fence_gate": 232,
+    "crimson_stairs": 233,
+    "warped_stairs": 234,
+    "crimson_button": 235,
+    "warped_button": 236,
+    "warped_wart_block": 237,
+    "crimson_door": 238,
+    "warped_door": 239,
+    "crimson_sign": 240,
+    "warped_sign": 241,
+    "hoglin_spawn_egg": 242,
+    "zoglin_spawn_egg": 243,
+    "piglin_spawn_egg": 244,
+    "strider_spawn_egg": 245,
+    "soul_lantern": 246,
+    "shroomlight": 247,
+    "netherite_block": 248,
+    "ancient_debris": 249,
+    "netherite_ingot": 250,
+    "netherite_scrap": 251,
+    "netherite_sword": 252,
+    "netherite_shovel": 253,
+    "netherite_pickaxe": 254,
+    "netherite_axe": 255,
+    "netherite_hoe": 256,
+    "netherite_helmet": 257,
+    "netherite_chestplate": 258,
+    "netherite_leggings": 259,
+    "netherite_boots": 260,
+    "crying_obsidian": 261,
+    "target": 262,
+    "stripped_warped_hyphae": 263,
+    "stripped_crimson_hyphae": 264,
+    "warped_hyphae": 265,
+    "crimson_hyphae": 266,
+    "zombified_piglin_spawn_egg": 267,
+    "nether_gold_ore": 268,
+    "twisting_vines": 269,
+    "respawn_anchor": 270,
+    "polished_basalt": 271,
+    "lodestone": 272,
+    "warped_fungus_on_a_stick": 273,
+    "cracked_nether_bricks": 274,
+    "chiseled_nether_bricks": 275,
+    "quartz_bricks": 276,
+    "piglin_banner_pattern": 277,
+    "soul_campfire": 278,
+    "blackstone": 279,
+    "blackstone_slab": 280,
+    "blackstone_stairs": 281,
+    "blackstone_wall": 282,
+    "gilded_blackstone": 283,
+    "polished_blackstone": 284,
+    "polished_blackstone_slab": 285,
+    "polished_blackstone_stairs": 286,
+    "polished_blackstone_wall": 287,
+    "polished_blackstone_button": 288,
+    "polished_blackstone_pressure_plate": 289,
+    "chiseled_polished_blackstone": 290,
+    "polished_blackstone_bricks": 291,
+    "polished_blackstone_brick_slab": 292,
+    "polished_blackstone_brick_stairs": 293,
+    "polished_blackstone_brick_wall": 294,
+    "cracked_polished_blackstone_bricks": 295,
+    "chain": 296,
+    "music_disc_pigstep": 297
+  }
+}

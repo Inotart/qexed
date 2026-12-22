@@ -44,6 +44,8 @@ qexed_status.path = "crates/status/qexed_status"
 qexed_login.path = "crates/status/qexed_login"
 qexed_configuration.path = "crates/status/qexed_configuration"
 qexed_door.path = "crates/status/qexed_door"
+qexed_play.path = "crates/status/qexed_play"
+qexed_translate = { path = "crates/status/qexed_translate" }
 
 serde = { "version" = "1", features = ["derive"] }
 serde_json = { "version" = "1" }

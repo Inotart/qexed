@@ -8,8 +8,10 @@
 //!    - 支持：`accept_client_protocol` 后读写两侧立即按该协议查表；
 //! 3. 分流：
 //!    - `next_state == 1` → [`qexed_status::handle_status`]；
-//!    - `next_state == 2|3` → [`qexed_login::handle_login`] 成功后在 Configuration 阶段
-//!      [`qexed_configuration::kick_player`] 踢出（不进 Play）；
+//!    - `next_state == 2|3` → [`qexed_login::handle_login`] 成功后按协议分流：
+//!      779 走 779 基准 Configuration → Play；778 经 `qexed_translate` 配置阶段钩子
+//!      走同一 779 基准 Configuration → Play；764..=777 在 Configuration 阶段
+//!      [`qexed_configuration::kick_player`] 踢出；<764 在 Login 阶段原地断开；
 //!    - 其它 → 关闭并返回错误。
 //!
 //! 所有错误路径仅关闭当前连接，不影响 accept 循环。
@@ -68,20 +70,16 @@ pub enum DoorError {
     Login(#[from] qexed_login::LoginError),
     #[error(transparent)]
     Configuration(#[from] qexed_configuration::ConfigurationError),
+    #[error(transparent)]
+    Play(#[from] qexed_play::PlayError),
 }
 
 // ─────────────────────────── 帧解析辅助 ───────────────────────────
 
 fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), DoorError> {
-    let bytes: &[u8] = frame.as_ref();
-    let mut value: i32 = 0;
-    for (pos, byte) in bytes.iter().take(5).enumerate() {
-        value |= ((*byte & 0x7f) as i32) << (7 * pos);
-        if *byte & 0x80 == 0 {
-            return Ok((value, &bytes[pos + 1..]));
-        }
-    }
-    Err(DoorError::MalformedFrame)
+    let (id, header_len) = qexed_network::split_packet_id(frame)
+        .map_err(|_| DoorError::MalformedFrame)?;
+    Ok((id, &frame[header_len..]))
 }
 
 fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, DoorError> {
@@ -185,7 +183,7 @@ impl Door {
     }
 }
 
-/// 处理一条客户端连接：handshake → status / (login → configuration kick) → 关闭。
+/// 处理一条客户端连接：handshake → status / (login → configuration → play 或踢出) → 关闭。
 ///
 /// 连接内所有错误路径只会关闭当前连接并返回错误，不会 panic。
 pub async fn handle_connection(
@@ -227,6 +225,7 @@ pub async fn handle_connection(
     let intention: IntentionLayout1 = decode_payload(payload)?;
     let protocol = intention.protocol_version.0;
     let next_state = intention.next_state.0;
+    eprintln!("qexed_door handshake protocol={protocol} next_state={next_state}");
 
     // ── 2) 协议支持检查 ──
     if !settings.supported_protocols.contains(&protocol) {
@@ -267,11 +266,51 @@ pub async fn handle_connection(
             .await;
 
             match outcome {
-                // 764..=779：Login 完成（收到 login_acknowledged）后进入 Configuration：立即踢出，不进入 Play。
-                Ok(qexed_login::LoginOutcome::EnteredConfiguration(_profile)) => {
-                    qexed_configuration::kick_player(&mut sink, protocol, &settings.kick_message)
+                Ok(qexed_login::LoginOutcome::EnteredConfiguration(profile)) => match protocol {
+                    // 779：779 原生基准配置流程 → Play。
+                    779 => {
+                        qexed_configuration::handle_configuration(
+                            &mut packets, &mut sink, &settings, &profile,
+                        )
                         .await?;
-                }
+                        qexed_play::handle_play(
+                            &mut packets, &mut sink, &profile, protocol, &settings,
+                        )
+                        .await?;
+                    }
+                    // 778：配置阶段就注册转译器，779 权威帧由钩子按 778 表写出/
+                    // 客户端回应按 778 表读入并升级为 779；配置完成后切到 Play 阶段继续。
+                    778 => {
+                        let translator = Arc::new(
+                            qexed_translate::NetworkTranslator::with_default_chain_for_stage(
+                                778,
+                                qexed_packet_id_table::Stage::Configuration,
+                            ),
+                        );
+                        state.set_translator(Some(translator.clone()));
+                        qexed_configuration::handle_configuration(
+                            &mut packets, &mut sink, &settings, &profile,
+                        )
+                        .await?;
+                        translator.set_stage(qexed_packet_id_table::Stage::Play);
+                        qexed_play::handle_play(
+                            &mut packets, &mut sink, &profile, protocol, &settings,
+                        )
+                        .await?;
+                    }
+                    // 764..=777：保持现有 configuration 立即 kick_player，绝不注册 translator。
+                    764..=777 => {
+                        qexed_configuration::kick_player(
+                            &mut sink,
+                            protocol,
+                            &settings.kick_message,
+                        )
+                        .await?;
+                    }
+                    other => return Err(DoorError::Configuration(
+                        qexed_configuration::ConfigurationError::UnsupportedProtocol(other),
+                    )),
+                },
                 // 4..=763：handle_login 已在 Login 阶段发送 login_disconnect，直接关闭。
                 Ok(qexed_login::LoginOutcome::Disconnected) => {}
                 // 失败路径：handle_login 已尽力发送 login_disconnect；关闭当前连接并上报错误。
@@ -305,5 +344,22 @@ mod tests {
             split_frame(&BytesMut::from(&[0x80_u8; 5][..])),
             Err(DoorError::MalformedFrame)
         ));
+    }
+
+    #[test]
+    fn split_frame_rejects_fifth_byte_overflow() {
+        for bad in [
+            &[0xff_u8, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f][..],
+        ] {
+            assert!(matches!(
+                split_frame(&BytesMut::from(bad)),
+                Err(DoorError::MalformedFrame)
+            ));
+        }
+        let frame = BytesMut::from(&[0xff_u8, 0xff, 0xff, 0xff, 0x0f][..]);
+        let (id, payload) = split_frame(&frame).unwrap();
+        assert_eq!(id, -1);
+        assert!(payload.is_empty());
     }
 }

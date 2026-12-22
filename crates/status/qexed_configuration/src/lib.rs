@@ -1,11 +1,13 @@
-//! qexed_configuration：Configuration 阶段「进入即踢出」最小实现。
+//! qexed_configuration：Configuration 阶段流程。
 //!
-//! 支持协议 764..=779：
-//! - 764（1.20.2）：`minecraft:disconnect` 的 `reason: String`（JSON 文本组件）；
-//! - 765..=779：`minecraft:disconnect` 的 `reason: anonymousNbt`（`Tag::Compound{"text": reason}`）。
-//!
-//! 不发送 brand / feature_flags / registry_data / known_packs 等前置包——Configuration 状态下
-//! clientbound `minecraft:disconnect` 可随时发送。
+//! - 779（26.4.1）：[`handle_configuration`] 按 v6 验证过的序列发送单份权威注册表与 tags，
+//!   完成 known_packs 协商并等待客户端 `finish_configuration` 后移交 Play；
+//! - 764..=777：[`kick_player`] 保留「进入即踢出」行为：
+//!   - 764（1.20.2）：`minecraft:disconnect` 的 `reason: String`（JSON 文本组件）；
+//!   - 765..=777：`minecraft:disconnect` 的 `reason: anonymousNbt`（`Tag::Compound{"text": reason}`）。
+//! - 778：服务端按 779 基准构造帧，由 `qexed_translate` 配置阶段钩子按 778 表转换后发出。
+
+mod flow;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,6 +17,8 @@ use qexed_network::error::TcpConnectError;
 use qexed_network::{Direction, PacketSink, Stage};
 use tokio::io::AsyncWrite;
 
+pub use flow::handle_configuration;
+
 /// Configuration 阶段错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigurationError {
@@ -22,6 +26,12 @@ pub enum ConfigurationError {
     Network(#[from] TcpConnectError),
     #[error("unsupported protocol version: {0}")]
     UnsupportedProtocol(i32),
+    #[error("timed out waiting for {0}")]
+    Timeout(&'static str),
+    #[error("connection closed while waiting for {0}")]
+    Closed(&'static str),
+    #[error("invalid configuration data: {0}")]
+    InvalidData(String),
 }
 
 /// 构造匿名 NBT 文本组件 `{"text": text}`（无根名字的 Compound）。
@@ -76,8 +86,37 @@ pub async fn kick_player<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// 在 778/779 基准 Configuration 失败路径发送 `minecraft:disconnect`（779 权威帧）。
+///
+/// 包 ID 直接按 779 查表后经 [`PacketSink::send_raw`] 发出，由 `qexed_translate`
+/// 出站钩子按客户端协议转译一次；避免先按 778 查 ID 再被转译器当成 779 帧二次翻译。
+/// 764..=777 无 translator 的踢出路径仍使用 [`kick_player`]。
+pub async fn kick_player_baseline<W: AsyncWrite + Unpin>(
+    sink: &mut PacketSink<W>,
+    reason: &str,
+) -> Result<(), ConfigurationError> {
+    use qexed_protocol::packets::disconnect::Disconnect1_20_3ConfigurationClientbound;
+
+    let mut payload = bytes::BytesMut::new();
+    qexed_packet::PacketWriter::new(&mut payload)
+        .serialize(&Disconnect1_20_3ConfigurationClientbound {
+            reason: text_component(reason),
+        })
+        .map_err(|err| ConfigurationError::InvalidData(format!("encode disconnect: {err}")))?;
+    sink.send_raw(flow::frame_of("minecraft:disconnect", &payload)?)
+        .await?;
+    sink.flush().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use bytes::BytesMut;
+    use qexed_network::{ConnectionState, PacketTranslator};
+    use qexed_packet_id_table::protocol_id_of_packet;
+
     use super::*;
 
     #[test]
@@ -88,5 +127,85 @@ mod tests {
         };
         assert_eq!(map.len(), 1);
         assert_eq!(map.get("text"), Some(&Tag::String(Arc::from("bye"))));
+    }
+
+    /// 记录入站帧 ID 并把 779 disconnect ID 映射为 77，用于验证「779 权威帧只转译一次」。
+    struct OneShotTranslator {
+        from_id: i32,
+        to_id: i32,
+        seen: AtomicI32,
+    }
+
+    impl PacketTranslator for OneShotTranslator {
+        fn translate_outbound(
+            &self,
+            frame: BytesMut,
+        ) -> Result<Option<BytesMut>, Box<dyn std::error::Error + Send + Sync>> {
+            let (id, header_len) = qexed_network::split_packet_id(&frame)?;
+            self.seen.store(id, Ordering::SeqCst);
+            if id == self.from_id {
+                let mut out = BytesMut::new();
+                qexed_network::write_varint(self.to_id, &mut out);
+                out.extend_from_slice(&frame[header_len..]);
+                Ok(Some(out))
+            } else {
+                Ok(Some(frame))
+            }
+        }
+
+        fn translate_inbound(
+            &self,
+            frame: BytesMut,
+        ) -> Result<Option<BytesMut>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(Some(frame))
+        }
+    }
+
+    #[tokio::test]
+    async fn baseline_disconnect_uses_779_id_before_single_translation() {
+        let baseline_id = protocol_id_of_packet(
+            779,
+            Stage::Configuration,
+            Direction::Clientbound,
+            "minecraft:disconnect",
+        )
+        .unwrap();
+        let client_778_id = protocol_id_of_packet(
+            778,
+            Stage::Configuration,
+            Direction::Clientbound,
+            "minecraft:disconnect",
+        )
+        .unwrap();
+        let translator = Arc::new(OneShotTranslator {
+            from_id: baseline_id,
+            to_id: 77,
+            seen: AtomicI32::new(-1),
+        });
+        let state = ConnectionState::new(778);
+        state.disable_compression();
+        state.set_translator(Some(translator.clone()));
+        let mut sink = PacketSink::with_connection_state(Vec::new(), state);
+
+        kick_player_baseline(&mut sink, "configuration failed")
+            .await
+            .unwrap();
+
+        // 传给转译器的必须是 779 权威 ID（当前 778/779 包 ID 表恰巧一致：
+        // client_778_id == baseline_id，故本断言验证单转译与权威帧语义，
+        // 而 778 实机端到端断言见 qexed_door/tests/flow.rs）。
+        assert_eq!(client_778_id, baseline_id);
+        assert_eq!(translator.seen.load(Ordering::SeqCst), baseline_id);
+        let encoded = BytesMut::from(sink.into_inner().as_slice());
+        let (len, len_header) = qexed_network::split_packet_id(&encoded).unwrap();
+        assert_eq!(len as usize, encoded.len() - len_header, "frame length prefix");
+        let frame = BytesMut::from(&encoded[len_header..]);
+        let (wire_id, header_len) = qexed_network::split_packet_id(&frame).unwrap();
+        assert_eq!(wire_id, 77, "translated exactly once");
+        let mut payload = &frame[header_len..];
+        let mut reader = qexed_packet::PacketReader::new(&mut payload);
+        let pkt: qexed_protocol::packets::disconnect::Disconnect1_20_3ConfigurationClientbound =
+            reader.deserialize().unwrap();
+        assert_eq!(pkt.reason, text_component("configuration failed"));
     }
 }
