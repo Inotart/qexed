@@ -149,37 +149,44 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
         Ok(())
     }
 
+    /// 解析缓冲中已完整的帧；返回 `Ok(None)` 表示需要更多字节，
+    /// 被入站转译丢弃的帧会在循环内自动跳过并继续解析下一帧。
     fn try_parse_packet(&mut self) -> Result<Option<BytesMut>, TcpConnectError> {
-        let Some((packet_len, header_len)) = read_varint_prefix(&self.buffer)? else {
-            return Ok(None);
-        };
+        loop {
+            let Some((packet_len, header_len)) = read_varint_prefix(&self.buffer)? else {
+                return Ok(None);
+            };
 
-        if packet_len < 0 {
-            return Err(TcpConnectError::InvalidPacketLength(packet_len));
+            if packet_len < 0 {
+                return Err(TcpConnectError::InvalidPacketLength(packet_len));
+            }
+
+            let max_packet_size = self.state.max_packet_size();
+            let packet_len = packet_len as usize;
+            if packet_len > max_packet_size {
+                return Err(TcpConnectError::PacketTooLarge {
+                    size: packet_len,
+                    max: max_packet_size,
+                });
+            }
+
+            let frame_len = header_len + packet_len;
+            if self.buffer.len() < frame_len {
+                return Ok(None);
+            }
+
+            let mut frame = self.buffer.split_to(frame_len);
+            frame.advance(header_len);
+            if let Some(packet) = self.decode_frame(frame)? {
+                return Ok(Some(packet));
+            }
         }
-
-        let max_packet_size = self.state.max_packet_size();
-        let packet_len = packet_len as usize;
-        if packet_len > max_packet_size {
-            return Err(TcpConnectError::PacketTooLarge {
-                size: packet_len,
-                max: max_packet_size,
-            });
-        }
-
-        let frame_len = header_len + packet_len;
-        if self.buffer.len() < frame_len {
-            return Ok(None);
-        }
-
-        let mut frame = self.buffer.split_to(frame_len);
-        frame.advance(header_len);
-        self.decode_frame(frame).map(Some)
     }
 
-    fn decode_frame(&self, frame: BytesMut) -> Result<BytesMut, TcpConnectError> {
+    /// 解密、解压后的明文帧统一经入站转译钩子；`Ok(None)` 表示该帧被丢弃。
+    fn decode_frame(&self, frame: BytesMut) -> Result<Option<BytesMut>, TcpConnectError> {
         let Some(threshold) = self.state.compression_threshold() else {
-            return Ok(frame);
+            return self.state.translate_inbound(frame);
         };
 
         let mut cursor = Cursor::new(frame.as_ref());
@@ -191,7 +198,9 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
         }
 
         if data_len == 0 {
-            return Ok(BytesMut::from(&frame[header_len..]));
+            return self
+                .state
+                .translate_inbound(BytesMut::from(&frame[header_len..]));
         }
 
         if data_len < threshold {
@@ -223,7 +232,8 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
             });
         }
 
-        Ok(BytesMut::from(decompressed.as_slice()))
+        self.state
+            .translate_inbound(BytesMut::from(decompressed.as_slice()))
     }
 }
 
@@ -272,6 +282,32 @@ impl<R: AsyncRead + Unpin> Stream for PacketStream<R> {
 
 // ---------------- varint helpers ----------------
 
+/// 从完整帧头部解析 Minecraft VarInt，返回 `(值, 占用字节数)`。
+///
+/// 空帧、截断、5 字节仍带续位、以及第 5 字节有效位超过 `0x0f`（32 位溢出）
+/// 均返回错误；如需流式「等待更多字节」语义，请使用 [`read_varint_prefix`]。
+pub fn split_packet_id(bytes: &[u8]) -> Result<(i32, usize), PacketReadVarIntParseError> {
+    let mut value = 0_i32;
+
+    for (position, byte) in bytes.iter().take(5).enumerate() {
+        let payload = *byte & 0x7f;
+        // 第 5 字节仅有低 4 位属于 i32，高位非零即溢出。
+        if position == 4 && payload > 0x0f {
+            return Err(PacketReadVarIntParseError::TooLargeError);
+        }
+        value |= (payload as i32) << (7 * position);
+        if (*byte & 0x80) == 0 {
+            return Ok((value, position + 1));
+        }
+    }
+
+    if bytes.len() < 5 {
+        Err(PacketReadVarIntParseError::IncompleteError)
+    } else {
+        Err(PacketReadVarIntParseError::TooLargeError)
+    }
+}
+
 pub(crate) fn read_varint<R: Read>(reader: &mut R) -> Result<i32, PacketReadVarIntParseError> {
     let mut value = 0_i32;
 
@@ -285,7 +321,11 @@ pub(crate) fn read_varint<R: Read>(reader: &mut R) -> Result<i32, PacketReadVarI
             return Err(PacketReadVarIntParseError::IncompleteError);
         }
 
-        value |= ((byte[0] & 0x7f) as i32) << (7 * position);
+        let payload = byte[0] & 0x7f;
+        if position == 4 && payload > 0x0f {
+            return Err(PacketReadVarIntParseError::TooLargeError);
+        }
+        value |= (payload as i32) << (7 * position);
         if (byte[0] & 0x80) == 0 {
             return Ok(value);
         }
@@ -295,25 +335,15 @@ pub(crate) fn read_varint<R: Read>(reader: &mut R) -> Result<i32, PacketReadVarI
 }
 
 pub(crate) fn read_varint_prefix(bytes: &[u8]) -> Result<Option<(i32, usize)>, TcpConnectError> {
-    let mut value = 0_i32;
-
-    for (position, byte) in bytes.iter().take(5).enumerate() {
-        value |= ((*byte & 0x7f) as i32) << (7 * position);
-        if (*byte & 0x80) == 0 {
-            return Ok(Some((value, position + 1)));
-        }
-    }
-
-    if bytes.len() < 5 {
-        Ok(None)
-    } else {
-        Err(TcpConnectError::PacketReadVarIntParseError(
-            PacketReadVarIntParseError::TooLargeError,
-        ))
+    match split_packet_id(bytes) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(PacketReadVarIntParseError::IncompleteError) => Ok(None),
+        Err(err) => Err(TcpConnectError::PacketReadVarIntParseError(err)),
     }
 }
 
-pub(crate) fn write_varint(value: i32, buf: &mut BytesMut) {
+/// 写入 Minecraft VarInt（低位先行 7 位 LEB128，最多 5 字节）。
+pub fn write_varint(value: i32, buf: &mut BytesMut) {
     let mut value = value as u32;
 
     loop {
@@ -330,7 +360,8 @@ pub(crate) fn write_varint(value: i32, buf: &mut BytesMut) {
     }
 }
 
-pub(crate) fn varint_len(value: i32) -> usize {
+/// 返回 [`write_varint`] 编码 `value` 所需字节数。
+pub fn varint_len(value: i32) -> usize {
     let mut value = value as u32;
     let mut len = 1;
 
@@ -340,4 +371,57 @@ pub(crate) fn varint_len(value: i32) -> usize {
     }
 
     len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_varint_prefix_keeps_streaming_none_semantics() {
+        for bytes in [
+            &[][..],
+            &[0x80][..],
+            &[0x80, 0x80][..],
+            &[0x80, 0x80, 0x80][..],
+            &[0x80, 0x80, 0x80, 0x80][..],
+        ] {
+            assert_eq!(read_varint_prefix(bytes).unwrap(), None);
+        }
+        // 5 字节仍带续位 / 第 5 字节溢出，都应立刻报错而非继续等待。
+        for bytes in [
+            &[0x80, 0x80, 0x80, 0x80, 0x80][..],
+            &[0x80, 0x80, 0x80, 0x80, 0x08 | 0x80][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f][..],
+        ] {
+            assert!(matches!(
+                read_varint_prefix(bytes),
+                Err(TcpConnectError::PacketReadVarIntParseError(
+                    PacketReadVarIntParseError::TooLargeError
+                ))
+            ));
+        }
+        assert_eq!(
+            read_varint_prefix(&[0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap(),
+            Some((-1, 5))
+        );
+    }
+
+    #[test]
+    fn streaming_read_varint_rejects_fifth_byte_overflow() {
+        for bytes in [
+            &[0xff_u8, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f][..],
+            &[0x80, 0x80, 0x80, 0x80, 0x80][..],
+        ] {
+            let mut cursor = Cursor::new(bytes);
+            assert!(matches!(
+                read_varint(&mut cursor),
+                Err(PacketReadVarIntParseError::TooLargeError)
+            ));
+        }
+        let mut cursor = Cursor::new(&[0xff_u8, 0xff, 0xff, 0xff, 0x0f][..]);
+        assert_eq!(read_varint(&mut cursor).unwrap(), -1);
+    }
 }

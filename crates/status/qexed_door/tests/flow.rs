@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Client, MockVerifier, STEP_TIMEOUT, TEST_USERNAME, assert_config_disconnect, decode,
-    expect_login_disconnect, recv_key_request_26_4, run_auth_failure_protocol,
-    run_offline_protocol, run_online_protocol, send_handshake, send_hello, start_door,
-    with_timeout,
+    Client, MockVerifier, STEP_TIMEOUT, TEST_USERNAME, assert_config_disconnect,
+    client_26_4_login, decode, expect_login_disconnect, recv_key_request_26_4,
+    run_auth_failure_protocol, run_offline_protocol, run_online_protocol, send_handshake,
+    send_hello, start_door, with_timeout,
 };
 use qexed_auth::{AuthConfig, Authenticator, SessionKeyPair, derive_client_session, offline_profile};
 use qexed_network::{Direction, Stage};
@@ -471,12 +471,13 @@ async fn boundary_protocols_match_expected_branch() {
             assert_eq!(finished.options, 2);
             common::send_login_acknowledged(&mut client).await;
             client.state.set_compression_threshold(256);
-            let frame = client
-                .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
-                .await;
-            assert_config_disconnect(&frame, protocol, &settings.kick_message);
+            common::complete_configuration_and_enter_play(&mut client).await;
         }
-        client.expect_closed().await;
+        if protocol >= 778 {
+            drop(client);
+        } else {
+            client.expect_closed().await;
+        }
     }
     server.stop().await;
 }
@@ -860,14 +861,70 @@ async fn offline_26_4_has_no_legacy_rsa_request_and_activates_encryption_only_af
                 client
                     .state
                     .set_compression_threshold(settings.compression_threshold);
-                let frame = client
-                    .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
-                    .await;
-                assert_config_disconnect(&frame, protocol, &settings.kick_message);
-                client.expect_closed().await;
+                common::complete_configuration_and_enter_play(&mut client).await;
+                drop(client);
             },
         )
         .await;
+    }
+    server.stop().await;
+}
+
+// ─────────────────────────── 9. 778/779 配置失败路径 ───────────────────────────
+
+/// 注入非法的客户端 select_known_packs（count=99 > 64）触发配置阶段失败；
+/// 断言 778（注册 translator）与 779（直通）均收到按客户端协议正确 ID 的
+/// `minecraft:disconnect`，文案为可读的 "configuration failed"，且不会因双重翻译错乱。
+#[tokio::test]
+async fn configuration_failure_sends_correct_disconnect_for_778_and_779() {
+    use qexed_packet::net_types::RestBuffer;
+    use qexed_protocol::packets::select_known_packs::SelectKnownPacksConfigurationServerboundLayout1;
+
+    let settings = test_settings();
+    let server = start_door(settings.clone(), mojang_auth()).await;
+
+    for protocol in [778, 779] {
+        let mut client = Client::connect(server.addr, protocol).await;
+        send_handshake(&mut client, 2).await;
+        send_hello(&mut client, TEST_USERNAME).await;
+        let expected_profile = offline_profile(TEST_USERNAME);
+        client_26_4_login(
+            &mut client,
+            TEST_USERNAME,
+            false,
+            settings.compression_threshold,
+            &expected_profile,
+        )
+        .await;
+
+        // 消费配置阶段前 3 帧：brand / update_enabled_features / select_known_packs。
+        for name in [
+            "minecraft:custom_payload",
+            "minecraft:update_enabled_features",
+            "minecraft:select_known_packs",
+        ] {
+            let _ = client
+                .recv(name, Stage::Configuration, Direction::Clientbound)
+                .await;
+        }
+
+        // 注入非法 known_packs 数量（>64），立即触发 ConfigurationError::InvalidData。
+        client
+            .send(
+                "minecraft:select_known_packs",
+                Stage::Configuration,
+                Direction::Serverbound,
+                SelectKnownPacksConfigurationServerboundLayout1 {
+                    payload: RestBuffer(vec![99]),
+                },
+            )
+            .await;
+
+        let frame = client
+            .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
+            .await;
+        assert_config_disconnect(&frame, protocol, "configuration failed");
+        client.expect_closed().await;
     }
     server.stop().await;
 }

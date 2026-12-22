@@ -1,0 +1,11 @@
+{
+  "items": {
+    "music_disc_lava_chicken": "music_disc_pigstep"
+  },
+  "sounds": {
+    "music_disc.lava_chicken": "music_disc.pigstep"
+  },
+  "custom_model_data": {
+    "music_disc_lava_chicken": 743
+  }
+}

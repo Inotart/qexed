@@ -1,5 +1,6 @@
 //! qexed_door 可运行入口：监听 TCP，按全版本流程处理 status / login，
-//! 对 764..=779 在进入 Configuration 阶段后立即踢出；对 4..=763 在 Login 阶段原地断开。
+//! 778/779 完成 Configuration 后进入 Play；764..=777 进入 Configuration 后立即踢出；
+//! 4..=763 在 Login 阶段原地断开。
 //!
 //! 环境变量：
 //! - `QEXED_BIND`（默认 `0.0.0.0:25565`）

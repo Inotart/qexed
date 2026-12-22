@@ -5,11 +5,12 @@ mod packet_read;
 mod packet_write;
 pub mod protocol;
 pub mod state;
+pub mod translator;
 
 use qexed_packet::net_types::VarInt;
 
 pub use bind::bind;
-pub use packet_read::PacketStream;
+pub use packet_read::{PacketStream, split_packet_id, varint_len, write_varint};
 pub use packet_write::{PacketSend, PacketSink};
 pub use protocol::{
     DEFAULT_GAME_VERSION, DEFAULT_PROTOCOL_VERSION, PROXY_PROTOCOL_VERSION, ProtocolVersion,
@@ -17,6 +18,7 @@ pub use protocol::{
 };
 pub use qexed_packet_id_table::{Direction, Stage};
 pub use state::ConnectionState;
+pub use translator::PacketTranslator;
 pub struct Animate {
     pub entity_id: VarInt,
     pub action_id: u8,

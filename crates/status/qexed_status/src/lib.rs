@@ -86,15 +86,9 @@ pub enum StatusError {
 
 /// 拆出「包 ID VarInt + 包体」。
 fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), StatusError> {
-    let bytes: &[u8] = frame.as_ref();
-    let mut value: i32 = 0;
-    for (pos, byte) in bytes.iter().take(5).enumerate() {
-        value |= ((*byte & 0x7f) as i32) << (7 * pos);
-        if *byte & 0x80 == 0 {
-            return Ok((value, &bytes[pos + 1..]));
-        }
-    }
-    Err(StatusError::MalformedFrame)
+    let (id, header_len) = qexed_network::split_packet_id(frame)
+        .map_err(|_| StatusError::MalformedFrame)?;
+    Ok((id, &frame[header_len..]))
 }
 
 fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, StatusError> {
@@ -242,5 +236,22 @@ mod tests {
         // 非法（5 字节均带续位）
         let frame = BytesMut::from(&[0x80_u8; 5][..]);
         assert!(matches!(split_frame(&frame), Err(StatusError::MalformedFrame)));
+    }
+
+    #[test]
+    fn split_frame_rejects_fifth_byte_overflow() {
+        for bad in [
+            &[0xff_u8, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f][..],
+        ] {
+            assert!(matches!(
+                split_frame(&BytesMut::from(bad)),
+                Err(StatusError::MalformedFrame)
+            ));
+        }
+        let frame = BytesMut::from(&[0xff_u8, 0xff, 0xff, 0xff, 0x0f][..]);
+        let (id, payload) = split_frame(&frame).unwrap();
+        assert_eq!(id, -1);
+        assert!(payload.is_empty());
     }
 }

@@ -53,6 +53,10 @@ pub enum TcpConnectError {
         direction: String,
         name: String,
     },
+
+    // ---------------- optional packet translator ----------------
+    #[error("packet translation failed: {0}")]
+    Translation(String),
 }
 
 #[derive(Debug, thiserror::Error)]

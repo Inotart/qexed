@@ -1,0 +1,58 @@
+{
+  "blockstates": {
+    "bell": "bell[",
+    "honey_block": "slime_block",
+    "honeycomb_block": "horn_coral_block",
+    "beehive": "barrel[facing=up,open=false]",
+    "bee_nest": "yellow_shulker_box[facing=up]"
+  },
+  "items": {
+    "honey_bottle": "dragon_breath",
+    "honeycomb": "sunflower",
+    "honeycomb_block": "horn_coral_block",
+    "bee_nest": "yellow_shulker_box",
+    "beehive": "barrel",
+    "honey_block": "slime_block",
+    "bee_spawn_egg": "ocelot_spawn_egg"
+  },
+  "sounds": {
+    "entity.bee.death": "entity.creeper.death",
+    "entity.bee.hurt": "entity.bat.hurt",
+    "entity.bee.loop_aggressive": "entity.enderman.scream",
+    "entity.bee.loop": "entity.parrot.fly",
+    "entity.bee.sting": "entity.phantom.bite",
+    "entity.bee.pollinate": "entity.parrot.fly",
+    "block.beehive.drip": "entity.slime.squish",
+    "block.beehive.enter": "entity.slime.death",
+    "block.beehive.exit": "entity.slime.death_small",
+    "block.beehive.shear": "block.wool.hit",
+    "block.beehive.work": "entity.parrot.fly",
+    "block.honey_block.break": "block.slime_block.break",
+    "block.honey_block.fall": "block.slime_block.fall",
+    "block.honey_block.hit": "block.slime_block.hit",
+    "block.honey_block.place": "block.slime_block.place",
+    "block.honey_block.slide": "block.slime_block.fall",
+    "block.honey_block.step": "block.slime_block.step",
+    "item.honey_bottle.drink": "entity.generic.drink",
+    "entity.iron_golem.damage": "entity.item.break",
+    "entity.iron_golem.repair": "entity.iron_golem.step"
+  },
+  "particles": {
+    "dripping_honey": "dripping_lava",
+    "falling_honey": "falling_lava",
+    "landing_honey": "landing_lava",
+    "falling_nectar": "falling_water"
+  },
+  "entities": {
+    "bee": "pufferfish"
+  },
+  "custom_model_data": {
+    "honey_bottle": 199,
+    "honeycomb": 200,
+    "honeycomb_block": 201,
+    "bee_nest": 202,
+    "beehive": 203,
+    "honey_block": 204,
+    "bee_spawn_egg": 205
+  }
+}

@@ -1,0 +1,34 @@
+{
+  "blockstates": {
+    "chain": "chain[axis=y]",
+    "lantern": "lantern[waterlogged=false]",
+    "soul_lantern": "soul_lantern[waterlogged=false]"
+  },
+  "tags": {
+    "item": {
+      "stone_crafting_materials": [
+        "blackstone",
+        "cobblestone"
+      ]
+    },
+    "block": {
+      "base_stone_nether": [
+        "basalt",
+        "blackstone",
+        "netherrack"
+      ],
+      "base_stone_overworld": [
+        "andesite",
+        "diorite",
+        "granite",
+        "stone"
+      ],
+      "mushroom_grow_block": [
+        "crimson_nylium",
+        "mycelium",
+        "podzol",
+        "warped_nylium"
+      ]
+    }
+  }
+}

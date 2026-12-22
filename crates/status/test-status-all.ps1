@@ -24,8 +24,8 @@ function Invoke-Step {
 
 Push-Location $repo
 try {
-    Invoke-Step "flow crates (auth/network/protocol/status/login/configuration/door)" {
-        cargo test -p qexed_auth -p qexed_network -p qexed_protocol -p qexed_status -p qexed_login -p qexed_configuration -p qexed_door
+    Invoke-Step "flow crates (auth/network/protocol/status/login/configuration/play/translate/door)" {
+        cargo test -p qexed_auth -p qexed_network -p qexed_protocol -p qexed_status -p qexed_login -p qexed_configuration -p qexed_play -p qexed_translate -p qexed_door
     }
     Invoke-Step "cargo check --workspace" { cargo check --workspace }
     Invoke-Step "cargo test --workspace" { cargo test --workspace }

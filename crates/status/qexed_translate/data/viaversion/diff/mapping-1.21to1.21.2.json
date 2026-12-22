@@ -1,0 +1,113 @@
+{
+  "attributes": {
+    "generic.armor": "armor",
+    "generic.armor_toughness": "armor_toughness",
+    "generic.attack_damage": "attack_damage",
+    "generic.attack_knockback": "attack_knockback",
+    "generic.attack_speed": "attack_speed",
+    "player.block_break_speed": "block_break_speed",
+    "player.block_interaction_range": "block_interaction_range",
+    "generic.burning_time": "burning_time",
+    "generic.explosion_knockback_resistance": "explosion_knockback_resistance",
+    "player.entity_interaction_range": "entity_interaction_range",
+    "generic.fall_damage_multiplier": "fall_damage_multiplier",
+    "generic.flying_speed": "flying_speed",
+    "generic.follow_range": "follow_range",
+    "generic.gravity": "gravity",
+    "generic.jump_strength": "jump_strength",
+    "generic.knockback_resistance": "knockback_resistance",
+    "generic.luck": "luck",
+    "generic.max_absorption": "max_absorption",
+    "generic.max_health": "max_health",
+    "player.mining_efficiency": "mining_efficiency",
+    "generic.movement_efficiency": "movement_efficiency",
+    "generic.movement_speed": "movement_speed",
+    "generic.oxygen_bonus": "oxygen_bonus",
+    "generic.safe_fall_distance": "safe_fall_distance",
+    "generic.scale": "scale",
+    "player.sneaking_speed": "sneaking_speed",
+    "zombie.spawn_reinforcements": "spawn_reinforcements",
+    "generic.step_height": "step_height",
+    "player.submerged_mining_speed": "submerged_mining_speed",
+    "player.sweeping_damage_ratio": "sweeping_damage_ratio",
+    "generic.water_movement_efficiency": "water_movement_efficiency"
+  },
+  "recipe_serializers": {
+    "crafting_special_suspiciousstew": "",
+    "crafting_special_shulkerboxcoloring": ""
+  },
+  "sounds": {
+    "item.goat_horn.play": "",
+    "entity.goat.screaming.horn_break": ""
+  },
+  "data_component_type": {
+    "fire_resistant": ""
+  },
+  "entities": {
+    "boat": "oak_boat",
+    "chest_boat": "oak_chest_boat"
+  },
+  "tags": {
+    "item": {
+      "brewing_fuel": [
+        "blaze_powder"
+      ],
+      "duplicates_allays": [
+        "amethyst_shard"
+      ],
+      "furnace_minecart_fuel": [
+        "coal",
+        "charcoal"
+      ],
+      "wooden_tool_materials": [
+        "oak_planks",
+        "spruce_planks",
+        "birch_planks",
+        "jungle_planks",
+        "acacia_planks",
+        "dark_oak_planks",
+        "crimson_planks",
+        "warped_planks",
+        "mangrove_planks",
+        "bamboo_planks",
+        "cherry_planks"
+      ],
+      "iron_tool_materials": [
+        "iron_ingot"
+      ],
+      "gold_tool_materials": [
+        "gold_ingot"
+      ],
+      "diamond_tool_materials": [
+        "diamond"
+      ],
+      "netherite_tool_materials": [
+        "netherite_ingot"
+      ],
+      "repairs_leather_armor": [
+        "leather"
+      ],
+      "repairs_chain_armor": [
+        "iron_ingot"
+      ],
+      "repairs_iron_armor": [
+        "iron_ingot"
+      ],
+      "repairs_gold_armor": [
+        "gold_ingot"
+      ],
+      "repairs_diamond_armor": [
+        "diamond"
+      ],
+      "repairs_netherite_armor": [
+        "netherite_ingot"
+      ],
+      "repairs_turtle_helmet": [
+        "turtle_scute"
+      ],
+      "repairs_wolf_armor": [
+        "armadillo_scute"
+      ]
+    }
+  }
+}
