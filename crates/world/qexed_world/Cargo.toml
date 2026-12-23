@@ -1,0 +1,22 @@
+[package]
+name = "qexed_world"
+version.workspace = true
+authors.workspace = true
+description = "Vanilla-JSON-driven Minecraft world generation (data pack loader, noise, density functions, material rules, biomes, carvers, features, chunk/region output)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+flate2.workspace = true
+qexed_nbt.workspace = true
+md-5 = "0.10"
+sha2 = "0.10"
+
+[[bin]]
+name = "qexed-world"
+path = "src/bin/qexed-world.rs"
