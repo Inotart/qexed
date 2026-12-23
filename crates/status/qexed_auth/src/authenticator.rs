@@ -3,12 +3,11 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use openssl::pkey::Private;
-use openssl::rsa::{Padding, Rsa};
 use qexed_packet::net_types::GameProfile;
+use rsa::{PrivateKey, pkcs1v15::DecryptingKey, pkcs8::EncodePublicKey};
 
 use crate::error::AuthError;
-use crate::util::minecraft_server_hash;
+use crate::util::{SystemRng, minecraft_server_hash};
 use crate::verifier::{AuthConfig, MojangSessionVerifier, SessionVerifier};
 
 /// Minecraft 协议固定的空 server_id（不做 IP 绑定）。
@@ -18,7 +17,7 @@ const SHARED_SECRET_LEN: usize = 16;
 
 /// 在线认证核心：持有 RSA-1024 私钥 / 公钥 DER 与可注入的 [`SessionVerifier`]。
 pub struct Authenticator {
-    private_key: Rsa<Private>,
+    private_key: DecryptingKey,
     public_key_der: Vec<u8>,
     verifier: Arc<dyn SessionVerifier>,
 }
@@ -32,10 +31,16 @@ impl Authenticator {
 
     /// 使用自定义 [`SessionVerifier`] 构造（生成 RSA-1024）；测试可注入 mock。
     pub fn new_with_verifier(verifier: Arc<dyn SessionVerifier>) -> Result<Self, AuthError> {
-        let private_key = Rsa::generate(1024)?;
-        let public_key_der = private_key.public_key_to_der()?;
+        let private_key =
+            PrivateKey::new(&mut SystemRng, 1024).map_err(|err| AuthError::Crypto(err.to_string()))?;
+        let public_key_der = private_key
+            .to_public_key()
+            .to_public_key_der()
+            .map_err(|err| AuthError::Crypto(err.to_string()))?
+            .as_bytes()
+            .to_vec();
         Ok(Self {
-            private_key,
+            private_key: DecryptingKey::new(private_key),
             public_key_der,
             verifier,
         })
@@ -93,12 +98,10 @@ impl Authenticator {
     }
 
     fn decrypt_rsa(&self, data: &[u8]) -> Result<Vec<u8>, AuthError> {
-        let mut output = vec![0_u8; self.private_key.size() as usize];
-        let len = self
-            .private_key
-            .private_decrypt(data, &mut output, Padding::PKCS1)
-            .map_err(|e| AuthError::InvalidKey(e.to_string()))?;
-        output.truncate(len);
-        Ok(output)
+        use rsa::traits::RandomizedDecryptor;
+
+        self.private_key
+            .decrypt_with_rng(&mut SystemRng, data)
+            .map_err(|e| AuthError::InvalidKey(e.to_string()))
     }
 }

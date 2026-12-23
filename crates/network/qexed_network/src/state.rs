@@ -10,8 +10,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use aes::Aes128;
 use bytes::BytesMut;
-use openssl::symm::{Cipher, Crypter, Mode};
+use cfb8::{Decryptor, Encryptor, cipher::Array, cipher::KeyIvInit};
 
 use crate::error::TcpConnectError;
 use crate::protocol::{ProtocolVersion, ProtocolVersionError};
@@ -23,18 +24,33 @@ pub const MAX_PACKET_SIZE: usize = 8 * 1024 * 1024;
 /// `AtomicI32` 中表示「压缩关闭」的哨兵值；合法阈值始终 `>= 0`。
 const COMPRESSION_DISABLED: i32 = -1;
 
-/// AES-128 的分组大小（字节）。`Crypter::update` 输出缓冲区预留该余量。
-const AES_BLOCK_SIZE: usize = 16;
-
 /// AES-128-CFB8 的密钥/IV 长度（旧实现使用 shared_secret 同时作为 key 与 IV）。
 const ENCRYPTION_KEY_LENGTH: usize = 16;
+
+/// 构造写侧 AES-128-CFB8 cipher（无 padding，密钥流可跨调用连续推进）。
+fn new_encrypter(key: &[u8], iv: &[u8]) -> Encryptor<Aes128> {
+    let key: Array<u8, cfb8::cipher::consts::U16> =
+        Array::try_from(key).expect("key length validated");
+    let iv: Array<u8, cfb8::cipher::consts::U16> =
+        Array::try_from(iv).expect("iv length validated");
+    Encryptor::<Aes128>::new(&key, &iv)
+}
+
+/// 构造读侧 AES-128-CFB8 cipher（无 padding，密钥流可跨调用连续推进）。
+fn new_decrypter(key: &[u8], iv: &[u8]) -> Decryptor<Aes128> {
+    let key: Array<u8, cfb8::cipher::consts::U16> =
+        Array::try_from(key).expect("key length validated");
+    let iv: Array<u8, cfb8::cipher::consts::U16> =
+        Array::try_from(iv).expect("iv length validated");
+    Decryptor::<Aes128>::new(&key, &iv)
+}
 
 #[derive(Default)]
 struct EncryptionState {
     /// 写侧 cipher（`Mode::Encrypt`）。
-    encrypter: Option<Crypter>,
+    encrypter: Option<Encryptor<Aes128>>,
     /// 读侧 cipher（`Mode::Decrypt`）。
-    decrypter: Option<Crypter>,
+    decrypter: Option<Decryptor<Aes128>>,
 }
 
 struct Inner {
@@ -69,7 +85,7 @@ pub struct ConnectionState {
 }
 
 // `ConnectionState` 需要 Send + Sync；`Inner` 中的 `ProtocolVersion`、原子变量、
-// `Mutex<EncryptionState>`（`Crypter` 内含的 `CipherCtx` 为 Send + Sync）以及
+// `Mutex<EncryptionState>`（`Encryptor`/`Decryptor` 为 Send + Sync）以及
 // `RwLock<Option<Arc<dyn PacketTranslator>>>`（trait 要求 Send + Sync）均满足。
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -300,23 +316,8 @@ impl ConnectionState {
             return Ok(());
         }
 
-        let mut encrypter = Crypter::new(
-            Cipher::aes_128_cfb8(),
-            Mode::Encrypt,
-            shared_secret,
-            Some(shared_secret),
-        )
-        .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        encrypter.pad(false);
-
-        let mut decrypter = Crypter::new(
-            Cipher::aes_128_cfb8(),
-            Mode::Decrypt,
-            shared_secret,
-            Some(shared_secret),
-        )
-        .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        decrypter.pad(false);
+        let encrypter = new_encrypter(shared_secret, shared_secret);
+        let decrypter = new_decrypter(shared_secret, shared_secret);
 
         // 再次在锁内确认，保证并发重复调用时只有第一份 cipher 被安装。
         let mut guard = self.lock_encryption();
@@ -360,23 +361,8 @@ impl ConnectionState {
             }
         }
 
-        let mut encrypter = Crypter::new(
-            Cipher::aes_128_cfb8(),
-            Mode::Encrypt,
-            outbound_key,
-            Some(outbound_iv),
-        )
-        .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        encrypter.pad(false);
-
-        let mut decrypter = Crypter::new(
-            Cipher::aes_128_cfb8(),
-            Mode::Decrypt,
-            inbound_key,
-            Some(inbound_iv),
-        )
-        .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        decrypter.pad(false);
+        let encrypter = new_encrypter(outbound_key, outbound_iv);
+        let decrypter = new_decrypter(inbound_key, inbound_iv);
 
         // 两个 cipher 都在锁外构造完成后在锁内一次性替换，读侧不会观察到只更新了
         // 一半的状态；锁只在本次同步调用期间持有，不跨 await。
@@ -425,11 +411,8 @@ impl ConnectionState {
             return Ok(None);
         };
 
-        let mut encrypted = vec![0_u8; data.len() + AES_BLOCK_SIZE];
-        let len = encrypter
-            .update(data, &mut encrypted)
-            .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        encrypted.truncate(len);
+        let mut encrypted = data.to_vec();
+        encrypter.encrypt(&mut encrypted);
         Ok(Some(encrypted))
     }
 
@@ -443,11 +426,8 @@ impl ConnectionState {
             return Ok(None);
         };
 
-        let mut decrypted = vec![0_u8; data.len() + AES_BLOCK_SIZE];
-        let len = decrypter
-            .update(data, &mut decrypted)
-            .map_err(|err| TcpConnectError::CryptoError(err.to_string()))?;
-        decrypted.truncate(len);
+        let mut decrypted = data.to_vec();
+        decrypter.decrypt(&mut decrypted);
         Ok(Some(decrypted))
     }
 }

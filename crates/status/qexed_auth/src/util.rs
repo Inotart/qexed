@@ -2,9 +2,35 @@
 
 use std::fmt::Write as _;
 
-use openssl::hash::{MessageDigest, hash};
+use sha1::{Digest, Sha1};
 
 use crate::error::AuthError;
+
+/// 适配系统 CSPRNG（`getrandom 0.2`）到 `rand_core 0.10`，供 RSA / X25519 使用。
+pub(crate) struct SystemRng;
+
+impl rand_core::TryRng for SystemRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0_u8; 4];
+        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0_u8; 8];
+        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::getrandom(dst).expect("system random should be available");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for SystemRng {}
 
 /// Java `BigInteger(bytes).toString(16)` 等价实现：大端补码字节串 → 有符号十六进制字符串。
 ///
@@ -61,8 +87,8 @@ pub fn minecraft_server_hash(
     input.extend_from_slice(shared_secret);
     input.extend_from_slice(public_key_der);
 
-    let digest = hash(MessageDigest::sha1(), &input).expect("SHA1 digest should be available");
-    java_signed_hex(digest.as_ref())
+    let digest = Sha1::digest(&input);
+    java_signed_hex(&digest)
 }
 
 /// 解析 Mojang 会话服务器返回的玩家 UUID：支持 32 位无连字符 hex 与带连字符形式。
@@ -84,9 +110,9 @@ pub fn parse_mojang_uuid(id: &str) -> Result<uuid::Uuid, AuthError> {
         .map_err(|e| AuthError::Parse(format!("invalid mojang uuid `{id}`: {e}")))
 }
 
-/// 生成 4 字节随机 verify token（使用 OpenSSL `rand_bytes`）。
+/// 生成 4 字节随机 verify token（使用系统 CSPRNG）。
 pub fn random_verify_token() -> Vec<u8> {
     let mut token = vec![0_u8; 4];
-    openssl::rand::rand_bytes(&mut token).expect("openssl rand_bytes should be available");
+    getrandom::getrandom(&mut token).expect("system random should be available");
     token
 }

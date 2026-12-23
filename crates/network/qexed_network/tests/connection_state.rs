@@ -2,7 +2,8 @@
 
 use std::io::Cursor;
 
-use openssl::symm::{Cipher, Crypter, Mode};
+use aes::Aes128;
+use cfb8::{Decryptor, Encryptor, cipher::Array, cipher::KeyIvInit};
 use qexed_network::error::TcpConnectError;
 use qexed_network::{
     ConnectionState, Direction, PacketSend, PacketSink, PacketStream, ProtocolVersion,
@@ -47,33 +48,21 @@ fn plain_frame(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-/// 独立的 AES-128-CFB8 参考实现（key = iv = `key`，关闭 padding）。
+/// AES-128-CFB8 参考实现（key = iv = `key`，关闭 padding）。
 fn reference_cfb8(encrypt: bool, key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mode = if encrypt {
-        Mode::Encrypt
-    } else {
-        Mode::Decrypt
-    };
-    let mut crypter = Crypter::new(Cipher::aes_128_cfb8(), mode, key, Some(key)).unwrap();
-    crypter.pad(false);
-    let mut out = vec![0_u8; data.len() + 16];
-    let len = crypter.update(data, &mut out).unwrap();
-    out.truncate(len);
-    out
+    reference_cfb8_iv(encrypt, key, key, data)
 }
 
-/// 独立的 AES-128-CFB8 参考实现（key 与 iv 分离，关闭 padding）。
+/// AES-128-CFB8 参考实现（key 与 iv 分离，关闭 padding）。
 fn reference_cfb8_iv(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
-    let mode = if encrypt {
-        Mode::Encrypt
+    let key: Array<u8, cfb8::cipher::consts::U16> = Array::try_from(key).unwrap();
+    let iv: Array<u8, cfb8::cipher::consts::U16> = Array::try_from(iv).unwrap();
+    let mut out = data.to_vec();
+    if encrypt {
+        Encryptor::<Aes128>::new(&key, &iv).encrypt(&mut out);
     } else {
-        Mode::Decrypt
-    };
-    let mut crypter = Crypter::new(Cipher::aes_128_cfb8(), mode, key, Some(iv)).unwrap();
-    crypter.pad(false);
-    let mut out = vec![0_u8; data.len() + 16];
-    let len = crypter.update(data, &mut out).unwrap();
-    out.truncate(len);
+        Decryptor::<Aes128>::new(&key, &iv).decrypt(&mut out);
+    }
     out
 }
 
@@ -934,4 +923,56 @@ async fn packet_send_shares_state_over_real_tcp() {
         TcpConnectError::PacketTooLarge { size: 4096, max: 2048 }
     ));
     assert_eq!(stream.max_packet_size(), 2048);
+}
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    assert_eq!(hex.len() % 2, 0);
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// 由替换前加密实现的 `EVP_aes_128_cfb8`（`pad(false)`）对 `plain_frame(...)`
+/// 生成的黄金密文，锁定替换后的字节级兼容（含分方向 key/iv）。
+#[tokio::test]
+async fn aes_128_cfb8_matches_known_answer_vectors() {
+    let state = ConnectionState::server_default();
+    state.enable_encryption(&SECRET).unwrap();
+    let plain = b"qexed-cfb8-known-answer-test-vector-1234567890";
+    let expected = hex_bytes(
+        "c180c08689cf4bdb352dcc556c8968d94bf207e765bdbacb2e5812f728e175f0a73377a04c99c7203bea620b85dd0e",
+    );
+    let mut sink = PacketSink::with_connection_state(Vec::new(), state.clone());
+    sink.send_raw(plain).await.unwrap();
+    assert_eq!(sink.into_inner(), expected);
+    let mut stream = PacketStream::with_connection_state(Cursor::new(expected), state);
+    assert_eq!(stream.read_packet().await.unwrap().unwrap().as_ref(), plain);
+
+    let directional = [
+        (
+            &OUT_KEY,
+            &OUT_IV,
+            b"directional-cfb8-outbound-known-answer-vector".as_slice(),
+            "6329efd5a8a7354e7483d1c8e622208ceacc870c01676fd10798b8522df10a58486babb1cf56997dfc8f9582e497",
+        ),
+        (
+            &IN_KEY,
+            &IN_IV,
+            b"directional-cfb8-inbound-known-answer-vector".as_slice(),
+            "da92971da69cf475728e0022bbc14cb8067b2c3f223a4503d86b3d9e3207b8d1b7e393fa7d72655f4b17188aa1",
+        ),
+    ];
+    for (key, iv, plain, expected_hex) in directional {
+        let state = ConnectionState::server_default();
+        state
+            .enable_encryption_directional(key, iv, key, iv)
+            .unwrap();
+        let expected = hex_bytes(expected_hex);
+        let mut sink = PacketSink::with_connection_state(Vec::new(), state.clone());
+        sink.send_raw(plain).await.unwrap();
+        assert_eq!(sink.into_inner(), expected);
+        let mut stream = PacketStream::with_connection_state(Cursor::new(expected), state);
+        assert_eq!(stream.read_packet().await.unwrap().unwrap().as_ref(), plain);
+    }
 }

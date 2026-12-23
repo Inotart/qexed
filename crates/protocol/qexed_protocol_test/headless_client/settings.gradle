@@ -1,0 +1,19 @@
+pluginManagement {
+    repositories {
+        gradlePluginPortal()
+        maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+    }
+    // VanillaGradle 0.3.2 仅限 26.1+；1.14.4..1.21.x 使用 0.2.1（Mojang 官方映射起始于 1.14.4）。
+    def mc = (System.getenv('QEXED_MC_VERSION') ?: '26.4.1').toString().tokenize('.')
+    def major = mc[0].isInteger() ? mc[0].toInteger() : 0
+    def minor = mc.size() > 1 && mc[1].isInteger() ? mc[1].toInteger() : 0
+    def vgVersion = (major > 26 || (major == 26 && minor >= 1)) ? '0.3.2' : '0.2.1'
+    resolutionStrategy {
+        eachPlugin {
+            if (requested.id.id == 'org.spongepowered.gradle.vanilla') {
+                useVersion(vgVersion)
+            }
+        }
+    }
+}
+rootProject.name = 'qexed-headless-vanilla-client'

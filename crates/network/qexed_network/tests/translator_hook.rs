@@ -6,10 +6,11 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use aes::Aes128;
 use bytes::BytesMut;
+use cfb8::{Decryptor, Encryptor, cipher::Array, cipher::KeyIvInit};
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use openssl::symm::{Cipher, Crypter, Mode};
 use qexed_network::error::TcpConnectError;
 use qexed_network::{ConnectionState, PacketSend, PacketSink, PacketStream, PacketTranslator};
 use qexed_packet::error::PacketError;
@@ -92,16 +93,14 @@ fn compressed_frame(payload: &[u8]) -> Vec<u8> {
 }
 
 fn reference_cfb8_iv(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
-    let mode = if encrypt {
-        Mode::Encrypt
+    let key: Array<u8, cfb8::cipher::consts::U16> = Array::try_from(key).unwrap();
+    let iv: Array<u8, cfb8::cipher::consts::U16> = Array::try_from(iv).unwrap();
+    let mut out = data.to_vec();
+    if encrypt {
+        Encryptor::<Aes128>::new(&key, &iv).encrypt(&mut out);
     } else {
-        Mode::Decrypt
-    };
-    let mut crypter = Crypter::new(Cipher::aes_128_cfb8(), mode, key, Some(iv)).unwrap();
-    crypter.pad(false);
-    let mut out = vec![0_u8; data.len() + 16];
-    let len = crypter.update(data, &mut out).unwrap();
-    out.truncate(len);
+        Decryptor::<Aes128>::new(&key, &iv).decrypt(&mut out);
+    }
     out
 }
 

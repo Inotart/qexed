@@ -10,7 +10,19 @@ edition.workspace = true
 
 [dependencies]
 qexed_packet.workspace = true
-openssl.workspace = true
+getrandom = "0.2.17"
+hmac = "0.13.0"
+md-5 = "0.11.0"
+pkcs8 = { version = "0.11.0", features = ["alloc"] }
+rand_core = "0.10.1"
+rsa = { version = "0.10.0", default-features = false, features = [
+    "std",
+    "encoding",
+    "pkcs1v15",
+] }
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 reqwest.workspace = true
 uuid.workspace = true
 serde.workspace = true

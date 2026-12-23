@@ -169,7 +169,9 @@ impl Door {
                             let authenticator = authenticator.clone();
                             handles.retain(|handle| !handle.is_finished());
                             handles.push(tokio::spawn(async move {
-                                let _ = handle_connection(stream, peer, settings, authenticator).await;
+                                if let Err(err) = handle_connection(stream, peer, settings, authenticator).await {
+                                    eprintln!("qexed_door connection error: {err}");
+                                }
                             }));
                         }
                         Err(_err) => {
@@ -238,8 +240,11 @@ pub async fn handle_connection(
             // Status 没有断开包：不支持时直接关闭。
             1 => return Ok(()),
             // Login：先把共享 state 绑定到客户端协议，再按该协议查表发送 login_disconnect。
+            // 原版客户端在握手后会立即发送 minecraft:hello；先读入并丢弃该帧，避免带着
+            // 未读数据关闭 socket 时 TCP RST 吞掉 login_disconnect（真实客户端会看不到原因）。
             2 | 3 => {
                 state.accept_client_protocol(protocol)?;
+                let _ = tokio::time::timeout(Duration::from_millis(200), packets.read_packet()).await;
                 let _ = qexed_login::send_login_disconnect(&mut sink, "Unsupported protocol version").await;
                 let _ = sink.flush().await;
                 let _ = sink.shutdown().await;

@@ -1,0 +1,126 @@
+plugins {
+    id 'java'
+    id 'org.spongepowered.gradle.vanilla' apply false
+}
+
+group = 'qexed'
+version = '0.1.0'
+
+def mcVersion = (System.getenv('QEXED_MC_VERSION') ?: project.findProperty('mcVersion') ?: '26.4.1').toString()
+def mcParts = mcVersion.tokenize('.')
+def mcMajor = mcParts[0].isInteger() ? mcParts[0].toInteger() : 0
+def mcMinor = mcParts.size() > 1 && mcParts[1].isInteger() ? mcParts[1].toInteger() : 0
+// 1.14.4 起 Mojang 才发布官方客户端映射，VanillaGradle 仅能解析 1.14.4+。
+def vgSupported = (mcMajor > 1) || (mcMajor == 1 && mcMinor >= 14) && !(mcMajor == 1 && mcMinor == 14 && mcParts.size() > 2 && mcParts[2] == '3')
+if (mcMajor == 1 && mcMinor == 14 && mcParts.size() > 2) {
+    def patch = mcParts[2].isInteger() ? mcParts[2].toInteger() : 99
+    vgSupported = patch >= 4
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(25)
+    }
+}
+
+if (vgSupported) {
+    apply plugin: 'org.spongepowered.gradle.vanilla'
+    minecraft {
+        version(mcVersion)
+    }
+}
+
+dependencies {
+    implementation 'org.ow2.asm:asm:9.9'
+    implementation 'com.google.code.gson:gson:2.11.0'
+    // Netty ByteBuf 由驱动提供，保证与反射加载的原版类处于同一 ClassLoader 视图。
+    implementation 'io.netty:netty-buffer:4.1.108.Final'
+}
+
+repositories {
+    mavenCentral()
+    maven { name = 'Sponge'; url = 'https://repo.spongepowered.org/repository/maven-public/' }
+}
+
+// 强类型原版客户端仅在对应版本编译；其余版本使用 ASM 通用驱动。
+// HeadlessVanillaClient 对应 26.4.1，HeadlessVanillaClient118 对应 1.18.2，
+// HeadlessVanillaClient117 对应 1.17.1（均为 Mojang 官方映射）。
+sourceSets {
+    main {
+        java {
+            if (!(mcVersion in ['26.4', '26.4.1'])) {
+                exclude 'qexed/headless/HeadlessVanillaClient.java'
+            }
+            if (mcVersion != '1.18.2') {
+                exclude 'qexed/headless/HeadlessVanillaClient118.java'
+            }
+            if (mcVersion != '1.17.1') {
+                exclude 'qexed/headless/HeadlessVanillaClient117.java'
+            }
+        }
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 25
+}
+
+/** 将驱动 jar 与 ASM/Gson 放到独立目录，供任意版本运行库搭配使用。 */
+tasks.register('installDriver', Copy) {
+    dependsOn tasks.named('jar')
+    into layout.buildDirectory.dir('driver')
+    from(tasks.named('jar'))
+    from(sourceSets.main.runtimeClasspath.filter { it.isFile() && (it.name.startsWith('asm-') || it.name.startsWith('gson-') || it.name.startsWith('netty-')) })
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+/**
+ * 将 VanillaGradle 注入的原版客户端 jar 与全部运行期依赖收集到
+ * build/runtime-libs/<mcVersion>/，供 Rust 侧 java -cp "<dir>/*" 启动。
+ * 默认版本 26.4.1 同时写入 build/runtime-libs/ 保持既有入口兼容。
+ */
+tasks.register('installRuntimeLibs', Copy) {
+    dependsOn tasks.named('jar')
+    into layout.buildDirectory.dir("runtime-libs/${mcVersion}")
+    from(tasks.named('jar'))
+    from(sourceSets.main.runtimeClasspath.filter { it.isFile() })
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    doLast {
+        if (mcVersion == '26.4.1') {
+            copy {
+                into layout.buildDirectory.dir('runtime-libs')
+                from(layout.buildDirectory.dir('runtime-libs/26.4.1'))
+                duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+            }
+        }
+    }
+}
+
+/**
+ * 直接按 Mojang 官方版本 JSON 下载原版混淆客户端 jar 与全部运行库到
+ * build/runtime-libs/<mcVersion>/，用于 VanillaGradle 无官方映射的 1.7.2..1.14.3，
+ * 也可作为任意版本的无映射运行库来源。
+ */
+tasks.register('fetchVanilla') {
+    dependsOn tasks.named('installDriver')
+    doLast {
+        def out = layout.buildDirectory.dir("runtime-libs/${mcVersion}").get().asFile
+        out.mkdirs()
+        def manifest = new groovy.json.JsonSlurper().parseText(
+                new URL('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json').text)
+        def entry = manifest.versions.find { it.id == mcVersion }
+        if (entry == null) throw new GradleException("Minecraft version not found: ${mcVersion}")
+        def ver = new groovy.json.JsonSlurper().parseText(new URL(entry.url).text)
+        def dl = { url, dest ->
+            dest.parentFile.mkdirs()
+            if (!dest.exists() || dest.length() == 0) dest.bytes = new URL(url).bytes
+        }
+        dl(ver.downloads.client.url, new File(out, "client-${mcVersion}.jar"))
+        ver.libraries.each { lib ->
+            def art = lib.downloads?.artifact
+            if (art != null) dl(art.url, new File(out, art.path.replace('/', '_')))
+        }
+        println "VANILLA_READY ${mcVersion} jars=" + (out.listFiles()?.length ?: 0)
+    }
+}

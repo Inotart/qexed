@@ -81,7 +81,7 @@ const EXPECTED_SNAPSHOT_DIGESTS: &[(i32, &str, &str, usize, usize, usize)] = &[
     (769, "087cf7c5ee16cea8454fd7bfca2763d5", "62f259b1da1cac4807d7f2d7ce171404", 12, 13, 7),
     (770, "3565ae4681be0f0b76b8c3e4219be382", "178e084d3bec929c4aa70a0bc9f3e2e3", 20, 12, 7),
     (771, "84fea94d491b65471814b231fdee9ca3", "30df48a4fbd21ef9b61887c802b80bde", 21, 13, 7),
-    (772, "c6d81fff20d776948ac683eb57121836", "8e3e74e9e840e9be3aa010316b64ac88", 22, 13, 7),
+    (772, "8571bd6b22bf987f4fa44cc4b65b2b11", "8e3e74e9e840e9be3aa010316b64ac88", 22, 13, 7),
     (773, "74f9f1d4a6ff0b2cb1a67632b44859ca", "db8310a064b1d8127d1f6e0b78ddff6d", 21, 13, 7),
     (774, "ed30feec17d50673f51f4a7f1b187901", "242ecd34f2919324bac19ead2b892b01", 23, 14, 7),
     (775, "770d3c05be3a778fc8ca2f8555f6ad2a", "b3586633ca45f5d737c8c540f141d2a6", 28, 15, 7),

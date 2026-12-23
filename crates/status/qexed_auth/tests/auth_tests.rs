@@ -6,12 +6,40 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use openssl::rsa::{Padding, Rsa};
 use qexed_auth::{
     AuthConfig, AuthError, Authenticator, MojangSessionVerifier, SessionVerifier, java_signed_hex,
     minecraft_server_hash, offline_profile, offline_uuid, parse_mojang_uuid, random_verify_token,
 };
 use qexed_packet::net_types::GameProfile;
+use rsa::pkcs1v15::EncryptingKey;
+use rsa::pkcs8::DecodePublicKey;
+use rsa::traits::{PublicKeyParts, RandomizedEncryptor};
+use rsa::PublicKey;
+
+struct TestRng;
+
+impl rand_core::TryRng for TestRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0_u8; 4];
+        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0_u8; 8];
+        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::getrandom(dst).expect("system random should be available");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for TestRng {}
 
 // ─────────────────────────── 离线 UUID / profile ───────────────────────────
 
@@ -178,13 +206,11 @@ impl SessionVerifier for MockVerifier {
 }
 
 fn encrypt_with_public_der(public_key_der: &[u8], data: &[u8]) -> Vec<u8> {
-    let public_key = Rsa::public_key_from_der(public_key_der).expect("valid DER public key");
-    let mut out = vec![0_u8; public_key.size() as usize];
-    let len = public_key
-        .public_encrypt(data, &mut out, Padding::PKCS1)
-        .expect("PKCS1 public encrypt");
-    out.truncate(len);
-    out
+    let public_key = PublicKey::from_public_key_der(public_key_der).expect("valid DER public key");
+    assert_eq!(public_key.size(), 128);
+    EncryptingKey::new(public_key)
+        .encrypt_with_rng(&mut TestRng, data)
+        .expect("PKCS1 public encrypt")
 }
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -198,7 +224,7 @@ fn authenticator_is_send_sync_and_exposes_der_public_key() {
     let der = auth.public_key_der();
     assert!(!der.is_empty());
     // DER 必须能被解析回 RSA 公钥（1024-bit）。
-    let public_key = Rsa::public_key_from_der(der).expect("public_key_der must be valid DER");
+    let public_key = PublicKey::from_public_key_der(der).expect("public_key_der must be valid DER");
     assert_eq!(public_key.size(), 128);
 }
 
@@ -231,7 +257,7 @@ fn decrypt_login_key_roundtrips_and_validates() {
         "got {err:?}"
     );
 
-    // 非法密文必须失败。注意 OpenSSL 3.2+ 对 RSA PKCS1 采用 implicit rejection：
+    // 非法密文必须失败。注意 PKCS#1 v1.5 implicit rejection：
     // 非法 padding 不一定返回 InvalidKey，而是得到伪随机明文（表现为 token 不匹配或长度非法）。
     let garbage = vec![0xAA_u8; 16];
     let err = auth.decrypt_login_key(&garbage, &enc_token, &token).unwrap_err();

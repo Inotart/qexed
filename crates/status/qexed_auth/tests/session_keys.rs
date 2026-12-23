@@ -12,6 +12,31 @@ use qexed_auth::session_keys::{
 use qexed_auth::{AuthError, Authenticator, SessionVerifier};
 use qexed_packet::net_types::GameProfile;
 
+struct TestRng;
+
+impl rand_core::TryRng for TestRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0_u8; 4];
+        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0_u8; 8];
+        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::getrandom(dst).expect("system random should be available");
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for TestRng {}
+
 // ─────────────────────────── 固定向量工具 ───────────────────────────
 
 fn hex(s: &str) -> Vec<u8> {
@@ -409,9 +434,11 @@ fn peer_public_key_must_be_x25519_spki_der() {
         );
     }
 
-    // 其它算法公钥（Ed25519）必须被拒绝（曲线参数不是 X25519）。
-    let ed25519 = openssl::pkey::PKey::generate_ed25519().unwrap();
-    let ed_der = ed25519.public_key_to_der().unwrap();
+    // 其它算法公钥（Ed25519，SPKI OID 1.3.101.112）必须被拒绝。
+    let ed_der = hex(concat!(
+        "302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a",
+        "0ee172f3daa62325af021a68f707511a",
+    ));
     let err = derive_server_session(
         &server,
         "server",
@@ -428,8 +455,11 @@ fn peer_public_key_must_be_x25519_spki_der() {
     );
 
     // RSA 公钥同样必须被拒绝。
-    let rsa = openssl::rsa::Rsa::generate(1024).unwrap();
-    let rsa_der = rsa.public_key_to_der().unwrap();
+    let rsa_key = rsa::PrivateKey::new(&mut TestRng, 1024).unwrap();
+    let rsa_der = rsa::pkcs8::EncodePublicKey::to_public_key_der(&rsa_key.to_public_key())
+        .unwrap()
+        .as_bytes()
+        .to_vec();
     let err = derive_server_session(
         &server,
         "server",
