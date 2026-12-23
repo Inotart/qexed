@@ -32,8 +32,11 @@ pub use error::TranslateError;
 pub use packet::TranslatedPacket;
 pub use step::{IdentityStep, ProtocolStep, StepRegistry};
 pub use steps::{
-    DROP_CONFIGURATION_CLIENTBOUND, DROP_PLAY_CLIENTBOUND, DROP_PLAY_SERVERBOUND,
-    ProtocolStep772To773,
+    CLIENTBOUND_PROJECTORS, DROP_CONFIGURATION_CLIENTBOUND, DROP_PLAY_CLIENTBOUND,
+    DROP_PLAY_SERVERBOUND, G1_G2_SERVERBOUND_UPGRADERS, LEGACY_PLAY_CLIENTBOUND_PROJECTORS,
+    LEGACY_PLAY_PROTOCOLS, LEGACY_PLAY_SERVERBOUND_UPGRADERS, LEGACY_PROTOCOLS, ProtocolStep340,
+    ProtocolStep772To773, ProtocolStepLegacy, ProtocolStepLegacyPlay, SERVERBOUND_UPGRADERS,
+    pack_version_for_protocol, registries_doc, tags_doc,
 };
 
 /// 权威语义层协议号（Minecraft 26.4.1）。

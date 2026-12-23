@@ -53,9 +53,25 @@ impl<'a> WireCursor<'a> {
         Ok(byte)
     }
 
+    pub fn read_u32(&mut self) -> Result<u32, TranslateError> {
+        let slice = self.read_bytes(4)?;
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
     pub fn read_i32(&mut self) -> Result<i32, TranslateError> {
         let slice = self.read_bytes(4)?;
         Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    pub fn read_f32(&mut self) -> Result<f32, TranslateError> {
+        Ok(f32::from_bits(self.read_u32()?))
+    }
+
+    pub fn read_f64(&mut self) -> Result<f64, TranslateError> {
+        let slice = self.read_bytes(8)?;
+        let mut arr = [0_u8; 8];
+        arr.copy_from_slice(slice);
+        Ok(f64::from_bits(u64::from_be_bytes(arr)))
     }
 
     pub fn read_i64(&mut self) -> Result<i64, TranslateError> {
@@ -114,6 +130,14 @@ pub(crate) fn write_bool(buf: &mut BytesMut, value: bool) {
 
 pub(crate) fn write_i32(buf: &mut BytesMut, value: i32) {
     buf.extend_from_slice(&value.to_be_bytes());
+}
+
+pub(crate) fn write_f32(buf: &mut BytesMut, value: f32) {
+    buf.extend_from_slice(&value.to_bits().to_be_bytes());
+}
+
+pub(crate) fn write_f64(buf: &mut BytesMut, value: f64) {
+    buf.extend_from_slice(&value.to_bits().to_be_bytes());
 }
 
 pub(crate) fn write_i64(buf: &mut BytesMut, value: i64) {

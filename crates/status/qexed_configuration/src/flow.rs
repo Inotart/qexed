@@ -3,14 +3,16 @@
 //! 权威数据来自 `data/779/{registries.json,tags.json}`（由 `tools/extract_registry.py`
 //! 从 Mojang `server-26.4.1.jar` 离线抽取，34 项动态注册表 601 条 + 16 组 tags）。
 //!
-//! 线格式（全部帧按 779 Clientbound 包名查表构造；778 客户端由 `qexed_translate`
-//! 的 Configuration 阶段钩子按 778 表转换，779 直通）：
+//! 线格式（全部帧按 779 Clientbound 包名查表构造；764..=778 客户端由
+//! `qexed_translate` 的 Configuration 阶段钩子按目标表转换，779 直通）：
 //! 1. `minecraft:custom_payload`("minecraft:brand", String("qexed"))；
 //! 2. `minecraft:update_enabled_features`(["minecraft:vanilla"])；
-//! 3. `minecraft:select_known_packs`([minecraft:core/26.4.1])；
-//! 4. 宽容循环等待客户端 `select_known_packs`（15s KeepAlive / 30s 无活动 / 60s 总超时）；
-//! 5. N × `minecraft:registry_data`：String(id) + VarInt(count) + count×
-//!    (String(entry_id) + bool(has_nbt) + [0x0A + 匿名 NBT Compound])；
+//! 3. `minecraft:select_known_packs`([minecraft:core/26.4.1])（766..=779；764/765 无此包，跳过）；
+//! 4. 宽容循环等待客户端 `select_known_packs`（15s KeepAlive / 30s 无活动 / 60s 总超时；
+//!    764/765 无此包，跳过）；
+//! 5. `minecraft:registry_data`：764/765 为单帧匿名 NBT compound（ID 5，由转译器按
+//!    目标快照投影 19 注册表 / 927 条全量 NBT）；766..=779 为 N × String(id) +
+//!    VarInt(count) + count×(String(entry_id) + bool(has_nbt) + [0x0A + 匿名 NBT Compound])；
 //!    客户端选中 minecraft:core 时只发 entry_id（bool=false）；
 //! 6. `minecraft:update_tags`：VarInt(groups) + group×(String(registry) + VarInt(tags)
 //!    + tag×(String(name) + VarInt(ids) + ids×VarInt))；
@@ -364,27 +366,43 @@ where
     write_string(&mut features, "minecraft:vanilla");
     send_frame(sink, "minecraft:update_enabled_features", &features).await?;
 
-    // 3) select_known_packs（服务端声明 minecraft:core/26.4.1）
-    let mut known = Vec::new();
-    write_varint(&mut known, 1);
-    write_string(&mut known, "minecraft");
-    write_string(&mut known, "core");
-    write_string(&mut known, MC_VERSION);
-    send_frame(sink, "minecraft:select_known_packs", &known).await?;
-    sink.flush().await?;
+    // 764/765 有 Configuration 阶段，但无 select_known_packs 包，且 registry_data
+    // 为单帧匿名 NBT compound；此时跳过步骤 3/4，步骤 5 发一帧 779 权威触发帧，
+    // 由转译器按目标快照无状态投影为完整 NBT compound（ID 5）。
+    let protocol = sink.effective_protocol()? as i32;
+    let nbt_registry_data = protocol <= 765;
 
-    // 4) 客户端 known_packs 协商
-    let accepts_core_pack = wait_known_packs(packets, sink).await?;
-    let include_full = !accepts_core_pack;
+    let include_full = if nbt_registry_data {
+        // 3+4) 764/765 无 known_packs 协商，不发送 select_known_packs、不等待回应。
+        true
+    } else {
+        // 3) select_known_packs（服务端声明 minecraft:core/26.4.1）
+        let mut known = Vec::new();
+        write_varint(&mut known, 1);
+        write_string(&mut known, "minecraft");
+        write_string(&mut known, "core");
+        write_string(&mut known, MC_VERSION);
+        send_frame(sink, "minecraft:select_known_packs", &known).await?;
+        sink.flush().await?;
 
-    // 5) N 个 registry_data（条数与顺序完全跟随 data/779/registries.json，
+        // 4) 客户端 known_packs 协商
+        let accepts_core_pack = wait_known_packs(packets, sink).await?;
+        !accepts_core_pack
+    };
+
+    // 5) registry_data：764/765 为单帧匿名 NBT compound（由转译器从目标快照投影）；
+    //    766..=779 为 N 帧（条数与顺序完全跟随 data/779/registries.json，
     //    按 entry_id 字母序 = 客户端 protocol_id）
-    let registries = registries_doc()["registries"]
-        .as_object()
-        .ok_or_else(|| ConfigurationError::InvalidData("registries not object".into()))?;
-    for (registry_id, entries) in registries {
-        let payload = registry_data_payload(registry_id, entries, include_full)?;
-        send_frame(sink, "minecraft:registry_data", &payload).await?;
+    if nbt_registry_data {
+        send_frame(sink, "minecraft:registry_data", &[]).await?;
+    } else {
+        let registries = registries_doc()["registries"]
+            .as_object()
+            .ok_or_else(|| ConfigurationError::InvalidData("registries not object".into()))?;
+        for (registry_id, entries) in registries {
+            let payload = registry_data_payload(registry_id, entries, include_full)?;
+            send_frame(sink, "minecraft:registry_data", &payload).await?;
+        }
     }
 
     // 6) update_tags（含强制注入的 damage_type/is_fire）

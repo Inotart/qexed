@@ -1,13 +1,14 @@
 //! qexed_door 可运行入口：监听 TCP，按全版本流程处理 status / login，
-//! 778/779 完成 Configuration 后进入 Play；764..=777 进入 Configuration 后立即踢出；
-//! 4..=763 在 Login 阶段原地断开。
+//! 764..=779 完成 Configuration 后进入 Play；340 与 G1..G13 共 37 个协议无 Configuration，
+//! 注册 `Stage::Play` 的 `ProtocolStep340` / `ProtocolStepLegacyPlay` 转译链后进 779 基准 Play
+//! （4..=779 全 54 协议无配置阶段踢出）。
 //!
 //! 环境变量：
 //! - `QEXED_BIND`（默认 `0.0.0.0:25565`）
 //! - `QEXED_MOTD`（默认 `A Qexed Server`）
 //! - `QEXED_ONLINE_MODE`（默认 `false`；`true`/`1` 启用正版校验）
 //! - `QEXED_COMPRESSION_THRESHOLD`（默认 `256`；负数关闭压缩）
-//! - `QEXED_KICK_MESSAGE`（默认 `This server is not accepting players yet.`）
+//! - `QEXED_KICK_MESSAGE`（默认 `This server is not accepting players yet.`；仅用于防御性兜底断开文案）
 //! - `QEXED_MIN_PROTOCOL`（默认 `4`）
 //! - `QEXED_MAX_PROTOCOL`（默认 `779`）
 

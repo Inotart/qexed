@@ -1,0 +1,35 @@
+# 官方 Minecraft 26.4.1 (protocol 779) 黄金字节，精确提取自 tests/oracle/probe2.log 与 probe3.log
+# category: protocol=包 ID+payload 全量编码; payload=STREAM_CODEC 无 ID 前缀; frame=帧层 golden
+category	stage	direction	name	hex	description
+protocol	HANDSHAKING	SERVERBOUND	minecraft:intention	008b06096c6f63616c686f737463dd02	HANDSHAKE/SB ClientIntentionPacket
+payload	HANDSHAKING	SERVERBOUND	minecraft:intention	8b06096c6f63616c686f737463dd02	STREAM_CODEC ClientIntentionPacket (FriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+protocol	STATUS	SERVERBOUND	minecraft:status_request	00	STATUS/SB ServerboundStatusRequestPacket
+protocol	STATUS	CLIENTBOUND	minecraft:status_response	00627b226465736372697074696f6e223a225165786564222c22706c6179657273223a7b226d6178223a302c226f6e6c696e65223a32307d2c2276657273696f6e223a7b226e616d65223a2232362e342e31222c2270726f746f636f6c223a3737397d7d	STATUS/CB ClientboundStatusResponsePacket
+protocol	LOGIN	SERVERBOUND	minecraft:hello	0005537465766512345678123456789abcdef012345678	LOGIN/SB ServerboundHelloPacket
+payload	LOGIN	SERVERBOUND	minecraft:hello	05537465766512345678123456789abcdef012345678	STREAM_CODEC ServerboundHelloPacket (FriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+protocol	LOGIN	CLIENTBOUND	minecraft:setup_compression	038002	LOGIN/CB ClientboundSetupCompressionPacket
+protocol	CONFIGURATION	CLIENTBOUND	minecraft:finish_configuration	03	CONFIG/CB ClientboundFinishConfigurationPacket
+protocol	CONFIGURATION	SERVERBOUND	minecraft:finish_configuration	03	CONFIG/SB ServerboundFinishConfigurationPacket
+protocol	CONFIGURATION	CLIENTBOUND	minecraft:registry_data	07156d696e6563726166743a64616d6167655f7479706500	CONFIG/CB ClientboundRegistryDataPacket
+payload	CONFIGURATION	CLIENTBOUND	minecraft:registry_data	156d696e6563726166743a64616d6167655f7479706500	STREAM_CODEC ClientboundRegistryDataPacket (FriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+protocol	CONFIGURATION	CLIENTBOUND	minecraft:keep_alive	0400000000075bcd15	CONFIG/CB ClientboundKeepAlivePacket
+protocol	CONFIGURATION	SERVERBOUND	minecraft:keep_alive	04ffffffffffffffd6	CONFIG/SB ServerboundKeepAlivePacket
+protocol	PLAY	CLIENTBOUND	minecraft:keep_alive	2e000000003ade68b1	PLAY/CB ClientboundKeepAlivePacket (common)
+protocol	PLAY	SERVERBOUND	minecraft:keep_alive	1cffffffffffffff9d	PLAY/SB ServerboundKeepAlivePacket (common)
+protocol	PLAY	CLIENTBOUND	minecraft:set_default_spawn_position	64136d696e6563726166743a6f766572776f726c6400000000000000000000000000000000	PLAY/CB ClientboundSetDefaultSpawnPositionPacket
+payload	PLAY	CLIENTBOUND	minecraft:set_default_spawn_position	136d696e6563726166743a6f766572776f726c6400000000000000000000000000000000	STREAM_CODEC ClientboundSetDefaultSpawnPositionPacket (FriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+protocol	PLAY	CLIENTBOUND	minecraft:set_health	6b41a00000133f000000	PLAY/CB ClientboundSetHealthPacket
+protocol	PLAY	CLIENTBOUND	minecraft:system_chat	7d08000b68656c6c6f20716578656400	PLAY/CB ClientboundSystemChatPacket
+payload	PLAY	CLIENTBOUND	minecraft:system_chat	08000b68656c6c6f20716578656400	STREAM_CODEC ClientboundSystemChatPacket (RegistryFriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+protocol	PLAY	CLIENTBOUND	minecraft:set_time	74000000000000177000	PLAY/CB ClientboundSetTimePacket
+protocol	PLAY	CLIENTBOUND	minecraft:update_tags	8a0100	PLAY/CB ClientboundUpdateTagsPacket (empty)
+protocol	PLAY	SERVERBOUND	minecraft:set_carried_item	360003	PLAY/SB ServerboundSetCarriedItemPacket
+payload	PLAY	SERVERBOUND	minecraft:set_carried_item	0003	STREAM_CODEC ServerboundSetCarriedItemPacket (FriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+protocol	PLAY	SERVERBOUND	minecraft:set_creative_mode_slot	39000500	PLAY/SB ServerboundSetCreativeModeSlotPacket (ctx=true)
+payload	PLAY	SERVERBOUND	minecraft:set_creative_mode_slot	000500	STREAM_CODEC ServerboundSetCreativeModeSlotPacket (RegistryFriendlyByteBuf) (STREAM_CODEC payload-only, 无 ID 前缀)
+frame	-	-	varint21_length_field	03000102	ProbePkt3 FRAME_ENCODER: raw=000102 -> framed=03000102; FRAME_DECODER 反向
+frame	-	-	compression_below_threshold_256	0000ff0102	ProbePkt3 COMPRESSION_ENCODER(256): raw=00ff0102 -> compressed=0000ff0102; COMPRESSION_DECODER 反向
+frame	-	-	compression_above_threshold_256	8008789c73741c05a360148c540000a4780410	ProbePkt3 COMPRESSION roundtrip above-threshold: raw=1024B A -> 19B; hex 由官方 CompressionEncoder(256) 实测导出
+frame	-	-	aes_cfb8_cipher	8551a624f639676ac270a6b67653c0c9	ProbePkt3 CIPHER AES/CFB8/NoPadding: key=32B 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff (AES-256), iv=00112233445566778899aabbccddeeff, plain=008b06096c6f63616c686f737463dd02 -> cipher; hex 由官方 StreamCryptoUtils.getCipher 实测导出
+frame	HANDSHAKING	SERVERBOUND	minecraft:intention	10008b06096c6f63616c686f737463dd02	ProbePkt3 PIPELINE outbound handshake frame: Varint21LengthFieldPrepender + PacketEncoder(ClientIntentionPacket(779, localhost, 25565, LOGIN))
+frame	-	-	aes_cfb8_cipher_128	623bb7e47387ddf1af33d492d841dd98	ProbePkt3 CIPHER AES/CFB8/NoPadding (16B key/iv): key=iv=00112233445566778899aabbccddeeff, plain=008b06096c6f63616c686f737463dd02 -> cipher; hex 由官方 StreamCryptoUtils.getCipher 实测导出

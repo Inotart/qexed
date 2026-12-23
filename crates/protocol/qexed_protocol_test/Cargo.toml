@@ -9,3 +9,14 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+qexed_packet.workspace = true
+qexed_packet_id_table.workspace = true
+qexed_nbt.workspace = true
+qexed_protocol.workspace = true
+qexed_network.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+openssl.workspace = true
+tokio.workspace = true

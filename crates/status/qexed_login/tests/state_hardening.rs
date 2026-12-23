@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use qexed_auth::{AuthConfig, Authenticator, offline_profile};
-use qexed_login::{LoginError, LoginOutcome, LoginPhase, LoginStateCommit, LoginStateError, handle_login};
+use qexed_login::{
+    DIRECT_PLAY_PROTOCOLS, LoginError, LoginOutcome, LoginPhase, LoginStateCommit, LoginStateError,
+    handle_login,
+};
 use qexed_network::{ConnectionState, Direction, PacketSink, PacketStream, Stage};
 use qexed_packet::PacketReader;
 use qexed_packet::net_types::VarInt;
@@ -206,7 +209,11 @@ async fn offline_legacy_server_connection_state_never_enables_encryption() {
     let settings = offline_settings();
     let auth = Arc::new(Authenticator::new_mojang(AuthConfig::default()).unwrap());
 
-    for &protocol in &[4, 47, 340, 764, 777] {
+    for protocol in DIRECT_PLAY_PROTOCOLS
+        .iter()
+        .copied()
+        .chain([764, 777])
+    {
         let (client_io, server_io) = tokio::io::duplex(8192);
         let (server_read, server_write) = tokio::io::split(server_io);
         let (client_read, client_write) = tokio::io::split(client_io);
@@ -264,6 +271,49 @@ async fn offline_legacy_server_connection_state_never_enables_encryption() {
                     .await
                     .unwrap();
             }
+            759 => {
+                client_sink
+                    .send_by_name(
+                        "minecraft:hello",
+                        Stage::Login,
+                        Direction::Serverbound,
+                        qexed_protocol::packets::hello::HelloLayout5 {
+                            username: "Alice".to_string(),
+                            signature: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            760 => {
+                client_sink
+                    .send_by_name(
+                        "minecraft:hello",
+                        Stage::Login,
+                        Direction::Serverbound,
+                        qexed_protocol::packets::hello::HelloLayout6 {
+                            username: "Alice".to_string(),
+                            signature: None,
+                            player_uuid_opt: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            761..=763 => {
+                client_sink
+                    .send_by_name(
+                        "minecraft:hello",
+                        Stage::Login,
+                        Direction::Serverbound,
+                        qexed_protocol::packets::hello::HelloLayout7 {
+                            username: "Alice".to_string(),
+                            player_uuid_opt: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
             764..=777 => {
                 client_sink
                     .send_by_name(
@@ -302,20 +352,71 @@ async fn offline_legacy_server_connection_state_never_enables_encryption() {
         );
         assert!(!client_state.is_encryption_enabled());
 
-        if protocol < 764 {
-            use qexed_protocol::packets::login_disconnect::LoginDisconnectLayout1;
-            let expected_id = protocol_id_of_packet(
+        if DIRECT_PLAY_PROTOCOLS.contains(&protocol) {
+            use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
+            use qexed_protocol::packets::login_finished::{
+                LoginFinishedLayout1, LoginFinishedLayout2, LoginFinishedLayout3,
+            };
+
+            let finished_id = protocol_id_of_packet(
                 protocol as u32,
                 Stage::Login,
                 Direction::Clientbound,
-                "minecraft:login_disconnect",
+                "minecraft:login_finished",
             )
             .unwrap();
-            assert_eq!(first_id.0, expected_id, "protocol {protocol}");
-            let pkt: LoginDisconnectLayout1 =
-                PacketReader::new(&mut slice).deserialize().unwrap();
-            let json: serde_json::Value = serde_json::from_str(&pkt.reason).unwrap();
-            assert_eq!(json["text"], settings.kick_message, "protocol {protocol}");
+            assert_eq!(finished_id, 2, "protocol {protocol} login_finished CB ID");
+            // 协议 4/5 的 login.clientbound 无 login_compression：首帧即 login_finished，压缩未激活。
+            let frame = if protocol >= 47 {
+                let compression_id = protocol_id_of_packet(
+                    protocol as u32,
+                    Stage::Login,
+                    Direction::Clientbound,
+                    "minecraft:login_compression",
+                )
+                .unwrap();
+                assert_eq!(first_id.0, compression_id, "protocol {protocol}");
+                let pkt: LoginCompressionLayout1 =
+                    PacketReader::new(&mut slice).deserialize().unwrap();
+                assert_eq!(pkt.threshold.0, 256, "protocol {protocol}");
+                client_state.set_compression_threshold(256);
+                client_packets.read_packet().await.unwrap().unwrap()
+            } else {
+                assert_eq!(first_id.0, finished_id, "protocol {protocol}");
+                assert_eq!(client_state.compression_threshold(), None, "protocol {protocol}");
+                first.clone()
+            };
+            let mut slice: &[u8] = &frame;
+            let id: VarInt = PacketReader::new(&mut slice).deserialize().unwrap();
+            assert_eq!(id.0, finished_id, "protocol {protocol}");
+            let expected = offline_profile("Alice");
+            match protocol {
+                4..=578 => {
+                    let finished: LoginFinishedLayout1 =
+                        PacketReader::new(&mut slice).deserialize().unwrap();
+                    assert_eq!(
+                        finished.uuid_str,
+                        expected.uuid.hyphenated().to_string()
+                    );
+                    assert_eq!(finished.uuid_str.len(), 36, "protocol {protocol} LoginSuccess uuid_str must be 36 chars");
+                    assert_eq!(finished.uuid_str.matches('-').count(), 4, "protocol {protocol} LoginSuccess uuid_str must be 8-4-4-4-12");
+                    assert_eq!(finished.username, "Alice");
+                }
+                735..=758 => {
+                    let finished: LoginFinishedLayout2 =
+                        PacketReader::new(&mut slice).deserialize().unwrap();
+                    assert_eq!(finished.uuid, expected.uuid, "protocol {protocol} Layout2 UUID");
+                    assert_eq!(finished.username, "Alice");
+                }
+                759..=763 => {
+                    let finished: LoginFinishedLayout3 =
+                        PacketReader::new(&mut slice).deserialize().unwrap();
+                    assert_eq!(finished.game_profile, expected, "protocol {protocol} Layout3 profile");
+                    assert!(finished.game_profile.properties.is_empty());
+                }
+                other => panic!("unexpected DIRECT_PLAY_PROTOCOLS entry {other}"),
+            }
+            assert!(!client_state.is_encryption_enabled());
         } else {
             use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
             use qexed_protocol::packets::login_finished::{LoginFinishedLayout3, LoginFinishedLayout5};
@@ -360,16 +461,18 @@ async fn offline_legacy_server_connection_state_never_enables_encryption() {
             }
             assert!(!client_state.is_encryption_enabled());
 
-            client_sink
-                .send_by_name(
-                    "minecraft:login_acknowledged",
-                    Stage::Login,
-                    Direction::Serverbound,
-                    LoginAcknowledgedLayout1 {},
-                )
-                .await
-                .unwrap();
-            client_sink.flush().await.unwrap();
+            if protocol >= 764 {
+                client_sink
+                    .send_by_name(
+                        "minecraft:login_acknowledged",
+                        Stage::Login,
+                        Direction::Serverbound,
+                        LoginAcknowledgedLayout1 {},
+                    )
+                    .await
+                    .unwrap();
+                client_sink.flush().await.unwrap();
+            }
         }
 
         let outcome = tokio::time::timeout(Duration::from_secs(3), server)
@@ -377,7 +480,9 @@ async fn offline_legacy_server_connection_state_never_enables_encryption() {
             .expect("server task timeout")
             .expect("server task join error");
         match outcome {
-            Ok(LoginOutcome::Disconnected) if protocol < 764 => {}
+            Ok(LoginOutcome::EnteredPlay(profile)) if DIRECT_PLAY_PROTOCOLS.contains(&protocol) => {
+                assert_eq!(profile, offline_profile("Alice"));
+            }
             Ok(LoginOutcome::EnteredConfiguration(profile)) if protocol >= 764 => {
                 assert_eq!(profile, offline_profile("Alice"));
             }
@@ -399,9 +504,97 @@ async fn offline_legacy_server_connection_state_never_enables_encryption() {
         assert!(!client_state.is_encryption_enabled());
         assert_eq!(
             final_compression,
-            if protocol >= 764 { Some(256) } else { None },
+            if protocol >= 764 || (protocol >= 47 && DIRECT_PLAY_PROTOCOLS.contains(&protocol)) {
+                Some(256)
+            } else {
+                None
+            },
             "protocol {protocol}: legacy compression timing"
         );
         drop(client_sink);
     }
+}
+
+/// 回归断言：1.12.2（340）官方 `SPacketLoginSuccess` 调用
+/// `UUID.fromString(buf.readString(36))`，只接受 36 位 `8-4-4-4-12` 带横杠 UUID。
+#[tokio::test]
+async fn login_success_340_uuid_str_is_hyphenated_36() {
+    let settings = offline_settings();
+    let auth = Arc::new(Authenticator::new_mojang(AuthConfig::default()).unwrap());
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, client_write) = tokio::io::split(client_io);
+
+    let server_state = ConnectionState::new(340);
+    let mut server_packets =
+        PacketStream::with_connection_state(server_read, server_state.clone());
+    let mut server_sink = PacketSink::with_connection_state(server_write, server_state.clone());
+    let settings_clone = settings.clone();
+    let auth_clone = auth.clone();
+    let server = tokio::spawn(async move {
+        handle_login(
+            &mut server_packets,
+            &mut server_sink,
+            &settings_clone,
+            &auth_clone,
+            None,
+        )
+        .await
+    });
+
+    let client_state = ConnectionState::new(340);
+    let mut client_packets = PacketStream::with_connection_state(client_read, client_state.clone());
+    let mut client_sink = PacketSink::with_connection_state(client_write, client_state.clone());
+    client_sink
+        .send_by_name(
+            "minecraft:hello",
+            Stage::Login,
+            Direction::Serverbound,
+            qexed_protocol::packets::hello::HelloLayout4 {
+                username: "Alice".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+    client_sink.flush().await.unwrap();
+
+    let first = client_packets.read_packet().await.unwrap().unwrap();
+    let compression_id = protocol_id_of_packet(
+        340,
+        Stage::Login,
+        Direction::Clientbound,
+        "minecraft:login_compression",
+    )
+    .unwrap();
+    let mut slice: &[u8] = &first;
+    let first_id: VarInt = PacketReader::new(&mut slice).deserialize().unwrap();
+    assert_eq!(first_id.0, compression_id);
+    client_state.set_compression_threshold(256);
+
+    let frame = client_packets.read_packet().await.unwrap().unwrap();
+    let finished_id = protocol_id_of_packet(
+        340,
+        Stage::Login,
+        Direction::Clientbound,
+        "minecraft:login_finished",
+    )
+    .unwrap();
+    let mut slice: &[u8] = &frame;
+    let finished_id_actual: VarInt = PacketReader::new(&mut slice).deserialize().unwrap();
+    assert_eq!(finished_id_actual.0, finished_id);
+    let finished: qexed_protocol::packets::login_finished::LoginFinishedLayout1 =
+        PacketReader::new(&mut slice).deserialize().unwrap();
+    assert_eq!(finished.uuid_str.len(), 36, "LoginSuccess uuid_str must be 36 chars");
+    assert_eq!(finished.uuid_str.matches('-').count(), 4, "LoginSuccess uuid_str must contain 4 hyphens");
+    let groups: Vec<&str> = finished.uuid_str.split('-').collect();
+    assert_eq!(
+        groups.iter().map(|g| g.len()).collect::<Vec<_>>(),
+        vec![8, 4, 4, 4, 12],
+        "LoginSuccess uuid_str must be 8-4-4-4-12"
+    );
+    assert!(groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_hexdigit())));
+    assert_eq!(Uuid::parse_str(&finished.uuid_str).unwrap(), offline_profile("Alice").uuid);
+    assert_eq!(finished.uuid_str, offline_profile("Alice").uuid.hyphenated().to_string());
+    assert_eq!(finished.username, "Alice");
+    assert!(matches!(server.await.unwrap(), Ok(LoginOutcome::EnteredPlay(_))));
 }

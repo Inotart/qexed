@@ -9,9 +9,14 @@
 //! 3. 分流：
 //!    - `next_state == 1` → [`qexed_status::handle_status`]；
 //!    - `next_state == 2|3` → [`qexed_login::handle_login`] 成功后按协议分流：
-//!      779 走 779 基准 Configuration → Play；778 经 `qexed_translate` 配置阶段钩子
-//!      走同一 779 基准 Configuration → Play；764..=777 在 Configuration 阶段
-//!      [`qexed_configuration::kick_player`] 踢出；<764 在 Login 阶段原地断开；
+//!      779 走 779 基准 Configuration → Play；778 经 `qexed_translate` 默认 IdentityStep
+//!      链走同一 779 基准 Configuration → Play；764..=777 经含
+//!      `ProtocolStepLegacy` 的转译链完成 779 基准 Configuration → Play（权威快照投影、
+//!      764/765 单帧 NBT registry_data 与 Play login 重编码）；
+//!      340 无 Configuration，Login 成功后注册含 `ProtocolStep340` 的 `Stage::Play`
+//!      转译链，经 779 权威基准 Play 帧投影进入 1.12.2 Play；G1..G13 共 37 个协议
+//!      注册 `ProtocolStepLegacyPlay::chain_excluding_for(protocol)` 经同一 779 基准进 Play
+//!      （4..=779 全 54 协议无配置阶段踢出）；
 //!    - 其它 → 关闭并返回错误。
 //!
 //! 所有错误路径仅关闭当前连接，不影响 accept 循环。
@@ -183,7 +188,7 @@ impl Door {
     }
 }
 
-/// 处理一条客户端连接：handshake → status / (login → configuration → play 或踢出) → 关闭。
+/// 处理一条客户端连接：handshake → status / (login → [configuration →] play，失败时断开) → 关闭。
 ///
 /// 连接内所有错误路径只会关闭当前连接并返回错误，不会 panic。
 pub async fn handle_connection(
@@ -266,6 +271,28 @@ pub async fn handle_connection(
             .await;
 
             match outcome {
+                // 340 与 G1..G13 共 37 个协议：无 Configuration、无 login_acknowledged；
+                // Login 完成后注册 Stage::Play 的真实跳转译链，779 基准帧投影为客户端协议帧。
+                Ok(qexed_login::LoginOutcome::EnteredPlay(profile)) => {
+                    let chain = if protocol == 340 {
+                        qexed_translate::ProtocolStep340::chain_excluding()
+                    } else {
+                        qexed_translate::ProtocolStepLegacyPlay::chain_excluding_for(protocol)
+                    };
+                    let translator = Arc::new(
+                        qexed_translate::NetworkTranslator::with_chain_for_stage(
+                            protocol,
+                            chain,
+                            Stage::Play,
+                        ),
+                    );
+                    state.set_translator(Some(translator.clone()));
+                    qexed_play::handle_play(
+                        &mut packets, &mut sink, &profile, protocol, &settings,
+                    )
+                    .await?;
+                    let _ = translator;
+                }
                 Ok(qexed_login::LoginOutcome::EnteredConfiguration(profile)) => match protocol {
                     // 779：779 原生基准配置流程 → Play。
                     779 => {
@@ -298,12 +325,25 @@ pub async fn handle_connection(
                         )
                         .await?;
                     }
-                    // 764..=777：保持现有 configuration 立即 kick_player，绝不注册 translator。
+                    // 764..=777：配置阶段注册含 ProtocolStepLegacy 的转译链，
+                    // 779 权威帧由钩子按目标协议快照投影后写出；配置完成后切 Play 阶段继续。
                     764..=777 => {
-                        qexed_configuration::kick_player(
-                            &mut sink,
-                            protocol,
-                            &settings.kick_message,
+                        let chain = qexed_translate::ProtocolStepLegacy::chain_excluding_for(protocol);
+                        let translator = Arc::new(
+                            qexed_translate::NetworkTranslator::with_chain_for_stage(
+                                protocol,
+                                chain,
+                                qexed_packet_id_table::Stage::Configuration,
+                            ),
+                        );
+                        state.set_translator(Some(translator.clone()));
+                        qexed_configuration::handle_configuration(
+                            &mut packets, &mut sink, &settings, &profile,
+                        )
+                        .await?;
+                        translator.set_stage(qexed_packet_id_table::Stage::Play);
+                        qexed_play::handle_play(
+                            &mut packets, &mut sink, &profile, protocol, &settings,
                         )
                         .await?;
                     }
@@ -311,7 +351,7 @@ pub async fn handle_connection(
                         qexed_configuration::ConfigurationError::UnsupportedProtocol(other),
                     )),
                 },
-                // 4..=763：handle_login 已在 Login 阶段发送 login_disconnect，直接关闭。
+                // 兜底：4..=763 现已全量进 Play，Disconnected 分支仅保留兼容。
                 Ok(qexed_login::LoginOutcome::Disconnected) => {}
                 // 失败路径：handle_login 已尽力发送 login_disconnect；关闭当前连接并上报错误。
                 Err(err) => {

@@ -845,6 +845,17 @@ dependencies = [
 [[package]]
 name = "qexed_protocol_test"
 version = "0.0.1"
+dependencies = [
+ "bytes",
+ "flate2",
+ "openssl",
+ "qexed_nbt",
+ "qexed_network",
+ "qexed_packet",
+ "qexed_packet_id_table",
+ "qexed_protocol",
+ "tokio",
+]
 
 [[package]]
 name = "qexed_status"
@@ -876,6 +887,7 @@ dependencies = [
  "bytes",
  "qexed_network",
  "qexed_packet_id_table",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

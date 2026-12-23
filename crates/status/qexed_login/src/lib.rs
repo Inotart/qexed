@@ -3,13 +3,17 @@
 //! 按协议分三段：
 //!
 //! - **4..=763（无 Configuration 阶段）**：读 `minecraft:hello` 解出用户名；
-//!   离线模式直接、在线模式先走旧 RSA 加密握手 + 会话校验，然后原地发送
-//!   `minecraft:login_disconnect`（`settings.kick_message`）并关闭，返回
-//!   [`LoginOutcome::Disconnected`]（不发送 `login_finished` / `login_compression`）。
+//!   离线模式直接、在线模式先走旧 RSA 加密握手 + 会话校验。属于 [`DIRECT_PLAY_PROTOCOLS`]
+//!   全部 38 个协议（340 + P0 107..578 的 20 个 + P1 735..763 的 14 个 +
+//!   P2 G1/G2 的 4/5/47）走原生直进 Play 流程：可选 `login_compression`（仅协议 >= 47，
+//!   4/5 的 ID 表无该包，跳过压缩）→ `login_finished`（`send_login_finished_legacy_play`
+//!   按协议选 `LoginFinishedLayout1/2/3`，CB ID=2）→ 直接返回 [`LoginOutcome::EnteredPlay`]
+//!   （客户端不发 `login_acknowledged`）。
 //! - **764..=777（Configuration 阶段旧登录流程）**：
 //!   `hello` →（在线：`hello` CB 加密请求 → `key` SB → RSA 解密 → 双向 AES → 会话校验）
 //!   → 可选 `login_compression` → `login_finished` → `login_acknowledged`；
-//!   成功后返回 [`LoginOutcome::EnteredConfiguration`]，由调用方在 Configuration 阶段踢出。
+//!   成功后返回 [`LoginOutcome::EnteredConfiguration`]，由调用方经含 `ProtocolStepLegacy`
+//!   的转译链完成 779 基准 Configuration → Play（无配置阶段踢出）。
 //! - **778..=779（26.4 X25519/HKDF 新登录流程）**：
 //!   `hello` → `key` CB（salt/server_name/X25519 公钥/should_authenticate）→
 //!   `key` SB（client_key + integrity signature）→ 派生会话密钥并校验签名 →
@@ -42,6 +46,14 @@ use qexed_protocol::net_extra::ShortByteArray;
 use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
+
+/// 4..=763 全部 38 个「Login 原生直进 Play」协议集合
+/// （P2 G1/G2 4/5/47 + 340 + P0 G3..G6 共 20 个 + P1 NBT 族 G7..G13 共 14 个）。
+pub const DIRECT_PLAY_PROTOCOLS: &[i32] = &[
+    4, 5, 47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485,
+    490, 498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762,
+    763,
+];
 
 // ─────────────────────────── 错误 / 返回 ───────────────────────────
 
@@ -94,10 +106,16 @@ impl LoginError {
 /// Login 阶段正常结束时的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginOutcome {
+    /// [`DIRECT_PLAY_PROTOCOLS`] 中的协议：已发 `login_finished`，客户端收到后立即切 Play
+    /// （无 `login_acknowledged`）；调用方注册对应 `Stage::Play` 转译器后以 779 基准调用
+    /// `qexed_play::handle_play`（340 用 `ProtocolStep340`，其余用 `ProtocolStepLegacyPlay`）。
+    EnteredPlay(GameProfile),
     /// 764..=779：已收到 `login_acknowledged`，进入 Configuration 阶段；
-    /// 调用方按协议分流：778/779 走完 Configuration 进 Play，764..=777 踢出。
+    /// 调用方按协议分流：778/779 走 26.4 基准 Configuration 进 Play，764..=777 经
+    /// `ProtocolStepLegacy` 转译链走 779 基准 Configuration 进 Play（全部进 Play）。
     EnteredConfiguration(GameProfile),
-    /// 4..=763：已在 Login 阶段发送 `login_disconnect` 并应关闭连接。
+    /// 4..=763 中不在 [`DIRECT_PLAY_PROTOCOLS`] 的协议（当前为空集，4..=779 全段进 Play，
+    /// 仅保留防御性兜底路径）：已在 Login 阶段发送 `login_disconnect` 并应关闭连接。
     Disconnected,
 }
 
@@ -110,6 +128,7 @@ pub enum LoginOutcome {
 // | 流程 | 提交方法 | 发生时机（与加固前逐字一致） |
 // |---|---|---|
 // | 4..=777 在线 | `enable_legacy_encryption` | 收到 `key` SB、RSA 解密并校验 verify_token 之后 |
+// | 340 压缩 | `activate_legacy_compression` | 发出 `login_compression` 之后立即设置阈值 |
 // | 764..=777 压缩 | `activate_legacy_compression` | 发出 `login_compression` 之后立即设置阈值 |
 // | 778..=779 加密 | `on_options_applied` → `enable_directional_encryption` | 收到 `options_applied` 之后启用分方向 AES |
 // | 778..=779 压缩宣告 | `declare_26_4_compression` | 发出 `setup_compression` 之后，**不修改** ConnectionState |
@@ -122,7 +141,7 @@ pub enum LoginPhase {
     Plain,
     /// 旧 RSA 双向加密已生效（4..=777 在线模式）。
     LegacyEncrypted,
-    /// 旧流程 `login_compression` 发出后立即激活压缩（764..=777）。
+    /// 旧流程 `login_compression` 发出后立即激活压缩（340、764..=777）。
     LegacyCompressionActive,
     /// 26.4 已收到 `options_applied`，尚未安装分方向加密。
     OptionsApplied,
@@ -198,7 +217,7 @@ impl LoginStateCommit {
         Ok(())
     }
 
-    /// 764..=777：发送 `login_compression` 后立即激活压缩（沿用现状时机）。
+    /// 340 / 764..=777：发送 `login_compression` 后立即激活压缩（沿用现状时机）。
     pub fn activate_legacy_compression(&mut self, threshold: i32) -> Result<(), LoginStateError> {
         self.check(
             &[LoginPhase::Plain, LoginPhase::LegacyEncrypted],
@@ -357,7 +376,9 @@ pub async fn send_login_disconnect<W: AsyncWrite + Unpin>(
 /// 处理一次 Login 阶段会话。
 ///
 /// - `sink`/`packets` 共享的协议号必须已由调用方设置（`effective_protocol` 可用）；
-/// - 4..=763：发送 `login_disconnect`（`settings.kick_message`）后返回 [`LoginOutcome::Disconnected`]；
+/// - [`DIRECT_PLAY_PROTOCOLS`]：完成登录并发送 `login_finished` 后返回 [`LoginOutcome::EnteredPlay`]；
+/// - 4..=763（除 [`DIRECT_PLAY_PROTOCOLS`]；当前为空集，仅防御性兜底）：
+///   发送 `login_disconnect`（`settings.kick_message`）后返回 [`LoginOutcome::Disconnected`]；
 /// - 764..=779：完成登录（压缩/加密视配置与协议而定）后返回
 ///   [`LoginOutcome::EnteredConfiguration`]；
 /// - 协议不在 `settings.supported_protocols` 内或任一步失败：尽力发送 `login_disconnect`
@@ -395,6 +416,18 @@ async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut commit = LoginStateCommit::new(sink.connection_state());
 
     match protocol {
+        4..=763 if DIRECT_PLAY_PROTOCOLS.contains(&protocol) => {
+            handle_login_direct_play(
+                packets,
+                sink,
+                &mut commit,
+                settings,
+                authenticator,
+                peer_ip,
+                protocol,
+            )
+            .await
+        }
         4..=763 => {
             handle_login_immediate_kick(
                 packets,
@@ -475,8 +508,118 @@ async fn read_hello_username<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(username)
 }
 
-// ─────────────────────────── 4..=763：原地断开 ───────────────────────────
+// ─────────────────────────── 直进 Play（4..=763 子集） ───────────────────────────
 
+/// [`DIRECT_PLAY_PROTOCOLS`] 中的协议无 Configuration 阶段：`hello` →（在线：旧 RSA）→
+/// 可选 `login_compression`（发后立即激活压缩）→ `login_finished`（按协议选布局）→
+/// 直接返回 [`LoginOutcome::EnteredPlay`]（客户端不发 `login_acknowledged`）。
+#[allow(clippy::too_many_arguments)]
+async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    commit: &mut LoginStateCommit,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+    protocol: i32,
+) -> Result<LoginOutcome, LoginError> {
+    let username = read_hello_username(packets, sink, settings, protocol).await?;
+
+    let profile = if settings.online_mode {
+        online_rsa_auth(
+            packets,
+            sink,
+            commit,
+            settings,
+            authenticator,
+            peer_ip,
+            protocol,
+            &username,
+        )
+        .await?
+    } else {
+        offline_profile(&username)
+    };
+
+    let threshold = settings.compression_threshold;
+    // 协议 4/5（1.7.2–1.7.10）的 login.clientbound ID 表不含 minecraft:login_compression，
+    // 发送会抛 PacketIdNotFound；1.7 客户端无该包，跳过压缩。47（1.8）保持压缩。
+    if protocol >= 47 && threshold >= 0 {
+        use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
+        sink.send_by_name(
+            "minecraft:login_compression",
+            Stage::Login,
+            Direction::Clientbound,
+            LoginCompressionLayout1 {
+                threshold: VarInt(threshold),
+            },
+        )
+        .await?;
+        commit.activate_legacy_compression(threshold)?;
+    }
+
+    send_login_finished_legacy_play(sink, protocol, &profile).await?;
+    sink.flush().await?;
+    Ok(LoginOutcome::EnteredPlay(profile))
+}
+
+/// 发送 4..=763 的 `minecraft:login_finished`（CB id=2，按协议分派 3 种布局）：
+/// - `Layout1`（4..578）：`uuid_str:String`（36 位带横杠 `8-4-4-4-12`，`UUID.fromString` 兼容）+ `username:String`；
+/// - `Layout2`（735..758）：`uuid:UUID(16B)` + `username:String`；
+/// - `Layout3`（759..763）：`uuid:UUID(16B)` + `username:String` + 空 `properties:Array`（count=0）。
+async fn send_login_finished_legacy_play<W: AsyncWrite + Unpin>(
+    sink: &mut PacketSink<W>,
+    protocol: i32,
+    profile: &GameProfile,
+) -> Result<(), LoginError> {
+    use qexed_protocol::packets::login_finished::{
+        LoginFinishedLayout1, LoginFinishedLayout2, LoginFinishedLayout3,
+    };
+
+    match protocol {
+        4..=578 => {
+            sink.send_by_name(
+                "minecraft:login_finished",
+                Stage::Login,
+                Direction::Clientbound,
+                LoginFinishedLayout1 {
+                    uuid_str: profile.uuid.hyphenated().to_string(),
+                    username: profile.username.clone(),
+                },
+            )
+            .await?;
+        }
+        735..=758 => {
+            sink.send_by_name(
+                "minecraft:login_finished",
+                Stage::Login,
+                Direction::Clientbound,
+                LoginFinishedLayout2 {
+                    uuid: profile.uuid,
+                    username: profile.username.clone(),
+                },
+            )
+            .await?;
+        }
+        759..=763 => {
+            sink.send_by_name(
+                "minecraft:login_finished",
+                Stage::Login,
+                Direction::Clientbound,
+                LoginFinishedLayout3 {
+                    game_profile: profile.clone(),
+                },
+            )
+            .await?;
+        }
+        other => return Err(LoginError::UnsupportedProtocol(other)),
+    }
+    Ok(())
+}
+
+// ─────────────────────────── 4..=763：防御性兜底（当前不可达） ───────────────────────────
+
+/// 当前 4..=779 全覆盖，全部协议真进 Play；本函数已不可达，保留作为防御性兜底。
 async fn handle_login_immediate_kick<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     packets: &mut PacketStream<R>,
     sink: &mut PacketSink<W>,
@@ -503,7 +646,8 @@ async fn handle_login_immediate_kick<R: AsyncRead + Unpin, W: AsyncWrite + Unpin
         .await?;
     }
 
-    // 没有 Configuration 阶段：直接在 Login 阶段发断开包并关闭，不发 login_finished。
+    // 防御性兜底（当前不可达）：没有 Configuration 阶段时，直接在 Login 阶段发断开包并关闭，
+    // 不发 login_finished。
     send_login_disconnect(sink, &settings.kick_message).await?;
     Ok(LoginOutcome::Disconnected)
 }

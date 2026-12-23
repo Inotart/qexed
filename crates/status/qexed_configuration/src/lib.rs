@@ -1,11 +1,13 @@
 //! qexed_configuration：Configuration 阶段流程。
 //!
-//! - 779（26.4.1）：[`handle_configuration`] 按 v6 验证过的序列发送单份权威注册表与 tags，
-//!   完成 known_packs 协商并等待客户端 `finish_configuration` 后移交 Play；
-//! - 764..=777：[`kick_player`] 保留「进入即踢出」行为：
-//!   - 764（1.20.2）：`minecraft:disconnect` 的 `reason: String`（JSON 文本组件）；
-//!   - 765..=777：`minecraft:disconnect` 的 `reason: anonymousNbt`（`Tag::Compound{"text": reason}`）。
-//! - 778：服务端按 779 基准构造帧，由 `qexed_translate` 配置阶段钩子按 778 表转换后发出。
+//! - 764..=777：[`handle_configuration`] 经 `qexed_translate` 转译链完成权威注册表与 tags
+//!   投影并等待客户端 `finish_configuration` 后移交 Play（764/765 无 `select_known_packs`，
+//!   `registry_data` 为单帧匿名 NBT compound；766..=777 与 779 同线格式）；
+//! - 778/779：服务端按 779 基准构造帧，由 `qexed_translate` 配置阶段钩子按 778 表转换，
+//!   779 直通；
+//! - [`kick_player`] / [`kick_player_baseline`]：764（1.20.2）`minecraft:disconnect` 的
+//!   `reason: String`（JSON 文本组件），765..=779 为 `reason: anonymousNbt`
+//!   （`Tag::Compound{"text": reason}`）。
 
 mod flow;
 
@@ -24,6 +26,8 @@ pub use flow::handle_configuration;
 pub enum ConfigurationError {
     #[error("network error: {0}")]
     Network(#[from] TcpConnectError),
+    #[error(transparent)]
+    ProtocolVersion(#[from] qexed_network::ProtocolVersionError),
     #[error("unsupported protocol version: {0}")]
     UnsupportedProtocol(i32),
     #[error("timed out waiting for {0}")]
@@ -86,23 +90,33 @@ pub async fn kick_player<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// 在 778/779 基准 Configuration 失败路径发送 `minecraft:disconnect`（779 权威帧）。
+/// 在 Configuration 失败路径发送 `minecraft:disconnect`（779 权威帧 ID）。
 ///
 /// 包 ID 直接按 779 查表后经 [`PacketSink::send_raw`] 发出，由 `qexed_translate`
-/// 出站钩子按客户端协议转译一次；避免先按 778 查 ID 再被转译器当成 779 帧二次翻译。
-/// 764..=777 无 translator 的踢出路径仍使用 [`kick_player`]。
+/// 出站钩子按客户端协议转译一次；避免先按客户端协议查 ID 再被转译器当成 779 帧二次翻译。
+/// 764 reason 为 JSON 字符串，765..=779 为匿名 NBT（由 `sink.effective_protocol()` 判定）。
+/// 766..=777 的踢出路径由本函数按 779 权威帧发出，经转译器换 ID 后送达客户端。
 pub async fn kick_player_baseline<W: AsyncWrite + Unpin>(
     sink: &mut PacketSink<W>,
     reason: &str,
 ) -> Result<(), ConfigurationError> {
-    use qexed_protocol::packets::disconnect::Disconnect1_20_3ConfigurationClientbound;
+    use qexed_protocol::packets::disconnect::{
+        Disconnect1_20_2ConfigurationClientbound, Disconnect1_20_3ConfigurationClientbound,
+    };
 
+    let protocol = sink.effective_protocol()? as i32;
     let mut payload = bytes::BytesMut::new();
-    qexed_packet::PacketWriter::new(&mut payload)
-        .serialize(&Disconnect1_20_3ConfigurationClientbound {
+    let mut writer = qexed_packet::PacketWriter::new(&mut payload);
+    if protocol == 764 {
+        writer.serialize(&Disconnect1_20_2ConfigurationClientbound {
+            reason: serde_json::json!({ "text": reason }).to_string(),
+        })
+    } else {
+        writer.serialize(&Disconnect1_20_3ConfigurationClientbound {
             reason: text_component(reason),
         })
-        .map_err(|err| ConfigurationError::InvalidData(format!("encode disconnect: {err}")))?;
+    }
+    .map_err(|err| ConfigurationError::InvalidData(format!("encode disconnect: {err}")))?;
     sink.send_raw(flow::frame_of("minecraft:disconnect", &payload)?)
         .await?;
     sink.flush().await?;

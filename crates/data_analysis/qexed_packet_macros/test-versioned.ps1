@@ -35,6 +35,9 @@ try {
     # 协议层 compile_fail 文档测试：占位类型不得实现 Packet / PacketCodec。
     Invoke-Step "qexed_protocol --doc (compile_fail)" { cargo test -p qexed_protocol --doc }
 
+    # 官方 26.4.1（协议 779）实测 oracle：264 条 ID 全量对照 + 协议/帧层 golden。
+    Invoke-Step "qexed_protocol_test (官方 779 oracle)" { cargo test -p qexed_protocol_test }
+
     # 独立校验 bin：扫描 JSON 并集并逐项断言 Rust 侧类型存在。
     Invoke-Step "verify_packets (全量覆盖校验)" { cargo run -p qexed_protocol --bin verify_packets }
 
