@@ -1,0 +1,26 @@
+# 关键上下文与假设
+
+- 工作目录：`E:\code\qexed_r1`（git 仓库，工作区有预先存在的未提交修改，本任务未做任何提交）。
+- 无头原版客户端工程：`crates/protocol/qexed_protocol_test/headless_client/`
+  - 按 `QEXED_MC_VERSION` 门控 VanillaGradle 插件版本（`settings.gradle`）：
+    - 默认 `26.4.1`（协议 779）→ `org.spongepowered.gradle.vanilla:0.3.2`，`HeadlessVanillaClient.java`；
+    - `1.18.2`（协议 758）→ `org.spongepowered.gradle.vanilla:0.2.1`，`HeadlessVanillaClient118.java`；
+    - `1.17.1`（协议 756）→ `org.spongepowered.gradle.vanilla:0.2.1`，`HeadlessVanillaClient117.java`。
+  - JDK 25 工具链（`C:\Users\12198\.jdks\openjdk-25.0.2`）；`installRuntimeLibs` 收集运行期 jar 到 `build/runtime-libs/<mcVersion>/`，Rust 侧以 `java -cp "<dir>/*"` 启动；标准输出用 `QEXED_HEADLESS_REPORT:` 前缀标记单行 Gson JSON 报告。
+  - 26.4.1 直接驱动原版 `net.minecraft.network.Connection` + Netty 管线、`Bootstrap.bootStrap()`、`SharedConstants.tryDetectVersion()`、原版 `SessionKeyExchange`/`StreamCryptoUtils`、`RegistryDataCollector`，动态 `Proxy` 实现监听器；不实例化 `Minecraft` GUI，不调用 Mojang `SessionService.joinServer`。
+  - 1.18.2 驱动原版 `Connection.connectToServer` + `ClientIntentionPacket` + `ConnectionProtocol` 包注册表、原版 `Crypt` RSA/AES-CFB8、`setupCompression` 与 `ClientboundLoginPacket`/`DimensionType.CODEC`；需等待 `channelActive`（`connection.isConnected()`）并确认握手帧写出后再切换协议，否则 Netty 事件循环与协议属性存在竞态。1.18.2 用户名受原版 16 字符上限约束。
+  - 1.17.1 驱动原版 `Connection.connectToServer` + `ClientIntentionPacket` + `ConnectionProtocol` 包注册表、原版 `Crypt` RSA/AES-CFB8、`setupCompression` 与 `ClientboundLoginPacket`/`DimensionType.CODEC`（1.17.1 中 `getDimensionType()` 直接返回 `DimensionType`，无 `Holder.value()`）；需 `Bootstrap.bootStrap()` 后再访问 `DimensionType`。
+  - 并行运行库准备由 `vanilla_oracle::runtime_prep_lock()` 统一串行化，避免并发 gradle 冲突；`--all-versions-parallel`（`matrix.rs`）以有界并发一次跑完 54 协议。
+  - 环境变量覆盖：`QEXED_HEADLESS_CLIENT_DIR`、`QEXED_JAVA_HOME`。
+- 假设：离线测试跳过 Mojang 外网会话校验；在线分支由 `MockVerifier` 覆盖。
+- 关键 API 顺序：`SharedConstants.tryDetectVersion()` 必须先于 `SharedConstants.getCurrentVersion()`；`initiateServerboundStatusConnection`/`initiateServerboundPlayConnection` 只切协议，首包 `ServerboundStatusRequestPacket.INSTANCE` / `ServerboundHelloPacket` 需显式发送；`handleEnableOptions` 才对应 `ClientboundApplyOptionsPacket`，需回复 `ServerboundOptionsAppliedPacket.INSTANCE`。
+- VanillaGradle 支持边界（WorkBuddy 调研 `https://workbuddy.link/p/a4V13TZYzdf2goRiMJZqeV` + 本机实测）：
+  - Mojang 自 1.14.4 起发布 `client_mappings`/`server_mappings`（1.13.2 及更早完全没有），这是 VanillaGradle 0.2.x 与 Fabric Loom 起点定在 1.14.4 的根因；
+  - 0.2.x 最低 `19w36a` + 特例 `1.14.4`，无硬编码上限；本机 0.2.1 成功准备 1.18.2 JOINED 官方映射客户端；
+  - 0.3.x 最低 `26.1-snapshot-1`；
+  - 1.14.4 以下无官方映射，需 Legacy Fabric `legacy-looming`/RFG/Unimined 等社区方案，尚未实施；不存在"1.6.10"。
+  - 反射式 `VanillaFrameOracle`/ASM 仅作为捕获帧的辅助解码器，**不作为**全版本原版客户端覆盖证据；官方映射无头客户端真实覆盖为 26.4.1、1.18.2 与 1.17.1。
+  - --all-versions-parallel（`matrix.rs`）一次性并行跑完 54 协议：真实客户端 + 原版 codec 诊断 + 上述三个映射版无头客户端；gradle 准备由 `runtime_prep_lock()` 串行化。
+- 服务端 1.18.2 维度 NBT 修复：`CODEC_118_NBT`/`DIM_118_NBT` 含 `min_y=-64`、`height=384`、`logical_height=384`，且 `infiniburn="#minecraft:infiniburn_overworld"`（1.18.2 `TagKey.hashedCodec` 要求 `#` 前缀）；757/758 使用两者，759..=763 仅换用 codec，未用对应映射版原版客户端验证。
+- 服务端 1.17（755/756）维度 NBT 修复：`CODEC_117_NBT`(823 B)/`DIM_117_NBT`(293 B) 在 1.16.2 基础上补 `min_y=0`、`height=256`，`infiniburn` 仍为无 `#` 前缀的 `ResourceLocation`；1.17.1 原版 `DimensionType.DIRECT_CODEC` 与无头客户端实测接受并进入 Play。
+- 服务端修复：`qexed_door` 不支持协议时先读客户端 `hello`（最多 200ms）再发 `login_disconnect`，规避 Windows 上未读数据导致 RST 吞包；qexed_door 环境变量 `QEXED_BIND`、`QEXED_ONLINE_MODE`、`QEXED_COMPRESSION_THRESHOLD`。

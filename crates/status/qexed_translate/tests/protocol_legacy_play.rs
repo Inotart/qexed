@@ -1,4 +1,4 @@
-//! G1..G13（4/5/47 与 107..763 共 37 个协议）`ProtocolStepLegacyPlay` 字节级验收。
+﻿//! G1..G13（4/5/47 与 107..763 共 37 个协议）`ProtocolStepLegacyPlay` 字节级验收。
 //!
 //! 期望 hex 为独立字面量，来源：`notes-g1-g2.md` §0/§5、`notes-legacy-layouts.md` §1/§2.2/§2.3 与
 //! `cache/md_{1.7,1.8,1.9,1.9.2,1.13,1.14,1.15,1.16,1.16.2,1.17,1.18,1.19,1.19.4,1.20}_protocol.json`
@@ -131,6 +131,68 @@ const DIM_HEX: &str = concat!(
     "6b73010800076566666563747300136d696e6563726166743a6f766572776f726c640100096861735f72616964730103",
     "000e6c6f676963616c5f68656967687400000100060010636f6f7264696e6174655f7363616c653ff000000000000001",
     "0009756c7472617761726d0001000b6861735f6365696c696e670000",
+);
+
+/// 1.17 (755/756) `dimensionCodec` 823 B and `dimension` 293 B.
+const CODEC_117_HEX: &str = concat!(
+    "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e6563726166743a64",
+    "696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f76657277",
+    "6f726c640300026964000000000a0007656c656d656e7401000b7069676c696e5f73616665000100076e61747572616c0105",
+    "000d616d6269656e745f6c696768740000000008000a696e66696e696275726e001e6d696e6563726166743a696e66696e69",
+    "6275726e5f6f766572776f726c640100147265737061776e5f616e63686f725f776f726b730001000c6861735f736b796c69",
+    "676874010100096265645f776f726b73010800076566666563747300136d696e6563726166743a6f766572776f726c640100",
+    "096861735f7261696473010300056d696e5f79000000000300066865696768740000010003000e6c6f676963616c5f686569",
+    "67687400000100060010636f6f7264696e6174655f7363616c653ff0000000000000010009756c7472617761726d0001000b",
+    "6861735f6365696c696e67000000000a00186d696e6563726166743a776f726c6467656e2f62696f6d650800047479706500",
+    "186d696e6563726166743a776f726c6467656e2f62696f6d6509000576616c75650a000000010800046e616d6500106d696e",
+    "6563726166743a706c61696e730300026964000000000a0007656c656d656e7408000d70726563697069746174696f6e0004",
+    "7261696e0a000765666665637473030009736b795f636f6c6f720078a7ff03000f77617465725f666f675f636f6c6f720005",
+    "0533030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e6403",
+    "000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e65637261",
+    "66743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e7400000008000005000564657074",
+    "683e00000005000b74656d70657261747572653f4ccccd0500057363616c653d4ccccd050008646f776e66616c6c3ecccccd",
+    "08000863617465676f72790006706c61696e7300000000",
+);
+
+const DIM_117_HEX: &str = concat!(
+    "0a000001000b7069676c696e5f73616665000100076e61747572616c0105000d616d6269656e745f6c696768740000000008",
+    "000a696e66696e696275726e001e6d696e6563726166743a696e66696e696275726e5f6f766572776f726c64010014726573",
+    "7061776e5f616e63686f725f776f726b730001000c6861735f736b796c69676874010100096265645f776f726b7301080007",
+    "6566666563747300136d696e6563726166743a6f766572776f726c640100096861735f7261696473010300056d696e5f7900",
+    "0000000300066865696768740000010003000e6c6f676963616c5f68656967687400000100060010636f6f7264696e617465",
+    "5f7363616c653ff0000000000000010009756c7472617761726d0001000b6861735f6365696c696e670000",
+);
+
+
+/// 独立字面量：1.18+ `dimensionCodec` 824B NBT（`min_y=-64`, `height=384`, `logical_height=384`）。
+const CODEC_118_HEX: &str = concat!(
+    "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e6563726166743a64",
+    "696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f76657277",
+    "6f726c640300026964000000000a0007656c656d656e7401000b7069676c696e5f73616665000100076e61747572616c0105",
+    "000d616d6269656e745f6c696768740000000008000a696e66696e696275726e001f236d696e6563726166743a696e66696e",
+    "696275726e5f6f766572776f726c640100147265737061776e5f616e63686f725f776f726b730001000c6861735f736b796c",
+    "69676874010100096265645f776f726b73010800076566666563747300136d696e6563726166743a6f766572776f726c6401",
+    "00096861735f7261696473010300056d696e5f79ffffffc00300066865696768740000018003000e6c6f676963616c5f6865",
+    "6967687400000180060010636f6f7264696e6174655f7363616c653ff0000000000000010009756c7472617761726d000100",
+    "0b6861735f6365696c696e67000000000a00186d696e6563726166743a776f726c6467656e2f62696f6d6508000474797065",
+    "00186d696e6563726166743a776f726c6467656e2f62696f6d6509000576616c75650a000000010800046e616d6500106d69",
+    "6e6563726166743a706c61696e730300026964000000000a0007656c656d656e7408000d70726563697069746174696f6e00",
+    "047261696e0a000765666665637473030009736b795f636f6c6f720078a7ff03000f77617465725f666f675f636f6c6f7200",
+    "050533030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e64",
+    "03000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e656372",
+    "6166743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e74000000080000050005646570",
+    "74683e00000005000b74656d70657261747572653f4ccccd0500057363616c653d4ccccd050008646f776e66616c6c3ecccc",
+    "cd08000863617465676f72790006706c61696e7300000000",
+);
+
+/// 独立字面量：1.18+ `dimension` 294B NBT。
+const DIM_118_HEX: &str = concat!(
+    "0a000001000b7069676c696e5f73616665000100076e61747572616c0105000d616d6269656e745f6c696768740000000008",
+    "000a696e66696e696275726e001f236d696e6563726166743a696e66696e696275726e5f6f766572776f726c640100147265",
+    "737061776e5f616e63686f725f776f726b730001000c6861735f736b796c69676874010100096265645f776f726b73010800",
+    "076566666563747300136d696e6563726166743a6f766572776f726c640100096861735f7261696473010300056d696e5f79",
+    "ffffffc00300066865696768740000018003000e6c6f676963616c5f68656967687400000180060010636f6f7264696e6174",
+    "655f7363616c653ff0000000000000010009756c7472617761726d0001000b6861735f6365696c696e670000",
 );
 
 fn hex_concat(parts: &[&str]) -> Vec<u8> {
@@ -344,10 +406,11 @@ fn join_game_golden_for_g3_g4_g5_g6_representatives() {
             477..=498 => 21,
             573..=578 => 30,
             735 | 736 => 868,
-            751..=756 => 1117,
-            757 | 758 => 1118,
-            759..=762 => 859,
-            _ => 860,
+            751..=754 => 1117,
+            755 | 756 => 1167,
+            757 | 758 => 1170,
+            759..=762 => 885,
+            _ => 886,
         };
         assert_eq!(frame.len(), want_len, "protocol {protocol} Join Game frame length");
         assert_eq!(frame[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:login").unwrap());
@@ -420,34 +483,49 @@ fn join_game_golden_for_g7_g13_nbt_representatives() {
     assert_eq!(frame[0], 0x24); // CB 36
     assert_eq!(&frame[1..], g8.as_slice(), "751 G8 Join Game golden");
 
-    // G9 (755): 同 G8，previousGameMode:i8=0（字节相同）。
-    let frame = translate_outbound(755, &ProtocolStepLegacyPlay::chain_excluding_for(755), "minecraft:login", LOGIN_779_61B);
-    assert_eq!(frame[0], 0x26); // CB 38
-    assert_eq!(&frame[1..], g8.as_slice(), "755 G9 Join Game golden");
+    // G9 (755/756): 同 G8，previousGameMode:i8=0，1.17 维度 NBT 增加 min_y/height。
+    let g9 = hex_concat(&[
+        head_g8,
+        gm_i8,
+        world_names,
+        CODEC_117_HEX,
+        DIM_117_HEX,
+        default_str,
+        hashed_seed,
+        tail_base,
+    ]);
+    assert_eq!(g9.len(), 1166);
+    for &(protocol, id) in &[(755, 0x26), (756, 0x26)] {
+        let frame = translate_outbound(protocol, &ProtocolStepLegacyPlay::chain_excluding_for(protocol), "minecraft:login", LOGIN_779_61B);
+        assert_eq!(frame[0], id, "{protocol} G9 CB ID");
+        assert_eq!(&frame[1..], g9.as_slice(), "{protocol} G9 Join Game golden");
+    }
 
-    // G10 (757): G9 + simulationDistance:VarInt(10) 在 viewDistance 后。
+    // G10 (757, 758): G9 + simulationDistance:VarInt(10) 在 viewDistance 后；1.18 维度 NBT。
     let g10 = hex_concat(&[
         head_g8,
         gm_i8,
         world_names,
-        CODEC_HEX,
-        DIM_HEX,
+        CODEC_118_HEX,
+        DIM_118_HEX,
         default_str,
         hashed_seed,
         "14", "0a", "0a", // maxPlayers, viewDistance, simulationDistance
         "00010000",
     ]);
-    assert_eq!(g10.len(), 1117);
+    assert_eq!(g10.len(), 1169);
     let frame = translate_outbound(757, &ProtocolStepLegacyPlay::chain_excluding_for(757), "minecraft:login", LOGIN_779_61B);
     assert_eq!(frame[0], 0x26);
     assert_eq!(&frame[1..], g10.as_slice(), "757 G10 Join Game golden");
+    let frame = translate_outbound(758, &ProtocolStepLegacyPlay::chain_excluding_for(758), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(&frame[1..], g10.as_slice(), "758 G10 Join Game golden");
 
     // G11 (759, 760, 761): 无 dimension NBT，平铺 worldType/worldName="default"，末尾 death=00。
     let g11 = hex_concat(&[
         head_g8,
         gm_i8,
         world_names,
-        CODEC_HEX,
+        CODEC_118_HEX,
         default_str,
         default_str,
         hashed_seed,
@@ -455,7 +533,7 @@ fn join_game_golden_for_g7_g13_nbt_representatives() {
         "00010000",
         "00", // death = 空
     ]);
-    assert_eq!(g11.len(), 858);
+    assert_eq!(g11.len(), 884);
     for &(protocol, id) in &[(759, 0x23), (760, 0x25), (761, 0x24)] {
         let frame = translate_outbound(protocol, &ProtocolStepLegacyPlay::chain_excluding_for(protocol), "minecraft:login", LOGIN_779_61B);
         assert_eq!(frame[0], id, "protocol {protocol} CB ID");
@@ -470,7 +548,7 @@ fn join_game_golden_for_g7_g13_nbt_representatives() {
     // G13 (763): G12 + 末尾 portalCooldown:VarInt=0（ID=40）。
     let mut g13 = g11.clone();
     g13.extend_from_slice(&[0]);
-    assert_eq!(g13.len(), 859);
+    assert_eq!(g13.len(), 885);
     let frame = translate_outbound(763, &ProtocolStepLegacyPlay::chain_excluding_for(763), "minecraft:login", LOGIN_779_61B);
     assert_eq!(frame[0], 0x28);
     assert_eq!(&frame[1..], g13.as_slice(), "763 G13 Join Game golden");
@@ -484,6 +562,125 @@ fn join_game_golden_for_g7_g13_nbt_representatives() {
         2,
         "worldType 与 worldName 必须均为 default"
     );
+}
+
+#[test]
+fn join_game_118_nbt_contains_required_dimension_fields() {
+    #[derive(Debug)]
+    enum Tag {
+        Byte,
+        Int(i32),
+        Float(f32),
+        Double(f64),
+        String(String),
+        List(Vec<Tag>),
+        Compound(Vec<(String, Tag)>),
+    }
+    impl Tag {
+        fn field(&self, name: &str) -> &Tag {
+            match self {
+                Tag::Compound(fields) => &fields.iter().find(|(k, _)| k == name).unwrap_or_else(|| panic!("missing NBT field {name} in {:?}", fields.iter().map(|(k,_)| k).collect::<Vec<_>>())).1,
+                _ => panic!("not a compound"),
+            }
+        }
+        fn as_i32(&self) -> i32 {
+            match self { Tag::Int(v) => *v, _ => panic!("not TAG_Int: {self:?}") }
+        }
+        fn as_str(&self) -> &str {
+            match self { Tag::String(v) => v, _ => panic!("not TAG_String: {self:?}") }
+        }
+        fn as_f32(&self) -> f32 {
+            match self { Tag::Float(v) => *v, _ => panic!("not TAG_Float: {self:?}") }
+        }
+        fn as_f64(&self) -> f64 {
+            match self { Tag::Double(v) => *v, _ => panic!("not TAG_Double: {self:?}") }
+        }
+    }
+    /// 独立的最小 NBT 解析器，不复用被测实现常量。
+    struct Nbt<'a>(&'a [u8], usize);
+    impl<'a> Nbt<'a> {
+        fn u8(&mut self) -> u8 { let v = self.0[self.1]; self.1 += 1; v }
+        fn u16(&mut self) -> u16 { let v = u16::from_be_bytes(self.0[self.1..self.1 + 2].try_into().unwrap()); self.1 += 2; v }
+        fn i32(&mut self) -> i32 { let v = i32::from_be_bytes(self.0[self.1..self.1 + 4].try_into().unwrap()); self.1 += 4; v }
+        fn string(&mut self) -> String {
+            let n = self.u16() as usize;
+            let s = std::str::from_utf8(&self.0[self.1..self.1 + n]).unwrap().to_owned();
+            self.1 += n;
+            s
+        }
+        fn payload(&mut self, tag: u8) -> Tag {
+            match tag {
+                1 => { self.u8(); Tag::Byte }
+                2 => { self.1 += 2; Tag::Byte }
+                3 => Tag::Int(self.i32()),
+                4 => { self.1 += 8; Tag::Byte }
+                5 => { let v = f32::from_be_bytes(self.0[self.1..self.1 + 4].try_into().unwrap()); self.1 += 4; Tag::Float(v) }
+                6 => { let v = f64::from_be_bytes(self.0[self.1..self.1 + 8].try_into().unwrap()); self.1 += 8; Tag::Double(v) }
+                7 => { let n = self.u16() as usize; self.1 += n; Tag::Byte }
+                8 => Tag::String(self.string()),
+                9 => {
+                    let et = self.u8();
+                    let n = self.i32();
+                    assert!((0..=64).contains(&n), "NBT list count {n}");
+                    Tag::List((0..n).map(|_| self.payload(et)).collect())
+                }
+                10 => Tag::Compound(self.compound()),
+                _ => panic!("unknown NBT tag {tag}"),
+            }
+        }
+        fn compound(&mut self) -> Vec<(String, Tag)> {
+            let mut out = Vec::new();
+            loop {
+                let tag = self.u8();
+                if tag == 0 { break; }
+                let name = self.string();
+                out.push((name, self.payload(tag)));
+            }
+            out
+        }
+        fn named(&mut self) -> Tag {
+            let tag = self.u8();
+            let name = self.string();
+            assert!(name.is_empty(), "root NBT name must be empty");
+            self.payload(tag)
+        }
+    }
+
+    // 协议 758（1.18.2）Join Game：ID(1) + entityId(4) + isHardcore(1) + gameMode(1)
+    // + previousGameMode(1) + worldNames(VarInt 1 + VarInt 19 + 19B) = 29B。
+    let frame = translate_outbound(758, &ProtocolStepLegacyPlay::chain_excluding_for(758), "minecraft:login", LOGIN_779_61B);
+    let mut reader = Nbt(&frame, 29);
+    let codec_root = reader.named();
+    let dim_type = match codec_root.field("minecraft:dimension_type").field("value") {
+        Tag::List(entries) => entries[0].field("element").field("min_y").as_i32(),
+        _ => panic!("dimension_type.value must be a list"),
+    };
+    assert_eq!(dim_type, -64);
+
+    // 1.18.2 DimensionType 必需字段，缺失即客户端解码失败。
+    let codec_dim = match codec_root.field("minecraft:dimension_type").field("value") {
+        Tag::List(entries) => entries[0].field("element"),
+        _ => unreachable!(),
+    };
+    assert_eq!(codec_dim.field("min_y").as_i32(), -64);
+    assert_eq!(codec_dim.field("height").as_i32(), 384);
+    assert_eq!(codec_dim.field("logical_height").as_i32(), 384);
+    assert_eq!(
+        codec_dim.field("infiniburn").as_str(),
+        "#minecraft:infiniburn_overworld"
+    );
+
+    // dimension NBT 紧随 codec 之后，同样必须包含 1.18 字段。
+    let dimension = reader.named();
+    assert_eq!(dimension.field("min_y").as_i32(), -64);
+    assert_eq!(dimension.field("height").as_i32(), 384);
+    assert_eq!(dimension.field("logical_height").as_i32(), 384);
+    assert_eq!(
+        dimension.field("infiniburn").as_str(),
+        "#minecraft:infiniburn_overworld"
+    );
+    assert_eq!(dimension.field("ambient_light").as_f32(), 0.0);
+    assert_eq!(dimension.field("coordinate_scale").as_f64(), 1.0);
 }
 
 #[test]
@@ -658,3 +855,8 @@ fn g1_g2_serverbound_whitelist_passthrough_and_accept_teleportation_dropped() {
         assert_eq!(ctx.stats.packets_dropped, 1);
     }
 }
+
+
+
+
+

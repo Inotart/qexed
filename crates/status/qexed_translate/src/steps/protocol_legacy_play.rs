@@ -54,6 +54,7 @@ pub const G1_G2_SERVERBOUND_UPGRADERS: &[&str] = &[
 
 /// `dimensionCodec` 最小合法 NBT（798 B，ViaVersion `dimension-registry-1.16.2.nbt`
 /// 截断为 dimension_type + worldgen/biome 各 1 条；来源 notes-legacy-layouts.md §2.3）。
+/// 适用于 1.16–1.17.1（735..=756）。
 const CODEC_HEX: &str = concat!(
     "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e656372616674",
     "3a64696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f",
@@ -84,6 +85,41 @@ const DIM_HEX: &str = concat!(
     "0009756c7472617761726d0001000b6861735f6365696c696e670000",
 );
 
+/// 1.17 (755/756) `dimensionCodec` 823 B: 1.16.2 + min_y=0, height=256;
+/// `infiniburn` is still ResourceLocation (no # prefix).
+const CODEC_117_HEX: &str = concat!(
+    "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e6563726166743a64",
+    "696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f76657277",
+    "6f726c640300026964000000000a0007656c656d656e7401000b7069676c696e5f73616665000100076e61747572616c0105",
+    "000d616d6269656e745f6c696768740000000008000a696e66696e696275726e001e6d696e6563726166743a696e66696e69",
+    "6275726e5f6f766572776f726c640100147265737061776e5f616e63686f725f776f726b730001000c6861735f736b796c69",
+    "676874010100096265645f776f726b73010800076566666563747300136d696e6563726166743a6f766572776f726c640100",
+    "096861735f7261696473010300056d696e5f79000000000300066865696768740000010003000e6c6f676963616c5f686569",
+    "67687400000100060010636f6f7264696e6174655f7363616c653ff0000000000000010009756c7472617761726d0001000b",
+    "6861735f6365696c696e67000000000a00186d696e6563726166743a776f726c6467656e2f62696f6d650800047479706500",
+    "186d696e6563726166743a776f726c6467656e2f62696f6d6509000576616c75650a000000010800046e616d6500106d696e",
+    "6563726166743a706c61696e730300026964000000000a0007656c656d656e7408000d70726563697069746174696f6e0004",
+    "7261696e0a000765666665637473030009736b795f636f6c6f720078a7ff03000f77617465725f666f675f636f6c6f720005",
+    "0533030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e6403",
+    "000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e65637261",
+    "66743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e7400000008000005000564657074",
+    "683e00000005000b74656d70657261747572653f4ccccd0500057363616c653d4ccccd050008646f776e66616c6c3ecccccd",
+    "08000863617465676f72790006706c61696e7300000000",
+);
+
+/// 1.17 (755/756) `dimension` 293 B.
+const DIM_117_HEX: &str = concat!(
+    "0a000001000b7069676c696e5f73616665000100076e61747572616c0105000d616d6269656e745f6c696768740000000008",
+    "000a696e66696e696275726e001e6d696e6563726166743a696e66696e696275726e5f6f766572776f726c64010014726573",
+    "7061776e5f616e63686f725f776f726b730001000c6861735f736b796c69676874010100096265645f776f726b7301080007",
+    "6566666563747300136d696e6563726166743a6f766572776f726c640100096861735f7261696473010300056d696e5f7900",
+    "0000000300066865696768740000010003000e6c6f676963616c5f68656967687400000100060010636f6f7264696e617465",
+    "5f7363616c653ff0000000000000010009756c7472617761726d0001000b6861735f6365696c696e670000",
+);
+
+const CODEC_117_NBT: [u8; 823] = decode_hex::<823>(CODEC_117_HEX);
+const DIM_117_NBT: [u8; 293] = decode_hex::<293>(DIM_117_HEX);
+
 const fn hex_nibble(byte: u8) -> u8 {
     match byte {
         b'0'..=b'9' => byte - b'0',
@@ -107,6 +143,44 @@ const CODEC_NBT: [u8; 798] = decode_hex::<798>(CODEC_HEX);
 const DIM_NBT: [u8; 268] = decode_hex::<268>(DIM_HEX);
 const _: () = assert!(CODEC_NBT[0] == 0x0a && CODEC_NBT[1] == 0 && CODEC_NBT[2] == 0);
 const _: () = assert!(DIM_NBT[0] == 0x0a && DIM_NBT[1] == 0 && DIM_NBT[2] == 0);
+
+/// 1.18+ `dimensionCodec`?824 B??? 1.16.2 `CODEC_HEX` ???? 1.18.2 ??
+/// `DimensionType.CODEC` ?? `min_y=-64`?`height=384`?`logical_height` ?? 384?
+/// ?? `infiniburn` ??? `#minecraft:infiniburn_overworld`?TagKey.hashedCodec ?? `#` ????
+const CODEC_118_HEX: &str = concat!(
+    "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e6563726166743a64",
+    "696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f76657277",
+    "6f726c640300026964000000000a0007656c656d656e7401000b7069676c696e5f73616665000100076e61747572616c0105",
+    "000d616d6269656e745f6c696768740000000008000a696e66696e696275726e001f236d696e6563726166743a696e66696e",
+    "696275726e5f6f766572776f726c640100147265737061776e5f616e63686f725f776f726b730001000c6861735f736b796c",
+    "69676874010100096265645f776f726b73010800076566666563747300136d696e6563726166743a6f766572776f726c6401",
+    "00096861735f7261696473010300056d696e5f79ffffffc00300066865696768740000018003000e6c6f676963616c5f6865",
+    "6967687400000180060010636f6f7264696e6174655f7363616c653ff0000000000000010009756c7472617761726d000100",
+    "0b6861735f6365696c696e67000000000a00186d696e6563726166743a776f726c6467656e2f62696f6d6508000474797065",
+    "00186d696e6563726166743a776f726c6467656e2f62696f6d6509000576616c75650a000000010800046e616d6500106d69",
+    "6e6563726166743a706c61696e730300026964000000000a0007656c656d656e7408000d70726563697069746174696f6e00",
+    "047261696e0a000765666665637473030009736b795f636f6c6f720078a7ff03000f77617465725f666f675f636f6c6f7200",
+    "050533030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e64",
+    "03000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e656372",
+    "6166743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e74000000080000050005646570",
+    "74683e00000005000b74656d70657261747572653f4ccccd0500057363616c653d4ccccd050008646f776e66616c6c3ecccc",
+    "cd08000863617465676f72790006706c61696e7300000000",
+);
+
+/// 1.18+ `dimension` NBT?294 B??? `CODEC_118_HEX` ?? `DIM_TYPE` ????
+const DIM_118_HEX: &str = concat!(
+    "0a000001000b7069676c696e5f73616665000100076e61747572616c0105000d616d6269656e745f6c696768740000000008",
+    "000a696e66696e696275726e001f236d696e6563726166743a696e66696e696275726e5f6f766572776f726c640100147265",
+    "737061776e5f616e63686f725f776f726b730001000c6861735f736b796c69676874010100096265645f776f726b73010800",
+    "076566666563747300136d696e6563726166743a6f766572776f726c640100096861735f7261696473010300056d696e5f79",
+    "ffffffc00300066865696768740000018003000e6c6f676963616c5f68656967687400000180060010636f6f7264696e6174",
+    "655f7363616c653ff0000000000000010009756c7472617761726d0001000b6861735f6365696c696e670000",
+);
+
+const CODEC_118_NBT: [u8; 824] = decode_hex::<824>(CODEC_118_HEX);
+const DIM_118_NBT: [u8; 294] = decode_hex::<294>(DIM_118_HEX);
+const _: () = assert!(CODEC_118_NBT[0] == 0x0a && CODEC_118_NBT[1] == 0 && CODEC_118_NBT[2] == 0);
+const _: () = assert!(DIM_118_NBT[0] == 0x0a && DIM_118_NBT[1] == 0 && DIM_118_NBT[2] == 0);
 
 /// 779 Play `minecraft:login` 61B 按字段语义解析后的投影输入。
 struct Login779 {
@@ -336,49 +410,50 @@ impl ProtocolStepLegacyPlay {
                 write_bool(&mut out, login.hardcore);
                 out.extend_from_slice(&[login.game_mode, 0]); // gameMode, previousGameMode:i8=0
                 Self::write_world_names(&mut out);
-                out.extend_from_slice(&CODEC_NBT);
-                out.extend_from_slice(&DIM_NBT);
+                out.extend_from_slice(&CODEC_117_NBT);
+                out.extend_from_slice(&DIM_117_NBT);
                 write_string(&mut out, login.level_type);
                 Self::write_nbt_tail(&mut out, &login, false, false);
             }
-            // G10（757, 758）：G9 + viewDistance 后增 simulationDistance:VarInt（1117B 载荷）。
+            // G10（757, 758）：G9 + viewDistance 后增 simulationDistance:VarInt（1167B 载荷，含 1.18 NBT）。
+            // 1.18 起 DimensionType 必须包含 min_y / height，logical_height 改为 384。
             757 | 758 => {
                 write_bool(&mut out, login.hardcore);
                 out.extend_from_slice(&[login.game_mode, 0]);
                 Self::write_world_names(&mut out);
-                out.extend_from_slice(&CODEC_NBT);
-                out.extend_from_slice(&DIM_NBT);
+                out.extend_from_slice(&CODEC_118_NBT);
+                out.extend_from_slice(&DIM_118_NBT);
                 write_string(&mut out, login.level_type);
                 Self::write_nbt_tail(&mut out, &login, false, true);
             }
-            // G11（759, 760, 761）：删 dimension NBT，改平铺 worldType="default"，末尾 death:Option=空（858B 载荷）。
+            // G11（759, 760, 761）：删 dimension NBT，改平铺 worldType="default"，末尾 death:Option=空（883B 载荷）。
             759 | 760 | 761 => {
                 write_bool(&mut out, login.hardcore);
                 out.extend_from_slice(&[login.game_mode, 0]);
                 Self::write_world_names(&mut out);
-                out.extend_from_slice(&CODEC_NBT);
+                out.extend_from_slice(&CODEC_118_NBT);
                 write_string(&mut out, login.level_type); // worldType
                 write_string(&mut out, login.level_type); // worldName
                 Self::write_nbt_tail(&mut out, &login, false, true);
                 write_bool(&mut out, false); // death = 空
             }
-            // G12（762）：同 G11，position 删除 dismountVehicle（858B 载荷）。
+            // G12（762）：同 G11，position 删除 dismountVehicle（883B 载荷）。
             762 => {
                 write_bool(&mut out, login.hardcore);
                 out.extend_from_slice(&[login.game_mode, 0]);
                 Self::write_world_names(&mut out);
-                out.extend_from_slice(&CODEC_NBT);
+                out.extend_from_slice(&CODEC_118_NBT);
                 write_string(&mut out, login.level_type);
                 write_string(&mut out, login.level_type);
                 Self::write_nbt_tail(&mut out, &login, false, true);
                 write_bool(&mut out, false); // death
             }
-            // G13（763）：同 G12 + 末尾 portalCooldown:VarInt=0（859B 载荷）。
+            // G13（763）：同 G12 + 末尾 portalCooldown:VarInt=0（884B 载荷）。
             763 => {
                 write_bool(&mut out, login.hardcore);
                 out.extend_from_slice(&[login.game_mode, 0]);
                 Self::write_world_names(&mut out);
-                out.extend_from_slice(&CODEC_NBT);
+                out.extend_from_slice(&CODEC_118_NBT);
                 write_string(&mut out, login.level_type);
                 write_string(&mut out, login.level_type);
                 Self::write_nbt_tail(&mut out, &login, false, true);
