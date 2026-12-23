@@ -1,0 +1,884 @@
+{
+  "source": "vanilla 26.4.1 server, default worldgen (features + structures enabled)",
+  "seed": 12345,
+  "preset_name": "full_normal",
+  "data_version": 5141,
+  "dimensions": {
+    "minecraft:overworld": [
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 29917,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 29993,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 30885,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 1,
+        "file": "c.-1.1.nbt.z",
+        "non_air": 31859,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 21,
+        "file": "c.-17.21.nbt.z",
+        "non_air": 35160,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 22,
+        "file": "c.-17.22.nbt.z",
+        "non_air": 32077,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 23,
+        "file": "c.-17.23.nbt.z",
+        "non_air": 31767,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 21,
+        "file": "c.-18.21.nbt.z",
+        "non_air": 36318,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 22,
+        "file": "c.-18.22.nbt.z",
+        "non_air": 31907,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 23,
+        "file": "c.-18.23.nbt.z",
+        "non_air": 31862,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 21,
+        "file": "c.-19.21.nbt.z",
+        "non_air": 34981,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 22,
+        "file": "c.-19.22.nbt.z",
+        "non_air": 32211,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 23,
+        "file": "c.-19.23.nbt.z",
+        "non_air": 32670,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 28313,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 26640,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 30395,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 1,
+        "file": "c.-2.1.nbt.z",
+        "non_air": 31745,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 30552,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 31863,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 31237,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 1,
+        "file": "c.0.1.nbt.z",
+        "non_air": 31625,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 30984,
+        "leaves": 0,
+        "logs": 6
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 30629,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 30660,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 1,
+        "file": "c.1.1.nbt.z",
+        "non_air": 30506,
+        "leaves": 0,
+        "logs": 0
+      }
+    ],
+    "minecraft:the_nether": [
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 17972,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 26089,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 18688,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 1,
+        "file": "c.-1.1.nbt.z",
+        "non_air": 22161,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 21,
+        "file": "c.-17.21.nbt.z",
+        "non_air": 15264,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 22,
+        "file": "c.-17.22.nbt.z",
+        "non_air": 16344,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 23,
+        "file": "c.-17.23.nbt.z",
+        "non_air": 18788,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 21,
+        "file": "c.-18.21.nbt.z",
+        "non_air": 14648,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 22,
+        "file": "c.-18.22.nbt.z",
+        "non_air": 15019,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 23,
+        "file": "c.-18.23.nbt.z",
+        "non_air": 20281,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 21,
+        "file": "c.-19.21.nbt.z",
+        "non_air": 14886,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 22,
+        "file": "c.-19.22.nbt.z",
+        "non_air": 14722,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 23,
+        "file": "c.-19.23.nbt.z",
+        "non_air": 22527,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 25346,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 26157,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 18550,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 1,
+        "file": "c.-2.1.nbt.z",
+        "non_air": 23498,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 19170,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 21815,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 13422,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 1,
+        "file": "c.0.1.nbt.z",
+        "non_air": 17489,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 21144,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 23170,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 13148,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 1,
+        "file": "c.1.1.nbt.z",
+        "non_air": 18688,
+        "leaves": 0,
+        "logs": 0
+      }
+    ],
+    "minecraft:the_end": [
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 13605,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 13404,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 13628,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 1,
+        "file": "c.-1.1.nbt.z",
+        "non_air": 13568,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 21,
+        "file": "c.-17.21.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 22,
+        "file": "c.-17.22.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 23,
+        "file": "c.-17.23.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 21,
+        "file": "c.-18.21.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 22,
+        "file": "c.-18.22.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 23,
+        "file": "c.-18.23.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 21,
+        "file": "c.-19.21.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 22,
+        "file": "c.-19.22.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 23,
+        "file": "c.-19.23.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 12966,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 12432,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 13212,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 1,
+        "file": "c.-2.1.nbt.z",
+        "non_air": 13841,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 13931,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 13779,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 13675,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 1,
+        "file": "c.0.1.nbt.z",
+        "non_air": 13550,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 13523,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 13387,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 13619,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 1,
+        "file": "c.1.1.nbt.z",
+        "non_air": 14782,
+        "leaves": 0,
+        "logs": 0
+      }
+    ]
+  },
+  "located": {
+    "minecraft:plains": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:forest": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:dark_forest": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:birch_forest": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:cherry_grove": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:taiga": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:snowy_taiga": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:snowy_plains": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:desert": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:badlands": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:eroded_badlands": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:savanna": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:jungle": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:bamboo_jungle": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:mangrove_swamp": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:swamp": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:mushroom_fields": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:ice_spikes": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:meadow": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:old_growth_pine_taiga": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:stony_peaks": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:frozen_peaks": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:deep_dark": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:dripstone_caves": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:lush_caves": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:pale_garden": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:windswept_hills": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:village_plains": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:village_desert": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:village_savanna": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:village_snowy": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:village_taiga": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:desert_pyramid": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:jungle_pyramid": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:swamp_hut": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:igloo": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:mansion": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:monument": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:pillager_outpost": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:shipwreck": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:buried_treasure": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:ruined_portal": [
+      -288.0,
+      352.0,
+      "minecraft:the_nether"
+    ],
+    "minecraft:stronghold": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:ancient_city": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:trial_chambers": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:mineshaft": [
+      -288.0,
+      352.0,
+      "minecraft:overworld"
+    ],
+    "minecraft:fortress": [
+      -288.0,
+      352.0,
+      "minecraft:the_nether"
+    ],
+    "minecraft:bastion_remnant": [
+      -288.0,
+      352.0,
+      "minecraft:the_nether"
+    ],
+    "minecraft:end_city": [
+      -288.0,
+      352.0,
+      "minecraft:the_end"
+    ]
+  },
+  "coverage": {
+    "overworld": {
+      "chunks": 25,
+      "total_non_air": 786756,
+      "total_leaves": 0,
+      "total_logs": 6,
+      "distinct_blocks": 67
+    },
+    "the_end": {
+      "chunks": 25,
+      "total_non_air": 216902,
+      "total_leaves": 0,
+      "total_logs": 0,
+      "distinct_blocks": 3
+    },
+    "the_nether": {
+      "chunks": 25,
+      "total_non_air": 478986,
+      "total_leaves": 0,
+      "total_logs": 0,
+      "distinct_blocks": 25
+    }
+  }
+}
