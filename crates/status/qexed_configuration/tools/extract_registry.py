@@ -56,27 +56,60 @@ DAMAGE_TYPE_IS_FIRE = [
 # 从 `minecraft-extracted_server.jar` 生成；`dimension` 注册表条目在 1.21.7 由
 # `WorldPresets` + `LevelStem.CODEC` 在代码中构建而非 datapack JSON，其网络 NBT
 # 通过官方 `HolderLookup`/`RegistryOps` 序列化后由 extra_nbt 提供。
+LOOM = Path(r"C:\Users\12198\.gradle\caches\fabric-loom")
+MC_DATA = Path(r"C:\Users\12198\WorkBuddy\2026-12-21-16-18-24\tmp_mc_data")
+
+
+def _obf_version(protocol: int, version: str) -> dict[str, Any]:
+    """764..774：混淆 server jar（data JSON 权威）+ 本机 DataGenerator 生成的静态报告。"""
+    return {
+        "version": version, "protocol": protocol,
+        "out_root": "crates/status/qexed_translate/data",
+        "jar": LOOM / version / "minecraft-extracted_server.jar",
+        "mojang_jar": LOOM / version / "minecraft-extracted_server.jar",
+        "report": MC_DATA / f"{version}_gen" / "reports" / "registries.json",
+        "extra_nbt": None, "start_marker": "WORLDGEN_REGISTRIES",
+        "obfuscated": True,
+    }
+
+
+def _modern_version(protocol: int, version: str) -> dict[str, Any]:
+    """775..777：Mojang 命名 server jar + 现成官方报告。"""
+    return {
+        "version": version, "protocol": protocol,
+        "out_root": "crates/status/qexed_translate/data",
+        "jar": MC_DATA / version / "versions" / version / f"server-{version}.jar",
+        "mojang_jar": MC_DATA / version / "versions" / version / f"server-{version}.jar",
+        "report": MC_DATA / version / "gen" / "reports" / "registries.json",
+        "extra_nbt": None, "start_marker": "RELOADABLE_REGISTRIES",
+        "obfuscated": False,
+    }
+
+
 VERSIONS = [
     {
-        "version": "26.4.1",
-        "protocol": 779,
+        "version": "26.4.1", "protocol": 779,
         "out_root": "crates/status/qexed_configuration/data",
-        "jar": None,
-        "mojang_jar": None,
-        "report": None,
-        "extra_nbt": None,
-        "start_marker": "RELOADABLE_REGISTRIES",
+        "jar": None, "mojang_jar": None, "report": None, "extra_nbt": None,
+        "start_marker": "RELOADABLE_REGISTRIES", "obfuscated": False,
     },
     {
-        "version": "1.21.7",
-        "protocol": 772,
+        "version": "1.21.7", "protocol": 772,
         "out_root": "crates/status/qexed_translate/data",
-        "jar": Path(r"C:\Users\12198\.gradle\caches\fabric-loom\1.21.7\minecraft-extracted_server.jar"),
-        "mojang_jar": Path(r"C:\Users\12198\.gradle\caches\fabric-loom\1.21.7\neoforge\21.7.0-beta\minecraft-merged-mojang.jar"),
-        "report": Path(r"C:\Users\12198\WorkBuddy\2026-12-21-16-18-24\tmp_mc_data\1.21.7\gen\reports\registries.json"),
-        "extra_nbt": Path(r"C:\Users\12198\WorkBuddy\2026-12-21-16-18-24\tmp_mc_data\1.21.7\gen\reports\dimension_nbt2.json"),
-        "start_marker": "WORLDGEN_REGISTRIES",
+        "jar": LOOM / "1.21.7" / "minecraft-extracted_server.jar",
+        "mojang_jar": LOOM / "1.21.7" / "neoforge" / "21.7.0-beta" / "minecraft-merged-mojang.jar",
+        "report": MC_DATA / "1.21.7" / "gen" / "reports" / "registries.json",
+        "extra_nbt": MC_DATA / "1.21.7" / "gen" / "reports" / "dimension_nbt2.json",
+        "start_marker": "WORLDGEN_REGISTRIES", "obfuscated": False,
     },
+    _obf_version(764, "1.20.2"), _obf_version(765, "1.20.3"),
+    _obf_version(766, "1.20.5"), _obf_version(767, "1.21"),
+    _obf_version(768, "1.21.2"), _obf_version(769, "1.21.4"),
+    _obf_version(770, "1.21.5"), _obf_version(771, "1.21.6"),
+    _obf_version(773, "1.21.9"), _obf_version(774, "1.21.11"),
+    {**_modern_version(775, "26.1"), "start_marker": "WORLDGEN_REGISTRIES"},
+    {**_modern_version(776, "26.2"), "start_marker": "WORLDGEN_REGISTRIES"},
+    _modern_version(777, "26.3"),
 ]
 
 DEFAULT_MC_DATA = Path(
@@ -118,6 +151,12 @@ def nbt_value(value: Any) -> tuple[int, bytes]:
     if isinstance(value, float):
         if value != value or value in (float("inf"), float("-inf")):
             raise ValueError(f"NBT float not finite: {value}")
+        # 1.20.2/1.20.3 的 noise_settings 用 double 表示 Double.MAX_VALUE，
+        # 超出 float32 范围；降级为 TAG_DOUBLE 保持线字节数值完整。
+        try:
+            struct.pack(">f", value)
+        except OverflowError:
+            return TAG_DOUBLE, struct.pack(">d", value)
         return TAG_FLOAT, struct.pack(">f", value)
     if isinstance(value, str):
         return TAG_STRING, nbt_string(value)
@@ -497,6 +536,94 @@ def discover_synchronized_registries(
     return result
 
 
+def discover_synchronized_registries_obf(zf: zipfile.ZipFile) -> list[str]:
+    """从混淆 server jar 解析 SYNCHRONIZED_REGISTRIES（纯标准库，无 Mojang 命名 jar 时）。
+
+    与 772 的字节码路径等价，已在 1.21.7 上验证输出与官方命名 jar 完全一致（22 项）：
+    1) Registries 类 = 常量池同时含 worldgen/biome + damage_type + chat_type 的类；
+    2) field_to_key = ldc "<key>"; invokestatic; putstatic <field> 序列；
+    3) RegistryDataLoader 类 = 含 >=2 个 putstatic self <Ljava/util/List;> 且
+       getstatic Registries 字段数最多的类；
+    4) 取第一个与最后一个 List putstatic 之间的 getstatic Registries 字段，
+       顺序即协议顺序（含 dimension + dimension_type，与 772 口径一致）。
+    """
+    class_names = [
+        n[:-6] for n in zf.namelist()
+        if n.endswith(".class") and "$" not in n and "/" not in n
+    ]
+    registries_cls = None
+    for cls in class_names:
+        data = zf.read(cls + ".class")
+        if (b"worldgen/biome" in data and b"damage_type" in data
+                and b"chat_type" in data):
+            registries_cls = cls
+            break
+    if registries_cls is None:
+        raise ValueError("cannot locate obfuscated Registries class")
+
+    res_reg, code_reg = _parse_class_clinit(zf.read(registries_cls + ".class"))
+    events_reg = _clinit_events(code_reg, res_reg)
+    field_to_key: dict[str, str] = {}
+    for i, (op, arg) in enumerate(events_reg):
+        if op == "ldc" and isinstance(arg, str) and i + 2 < len(events_reg):
+            call, put = events_reg[i + 1], events_reg[i + 2]
+            if (call[0] == "invokestatic" and isinstance(call[1], tuple)
+                    and put[0] == "putstatic" and isinstance(put[1], tuple)
+                    and put[1][0] == registries_cls):
+                field_to_key[put[1][1]] = arg
+    if not field_to_key:
+        raise ValueError("cannot resolve registry keys from obfuscated Registries")
+
+    loader_cls, best_count = None, 0
+    for cls in class_names:
+        try:
+            res, code = _parse_class_clinit(zf.read(cls + ".class"))
+            events = _clinit_events(code, res)
+        except Exception:
+            continue
+        if sum(1 for op, a in events if op == "putstatic" and isinstance(a, tuple)
+               and a[0] == cls and a[2].endswith("List;")) < 2:
+            continue
+        count = sum(1 for op, a in events if op == "getstatic" and isinstance(a, tuple)
+                    and a[0] == registries_cls and a[1] in field_to_key)
+        if count > best_count:
+            best_count, loader_cls = count, cls
+    if loader_cls is None:
+        raise ValueError("cannot locate obfuscated RegistryDataLoader class")
+
+    res_ld, code_ld = _parse_class_clinit(zf.read(loader_cls + ".class"))
+    events_ld = _clinit_events(code_ld, res_ld)
+    list_puts = [
+        i for i, (op, arg) in enumerate(events_ld)
+        if op == "putstatic" and isinstance(arg, tuple)
+        and arg[0] == loader_cls and arg[2].endswith("List;")
+    ]
+    if len(list_puts) < 2:
+        raise ValueError("cannot locate synchronized registry list boundaries")
+    # 收集每个 List putstatic 之前的 getstatic Registries 字段块
+    blocks: list[list[str]] = []
+    buf: list[str] = []
+    for op, arg in events_ld:
+        if (op == "getstatic" and isinstance(arg, tuple)
+                and arg[0] == registries_cls and arg[1] in field_to_key):
+            buf.append(field_to_key[arg[1]])
+        elif (op == "putstatic" and isinstance(arg, tuple)
+              and arg[0] == loader_cls and arg[2].endswith("List;")):
+            blocks.append(buf)
+            buf = []
+    if len(blocks) >= 3:
+        # 1.20.5+：field a=WORLDGEN, b=DIMENSION, c=SYNCHRONIZED；772 口径取 b+c
+        result = blocks[1] + blocks[2]
+    elif len(blocks) == 2:
+        # 1.20.2/1.20.3：无独立 SYNCHRONIZED，动态表 = WORLDGEN(a) + DIMENSION(b)
+        result = blocks[0] + blocks[1]
+    else:
+        result = blocks[0]
+    if not result:
+        raise ValueError("cannot resolve SYNCHRONIZED_REGISTRIES from obfuscated jar")
+    return result
+
+
 def extract_version(
     cfg: dict[str, Any],
     mc_data: Path,
@@ -553,7 +680,10 @@ def extract_version(
             if info.filename.startswith("data/minecraft/") and info.filename.endswith(".json")
         ]
 
-        synchronized = discover_synchronized_registries(mojang_zf, cfg.get("start_marker", "RELOADABLE_REGISTRIES"))
+        if cfg.get("obfuscated"):
+            synchronized = discover_synchronized_registries_obf(mojang_zf)
+        else:
+            synchronized = discover_synchronized_registries(mojang_zf, cfg.get("start_marker", "RELOADABLE_REGISTRIES"))
         registries: dict[str, list[list[Any]]] = {}
         missing_registries: list[str] = []
         dynamic_id_maps: dict[str, dict[str, int]] = {}

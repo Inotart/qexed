@@ -368,7 +368,7 @@ fn replaced_step_via_network_translator_covers_both_stages_and_all_54_protocols(
         &frame_of(id_packs_772, &select_known_packs_payload("1.21.7"))[..]
     );
 
-    // registry_data / update_tags 本轮保持 payload 透传、仅换 ID。
+    // registry_data / update_tags 按 772 权威快照投影。
     let (id_reg_779, id_reg_772) = (
         protocol_id_of_packet(
             779,
@@ -386,11 +386,42 @@ fn replaced_step_via_network_translator_covers_both_stages_and_all_54_protocols(
         .unwrap(),
     );
     assert_eq!((id_reg_779, id_reg_772), (7, 7));
+    let registries = registries_772();
+    let dimension = &registries["registries"]["minecraft:dimension_type"];
     let reg = translator
-        .translate_outbound(frame_of(id_reg_779, b"snapshot-body"))
+        .translate_outbound(frame_of(
+            id_reg_779,
+            &registry_input_payload("minecraft:dimension_type", false),
+        ))
         .unwrap()
         .unwrap();
-    assert_eq!(&reg[..], &frame_of(id_reg_772, b"snapshot-body")[..]);
+    assert_eq!(
+        &reg[..],
+        &frame_of(id_reg_772, &registry_expected_payload("minecraft:dimension_type", dimension, false))[..]
+    );
+    let id_tags_779 = protocol_id_of_packet(
+        779,
+        Stage::Configuration,
+        Direction::Clientbound,
+        "minecraft:update_tags",
+    )
+    .unwrap();
+    let id_tags_772 = protocol_id_of_packet(
+        772,
+        Stage::Configuration,
+        Direction::Clientbound,
+        "minecraft:update_tags",
+    )
+    .unwrap();
+    assert_eq!((id_tags_779, id_tags_772), (14, 13));
+    let tags = translator
+        .translate_outbound(frame_of(id_tags_779, b"any-baseline-tags"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &tags[..],
+        &frame_of(id_tags_772, &tags_expected_payload(&tags_772()))[..]
+    );
 
     translator.set_stage(Stage::Play);
     let id_login_779 =
@@ -414,4 +445,228 @@ fn replaced_step_via_network_translator_covers_both_stages_and_all_54_protocols(
         .unwrap()
         .unwrap();
     assert_eq!(&inbound[..], &frame_of(23, &[0x01, 0x00])[..]);
+}
+
+// ─────────────────────────── 772 权威快照投影 ───────────────────────────
+
+fn registries_772() -> serde_json::Value {
+    serde_json::from_str(include_str!("../data/772/registries.json")).unwrap()
+}
+
+fn registries_779() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../qexed_configuration/data/779/registries.json"
+    ))
+    .unwrap()
+}
+
+fn tags_772() -> serde_json::Value {
+    serde_json::from_str(include_str!("../data/772/tags.json")).unwrap()
+}
+
+/// 构造 779 基准 registry_data 帧：仅需首条目的 has_nbt 决定整帧 core/full 模式。
+fn registry_input_payload(registry_id: &str, has_nbt: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_string(&mut out, registry_id);
+    write_varint(&mut out, 1);
+    write_string(&mut out, "minecraft:synthetic_baseline_entry");
+    out.push(u8::from(has_nbt));
+    out
+}
+
+fn registry_expected_payload(
+    registry_id: &str,
+    entries: &serde_json::Value,
+    has_nbt: bool,
+) -> Vec<u8> {
+    let list = entries.as_array().unwrap();
+    let mut out = Vec::new();
+    write_string(&mut out, registry_id);
+    write_varint(&mut out, list.len() as i32);
+    for item in list {
+        let pair = item.as_array().unwrap();
+        write_string(&mut out, pair[0].as_str().unwrap());
+        if has_nbt {
+            out.push(1);
+            out.extend_from_slice(&hex_bytes(pair[1].as_str().unwrap()));
+        } else {
+            out.push(0);
+        }
+    }
+    out
+}
+
+fn tags_expected_payload(doc: &serde_json::Value) -> Vec<u8> {
+    let groups = doc["registries"].as_object().unwrap();
+    let mut out = Vec::new();
+    write_varint(&mut out, groups.len() as i32);
+    for (registry, tags) in groups {
+        let list = tags.as_array().unwrap();
+        write_string(&mut out, registry);
+        write_varint(&mut out, list.len() as i32);
+        for tag in list {
+            let pair = tag.as_array().unwrap();
+            let ids = pair[1].as_array().unwrap();
+            write_string(&mut out, pair[0].as_str().unwrap());
+            write_varint(&mut out, ids.len() as i32);
+            for id in ids {
+                write_varint(&mut out, id.as_i64().unwrap() as i32);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn registry_data_projects_772_registries_and_drops_779_only_registries() {
+    let regs_772 = registries_772()["registries"]
+        .as_object()
+        .unwrap()
+        .clone();
+    let regs_779 = registries_779()["registries"]
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(regs_772.len(), 22);
+    assert_eq!(regs_779.len(), 34);
+    assert_eq!(regs_772.values().map(|v| v.as_array().unwrap().len()).sum::<usize>(), 366);
+
+    let id_779 = protocol_id_of_packet(
+        779,
+        Stage::Configuration,
+        Direction::Clientbound,
+        "minecraft:registry_data",
+    )
+    .unwrap();
+    let id_772 = protocol_id_of_packet(
+        772,
+        Stage::Configuration,
+        Direction::Clientbound,
+        "minecraft:registry_data",
+    )
+    .unwrap();
+    assert_eq!((id_779, id_772), (7, 7));
+
+    let mut only_779: Vec<&String> = regs_779.keys().filter(|k| !regs_772.contains_key(*k)).collect();
+    only_779.sort();
+    assert_eq!(only_779.len(), 13);
+    let dropped: Vec<&&String> = only_779
+        .iter()
+        .filter(|k| k.as_str() != "minecraft:pig_sound_variant")
+        .collect();
+    assert_eq!(dropped.len(), 12);
+
+    // 无状态、逐帧确定性：正序与逆序交叉调用结果完全一致。
+    for has_nbt in [false, true] {
+        let forward = translator_for(772, Stage::Configuration);
+        let reverse = translator_for(772, Stage::Configuration);
+        let mut keys: Vec<&String> = regs_772.keys().collect();
+        for key in &keys {
+            let (input_key, target_key) = if key.as_str() == "minecraft:dimension" {
+                ("minecraft:pig_sound_variant", "minecraft:dimension")
+            } else {
+                (key.as_str(), key.as_str())
+            };
+            assert!(regs_779.contains_key(input_key), "779 应含 {input_key}");
+            let input = frame_of(id_779, &registry_input_payload(input_key, has_nbt));
+            let expected = frame_of(
+                id_772,
+                &registry_expected_payload(target_key, &regs_772[target_key], has_nbt),
+            );
+            let out = forward.translate_outbound(input.clone()).unwrap().expect("772 registry");
+            assert_eq!(&out[..], &expected[..], "forward {key} has_nbt={has_nbt}");
+            let out_rev = reverse.translate_outbound(input).unwrap().expect("772 registry");
+            assert_eq!(&out_rev[..], &expected[..], "reverse {key} has_nbt={has_nbt}");
+        }
+        for key in dropped.iter().rev() {
+            assert_eq!(
+                forward
+                    .translate_outbound(frame_of(id_779, &registry_input_payload(key, has_nbt)))
+                    .unwrap(),
+                None,
+                "779-only registry {key} must be dropped"
+            );
+            assert_eq!(
+                reverse
+                    .translate_outbound(frame_of(id_779, &registry_input_payload(key, has_nbt)))
+                    .unwrap(),
+                None,
+                "779-only registry {key} must be dropped"
+            );
+        }
+        keys.reverse();
+    }
+}
+
+#[test]
+fn update_tags_projects_772_snapshot_with_empty_tags_and_is_fire() {
+    let doc = tags_772();
+    let groups = doc["registries"].as_object().unwrap();
+    assert_eq!(groups.len(), 13);
+
+    let id_779 = protocol_id_of_packet(
+        779,
+        Stage::Configuration,
+        Direction::Clientbound,
+        "minecraft:update_tags",
+    )
+    .unwrap();
+    let id_772 = protocol_id_of_packet(
+        772,
+        Stage::Configuration,
+        Direction::Clientbound,
+        "minecraft:update_tags",
+    )
+    .unwrap();
+    assert_eq!((id_779, id_772), (14, 13));
+
+    let translator = translator_for(772, Stage::Configuration);
+    let expected = frame_of(id_772, &tags_expected_payload(&doc));
+    let out = translator
+        .translate_outbound(frame_of(id_779, b"baseline-tags"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&out[..], &expected[..]);
+
+    // 解析投影后的线格式，确认 13 组、4 个空标签与 damage_type/is_fire 保留。
+    let body = &out[1..];
+    fn read_varint(body: &[u8], c: &mut usize) -> i32 {
+        let (value, len) = qexed_network::split_packet_id(&body[*c..]).unwrap();
+        *c += len;
+        value
+    }
+    fn read_string(body: &[u8], c: &mut usize) -> String {
+        let len = read_varint(body, c) as usize;
+        let s = std::str::from_utf8(&body[*c..*c + len]).unwrap().to_string();
+        *c += len;
+        s
+    }
+    let mut cursor = 0;
+    let group_count = read_varint(body, &mut cursor);
+    assert_eq!(group_count, 13);
+    let mut empty_tags = Vec::new();
+    let mut is_fire = None;
+    for _ in 0..group_count {
+        let registry = read_string(body, &mut cursor);
+        let tag_count = read_varint(body, &mut cursor);
+        for _ in 0..tag_count {
+            let name = read_string(body, &mut cursor);
+            let ids = read_varint(body, &mut cursor);
+            let mut values = Vec::new();
+            for _ in 0..ids {
+                values.push(read_varint(body, &mut cursor));
+            }
+            if values.is_empty() {
+                empty_tags.push((registry.clone(), name.clone()));
+            }
+            if registry == "minecraft:damage_type" && name == "minecraft:is_fire" {
+                is_fire = Some(values);
+            }
+        }
+    }
+    assert_eq!(cursor, body.len());
+    assert_eq!(empty_tags.len(), 4);
+    assert!(empty_tags.contains(&("minecraft:block".into(), "minecraft:incorrect_for_diamond_tool".into())));
+    assert!(empty_tags.contains(&("minecraft:dialog".into(), "minecraft:pause_screen_additions".into())));
+    assert_eq!(is_fire, Some(vec![21, 3, 31, 24, 20, 45, 14]));
 }

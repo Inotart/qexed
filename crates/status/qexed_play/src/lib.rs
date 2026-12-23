@@ -19,6 +19,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 const BASELINE_PROTOCOL: i32 = 779;
 const OVERWORLD: &str = "minecraft:overworld";
 
+/// 1.7.x–1.20（G1..G13，37 个协议）：仅发 `login` + `player_position`
+/// 两帧 779 基准，其余 11 帧由 `ProtocolStepLegacyPlay` 白名单自然丢弃。
+const LEGACY_PLAY_PROTOCOLS: &[i32] = &[
+    4, 5, 47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 393, 401, 404, 477, 480, 485, 490,
+    498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763,
+];
+
 /// Play 阶段错误。
 #[derive(Debug, thiserror::Error)]
 pub enum PlayError {
@@ -81,6 +88,114 @@ pub fn minimal_login_payload(max_players: u32) -> Vec<u8> {
     out
 }
 
+/// 构造 779 Play `minecraft:player_position` 的最小有效负载（61B）。
+///
+/// 26.4.1 官方 `ClientboundPlayerPositionPacket.STREAM_CODEC`：
+/// `id:VarInt(1) + x,y,z,dx,dy,dz:f64 + yaw,pitch:f32 + flags:u32 BE`。
+fn minimal_player_position_payload() -> Vec<u8> {
+    let mut out = Vec::with_capacity(61);
+    write_varint(&mut out, 1); // teleportId
+    for value in [0.0_f64, 64.0, 0.0, 0.0, 0.0, 0.0] {
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    for value in [0.0_f32, 0.0] {
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    out.extend_from_slice(&0_u32.to_be_bytes()); // flags = 绝对坐标
+    out
+}
+
+/// 构造 779 Play `minecraft:level_chunk_with_light` 的最小空载荷（16B）；
+/// `ProtocolStep340` 忽略其内容并生成 1.12.2 合法空区块。
+fn minimal_level_chunk_with_light_payload() -> Vec<u8> {
+    vec![0_u8; 16]
+}
+
+/// 构造 779 Play `minecraft:set_default_spawn_position` 的最小有效负载（36B）。
+fn minimal_set_default_spawn_position_payload() -> Vec<u8> {
+    let mut out = Vec::with_capacity(36);
+    write_string(&mut out, OVERWORLD);
+    out.extend_from_slice(&64_i64.to_be_bytes()); // location (y=64)
+    out.extend_from_slice(&0_u32.to_be_bytes()); // yaw
+    out.extend_from_slice(&0_u32.to_be_bytes()); // pitch
+    out
+}
+
+/// 构造 779 Play `minecraft:player_abilities` 的最小有效负载（9B）。
+fn minimal_player_abilities_payload() -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(0); // flags
+    out.extend_from_slice(&0.05_f32.to_bits().to_be_bytes()); // flyingSpeed
+    out.extend_from_slice(&0.1_f32.to_bits().to_be_bytes()); // walkingSpeed
+    out
+}
+
+/// 构造 779 Play `minecraft:set_health` 的最小有效负载（9B）。
+fn minimal_set_health_payload() -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.extend_from_slice(&20.0_f32.to_bits().to_be_bytes()); // health
+    write_varint(&mut out, 20); // food
+    out.extend_from_slice(&5.0_f32.to_bits().to_be_bytes()); // foodSaturation
+    out
+}
+
+/// 构造 779 Play 初始包序列（按协议分派，全部为 779 权威基准载荷）。
+///
+/// - `340`：13 帧最小可玩序列，经 `qexed_translate::ProtocolStep340` 投影为 1.12.2
+///   Join Game / Player Position / 空区块等帧，使客户端关闭加载屏并进入世界；
+/// - G1..G13 共 37 个协议：仅 2 帧（`minecraft:login` + `minecraft:player_position`），
+///   经 `qexed_translate::ProtocolStepLegacyPlay` 投影为对应 Join Game / Player Position；
+/// - `764..=779` 及其余协议：仅既有 61B `minecraft:login` 一帧，保证零回归。
+pub fn initial_play_baseline(
+    protocol: i32,
+    settings: &ServerSettings,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let login = ("minecraft:login", minimal_login_payload(settings.max_players));
+    if protocol == 340 {
+        return initial_play_baseline_340(login);
+    }
+    if LEGACY_PLAY_PROTOCOLS.contains(&protocol) {
+        return vec![
+            login,
+            ("minecraft:player_position", minimal_player_position_payload()),
+        ];
+    }
+    vec![login]
+}
+
+fn initial_play_baseline_340(
+    login: (&'static str, Vec<u8>),
+) -> Vec<(&'static str, Vec<u8>)> {
+    let mut brand = Vec::new();
+    write_string(&mut brand, "MC|Brand");
+    write_string(&mut brand, "qexed");
+
+    vec![
+        login,
+        ("minecraft:player_position", minimal_player_position_payload()),
+        (
+            "minecraft:level_chunk_with_light",
+            minimal_level_chunk_with_light_payload(),
+        ),
+        (
+            "minecraft:set_default_spawn_position",
+            minimal_set_default_spawn_position_payload(),
+        ),
+        ("minecraft:player_abilities", minimal_player_abilities_payload()),
+        ("minecraft:set_health", minimal_set_health_payload()),
+        ("minecraft:set_held_slot", vec![0]),
+        ("minecraft:custom_payload", brand),
+        ("minecraft:keep_alive", vec![0_u8; 8]),
+        (
+            "minecraft:entity_event",
+            vec![0, 0, 0, 1, 28], // entityId=1, status=28(op)
+        ),
+        ("minecraft:container_set_content", vec![0_u8; 4]),
+        ("minecraft:player_info_update", vec![0_u8; 2]),
+        ("minecraft:game_event", vec![3, 0x3f, 0x80, 0, 0]),
+    ]
+}
+
 fn frame_of(name: &str, payload: &[u8]) -> Result<BytesMut, PlayError> {
     let id = protocol_id_of_packet(
         BASELINE_PROTOCOL as u32,
@@ -107,9 +222,12 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let _ = (profile, protocol);
-    let login = frame_of("minecraft:login", &minimal_login_payload(settings.max_players))?;
-    sink.send_raw(login).await?;
+    let _ = profile;
+    let baseline = initial_play_baseline(protocol, settings);
+    for (name, payload) in &baseline {
+        let frame = frame_of(name, payload)?;
+        sink.send_raw(frame).await?;
+    }
     sink.flush().await?;
 
     loop {
@@ -257,5 +375,94 @@ mod tests {
             0,
             "26.4.1 ClientboundLoginPacket must consume all 61 bytes"
         );
+    }
+
+    #[test]
+    fn initial_play_baseline_is_single_login_for_non_340() {
+        let settings = ServerSettings {
+            max_players: 20,
+            ..ServerSettings::default()
+        };
+        for protocol in [764, 772, 777, 778, 779] {
+            let baseline = initial_play_baseline(protocol, &settings);
+            assert_eq!(baseline.len(), 1, "protocol {protocol} must stay single-frame");
+            assert_eq!(baseline[0].0, "minecraft:login");
+            assert_eq!(baseline[0].1.as_slice(), EXPECTED_26_4_1_LOGIN);
+        }
+    }
+
+    #[test]
+    fn initial_play_baseline_for_legacy_play_has_2_frames() {
+        let settings = ServerSettings {
+            max_players: 20,
+            ..ServerSettings::default()
+        };
+        for &protocol in LEGACY_PLAY_PROTOCOLS {
+            let baseline = initial_play_baseline(protocol, &settings);
+            assert_eq!(baseline.len(), 2, "protocol {protocol} must have exactly 2 frames");
+            assert_eq!(baseline[0].0, "minecraft:login");
+            assert_eq!(baseline[0].1.as_slice(), EXPECTED_26_4_1_LOGIN);
+            assert_eq!(baseline[1].0, "minecraft:player_position");
+            assert_eq!(baseline[1].1.len(), 61);
+        }
+    }
+
+    #[test]
+    fn initial_play_baseline_for_340_has_13_frames() {
+        let settings = ServerSettings {
+            max_players: 20,
+            ..ServerSettings::default()
+        };
+        let baseline = initial_play_baseline(340, &settings);
+        let expected: &[(&str, usize)] = &[
+            ("minecraft:login", 61),
+            ("minecraft:player_position", 61),
+            ("minecraft:level_chunk_with_light", 16),
+            ("minecraft:set_default_spawn_position", 36),
+            ("minecraft:player_abilities", 9),
+            ("minecraft:set_health", 9),
+            ("minecraft:set_held_slot", 1),
+            ("minecraft:custom_payload", 15),
+            ("minecraft:keep_alive", 8),
+            ("minecraft:entity_event", 5),
+            ("minecraft:container_set_content", 4),
+            ("minecraft:player_info_update", 2),
+            ("minecraft:game_event", 5),
+        ];
+        assert_eq!(baseline.len(), expected.len());
+        for i in 0..expected.len() {
+            let (name, payload) = &baseline[i];
+            let (want_name, want_len) = expected[i];
+            assert_eq!(*name, want_name);
+            assert_eq!(payload.len(), want_len, "payload size for {name}");
+            assert!(
+                id_of_779_play_clientbound(name).is_some(),
+                "779 baseline must have id for {name}"
+            );
+        }
+        assert_eq!(baseline[0].1.as_slice(), EXPECTED_26_4_1_LOGIN);
+        assert_eq!(
+            &baseline[1].1,
+            &hex_bytes(concat!(
+                "01",
+                "0000000000000000",
+                "4050000000000000",
+                "0000000000000000",
+                "000000000000000000000000000000000000000000000000",
+                "0000000000000000",
+                "00000000",
+            ))
+        );
+    }
+
+    fn id_of_779_play_clientbound(name: &str) -> Option<i32> {
+        protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, name)
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
     }
 }

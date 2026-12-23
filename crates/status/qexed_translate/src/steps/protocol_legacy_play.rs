@@ -1,0 +1,512 @@
+//! 1.7.x–1.20（G1..G13，协议 4/5/47 与 107..763 共 37 个）↔ 779（26.4.1）Play 阶段真实投影跳。
+//!
+//! 统一转译链模式：在客户端协议 `p` 的唯一默认出边 `(p, next(p))` 上挂本跳
+//! （`ProtocolStepLegacyPlay::chain_excluding_for(p)`），其余 40..49 跳为 `IdentityStep`；
+//! 出站逆序本跳为最后一跳（779 → p），入站正序本跳为第一跳（p → 779）。
+//! 守卫 `ctx.client_protocol == self.from`，且只在 `Stage::Play` 生效。
+//!
+//! 白名单仅 2 帧（`minecraft:login`、`minecraft:player_position`），其余 779 基准帧
+//! 一律 `skip() + record_dropped()`（避免仅换 ID 透传错解）；Serverbound 沿用
+//! `ProtocolStep340` 的基础移动/保活白名单（G1/G2 为 5 项，无 `accept_teleportation`；
+//! 1.9+ 为 6 项），其余全部 Drop。
+//!
+//! 1.16+ Join Game 的 `dimensionCodec` / `dimension` 注入 notes-legacy-layouts.md §2.3
+//! 已 round-trip 校验的最小合法网络 NBT（`CODEC_NBT` 798 B / `DIM_NBT` 268 B），
+//! `worldNames`/`worldType`/`worldName` 固定投影 `"default"`（注册表标识符除外）。
+
+use bytes::BytesMut;
+use qexed_packet_id_table::{Direction, Stage, all_protocols};
+
+use crate::chain::TranslationChain;
+use crate::context::TranslationContext;
+use crate::error::TranslateError;
+use crate::packet::TranslatedPacket;
+use crate::step::ProtocolStep;
+
+use super::protocol_340;
+use super::wire::{
+    WireCursor, write_bool, write_f32, write_f64, write_i32, write_i64, write_string, write_varint,
+};
+
+/// 已启用真进 Play 的 37 个协议（不含 340，340 走 `ProtocolStep340`）：
+/// P2 G1/G2 的 4/5/47 + P0 G3..G6 共 20 个 + P1 NBT 族 G7..G13 共 14 个。
+pub const LEGACY_PLAY_PROTOCOLS: &[i32] = &[
+    4, 5, 47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 393, 401, 404, 477, 480, 485, 490,
+    498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763,
+];
+
+/// 779→各布局族允许投影的 Play Clientbound 包名白名单（仅 2 帧）。
+pub const CLIENTBOUND_PROJECTORS: &[&str] =
+    &["minecraft:login", "minecraft:player_position"];
+
+/// 各布局族→779 允许升级的 Play Serverbound 包名白名单（1.9+，与 340 一致）。
+pub const SERVERBOUND_UPGRADERS: &[&str] = protocol_340::SERVERBOUND_UPGRADERS;
+
+/// G1/G2（4/5/47）→779 允许升级的 Play Serverbound 包名白名单（5 项）。
+/// 1.7/1.8 协议表中无 `minecraft:accept_teleportation` 且客户端不发 teleportId 确认包，丢弃。
+pub const G1_G2_SERVERBOUND_UPGRADERS: &[&str] = &[
+    "minecraft:keep_alive",
+    "minecraft:move_player_pos_rot",
+    "minecraft:move_player_pos",
+    "minecraft:move_player_rot",
+    "minecraft:move_player_status_only",
+];
+
+/// `dimensionCodec` 最小合法 NBT（798 B，ViaVersion `dimension-registry-1.16.2.nbt`
+/// 截断为 dimension_type + worldgen/biome 各 1 条；来源 notes-legacy-layouts.md §2.3）。
+const CODEC_HEX: &str = concat!(
+    "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e656372616674",
+    "3a64696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f",
+    "766572776f726c640300026964000000000a0007656c656d656e7401000b7069676c696e5f73616665000100076e6174",
+    "7572616c0105000d616d6269656e745f6c696768740000000008000a696e66696e696275726e001e6d696e6563726166",
+    "743a696e66696e696275726e5f6f766572776f726c640100147265737061776e5f616e63686f725f776f726b73000100",
+    "0c6861735f736b796c69676874010100096265645f776f726b73010800076566666563747300136d696e656372616674",
+    "3a6f766572776f726c640100096861735f72616964730103000e6c6f676963616c5f6865696768740000010006001063",
+    "6f6f7264696e6174655f7363616c653ff0000000000000010009756c7472617761726d0001000b6861735f6365696c69",
+    "6e67000000000a00186d696e6563726166743a776f726c6467656e2f62696f6d650800047479706500186d696e656372",
+    "6166743a776f726c6467656e2f62696f6d6509000576616c75650a000000010800046e616d6500106d696e6563726166",
+    "743a706c61696e730300026964000000000a0007656c656d656e7408000d70726563697069746174696f6e0004726169",
+    "6e0a000765666665637473030009736b795f636f6c6f720078a7ff03000f77617465725f666f675f636f6c6f72000505",
+    "33030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e64",
+    "03000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e65",
+    "63726166743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e740000000800000500",
+    "0564657074683e00000005000b74656d70657261747572653f4ccccd0500057363616c653d4ccccd050008646f776e66",
+    "616c6c3ecccccd08000863617465676f72790006706c61696e7300000000",
+);
+
+/// `dimension` 最小合法 NBT（268 B，与 `CODEC_NBT` 内的 `DIM_TYPE` 同字段）。
+const DIM_HEX: &str = concat!(
+    "0a000001000b7069676c696e5f73616665000100076e61747572616c0105000d616d6269656e745f6c69676874000000",
+    "0008000a696e66696e696275726e001e6d696e6563726166743a696e66696e696275726e5f6f766572776f726c640100",
+    "147265737061776e5f616e63686f725f776f726b730001000c6861735f736b796c69676874010100096265645f776f72",
+    "6b73010800076566666563747300136d696e6563726166743a6f766572776f726c640100096861735f72616964730103",
+    "000e6c6f676963616c5f68656967687400000100060010636f6f7264696e6174655f7363616c653ff000000000000001",
+    "0009756c7472617761726d0001000b6861735f6365696c696e670000",
+);
+
+const fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        _ => panic!("invalid lowercase hex digit"),
+    }
+}
+
+const fn decode_hex<const N: usize>(hex: &str) -> [u8; N] {
+    let bytes = hex.as_bytes();
+    let mut out = [0_u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = (hex_nibble(bytes[2 * i]) << 4) | hex_nibble(bytes[2 * i + 1]);
+        i += 1;
+    }
+    out
+}
+
+const CODEC_NBT: [u8; 798] = decode_hex::<798>(CODEC_HEX);
+const DIM_NBT: [u8; 268] = decode_hex::<268>(DIM_HEX);
+const _: () = assert!(CODEC_NBT[0] == 0x0a && CODEC_NBT[1] == 0 && CODEC_NBT[2] == 0);
+const _: () = assert!(DIM_NBT[0] == 0x0a && DIM_NBT[1] == 0 && DIM_NBT[2] == 0);
+
+/// 779 Play `minecraft:login` 61B 按字段语义解析后的投影输入。
+struct Login779 {
+    player_id: i32,
+    hardcore: bool,
+    game_mode: u8,
+    dimension_id: i32,
+    max_players: i32,
+    level_type: &'static str,
+    view_distance: i32,
+    simulation_distance: i32,
+    reduced_debug_info: bool,
+    show_death_screen: bool,
+    is_flat: bool,
+}
+
+/// 1.9+ 短布局族与 1.16+ NBT 族参数化真实跳，`from_version=from, to_version=next(from)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtocolStepLegacyPlay {
+    from: i32,
+    to: i32,
+}
+
+impl ProtocolStepLegacyPlay {
+    pub fn new(from: i32, to: i32) -> Self {
+        Self { from, to }
+    }
+
+    /// 查询默认链中 `protocol` 唯一出边 `(protocol, next(protocol))` 的目标。
+    pub fn next_protocol(protocol: i32) -> Option<i32> {
+        all_protocols()
+            .windows(2)
+            .find(|pair| pair[0] as i32 == protocol)
+            .map(|pair| pair[1] as i32)
+    }
+
+    /// 构造一条默认链，排除 `(protocol, next(protocol))` 并挂上本真实跳。
+    pub fn chain_excluding_for(protocol: i32) -> TranslationChain {
+        let to = Self::next_protocol(protocol).unwrap_or_else(|| {
+            panic!("ProtocolStepLegacyPlay: protocol {protocol} 无默认链出边")
+        });
+        TranslationChain::builder()
+            .with_default_identity_chain_excluding(&[(protocol, to)])
+            .step(Self::new(protocol, to))
+            .build()
+    }
+
+    fn drop_packet(packet: &mut TranslatedPacket, ctx: &mut TranslationContext) {
+        packet.skip();
+        ctx.stats.record_dropped();
+    }
+
+    /// 逐字段解析 779 61B `minecraft:login`（与 `ProtocolStep340` 同源语义）。
+    fn parse_login_779(payload: &[u8]) -> Result<Login779, TranslateError> {
+        let mut reader = WireCursor::new(payload);
+        let player_id = reader.read_i32()?;
+        let hardcore = reader.read_bool()?;
+        let levels_count = reader.read_varint()?;
+        if !(0..=64).contains(&levels_count) {
+            return Err(TranslateError::FrameDecode(format!(
+                "login levels 数量非法: {levels_count}"
+            )));
+        }
+        for _ in 0..levels_count {
+            let _ = reader.read_string()?;
+        }
+        let max_players = reader.read_varint()?;
+        let view_distance = reader.read_varint()?;
+        let simulation_distance = reader.read_varint()?;
+        let reduced_debug_info = reader.read_bool()?;
+        let show_death_screen = reader.read_bool()?;
+        let _do_limited_crafting = reader.read_bool()?;
+
+        let _dimension_type = reader.read_varint()?;
+        let dimension = reader.read_string()?;
+        let game_type = reader.read_varint()?;
+        let _previous_game_type = reader.read_varint()?;
+        let is_flat = reader.read_bool()?;
+        if reader.read_bool()? {
+            let _death_dimension = reader.read_string()?;
+            let _death_pos = reader.read_i64()?;
+        }
+        let _portal_cooldown = reader.read_varint()?;
+        let _sea_level = reader.read_varint()?;
+        let _online_mode = reader.read_bool()?;
+        let _enforces_secure_chat = reader.read_bool()?;
+        reader.ensure_consumed()?;
+
+        if !(0..=7).contains(&game_type) {
+            return Err(TranslateError::FrameDecode(format!(
+                "login gameType 越界: {game_type}"
+            )));
+        }
+        let game_mode = ((u8::from(hardcore)) << 3) | (game_type as u8);
+        let dimension_id = match dimension.as_str() {
+            "minecraft:the_nether" => -1,
+            "minecraft:the_end" => 1,
+            _ => 0,
+        };
+        // 严禁把 "minecraft:overworld"（19 字符）透传给 readString(16) 的 levelType/worldName/worldType。
+        let level_type = if is_flat { "flat" } else { "default" };
+        Ok(Login779 {
+            player_id,
+            hardcore,
+            game_mode,
+            dimension_id,
+            max_players,
+            level_type,
+            view_distance: view_distance.max(0),
+            simulation_distance: simulation_distance.max(0),
+            reduced_debug_info,
+            show_death_screen,
+            is_flat,
+        })
+    }
+
+    /// 写 `worldNames: Array<String>` = `["minecraft:overworld"]`（21 B）。
+    fn write_world_names(out: &mut BytesMut) {
+        write_varint(out, 1);
+        write_string(out, "minecraft:overworld");
+    }
+
+    /// 写 G7..G13 公共尾部：`hashedSeed, maxPlayers, viewDistance, [simulationDistance],
+    /// reducedDebugInfo, enableRespawnScreen, isDebug, isFlat, [death], [portalCooldown]`。
+    fn write_nbt_tail(out: &mut BytesMut, login: &Login779, max_players_u8: bool, simulation_distance: bool) {
+        write_i64(out, 0); // hashedSeed
+        if max_players_u8 {
+            out.extend_from_slice(&[login.max_players.clamp(0, 255) as u8]);
+        } else {
+            write_varint(out, login.max_players);
+        }
+        write_varint(out, login.view_distance);
+        if simulation_distance {
+            write_varint(out, login.simulation_distance);
+        }
+        write_bool(out, login.reduced_debug_info);
+        write_bool(out, login.show_death_screen); // enableRespawnScreen
+        write_bool(out, false); // isDebug
+        write_bool(out, login.is_flat);
+    }
+
+    /// 779 `minecraft:login` 61B → G1..G13 Join Game 精确载荷。
+    fn project_login(packet: &mut TranslatedPacket, protocol: i32) -> Result<(), TranslateError> {
+        let login = Self::parse_login_779(&packet.payload)?;
+        let mut out = BytesMut::with_capacity(1280);
+        write_i32(&mut out, login.player_id);
+
+        match protocol {
+            // G1（4, 5）：dimension:i8，含 difficulty，无 reducedDebugInfo（16B 载荷）。
+            4 | 5 => {
+                out.extend_from_slice(&[login.game_mode]);
+                out.extend_from_slice(&[
+                    login.dimension_id as i8 as u8,
+                    2,
+                    login.max_players.clamp(0, 255) as u8,
+                ]);
+                write_string(&mut out, login.level_type);
+            }
+            // G2（47）：同 G1 + reducedDebugInfo:bool（17B 载荷）。
+            47 => {
+                out.extend_from_slice(&[login.game_mode]);
+                out.extend_from_slice(&[
+                    login.dimension_id as i8 as u8,
+                    2,
+                    login.max_players.clamp(0, 255) as u8,
+                ]);
+                write_string(&mut out, login.level_type);
+                write_bool(&mut out, login.reduced_debug_info);
+            }
+            // G3（107, 108）：dimension:i8，含 difficulty，末尾 reducedDebugInfo（17B 载荷）。
+            107 | 108 => {
+                out.extend_from_slice(&[login.game_mode]);
+                out.extend_from_slice(&[login.dimension_id as i8 as u8, 2, login.max_players.clamp(0, 255) as u8]);
+                write_string(&mut out, login.level_type);
+                write_bool(&mut out, login.reduced_debug_info);
+            }
+            // G4（109..404）：dimension:i32，含 difficulty，末尾 reducedDebugInfo（20B 载荷）。
+            109..=404 => {
+                out.extend_from_slice(&[login.game_mode]);
+                write_i32(&mut out, login.dimension_id);
+                out.extend_from_slice(&[2, login.max_players.clamp(0, 255) as u8]);
+                write_string(&mut out, login.level_type);
+                write_bool(&mut out, login.reduced_debug_info);
+            }
+            // G5（477..498）：dimension:i32，删 difficulty，增 viewDistance（20B 载荷）。
+            477..=498 => {
+                out.extend_from_slice(&[login.game_mode]);
+                write_i32(&mut out, login.dimension_id);
+                out.extend_from_slice(&[login.max_players.clamp(0, 255) as u8]);
+                write_string(&mut out, login.level_type);
+                write_varint(&mut out, login.view_distance);
+                write_bool(&mut out, login.reduced_debug_info);
+            }
+            // G6（573..578）：G5 + hashedSeed:i64（dimension 后）+ enableRespawnScreen（29B 载荷）。
+            573..=578 => {
+                out.extend_from_slice(&[login.game_mode]);
+                write_i32(&mut out, login.dimension_id);
+                write_i64(&mut out, 0); // hashedSeed
+                out.extend_from_slice(&[login.max_players.clamp(0, 255) as u8]);
+                write_string(&mut out, login.level_type);
+                write_varint(&mut out, login.view_distance);
+                write_bool(&mut out, login.reduced_debug_info);
+                write_bool(&mut out, login.show_death_screen);
+            }
+            // G7（735, 736）：1.16 Join Game，无 isHardcore，dimension:String="minecraft:overworld"，
+            // maxPlayers:u8，无 simulationDistance（867B 载荷）。
+            735 | 736 => {
+                out.extend_from_slice(&[login.game_mode, 0]); // gameMode, previousGameMode:u8
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                write_string(&mut out, "minecraft:overworld"); // dimension（注册表标识符，不受 16 字符限）
+                write_string(&mut out, login.level_type); // worldName
+                Self::write_nbt_tail(&mut out, &login, true, false);
+            }
+            // G8（751, 753, 754）：前置 isHardcore，maxPlayers:VarInt，dimension:DIM_NBT（1116B 载荷）。
+            751 | 753 | 754 => {
+                write_bool(&mut out, login.hardcore);
+                out.extend_from_slice(&[login.game_mode, 0]); // gameMode, previousGameMode:u8
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                out.extend_from_slice(&DIM_NBT);
+                write_string(&mut out, login.level_type); // worldName
+                Self::write_nbt_tail(&mut out, &login, false, false);
+            }
+            // G9（755, 756）：同 G8，previousGameMode 改 i8（0）；position 末尾增 dismountVehicle。
+            755 | 756 => {
+                write_bool(&mut out, login.hardcore);
+                out.extend_from_slice(&[login.game_mode, 0]); // gameMode, previousGameMode:i8=0
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                out.extend_from_slice(&DIM_NBT);
+                write_string(&mut out, login.level_type);
+                Self::write_nbt_tail(&mut out, &login, false, false);
+            }
+            // G10（757, 758）：G9 + viewDistance 后增 simulationDistance:VarInt（1117B 载荷）。
+            757 | 758 => {
+                write_bool(&mut out, login.hardcore);
+                out.extend_from_slice(&[login.game_mode, 0]);
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                out.extend_from_slice(&DIM_NBT);
+                write_string(&mut out, login.level_type);
+                Self::write_nbt_tail(&mut out, &login, false, true);
+            }
+            // G11（759, 760, 761）：删 dimension NBT，改平铺 worldType="default"，末尾 death:Option=空（858B 载荷）。
+            759 | 760 | 761 => {
+                write_bool(&mut out, login.hardcore);
+                out.extend_from_slice(&[login.game_mode, 0]);
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                write_string(&mut out, login.level_type); // worldType
+                write_string(&mut out, login.level_type); // worldName
+                Self::write_nbt_tail(&mut out, &login, false, true);
+                write_bool(&mut out, false); // death = 空
+            }
+            // G12（762）：同 G11，position 删除 dismountVehicle（858B 载荷）。
+            762 => {
+                write_bool(&mut out, login.hardcore);
+                out.extend_from_slice(&[login.game_mode, 0]);
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                write_string(&mut out, login.level_type);
+                write_string(&mut out, login.level_type);
+                Self::write_nbt_tail(&mut out, &login, false, true);
+                write_bool(&mut out, false); // death
+            }
+            // G13（763）：同 G12 + 末尾 portalCooldown:VarInt=0（859B 载荷）。
+            763 => {
+                write_bool(&mut out, login.hardcore);
+                out.extend_from_slice(&[login.game_mode, 0]);
+                Self::write_world_names(&mut out);
+                out.extend_from_slice(&CODEC_NBT);
+                write_string(&mut out, login.level_type);
+                write_string(&mut out, login.level_type);
+                Self::write_nbt_tail(&mut out, &login, false, true);
+                write_bool(&mut out, false); // death
+                write_varint(&mut out, 0); // portalCooldown
+            }
+            other => {
+                return Err(TranslateError::FrameDecode(format!(
+                    "ProtocolStepLegacyPlay 未支持 Join Game 布局的协议: {other}"
+                )));
+            }
+        }
+        packet.payload = out;
+        Ok(())
+    }
+
+    /// 779 `minecraft:player_position` 61B → 33B 载荷（G1/G2，无 teleportId）。
+    ///
+    /// `4 | 5`：末字节 `onGround:bool=0`（779 基准无 onGround 位，恒 false）；
+    /// `47`：末字节 `flags:i8`（779 flags 低 5 位语义一致）。
+    fn project_position_33(packet: &mut TranslatedPacket, protocol: i32) -> Result<(), TranslateError> {
+        let mut out = Self::project_position_common(packet)?;
+        out.truncate(33); // 去掉 34B 末尾的 teleportId:VarInt
+        if protocol != 47 {
+            out[32] = 0; // onGround = false
+        }
+        packet.payload = out;
+        Ok(())
+    }
+
+    /// 779 `minecraft:player_position` 61B → 34B 载荷（G3..G8、G12、G13）。
+    ///
+    /// 779 载荷：`id:VarInt, x,y,z,dx,dy,dz:f64, yaw,pitch:f32, flags:u32 BE`；
+    /// 目标载荷：`x,y,z:f64, yaw,pitch:f32, flags:i8, teleportId:VarInt`。
+    fn project_position_34(packet: &mut TranslatedPacket) -> Result<(), TranslateError> {
+        packet.payload = Self::project_position_common(packet)?;
+        Ok(())
+    }
+
+    /// 779 `minecraft:player_position` 61B → 35B 载荷（G9..G11，末尾 `dismountVehicle:bool=0`）。
+    fn project_position_35(packet: &mut TranslatedPacket) -> Result<(), TranslateError> {
+        let mut out = Self::project_position_common(packet)?;
+        out.extend_from_slice(&[0]); // dismountVehicle = false
+        packet.payload = out;
+        Ok(())
+    }
+
+    fn project_position_common(packet: &mut TranslatedPacket) -> Result<BytesMut, TranslateError> {
+        let mut reader = WireCursor::new(&packet.payload);
+        let teleport_id = reader.read_varint()?;
+        let x = reader.read_f64()?;
+        let y = reader.read_f64()?;
+        let z = reader.read_f64()?;
+        let _dx = reader.read_f64()?;
+        let _dy = reader.read_f64()?;
+        let _dz = reader.read_f64()?;
+        let yaw = reader.read_f32()?;
+        let pitch = reader.read_f32()?;
+        let flags = reader.read_u32()?;
+        reader.ensure_consumed()?;
+
+        let mut out = BytesMut::with_capacity(35);
+        write_f64(&mut out, x);
+        write_f64(&mut out, y);
+        write_f64(&mut out, z);
+        write_f32(&mut out, yaw);
+        write_f32(&mut out, pitch);
+        out.extend_from_slice(&[(flags & 0x1f) as i8 as u8]);
+        write_varint(&mut out, teleport_id);
+        Ok(out)
+    }
+}
+
+impl ProtocolStep for ProtocolStepLegacyPlay {
+    fn from_version(&self) -> i32 {
+        self.from
+    }
+
+    fn to_version(&self) -> i32 {
+        self.to
+    }
+
+    fn translate_clientbound(
+        &self,
+        packet: &mut TranslatedPacket,
+        ctx: &mut TranslationContext,
+    ) -> Result<(), TranslateError> {
+        if ctx.client_protocol != self.from || packet.direction != Direction::Clientbound {
+            return Ok(());
+        }
+        if packet.stage != Stage::Play
+            || !CLIENTBOUND_PROJECTORS.contains(&packet.name.as_str())
+        {
+            Self::drop_packet(packet, ctx);
+            return Ok(());
+        }
+        match packet.name.as_str() {
+            "minecraft:login" => Self::project_login(packet, self.from),
+            "minecraft:player_position" => {
+                if (4..=47).contains(&self.from) {
+                    Self::project_position_33(packet, self.from)
+                } else if (755..=761).contains(&self.from) {
+                    Self::project_position_35(packet)
+                } else {
+                    Self::project_position_34(packet)
+                }
+            }
+            _ => unreachable!("whitelist checked above"),
+        }
+    }
+
+    fn translate_serverbound(
+        &self,
+        packet: &mut TranslatedPacket,
+        ctx: &mut TranslationContext,
+    ) -> Result<(), TranslateError> {
+        if ctx.client_protocol != self.from || packet.direction != Direction::Serverbound {
+            return Ok(());
+        }
+        let whitelist = if (4..=47).contains(&self.from) {
+            G1_G2_SERVERBOUND_UPGRADERS
+        } else {
+            SERVERBOUND_UPGRADERS
+        };
+        if packet.stage != Stage::Play || !whitelist.contains(&packet.name.as_str()) {
+            Self::drop_packet(packet, ctx);
+            return Ok(());
+        }
+        protocol_340::ProtocolStep340::verify_serverbound(packet)
+    }
+}

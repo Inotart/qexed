@@ -1,0 +1,660 @@
+//! G1..G13（4/5/47 与 107..763 共 37 个协议）`ProtocolStepLegacyPlay` 字节级验收。
+//!
+//! 期望 hex 为独立字面量，来源：`notes-g1-g2.md` §0/§5、`notes-legacy-layouts.md` §1/§2.2/§2.3 与
+//! `cache/md_{1.7,1.8,1.9,1.9.2,1.13,1.14,1.15,1.16,1.16.2,1.17,1.18,1.19,1.19.4,1.20}_protocol.json`
+//! 字段定义；不复用被测实现生成期望值。
+
+use bytes::BytesMut;
+use qexed_network::PacketTranslator;
+use qexed_packet_id_table::{
+    Direction, Stage, all_protocols, packet_name_of_id, packets, protocol_id_of_packet,
+};
+use qexed_translate::{
+    G1_G2_SERVERBOUND_UPGRADERS, LEGACY_PLAY_CLIENTBOUND_PROJECTORS, LEGACY_PLAY_PROTOCOLS,
+    LEGACY_PLAY_SERVERBOUND_UPGRADERS, NetworkTranslator, ProtocolStep, ProtocolStepLegacyPlay,
+    TranslatedPacket, TranslationChain, TranslationContext, TranslationStats,
+};
+
+fn id_of(protocol: i32, stage: Stage, direction: Direction, name: &str) -> Option<i32> {
+    protocol_id_of_packet(protocol as u32, stage, direction, name)
+}
+
+fn frame_of(id: i32, body: &[u8]) -> BytesMut {
+    let mut frame = BytesMut::new();
+    qexed_network::write_varint(id, &mut frame);
+    frame.extend_from_slice(body);
+    frame
+}
+
+fn write_varint(buf: &mut Vec<u8>, value: i32) {
+    let mut v = value as u32;
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// 独立字面量：779 Play `minecraft:login` 61B（maxPlayers=20，26.4.1 真机 golden）。
+const LOGIN_779_61B: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x13, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66,
+    0x74, 0x3a, 0x6f, 0x76, 0x65, 0x72, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x14, 0x0a, 0x0a, 0x00,
+    0x01, 0x00, 0x00, 0x13, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a, 0x6f,
+    0x76, 0x65, 0x72, 0x77, 0x6f, 0x72, 0x6c, 0x64, 0x01, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x01,
+    0x00,
+];
+
+/// 独立字面量：G1（4/5）Join Game（CB 1，16B 载荷，dimension:i8，无 reducedDebugInfo）golden 帧。
+const LOGIN_G1_FRAME: &[u8] = &[
+    1, 0, 0, 0, 1, 1, 0, 2, 20, 7, b'd', b'e', b'f', b'a', b'u', b'l', b't',
+];
+/// 独立字面量：G2（47）Join Game（CB 1，17B 载荷，G1 + reducedDebugInfo:bool=0）golden 帧。
+const LOGIN_G2_FRAME: &[u8] = &[
+    1, 0, 0, 0, 1, 1, 0, 2, 20, 7, b'd', b'e', b'f', b'a', b'u', b'l', b't', 0,
+];
+
+/// 独立字面量：G3 Join Game（CB 35，17B 载荷，dimension:i8）golden 帧。
+const LOGIN_G3_FRAME: &[u8] =
+    &[0x23, 0, 0, 0, 1, 1, 0, 2, 20, 7, b'd', b'e', b'f', b'a', b'u', b'l', b't', 0];
+/// 独立字面量：G4 Join Game（CB 35，20B 载荷，dimension:i32）golden 载荷。
+const LOGIN_G4_20B: &[u8] = &[
+    0, 0, 0, 1, 1, 0, 0, 0, 0, 2, 20, 7, b'd', b'e', b'f', b'a', b'u', b'l', b't', 0,
+];
+/// 独立字面量：G5 Join Game（CB 37=0x25，20B 载荷，无 difficulty，含 viewDistance）golden 帧。
+const LOGIN_G5_FRAME: &[u8] = &[
+    0x25, 0, 0, 0, 1, 1, 0, 0, 0, 0, 20, 7, b'd', b'e', b'f', b'a', b'u', b'l', b't', 10, 0,
+];
+/// 独立字面量：G6 Join Game（CB 38=0x26，29B 载荷，+hashedSeed +enableRespawnScreen）golden 帧。
+const LOGIN_G6_FRAME: &[u8] = &[
+    0x26, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 7, b'd', b'e', b'f', b'a',
+    b'u', b'l', b't', 10, 0, 1,
+];
+
+/// 独立字面量：G1/G2 Player Position 33B 载荷（x=0,y=64,z=0,yaw=pitch=0，末字节 onGround/flags=0）。
+const POSITION_33B: &[u8] = &[
+    0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0,
+];
+
+/// 独立字面量：G3..G8、G12、G13 Player Position 34B 载荷
+/// （x=0,y=64,z=0,yaw=pitch=0,flags=0,teleportId=1）。
+const POSITION_34B: &[u8] = &[
+    0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1,
+];
+
+/// 独立字面量：G9..G11 Player Position 35B 载荷（34B + `dismountVehicle:bool=0`）。
+const POSITION_35B: &[u8] = &[
+    0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 0,
+];
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// 独立字面量：1.16+ `dimensionCodec` 798B NBT（notes-legacy-layouts.md §2.3）。
+const CODEC_HEX: &str = concat!(
+    "0a00000a00186d696e6563726166743a64696d656e73696f6e5f747970650800047479706500186d696e656372616674",
+    "3a64696d656e73696f6e5f7479706509000576616c75650a000000010800046e616d6500136d696e6563726166743a6f",
+    "766572776f726c640300026964000000000a0007656c656d656e7401000b7069676c696e5f73616665000100076e6174",
+    "7572616c0105000d616d6269656e745f6c696768740000000008000a696e66696e696275726e001e6d696e6563726166",
+    "743a696e66696e696275726e5f6f766572776f726c640100147265737061776e5f616e63686f725f776f726b73000100",
+    "0c6861735f736b796c69676874010100096265645f776f726b73010800076566666563747300136d696e656372616674",
+    "3a6f766572776f726c640100096861735f72616964730103000e6c6f676963616c5f6865696768740000010006001063",
+    "6f6f7264696e6174655f7363616c653ff0000000000000010009756c7472617761726d0001000b6861735f6365696c69",
+    "6e67000000000a00186d696e6563726166743a776f726c6467656e2f62696f6d650800047479706500186d696e656372",
+    "6166743a776f726c6467656e2f62696f6d6509000576616c75650a000000010800046e616d6500106d696e6563726166",
+    "743a706c61696e730300026964000000000a0007656c656d656e7408000d70726563697069746174696f6e0004726169",
+    "6e0a000765666665637473030009736b795f636f6c6f720078a7ff03000f77617465725f666f675f636f6c6f72000505",
+    "33030009666f675f636f6c6f7200c0d8ff03000b77617465725f636f6c6f72003f76e40a000a6d6f6f645f736f756e64",
+    "03000a7469636b5f64656c6179000017700600066f66667365744000000000000000080005736f756e6400166d696e65",
+    "63726166743a616d6269656e742e63617665030013626c6f636b5f7365617263685f657874656e740000000800000500",
+    "0564657074683e00000005000b74656d70657261747572653f4ccccd0500057363616c653d4ccccd050008646f776e66",
+    "616c6c3ecccccd08000863617465676f72790006706c61696e7300000000",
+);
+
+/// 独立字面量：1.16.2+ `dimension` 268B NBT（notes-legacy-layouts.md §2.3）。
+const DIM_HEX: &str = concat!(
+    "0a000001000b7069676c696e5f73616665000100076e61747572616c0105000d616d6269656e745f6c69676874000000",
+    "0008000a696e66696e696275726e001e6d696e6563726166743a696e66696e696275726e5f6f766572776f726c640100",
+    "147265737061776e5f616e63686f725f776f726b730001000c6861735f736b796c69676874010100096265645f776f72",
+    "6b73010800076566666563747300136d696e6563726166743a6f766572776f726c640100096861735f72616964730103",
+    "000e6c6f676963616c5f68656967687400000100060010636f6f7264696e6174655f7363616c653ff000000000000001",
+    "0009756c7472617761726d0001000b6861735f6365696c696e670000",
+);
+
+fn hex_concat(parts: &[&str]) -> Vec<u8> {
+    parts.iter().flat_map(|s| hex_bytes(s)).collect()
+}
+
+fn player_position_779_61b(id: i32, flags: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(61);
+    write_varint(&mut out, id);
+    for value in [0.0_f64, 64.0, 0.0, 0.0, 0.0, 0.0] {
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    out.extend_from_slice(&[0_u8; 8]);
+    out.extend_from_slice(&flags.to_be_bytes());
+    assert_eq!(out.len(), 61);
+    out
+}
+
+fn translate_outbound(protocol: i32, chain: &TranslationChain, name: &str, body: &[u8]) -> BytesMut {
+    let mut ctx = TranslationContext::new(protocol);
+    let frame = frame_of(id_of(779, Stage::Play, Direction::Clientbound, name).unwrap(), body);
+    let mut packet = TranslatedPacket::from_frame(frame, 779, Stage::Play, Direction::Clientbound)
+        .expect("from_frame 779");
+    chain.translate_clientbound(&mut packet, &mut ctx).unwrap();
+    assert!(!packet.skipped, "{protocol}: {name} must not be dropped");
+    packet.to_frame(protocol).unwrap()
+}
+
+#[test]
+fn chain_excluding_for_all_37_protocols_reaches_779() {
+    let protocols: Vec<i32> = all_protocols().iter().map(|&p| p as i32).collect();
+    assert_eq!(LEGACY_PLAY_PROTOCOLS.len(), 37);
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        let expected_to = *protocols
+            .windows(2)
+            .find(|w| w[0] == protocol)
+            .expect("protocol must have a successor")
+            .get(1)
+            .unwrap();
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        let path = chain.find_path(protocol, 779).unwrap();
+        assert_eq!(
+            path.len(),
+            protocols.len() - 1 - protocols.iter().position(|&p| p == protocol).unwrap(),
+            "protocol {protocol}: hop count must match default chain"
+        );
+        assert_eq!(path.first().unwrap().to_version(), expected_to);
+        let from_steps = chain.steps_from(protocol);
+        assert_eq!(from_steps.len(), 1, "protocol {protocol}: exactly one real hop");
+        assert_eq!(
+            (from_steps[0].from_version(), from_steps[0].to_version()),
+            (protocol, expected_to)
+        );
+        assert_eq!(
+            path.iter()
+                .filter(|s| s.from_version() == protocol && s.to_version() == expected_to)
+                .count(),
+            1
+        );
+    }
+    // 340 的 41 跳路径不受影响（同 340 模板）。
+    assert_eq!(ProtocolStepLegacyPlay::chain_excluding_for(340).find_path(340, 779).unwrap().len(), 41);
+
+    // 守卫：对其它协议的上下文不改写帧。
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        let step = ProtocolStepLegacyPlay::new(protocol, ProtocolStepLegacyPlay::next_protocol(protocol).unwrap());
+        for other in [340, 735, 764, 779] {
+            if other == protocol {
+                continue;
+            }
+            let mut ctx = TranslationContext::new(other);
+            let mut packet = TranslatedPacket::new(
+                "minecraft:login",
+                Stage::Play,
+                Direction::Clientbound,
+                BytesMut::from(LOGIN_779_61B),
+            );
+            step.translate_clientbound(&mut packet, &mut ctx).unwrap();
+            assert!(!packet.skipped, "guard {protocol} vs {other}");
+            assert_eq!(&packet.payload[..], LOGIN_779_61B, "guard {protocol} vs {other}");
+        }
+    }
+}
+
+#[test]
+fn id_name_bijection_for_whitelisted_frames() {
+    assert_eq!(LEGACY_PLAY_CLIENTBOUND_PROJECTORS.len(), 2);
+    assert_eq!(LEGACY_PLAY_SERVERBOUND_UPGRADERS.len(), 6);
+    assert_eq!(G1_G2_SERVERBOUND_UPGRADERS.len(), 5);
+    assert!(!G1_G2_SERVERBOUND_UPGRADERS.contains(&"minecraft:accept_teleportation"));
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        assert_eq!(id_of(protocol, Stage::Login, Direction::Clientbound, "minecraft:login_finished"), Some(2));
+        let login_id = id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:login").unwrap();
+        let pos_id = id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:player_position").unwrap();
+        assert_eq!(
+            packet_name_of_id(protocol as u32, Stage::Play, Direction::Clientbound, login_id),
+            Some("minecraft:login")
+        );
+        assert_eq!(
+            packet_name_of_id(protocol as u32, Stage::Play, Direction::Clientbound, pos_id),
+            Some("minecraft:player_position")
+        );
+        let sb_whitelist = if (4..=47).contains(&protocol) {
+            G1_G2_SERVERBOUND_UPGRADERS
+        } else {
+            LEGACY_PLAY_SERVERBOUND_UPGRADERS
+        };
+        for name in sb_whitelist {
+            assert!(id_of(protocol, Stage::Play, Direction::Serverbound, name).is_some(), "protocol {protocol} missing SB {name}");
+        }
+    }
+    // 各族代表协议 CB ID 精确值（notes-g1-g2.md §0、notes-legacy-layouts.md §1）。
+    for &(p, login_id, pos_id) in &[
+        (4, 1, 8),
+        (5, 1, 8),
+        (47, 1, 8),
+        (107, 35, 46),
+        (108, 35, 46),
+        (109, 35, 46),
+        (338, 35, 47),
+        (393, 37, 50),
+        (477, 37, 53),
+        (573, 38, 54),
+        (578, 38, 54),
+        (735, 37, 53),
+        (736, 37, 53),
+        (751, 36, 52),
+        (753, 36, 52),
+        (754, 36, 52),
+        (755, 38, 56),
+        (756, 38, 56),
+        (757, 38, 56),
+        (758, 38, 56),
+        (759, 35, 54),
+        (760, 37, 57),
+        (761, 36, 56),
+        (762, 40, 60),
+        (763, 40, 60),
+    ] {
+        assert_eq!(id_of(p, Stage::Play, Direction::Clientbound, "minecraft:login"), Some(login_id));
+        assert_eq!(id_of(p, Stage::Play, Direction::Clientbound, "minecraft:player_position"), Some(pos_id));
+    }
+    // LoginFinished 全 37 协议 CB ID=2（735..758 Layout2 / 759..763 Layout3）。
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        assert_eq!(id_of(protocol, Stage::Login, Direction::Clientbound, "minecraft:login_finished"), Some(2));
+    }
+}
+
+#[test]
+fn join_game_golden_for_g1_g2() {
+    // G1 (4, 5)：CB 1，16B 载荷（entityId=1, gameMode=1, dimension=0, difficulty=2,
+    // maxPlayers=20, levelType="default"），无 reducedDebugInfo。
+    for &protocol in &[4, 5] {
+        let frame = translate_outbound(
+            protocol,
+            &ProtocolStepLegacyPlay::chain_excluding_for(protocol),
+            "minecraft:login",
+            LOGIN_779_61B,
+        );
+        assert_eq!(&frame[..], LOGIN_G1_FRAME, "protocol {protocol} G1 Join Game golden");
+        assert_eq!(frame.len(), 17);
+    }
+    // G2 (47)：CB 1，G1 + reducedDebugInfo:bool=0（17B 载荷 / 18B 帧）。
+    let frame = translate_outbound(
+        47,
+        &ProtocolStepLegacyPlay::chain_excluding_for(47),
+        "minecraft:login",
+        LOGIN_779_61B,
+    );
+    assert_eq!(&frame[..], LOGIN_G2_FRAME, "47 G2 Join Game golden");
+    assert_eq!(frame.len(), 18);
+    assert!(!frame.windows(19).any(|w| w == b"minecraft:overworld"));
+}
+
+#[test]
+fn join_game_golden_for_g3_g4_g5_g6_representatives() {
+    // G3: 107 (dimension:i8，17B 载荷 / 18B 帧)
+    let frame = translate_outbound(107, &ProtocolStepLegacyPlay::chain_excluding_for(107), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(&frame[..], LOGIN_G3_FRAME, "107 G3 Join Game golden");
+    assert_eq!(&frame[1..], &LOGIN_G3_FRAME[1..]);
+    assert_eq!(frame.len(), 18);
+    assert!(!frame.windows(19).any(|w| w == b"minecraft:overworld"));
+
+    // G4: 109 (dimension:i32，20B 载荷) 与 393 (同布局，ID=37)
+    let frame = translate_outbound(109, &ProtocolStepLegacyPlay::chain_excluding_for(109), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame.len(), 21);
+    assert_eq!(frame[0], 0x23);
+    assert_eq!(&frame[1..], LOGIN_G4_20B, "109 G4 Join Game golden");
+    let frame = translate_outbound(393, &ProtocolStepLegacyPlay::chain_excluding_for(393), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame.len(), 21);
+    assert_eq!(frame[0], 0x25);
+    assert_eq!(&frame[1..], LOGIN_G4_20B, "393 G4 Join Game golden");
+
+    // G5: 477 (删 difficulty，增 viewDistance)
+    let frame = translate_outbound(477, &ProtocolStepLegacyPlay::chain_excluding_for(477), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(&frame[..], LOGIN_G5_FRAME, "477 G5 Join Game golden");
+
+    // G6: 573 (+hashedSeed:i64 +enableRespawnScreen)
+    let frame = translate_outbound(573, &ProtocolStepLegacyPlay::chain_excluding_for(573), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(&frame[..], LOGIN_G6_FRAME, "573 G6 Join Game golden");
+
+    // 每个 P0 协议均按其族布局生成合法帧，且 CB ID 正确。
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        let frame = translate_outbound(protocol, &chain, "minecraft:login", LOGIN_779_61B);
+        let want_len = match protocol {
+            4 | 5 => 17,
+            47 => 18,
+            107 | 108 => 18,
+            109..=404 => 21,
+            477..=498 => 21,
+            573..=578 => 30,
+            735 | 736 => 868,
+            751..=756 => 1117,
+            757 | 758 => 1118,
+            759..=762 => 859,
+            _ => 860,
+        };
+        assert_eq!(frame.len(), want_len, "protocol {protocol} Join Game frame length");
+        assert_eq!(frame[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:login").unwrap());
+        if protocol <= 578 {
+            assert!(!frame.windows(19).any(|w| w == b"minecraft:overworld"));
+        }
+    }
+}
+
+#[test]
+fn join_game_golden_for_g7_g13_nbt_representatives() {
+    let codec = hex_bytes(CODEC_HEX);
+    let dim = hex_bytes(DIM_HEX);
+    assert_eq!(codec.len(), 798);
+    assert_eq!(dim.len(), 268);
+
+    // 按 md 字段逐字段独立构造 G7..G13 期望载荷（不复用被测实现）。
+    let world_names = concat!(
+        "01", // count = 1
+        "13", "6d696e6563726166743a6f766572776f726c64", // "minecraft:overworld" (19)
+    );
+    let default_str = "0764656661756c74"; // VarInt 7 + "default"
+    let head_g7 = "00000001"; // entityId = 1
+    let head_g8 = "0000000100"; // entityId = 1, isHardcore = 0
+    let gm_u8 = "0100"; // gameMode = 1, previousGameMode(u8) = 0
+    let gm_i8 = "0100"; // gameMode = 1, previousGameMode(i8) = 0
+    let hashed_seed = "0000000000000000";
+    let tail_base = concat!(
+        "14", // maxPlayers:VarInt = 20
+        "0a", // viewDistance:VarInt = 10
+        "00", // reducedDebugInfo = 0
+        "01", // enableRespawnScreen = 1
+        "00", // isDebug = 0
+        "00", // isFlat = 0
+    );
+
+    // G7 (735): 无 isHardcore，dimension:String="minecraft:overworld"，maxPlayers:u8，无 simulationDistance。
+    let g7_parts = [
+        head_g7,
+        gm_u8,
+        world_names,
+        CODEC_HEX,
+        "136d696e6563726166743a6f766572776f726c64",
+        default_str,
+        hashed_seed,
+        "14", // maxPlayers:u8 = 20
+        "0a", // viewDistance:VarInt = 10
+        "00010000",
+    ];
+    let g7 = hex_concat(&g7_parts);
+    assert_eq!(g7.len(), 867);
+    let mut g7_frame = hex_bytes("25"); // CB 37
+    g7_frame.extend_from_slice(&g7);
+    let frame = translate_outbound(735, &ProtocolStepLegacyPlay::chain_excluding_for(735), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(&frame[..], g7_frame.as_slice(), "735 G7 Join Game golden");
+
+    // G8 (751): isHardcore + dimension:DIM_NBT + maxPlayers:VarInt。
+    let g8 = hex_concat(&[
+        head_g8,
+        gm_u8,
+        world_names,
+        CODEC_HEX,
+        DIM_HEX,
+        default_str,
+        hashed_seed,
+        tail_base,
+    ]);
+    assert_eq!(g8.len(), 1116);
+    let frame = translate_outbound(751, &ProtocolStepLegacyPlay::chain_excluding_for(751), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame[0], 0x24); // CB 36
+    assert_eq!(&frame[1..], g8.as_slice(), "751 G8 Join Game golden");
+
+    // G9 (755): 同 G8，previousGameMode:i8=0（字节相同）。
+    let frame = translate_outbound(755, &ProtocolStepLegacyPlay::chain_excluding_for(755), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame[0], 0x26); // CB 38
+    assert_eq!(&frame[1..], g8.as_slice(), "755 G9 Join Game golden");
+
+    // G10 (757): G9 + simulationDistance:VarInt(10) 在 viewDistance 后。
+    let g10 = hex_concat(&[
+        head_g8,
+        gm_i8,
+        world_names,
+        CODEC_HEX,
+        DIM_HEX,
+        default_str,
+        hashed_seed,
+        "14", "0a", "0a", // maxPlayers, viewDistance, simulationDistance
+        "00010000",
+    ]);
+    assert_eq!(g10.len(), 1117);
+    let frame = translate_outbound(757, &ProtocolStepLegacyPlay::chain_excluding_for(757), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame[0], 0x26);
+    assert_eq!(&frame[1..], g10.as_slice(), "757 G10 Join Game golden");
+
+    // G11 (759, 760, 761): 无 dimension NBT，平铺 worldType/worldName="default"，末尾 death=00。
+    let g11 = hex_concat(&[
+        head_g8,
+        gm_i8,
+        world_names,
+        CODEC_HEX,
+        default_str,
+        default_str,
+        hashed_seed,
+        "14", "0a", "0a", // maxPlayers, viewDistance, simulationDistance
+        "00010000",
+        "00", // death = 空
+    ]);
+    assert_eq!(g11.len(), 858);
+    for &(protocol, id) in &[(759, 0x23), (760, 0x25), (761, 0x24)] {
+        let frame = translate_outbound(protocol, &ProtocolStepLegacyPlay::chain_excluding_for(protocol), "minecraft:login", LOGIN_779_61B);
+        assert_eq!(frame[0], id, "protocol {protocol} CB ID");
+        assert_eq!(&frame[1..], g11.as_slice(), "{protocol} G11 Join Game golden");
+    }
+
+    // G12 (762): 同 G11（ID=40）。
+    let frame = translate_outbound(762, &ProtocolStepLegacyPlay::chain_excluding_for(762), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame[0], 0x28);
+    assert_eq!(&frame[1..], g11.as_slice(), "762 G12 Join Game golden");
+
+    // G13 (763): G12 + 末尾 portalCooldown:VarInt=0（ID=40）。
+    let mut g13 = g11.clone();
+    g13.extend_from_slice(&[0]);
+    assert_eq!(g13.len(), 859);
+    let frame = translate_outbound(763, &ProtocolStepLegacyPlay::chain_excluding_for(763), "minecraft:login", LOGIN_779_61B);
+    assert_eq!(frame[0], 0x28);
+    assert_eq!(&frame[1..], g13.as_slice(), "763 G13 Join Game golden");
+
+    // 严禁 worldType/worldName 透传 19 字符 "minecraft:overworld"（仅注册表标识符允许出现）。
+    let default_bytes = hex_bytes(default_str);
+    assert_eq!(
+        g11.windows(default_bytes.len())
+            .filter(|w| *w == default_bytes.as_slice())
+            .count(),
+        2,
+        "worldType 与 worldName 必须均为 default"
+    );
+}
+
+#[test]
+fn position_golden_for_all_37_protocols_and_flags() {
+    let body = player_position_779_61b(1, 0);
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        let frame = translate_outbound(protocol, &chain, "minecraft:player_position", &body);
+        assert_eq!(frame[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:player_position").unwrap());
+        if (4..=47).contains(&protocol) {
+            assert_eq!(frame.len(), 34, "protocol {protocol}: 33B payload + 1B ID");
+            assert_eq!(&frame[1..], POSITION_33B, "protocol {protocol} position golden");
+        } else if (755..=761).contains(&protocol) {
+            assert_eq!(frame.len(), 36, "protocol {protocol}: 35B payload + 1B ID");
+            assert_eq!(&frame[1..], POSITION_35B, "protocol {protocol} position golden");
+        } else {
+            assert_eq!(frame.len(), 35, "protocol {protocol}: 34B payload + 1B ID");
+            assert_eq!(&frame[1..], POSITION_34B, "protocol {protocol} position golden");
+        }
+    }
+
+    // G1/G2 (4/5/47)：无 teleportId；4/5 末字节 onGround 恒 0，47 末字节为 flags 低 5 位。
+    for &protocol in &[4, 5, 47] {
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        let frame = translate_outbound(protocol, &chain, "minecraft:player_position", &player_position_779_61b(7, 0x1f));
+        assert_eq!(frame.len(), 34, "protocol {protocol} 33B payload + 1B ID");
+        assert_eq!(frame[33], if protocol == 47 { 0x1f } else { 0 }, "protocol {protocol} onGround/flags");
+        let frame = translate_outbound(protocol, &chain, "minecraft:player_position", &player_position_779_61b(7, 0x100));
+        assert_eq!(frame[33], 0, "protocol {protocol} flags truncation");
+    }
+
+    // flags 截断至低 5 位，teleportId 取 779.id（34B 与 35B 两档均校验）。
+    for &protocol in &[477, 755, 762] {
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        let frame = translate_outbound(protocol, &chain, "minecraft:player_position", &player_position_779_61b(7, 0x1f));
+        assert_eq!(frame[33], 0x1f, "protocol {protocol} flags");
+        assert_eq!(frame[34], 7, "protocol {protocol} teleportId");
+        if (755..=761).contains(&protocol) {
+            assert_eq!(frame[35], 0, "protocol {protocol} dismountVehicle");
+        }
+        let frame = translate_outbound(protocol, &chain, "minecraft:player_position", &player_position_779_61b(7, 0x100));
+        assert_eq!(frame[33], 0, "protocol {protocol} flags truncation");
+    }
+
+    // 60B 输入必须被 FrameDecode 拒绝。
+    let chain = ProtocolStepLegacyPlay::chain_excluding_for(477);
+    let mut ctx = TranslationContext::new(477);
+    let short = frame_of(74, &body[1..]);
+    let mut packet = TranslatedPacket::from_frame(short, 779, Stage::Play, Direction::Clientbound).unwrap();
+    assert!(matches!(
+        chain.translate_clientbound(&mut packet, &mut ctx),
+        Err(qexed_translate::TranslateError::FrameDecode(_))
+    ));
+}
+
+#[test]
+fn whitelist_outside_drops_all_other_frames() {
+    let cb_779 = packets(779, Stage::Play, Direction::Clientbound);
+    assert_eq!(cb_779.len(), 145);
+    for &protocol in LEGACY_PLAY_PROTOCOLS {
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        let translator = NetworkTranslator::with_chain_for_stage(protocol, chain, Stage::Play);
+        let mut dropped_cb = 0_u64;
+        for entry in cb_779 {
+            if LEGACY_PLAY_CLIENTBOUND_PROJECTORS.contains(&entry.name) {
+                continue;
+            }
+            let out = translator
+                .translate_outbound(frame_of(entry.protocol_id, &[0_u8; 4]))
+                .expect("translate_outbound must not error");
+            assert!(out.is_none(), "protocol {protocol}: CB {} must drop", entry.name);
+            dropped_cb += 1;
+        }
+        assert_eq!(dropped_cb, 143, "protocol {protocol} CB drop count");
+        assert_eq!(translator.context().stats, TranslationStats { packets_dropped: 143, ..Default::default() });
+
+        let sb = packets(protocol as u32, Stage::Play, Direction::Serverbound);
+        let sb_whitelist = if (4..=47).contains(&protocol) {
+            G1_G2_SERVERBOUND_UPGRADERS
+        } else {
+            LEGACY_PLAY_SERVERBOUND_UPGRADERS
+        };
+        let mut dropped_sb = 0_u64;
+        for entry in sb {
+            if sb_whitelist.contains(&entry.name) {
+                continue;
+            }
+            let out = translator
+                .translate_inbound(frame_of(entry.protocol_id, &[0_u8; 4]))
+                .expect("translate_inbound must not error");
+            assert!(out.is_none(), "protocol {protocol}: SB {} must drop", entry.name);
+            dropped_sb += 1;
+        }
+        assert_eq!(dropped_sb as usize, sb.len() - sb_whitelist.len(), "protocol {protocol} SB drop count");
+    }
+}
+
+#[test]
+fn serverbound_whitelist_passthrough_ids_preserved() {
+    let chain = ProtocolStepLegacyPlay::chain_excluding_for(477);
+    let expected: &[(&str, &[u8])] = &[
+        ("minecraft:accept_teleportation", &[1]),
+        ("minecraft:keep_alive", &[0; 8]),
+        ("minecraft:move_player_pos_rot", &[0; 33]),
+        ("minecraft:move_player_pos", &[0; 25]),
+        ("minecraft:move_player_rot", &[0; 9]),
+        ("minecraft:move_player_status_only", &[0]),
+    ];
+    for &(name, payload) in expected {
+        let id_p = id_of(477, Stage::Play, Direction::Serverbound, name).unwrap();
+        let id_779 = id_of(779, Stage::Play, Direction::Serverbound, name).unwrap();
+        let mut ctx = TranslationContext::new(477);
+        let mut packet = TranslatedPacket::from_frame(
+            frame_of(id_p, payload),
+            477,
+            Stage::Play,
+            Direction::Serverbound,
+        )
+        .unwrap();
+        chain.translate_serverbound(&mut packet, &mut ctx).unwrap();
+        assert!(!packet.skipped, "{name}");
+        let out = packet.to_frame(779).unwrap();
+        let (got_id, header_len) = qexed_network::split_packet_id(&out).unwrap();
+        assert_eq!(got_id, id_779, "{name}");
+        assert_eq!(&out[header_len..], payload, "{name} payload passthrough");
+    }
+}
+
+#[test]
+fn g1_g2_serverbound_whitelist_passthrough_and_accept_teleportation_dropped() {
+    let expected: &[(&str, &[u8])] = &[
+        ("minecraft:keep_alive", &[0; 8]),
+        ("minecraft:move_player_pos_rot", &[0; 33]),
+        ("minecraft:move_player_pos", &[0; 25]),
+        ("minecraft:move_player_rot", &[0; 9]),
+        ("minecraft:move_player_status_only", &[0]),
+    ];
+    for &protocol in &[4, 5, 47] {
+        assert!(id_of(protocol, Stage::Play, Direction::Serverbound, "minecraft:accept_teleportation").is_none());
+        let chain = ProtocolStepLegacyPlay::chain_excluding_for(protocol);
+        for &(name, payload) in expected {
+            let id_p = id_of(protocol, Stage::Play, Direction::Serverbound, name).unwrap();
+            let id_779 = id_of(779, Stage::Play, Direction::Serverbound, name).unwrap();
+            let mut ctx = TranslationContext::new(protocol);
+            let mut packet = TranslatedPacket::from_frame(
+                frame_of(id_p, payload),
+                protocol,
+                Stage::Play,
+                Direction::Serverbound,
+            )
+            .unwrap();
+            chain.translate_serverbound(&mut packet, &mut ctx).unwrap();
+            assert!(!packet.skipped, "protocol {protocol} {name}");
+            let out = packet.to_frame(779).unwrap();
+            let (got_id, header_len) = qexed_network::split_packet_id(&out).unwrap();
+            assert_eq!(got_id, id_779, "protocol {protocol} {name}");
+            assert_eq!(&out[header_len..], payload, "protocol {protocol} {name} payload");
+        }
+        // 1.7/1.8 客户端不发 teleportId 确认包：即使注入同名包也必须 Drop 并计数。
+        // 协议 p 的 ID 表中无此包名，故直接构造信封验证白名单丢弃语义。
+        let mut ctx = TranslationContext::new(protocol);
+        let mut packet = TranslatedPacket::new(
+            "minecraft:accept_teleportation",
+            Stage::Play,
+            Direction::Serverbound,
+            BytesMut::from(&[1_u8][..]),
+        );
+        ProtocolStepLegacyPlay::new(protocol, ProtocolStepLegacyPlay::next_protocol(protocol).unwrap())
+            .translate_serverbound(&mut packet, &mut ctx)
+            .unwrap();
+        assert!(packet.skipped, "protocol {protocol} accept_teleportation must be skipped");
+        assert_eq!(ctx.stats.packets_dropped, 1);
+    }
+}
