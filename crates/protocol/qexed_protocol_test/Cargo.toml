@@ -19,7 +19,6 @@ qexed_protocol.workspace = true
 qexed_status.workspace = true
 bytes.workspace = true
 flate2.workspace = true
-openssl.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -28,3 +27,5 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aes = "0.9.3"
+cfb8 = "0.9.1"

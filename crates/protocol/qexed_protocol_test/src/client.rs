@@ -9,9 +9,9 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use openssl::rand::rand_bytes;
-use openssl::rsa::{Padding, Rsa};
-use qexed_auth::{SessionKeyPair, derive_client_session};
+use qexed_auth::{
+    SessionKeyPair, derive_client_session, fill_random, rsa_pkcs1_encrypt_with_public_der,
+};
 use qexed_network::{ConnectionState, Direction, PacketSink, PacketStream, Stage};
 use qexed_packet::net_types::{ByteArray, Either, GameProfile, VarInt};
 use qexed_packet::Packet;
@@ -666,7 +666,8 @@ impl RealClient {
             other => return Err(ProbeError::UnsupportedProtocol(other)),
         };
         let mut secret = [0_u8; 16];
-        rand_bytes(&mut secret).map_err(|e| ProbeError::Decode(format!("rand_bytes: {e}")))?;
+        fill_random(&mut secret)
+            .map_err(|e| ProbeError::Decode(format!("random bytes: {e}")))?;
         let enc_secret = rsa_pkcs1_encrypt(&public_key_der, &secret)?;
         let enc_token = rsa_pkcs1_encrypt(&public_key_der, &verify_token)?;
 
@@ -1301,14 +1302,8 @@ fn is_disconnect_name(name: Option<&str>, stage: Stage) -> bool {
 }
 
 fn rsa_pkcs1_encrypt(public_key_der: &[u8], data: &[u8]) -> Result<Vec<u8>, ProbeError> {
-    let key = Rsa::public_key_from_der(public_key_der)
-        .map_err(|e| ProbeError::Decode(format!("invalid RSA DER: {e}")))?;
-    let mut out = vec![0_u8; key.size() as usize];
-    let len = key
-        .public_encrypt(data, &mut out, Padding::PKCS1)
-        .map_err(|e| ProbeError::Decode(format!("RSA encrypt failed: {e}")))?;
-    out.truncate(len);
-    Ok(out)
+    rsa_pkcs1_encrypt_with_public_der(public_key_der, data)
+        .map_err(|e| ProbeError::Decode(format!("RSA encrypt failed: {e}")))
 }
 
 fn profile_of(profile: GameProfile) -> PlayerIdentity {

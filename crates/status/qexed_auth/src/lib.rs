@@ -6,6 +6,8 @@
 //!   `SHA1(server_id || shared_secret || public_key_der)`；
 //! - [`parse_mojang_uuid`]：Mojang 32 位 hex 或带连字符 UUID 解析；
 //! - [`random_verify_token`]：4 字节随机 verify token；
+//! - [`fill_random`] / [`rsa_pkcs1_encrypt_with_public_der`]：系统 CSPRNG 与 RSA PKCS1 公钥加密
+//!   （客户端/测试侧，与旧 OpenSSL 线格式兼容）；
 //! - [`AuthConfig`] / [`SessionVerifier`] / [`MojangSessionVerifier`]：可注入的会话校验；
 //! - [`Authenticator`]：RSA-1024 密钥对 + 登录密钥解密 + 会话校验（`Send + Sync`）；
 //!   [`Authenticator::verify_session_with_hash`] 直接以外部 `serverId` 校验（26.4+）；
@@ -29,6 +31,7 @@ pub use session_keys::{
     SessionKeyPair, DEFAULT_SERVER_NAME, HKDF_SALT,
 };
 pub use util::{
-    java_signed_hex, minecraft_server_hash, parse_mojang_uuid, random_verify_token,
+    fill_random, java_signed_hex, minecraft_server_hash, parse_mojang_uuid, random_verify_token,
+    rsa_pkcs1_encrypt_with_public_der,
 };
 pub use verifier::{AuthConfig, DEFAULT_SESSION_SERVER_URL, MojangSessionVerifier, SessionVerifier};

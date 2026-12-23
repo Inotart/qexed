@@ -1,6 +1,7 @@
 # 关键上下文与恢复要点（M1–M7 已完成）
 
-- 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`（工作目录 `E:\code\qexed_r1`；工作区改动全部未提交，未做任何 commit）。
+- 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`（工作目录 `E:\code\qexed_r1`）。
+- 提交与 PR 状态（2026-12-24）：功能提交 `b6c16a20`（84 文件，+4804/−521）；已合并 `upstream/r1`（`071dba4c`，其树与本地 `124d0c48` 完全一致）生成合并提交 `53003651`（tree 与 `b6c16a20` 相同 `6f031f02…`，无代码变更）并推送 `origin/r1`。PR #34（`Inotart:r1` → `qexed:r1`，https://github.com/qexed/qexed/pull/34）已更新标题/正文，`mergeable=MERGEABLE`，`mergeStateStatus=BLOCKED`（规则集「主分支」要求 last-push 审批 / 线性历史 / Code Quality，仅允许 squash 或 rebase 合并，管理员可绕过）。未跟踪 `mappings/`（1.46 MB 临时缓存）未提交。`gh` 已重新登录为 `Inotart`（keyring 有效）。
 - 目标：映射版无头原版客户端证明全 54 协议进服；1.14.4+ 用 Mojang 官方映射、1.7.2–1.14.3 走社区 Yarn 映射；修复 1.18.2/1.17 维度 NBT；一次性并行跑完 54 协议；按版本派多 actor；不以自研客户端或帧解码冒充原版客户端，明确区分官方/社区映射。
 - 状态：`.opencode/todo.md` 40/40 叶子 `[x]`、18/18 父任务 `completed`；`.opencode/status.md` `status: completed`；无未完成工作、无阻塞；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
 - 覆盖口径：34 官方映射协议（498..=779）`mapping="mojang-official"` / `headless=Play`，39 官方版本名全扫 39/39 Play；20 社区协议（4,5,47,107,108,109,110,210,315,316,335,338,340,393,401,404,477,480,485,490）`mapping="community-yarn"` / `headless=Play[community-yarn]`，20 版本全扫 20/20 Play。「38/16」「no-mojang-mappings」旧口径作废。
