@@ -5,17 +5,16 @@
 //!    RSA 或 X25519 加密 → 压缩协商 → Configuration → Play），逐帧按
 //!    `qexed_packet_id_table` 校验包 ID，解析注册表/tags/Join Game 并发送真实客户端包；
 //! 2. [`harness`]：启动本地 `qexed_door` 实例与 Mock 会话校验器，驱动全版本端到端自测；
-//! 3. [`headless`]：调用 `headless_client/` 中用 `org.spongepowered.gradle.vanilla`
-//!    构建的无头原版 Minecraft 26.4.1 / 1.18.2 / 1.17.1 客户端（不启动窗口，直接驱动原版 Netty
-//!    管线、协议注册表/codec、X25519 会话密钥与注册表/维度 NBT 解码器），提供真正来自原版
-//!    客户端的进服验证；
-//! 4. `src/matrix.rs`：一次性并行全版本矩阵测试（真实客户端 + 原版 codec 诊断 + 映射版无头客户端）；
+//! 3. [`headless`]：调用 `headless_client/` 中构建的无头原版 Minecraft 客户端（不启动窗口，直接驱动原版 Netty
+//!    管线、协议注册表/codec、X25519 会话密钥与注册表/维度 NBT 解码器），1.14.4..26.4.1 使用
+//!    VanillaGradle 官方映射，1.7.2..1.14.3 使用 Legacy Fabric Yarn / Fabric Yarn 扁平化社区映射，
+//!    提供真正来自原版客户端的进服验证（报告区分 `mojang-official` 与 `community-yarn`）；
+//! 4. `src/matrix.rs`：一次性并行全版本矩阵测试（真实客户端 + 原版 codec 诊断 + 全 54 协议映射版无头客户端）；
 //! 5. `src/main.rs`：CLI，可连接任意服务器探测，支持单版本、全版本、并行矩阵与 `--self-test`。
 //!
 //! 除本 crate 的官方 779 oracle 静态测试（`tests/official_779_oracle.rs`）外，
 //! `tests/real_client_all_versions.rs` 以真实 TCP 客户端覆盖数据表中的全部 54 个协议，
-//! `tests/headless_vanilla_client.rs` 以真正的原版无头客户端验证 26.4.1 / 1.18.2 / 1.17.1
-//! 与并行矩阵。
+//! `tests/headless_vanilla_client.rs` 以真正的原版无头客户端覆盖官方映射与社区映射版本与并行矩阵。
 
 pub mod client;
 pub mod harness;
@@ -30,9 +29,11 @@ use serde::Serialize;
 pub use client::{ClientOptions, RealClient};
 pub use harness::{MockVerifier, RunningServer, spawn_local_server};
 pub use headless::{
-    HeadlessClientOptions, HeadlessClientReport, HeadlessMode, ensure_headless_client_built,
-    ensure_headless_client_built_for, find_java_25, headless_client_dir, run_headless_client,
-    run_headless_client_117, run_headless_client_118,
+    HeadlessClientOptions, HeadlessClientReport, HeadlessMode, community_mapped_versions,
+    ensure_community_client_built_for, ensure_headless_client_built, ensure_headless_client_built_for,
+    find_java_25, headless_client_dir, official_mapped_version_names, run_community_headless_client_for_version,
+    run_headless_client, run_headless_client_117, run_headless_client_118,
+    run_headless_client_for_version,
 };
 pub use matrix::{MatrixOptions, MatrixReport, MatrixRow, run_parallel_matrix};
 pub use versions::{

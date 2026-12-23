@@ -22,13 +22,15 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use openssl::derive::Deriver;
-use openssl::hash::MessageDigest;
-use openssl::pkey::{Id, PKey, Private, Public};
-use openssl::rand::rand_bytes;
-use openssl::sign::Signer;
+use hmac::{Hmac, KeyInit, Mac};
+use pkcs8::der::asn1::{BitStringRef, ObjectIdentifier};
+use pkcs8::der::{Decode, Encode};
+use pkcs8::spki::{AlgorithmIdentifierRef, SubjectPublicKeyInfoRef};
+use sha2::Sha256;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::error::AuthError;
+use crate::util::SystemRng;
 
 /// 服务端默认服务器名（`hasJoined` 之前会话派生使用的 `serverName`）。
 pub const DEFAULT_SERVER_NAME: &str = "server";
@@ -58,6 +60,8 @@ const SEPARATOR: u8 = b'+';
 const BASE_32_HEX: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
 /// X25519 原始密钥 / 共享密钥长度（字节）。
 const X25519_KEY_LENGTH: usize = 32;
+/// X25519 算法 OID（1.3.101.110），用于 SPKI DER 编解码。
+const X25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
 /// AES-128 密钥 / IV 长度（字节）。
 const AES_128_KEY_LENGTH: usize = 16;
 /// `authenticationDigest` 的输入摘要截断长度（25 字节 -> 40 个 base32hex 字符）。
@@ -68,15 +72,15 @@ const AUTH_DIGEST_INPUT_LENGTH: usize = 25;
 /// 私钥只在内部用于 X25519 协商；公钥以 X.509 SubjectPublicKeyInfo DER（44 字节）
 /// 暴露，与 Java `PublicKey.getEncoded()` 的编码一致，也正是登录 key 包中传输的字节。
 pub struct SessionKeyPair {
-    private_key: PKey<Private>,
+    private_key: StaticSecret,
     public_key_der: Vec<u8>,
 }
 
 impl SessionKeyPair {
     /// 生成新的随机 X25519 密钥对。
     pub fn generate() -> Result<Self, AuthError> {
-        let private_key = PKey::generate_x25519()?;
-        let public_key_der = private_key.public_key_to_der()?;
+        let private_key = StaticSecret::random_from_rng(&mut SystemRng);
+        let public_key_der = encode_x25519_public_der(&X25519PublicKey::from(&private_key))?;
         Ok(Self {
             private_key,
             public_key_der,
@@ -85,7 +89,7 @@ impl SessionKeyPair {
 
     /// 从 32 字节 X25519 原始私钥导入密钥对（确定性密钥，主要用于测试/向量核对）。
     ///
-    /// 与 OpenSSL / RFC 7748 一致：传入的 32 字节是未 clamp 的私钥标量，派生时按
+    /// 与 RFC 7748 一致：传入的 32 字节是未 clamp 的私钥标量，派生时按
     /// X25519 规范 clamp。长度不为 32 返回 [`AuthError::KeyExchange`]。
     pub fn from_private_key_bytes(raw: &[u8]) -> Result<Self, AuthError> {
         if raw.len() != X25519_KEY_LENGTH {
@@ -94,8 +98,11 @@ impl SessionKeyPair {
                 raw.len()
             )));
         }
-        let private_key = PKey::private_key_from_raw_bytes(raw, Id::X25519)?;
-        let public_key_der = private_key.public_key_to_der()?;
+        let raw: [u8; X25519_KEY_LENGTH] = raw
+            .try_into()
+            .map_err(|_| AuthError::KeyExchange("invalid X25519 private key".to_string()))?;
+        let private_key = StaticSecret::from(raw);
+        let public_key_der = encode_x25519_public_der(&X25519PublicKey::from(&private_key))?;
         Ok(Self {
             private_key,
             public_key_der,
@@ -141,11 +148,11 @@ pub struct DerivedSession {
 
 /// 生成随机会话盐（对应 Java `SecureRandom.nextLong()`，任意有符号 64 位值）。
 ///
-/// 使用 OpenSSL `RAND_bytes`；若极少数情况下 OpenSSL 随机数失败，则退回
+/// 使用系统 CSPRNG；若极少数情况下随机数失败，则退回
 /// 系统时间 + 进程内计数混合，保证不会返回固定值。
 pub fn create_salt() -> i64 {
     let mut bytes = [0_u8; 8];
-    if rand_bytes(&mut bytes).is_ok() {
+    if getrandom::getrandom(&mut bytes).is_ok() {
         return i64::from_be_bytes(bytes);
     }
 
@@ -221,9 +228,7 @@ fn derive_session(
 ) -> Result<DerivedSession, AuthError> {
     let peer_key = decode_x25519_public_key(peer_public_key_der)?;
     // 与 Java `key.getEncoded()` 一致：使用解析后重新编码的规范 SPKI DER。
-    let peer_encoded = peer_key
-        .public_key_to_der()
-        .map_err(|err| AuthError::KeyExchange(err.to_string()))?;
+    let peer_encoded = encode_x25519_public_der(&peer_key)?;
     let own_encoded = own_key_pair.public_key_der();
 
     let (server_key_der, client_key_der, server_name, client_name) = if own_server_side {
@@ -304,55 +309,61 @@ fn derive_session(
 }
 
 /// 解析并校验对端 X.509 SPKI DER 公钥必须是 X25519（与 Java `decodePublicKey` 一致）。
-fn decode_x25519_public_key(encoded: &[u8]) -> Result<PKey<Public>, AuthError> {
-    let key = PKey::public_key_from_der(encoded)
+fn decode_x25519_public_key(encoded: &[u8]) -> Result<X25519PublicKey, AuthError> {
+    let spki = SubjectPublicKeyInfoRef::from_der(encoded)
         .map_err(|err| AuthError::InvalidPublicKey(err.to_string()))?;
-    if key.id() != Id::X25519 {
+    if spki.algorithm.oid != X25519_OID || spki.algorithm.parameters.is_some() {
         return Err(AuthError::InvalidPublicKey(format!(
-            "expected X25519 public key, got {:?}",
-            key.id()
+            "expected X25519 public key, got {}",
+            spki.algorithm.oid
         )));
     }
-    let raw = key
-        .raw_public_key()
-        .map_err(|err| AuthError::InvalidPublicKey(err.to_string()))?;
-    if raw.len() != X25519_KEY_LENGTH {
+    let raw = spki.subject_public_key.raw_bytes();
+    if spki.subject_public_key.unused_bits() != 0 || raw.len() != X25519_KEY_LENGTH {
         return Err(AuthError::InvalidPublicKey(format!(
             "invalid X25519 public key length: {} (expected {X25519_KEY_LENGTH})",
             raw.len()
         )));
     }
-    Ok(key)
+    let mut bytes = [0_u8; X25519_KEY_LENGTH];
+    bytes.copy_from_slice(raw);
+    Ok(X25519PublicKey::from(bytes))
 }
 
-/// X25519 共享密钥派生（`Deriver` 在 OpenSSL 侧完成标量乘法与规范化）。
+/// 将 X25519 原始公钥编码为 X.509 SubjectPublicKeyInfo DER（44 字节，与 Java `getEncoded()` 一致）。
+fn encode_x25519_public_der(key: &X25519PublicKey) -> Result<Vec<u8>, AuthError> {
+    let spki = SubjectPublicKeyInfoRef {
+        algorithm: AlgorithmIdentifierRef {
+            oid: X25519_OID,
+            parameters: None,
+        },
+        subject_public_key: BitStringRef::new(0, key.as_bytes())
+            .map_err(|err| AuthError::KeyExchange(err.to_string()))?,
+    };
+    spki.to_der()
+        .map_err(|err| AuthError::KeyExchange(err.to_string()))
+}
+
+/// X25519 共享密钥派生（按 RFC 7748 clamp 私钥标量，并拒绝全零共享密钥）。
 fn derive_shared_secret(
-    own_private: &PKey<Private>,
-    peer_public: &PKey<Public>,
+    own_private: &StaticSecret,
+    peer_public: &X25519PublicKey,
 ) -> Result<Vec<u8>, AuthError> {
-    let mut deriver =
-        Deriver::new(own_private).map_err(|err| AuthError::KeyExchange(err.to_string()))?;
-    deriver
-        .set_peer(peer_public)
-        .map_err(|err| AuthError::KeyExchange(err.to_string()))?;
-    let secret = deriver
-        .derive_to_vec()
-        .map_err(|err| AuthError::KeyExchange(err.to_string()))?;
-    if secret.len() != X25519_KEY_LENGTH {
-        return Err(AuthError::KeyExchange(format!(
-            "unexpected X25519 shared secret length: {} (expected {X25519_KEY_LENGTH})",
-            secret.len()
-        )));
+    let secret = own_private.diffie_hellman(peer_public);
+    if !secret.was_contributory() {
+        return Err(AuthError::KeyExchange(
+            "X25519 shared secret is all zeros".to_string(),
+        ));
     }
-    Ok(secret)
+    Ok(secret.to_bytes().to_vec())
 }
 
-/// HMAC-SHA256（OpenSSL `PKey::hmac` + `Signer`，等价 Java `Mac.getInstance("HmacSHA256")`）。
+/// HMAC-SHA256（等价 Java `Mac.getInstance("HmacSHA256")`）。
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, AuthError> {
-    let pkey = PKey::hmac(key)?;
-    let mut signer = Signer::new(MessageDigest::sha256(), &pkey)?;
-    signer.update(data)?;
-    signer.sign_to_vec().map_err(AuthError::from)
+    let mut mac = Hmac::<Sha256>::new_from_slice(key)
+        .map_err(|err| AuthError::KeyExchange(err.to_string()))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
 }
 
 /// 对应 Java `expand(prk, info, length)`：单块 HKDF-Expand `HMAC-SHA256(prk, info || 0x01)` 截断。

@@ -48,7 +48,7 @@ repositories {
 sourceSets {
     main {
         java {
-            if (mcVersion != '26.4.1') {
+            if (!(mcVersion in ['26.4', '26.4.1'])) {
                 exclude 'qexed/headless/HeadlessVanillaClient.java'
             }
             if (mcVersion != '1.18.2') {

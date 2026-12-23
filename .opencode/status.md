@@ -1,14 +1,40 @@
-# 任务状态：启用全版本无头原版 Minecraft 客户端测试
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7 完成）
 
 - status: completed
-- 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复用户实测 1.18.2 / 1.17 进服时的维度 NBT 解码错误，并提供一次性并行全版本矩阵测试；不以反射/混淆 jar 冒充映射版原版客户端验证，不把少数版本称为全版本覆盖。
-- 真实覆盖范围（官方映射无头原版客户端，均有端到端实测）：
-  - **26.4.1（协议 779）**：VanillaGradle 0.3.2，完整 Status/Login/X25519-HKDF/压缩/Configuration/Play、注册表与 tags 解码；4 个集成测试通过。
-  - **1.18.2（协议 758）**：VanillaGradle 0.2.1，完整 Status/Login/RSA-AES/压缩/Play，原版 `ClientboundLoginPacket` / `DimensionType.CODEC` 接受 Join Game 维度 NBT；集成测试与 actor 实测均通过（outcome=Play, `min_y=-64`/`height=384`/`logical_height=384`）。
-  - **1.17.1（协议 756）**：VanillaGradle 0.2.1，原版 `ClientboundLoginPacket` / `DimensionType.CODEC` 接受 1.17 维度 NBT；集成测试与 actor 实测均通过（outcome=Play, `min_y=0`/`height=256`/`logical_height=256`）。
-- 1.18.2 缺陷修复：`CODEC_118_NBT`/`DIM_118_NBT` 补齐 `min_y=-64`、`height=384`、`logical_height=384`，并将 `infiniburn` 修正为 `#minecraft:infiniburn_overworld`（1.18.2 `TagKey.hashedCodec` 要求 `#` 前缀）。
-- 1.17 缺陷修复：755/756 改用 `CODEC_117_NBT`(823 B)/`DIM_117_NBT`(293 B)，在 1.16.2 基础上补 `min_y=0`、`height=256`（`infiniburn` 仍为无 `#` 前缀的 `ResourceLocation`）；1.17.1 官方 `DimensionType.DIRECT_CODEC` 与无头客户端均实测通过。golden 与独立 NBT 字段回归测试 10/10 通过。
-- 一次性并行全版本矩阵：`--all-versions-parallel`（`matrix.rs`）以有界并发一次跑完 54 协议（真实客户端 + 原版 codec 诊断 + 上述三个映射版无头客户端），gradle 准备串行化；oracle 列仅作诊断，不冒充全版本映射客户端覆盖。
-- 支持边界（已写入 README 与 context.md）：Mojang 官方映射起点为 1.14.4；VanillaGradle 0.2.x 支持 1.14.4/19w36a+，0.3.x 仅 26.1-snapshot-1+；1.14.4 以下需 Legacy Fabric `legacy-looming`/RFG/Unimined 社区方案（未实施）。`759..=763` 仅换用 1.18 codec，未做对应映射版原版客户端验证；反射式 `VanillaFrameOracle` 仅作辅助帧解码，不再作为全版本证明。
-- 全量验证：`cargo check --workspace`、`cargo test --workspace`、26.4.1/1.18.2/1.17.1 Java 构建与 CLI actor 实测、54 协议并行矩阵。
-- 阻塞：无外部凭据阻塞。尚未覆盖的版本见上文支持边界（属于明确记录的限制，不作为通过项）。
+- 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
+
+## 覆盖口径（54/54 映射版无头原版客户端进服）
+
+- 按 `qexed_packet_id_table` 实际数据，54 协议中 **34 个（498..=779，1.14.4..26.4.1）具备 Mojang 官方映射**，**20 个（4, 5, 47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485, 490；1.7.2–1.14.3）无官方映射**（用户已明确「1.7.2–1.14.3 走社区映射方案」）。此前「38/16」口径作废。
+- 34 个官方映射协议全部使用官方映射无头原版客户端实测进服（`outcome=Play ok=true`，`mapping="mojang-official"`）：
+  - `HeadlessVanillaClientAny.java` 纯反射加载对应版本官方映射 `joined-<version>.jar` 的原版 `Connection`、Netty 管线、加密/压缩、包对象与动态代理监听器；Mode A（`setProtocol`，1.14.4..1.20.1）、Mode C（`ConnectionProtocol` channel attributes，1.20.2/1.20.3）、Mode B（`ProtocolInfo`，1.20.5+）。
+  - 26.4 / 26.4.1（X25519/HKDF）、1.18.2、1.17.1 使用强类型版本专属驱动 `HeadlessVanillaClient.java` / `HeadlessVanillaClient118.java` / `HeadlessVanillaClient117.java`。
+  - 39 个官方映射版本名（含次版本别名）逐版 `--headless-version <V> --headless-self-test --mode login` 全扫 **39/39 Play**（`C:\Users\12198\AppData\Local\Temp\opencode\sweep_final.log`）；26.4（778）亦以 `encryption=ModernX25519` 进服成功。
+- 20 个无 Mojang 官方映射协议全部使用社区 Yarn 映射无头原版客户端实测进服（`outcome=Play ok=true`，`mapping="community-yarn"`，矩阵标注 `headless=Play[community-yarn]`）：
+  - 映射源：Legacy Fabric Yarn `+build.604`（1.7.2、1.7.10、1.8、1.9.4、1.10.2、1.11.2、1.12.2、1.13.2）、Fabric Yarn（1.14+build.21、1.14.1+build.10、1.14.2+build.7、1.14.3+build.13），1.13/1.13.1/1.14 辅以 Forge `mcp_config` 精确类名；1.9/1.9.1/1.9.2/1.9.3 无精确 Yarn，回退 1.9.4+build.604 并辅以结构发现与原版注册表 ID。
+  - `build_flat_tiny.py` 生成扁平化社区映射（所有类映射到 `net/minecraft/community/<uniqueSimpleName>`），消除 Yarn 跨包拆分引发的 `VerifyError`/`IllegalAccessError`，无需 `-Xverify:none`；TinyRemapper 产出 `build/community-libs/<V>/flat-named-<V>.jar` 与 `flat-index-<V>.properties`。准备脚本已落仓：`headless_client/tools/community/prepare.ps1`。
+  - `HeadlessVanillaClientCommunity.java` 纯反射驱动加载原版 `ClientConnection`/`NetworkState`/包 codec，覆盖 Status/Login(RSA-AES)/压缩/Play，1.7.x 队列 `tick()` 守护线程，按描述符/参数类型发现与逻辑名索引翻译，不调用 `Bootstrap.initialize()`。
+  - 20 个代表版本逐版 `--headless-version <V> --headless-self-test --mode login` 全扫 **20/20 Play**（`C:\Users\12198\AppData\Local\Temp\opencode\sweep_community_final.log`）。
+
+## 缺陷修复与证据
+
+- 1.18.2（758）：`CODEC_118_NBT` / `DIM_118_NBT` 补齐 `min_y=-64`、`height=384`、`logical_height=384`，`infiniburn="#minecraft:infiniburn_overworld"`（1.18.2 `TagKey.hashedCodec` 要求 `#` 前缀）。
+- 1.17（755/756）：新增 `CODEC_117_NBT`(823 B)/`DIM_117_NBT`(293 B)，`min_y=0`、`height=256`、`logical_height=256`，`infiniburn` 仍无 `#` 前缀。
+- 1.9.1（108）G3/G4 边界：由社区无头客户端实测定位 `WorldEventS2CPacket.a` 读 `readInt()`，服务端 `protocol_legacy_play.rs` 起点由 109 改为 108，1.9（107）保持 i8 dimension；同步 `crates/status/qexed_translate/tests/protocol_legacy_play.rs` 与 `crates/status/qexed_door/tests/common/mod.rs` golden。
+- 1.16/1.16.1/1.18/1.19/1.19.1/1.19.2/1.19.4/1.20.1 的 Join Game 注册表 NBT 由对应版本官方 codec 生成 `assets/codec/<V>.nbt` 并接入 `protocol_legacy_play.rs`，同步 `qexed_door` 与 `qexed_translate` golden 测试。
+- 772（1.21.7/1.21.8）配置阶段 `data/772/registries.json` 中 `minecraft:dimension` 三条 NBT 多出 2 字节根前缀（`0a0000` → `0a`），已修正并同步 `tests/protocol_legacy.rs` 快照指纹。
+- 1.20.5/1.20.6 Mode B 回退 `GameProtocols.CLIENTBOUND`/`SERVERBOUND`；1.20.2/1.20.3 Mode C 先发 `ServerboundLoginAcknowledgedPacket` 再切 `CONFIGURATION`。
+
+## 全量验证证据
+
+- `cargo check --workspace --all-targets` → `CHECK_EXIT=0`
+- `cargo test --workspace` → `TEST_EXIT=0`（0 failed；含新增 2 个社区无头客户端集成测试与扩展并行矩阵回归）
+- `cargo build -p qexed_door --bin qexed_door -p qexed_protocol_test --bin qexed_protocol_test` → `BUILD_EXIT=0`
+- `--all-versions-parallel --jobs 8` → `MATRIX_EXIT=0 ELAPSED_SEC=75.4`，`parallel-matrix: 54/54 passed (jobs=8, elapsed=74939ms, mapped-headless=54, official=34, community=20, no-headless=0)`（`C:\Users\12198\AppData\Local\Temp\opencode\matrix_final_m7.log`），oracle 诊断默认关闭（`--matrix-oracle` 可开启）。
+- 文档同步：`crates/protocol/qexed_protocol_test/README.md`、根目录 `readme.md`、`.opencode/context.md`、`.opencode/todo.md`；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+
+## 阻塞与限制
+
+- 外部凭据阻塞：无。
+- 1.7.2–1.14.3 无 Mojang 官方映射，已按用户要求使用社区 Yarn 映射无头原版客户端覆盖并明确标注 `community-yarn`；1.9/1.9.1/1.9.2 无精确 Yarn 映射，使用 1.9.4 回退 + 结构发现 + 服务端 G4 边界修正，仍为真实原版混淆客户端解码。
+- 离线测试跳过 Mojang 外网会话校验，在线分支由 `MockVerifier` 覆盖。

@@ -1194,6 +1194,10 @@ fn hex_concat(parts: &[&str]) -> Vec<u8> {
     parts.iter().flat_map(|s| hex_bytes(s)).collect()
 }
 
+fn codec_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// 按 md 字段独立构造 G1..G13 Join Game 期望载荷（与被测实现无关）。
 pub fn expected_legacy_play_login_g1_g13(protocol: i32, max_players: u32) -> Vec<u8> {
     let mp = max_players.clamp(0, 255) as u8;
@@ -1209,10 +1213,10 @@ pub fn expected_legacy_play_login_g1_g13(protocol: i32, max_players: u32) -> Vec
         47 => hex_concat(&[
             "00000001010002", &format!("{mp:02x}"), default_str, "00",
         ]),
-        107 | 108 => hex_concat(&[
+        107 => hex_concat(&[
             "00000001010002", &format!("{mp:02x}"), default_str, "00",
         ]),
-        109..=404 => hex_concat(&[
+        108..=404 => hex_concat(&[
             "00000001010000000002", &format!("{mp:02x}"), default_str, "00",
         ]),
         477..=498 => hex_concat(&[
@@ -1223,7 +1227,7 @@ pub fn expected_legacy_play_login_g1_g13(protocol: i32, max_players: u32) -> Vec
             &format!("{mp:02x}"), default_str, "0a0001",
         ]),
         735 | 736 => hex_concat(&[
-            "000000010100", world_names, CODEC_HEX,
+            "000000010100", world_names, &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.16.nbt")),
             "136d696e6563726166743a6f766572776f726c64", default_str,
             hashed_seed, &format!("{mp:02x}0a00010000"),
         ]),
@@ -1236,17 +1240,40 @@ pub fn expected_legacy_play_login_g1_g13(protocol: i32, max_players: u32) -> Vec
             "00000001000100", world_names, CODEC_117_HEX, DIM_117_HEX, default_str,
             hashed_seed, &format!("{mp:02x}0a00010000"),
         ]),
-        757 | 758 => hex_concat(&[
+        757 => hex_concat(&[
+            "00000001000100", world_names,
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.18.nbt")),
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.18.dim.nbt")),
+            default_str, hashed_seed, &format!("{mp:02x}0a0a00010000"),
+        ]),
+        758 => hex_concat(&[
             "00000001000100", world_names, CODEC_118_HEX, DIM_118_HEX, default_str,
             hashed_seed, &format!("{mp:02x}0a0a00010000"),
         ]),
-        759..=762 => hex_concat(&[
-            "00000001000100", world_names, CODEC_118_HEX, default_str, default_str,
-            hashed_seed, &format!("{mp:02x}0a0a0001000000"),
+        759 => hex_concat(&[
+            "00000001000100", world_names,
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.19.nbt")),
+            default_str, default_str, hashed_seed, &format!("{mp:02x}0a0a0001000000"),
+        ]),
+        760 => hex_concat(&[
+            "00000001000100", world_names,
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.19.1.nbt")),
+            default_str, default_str, hashed_seed, &format!("{mp:02x}0a0a0001000000"),
+        ]),
+        761 => hex_concat(&[
+            "00000001000100", world_names,
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.19.2.nbt")),
+            default_str, default_str, hashed_seed, &format!("{mp:02x}0a0a0001000000"),
+        ]),
+        762 => hex_concat(&[
+            "00000001000100", world_names,
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.19.4.nbt")),
+            default_str, default_str, hashed_seed, &format!("{mp:02x}0a0a0001000000"),
         ]),
         763 => hex_concat(&[
-            "00000001000100", world_names, CODEC_118_HEX, default_str, default_str,
-            hashed_seed, &format!("{mp:02x}0a0a000100000000"),
+            "00000001000100", world_names,
+            &codec_hex(include_bytes!("../../../qexed_translate/assets/codec/1.20.1.nbt")),
+            default_str, default_str, hashed_seed, &format!("{mp:02x}0a0a000100000000"),
         ]),
         other => panic!("expected_legacy_play_login: unsupported protocol {other}"),
     }

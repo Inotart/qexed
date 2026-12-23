@@ -1476,9 +1476,17 @@ fn validate_play_position(protocol: i32, payload: &[u8]) -> Result<(), ProbeErro
 /// 构造 Play Serverbound `minecraft:keep_alive` 载荷。
 ///
 /// qexed_door 的 779 权威基准发送 8 字节 `0` 载荷，其旧协议转译链
-/// (`ProtocolStep340::verify_serverbound`) 统一按 i64 校验 8 字节回显，包括 4..=338。
-/// 因此原样回显收到的 8 字节载荷；无保活帧时补 8 字节 0。
-fn encode_play_keep_alive_sb(_protocol: i32, cb_payload: &[u8]) -> Result<Vec<u8>, ProbeError> {
+/// (`ProtocolStep340::verify_serverbound`) 统一按 i64 校验 8 字节回显，包括 47..=338。
+/// 1.7.2/1.7.10（4/5）的 `keep_alive` 线格式为 i32（4B），由
+/// `ProtocolStepLegacyPlay` 升级为 779 的 i64。因此 4/5 回显/补发 4 字节，其余 8 字节。
+fn encode_play_keep_alive_sb(protocol: i32, cb_payload: &[u8]) -> Result<Vec<u8>, ProbeError> {
+    if matches!(protocol, 4 | 5) {
+        return if cb_payload.len() >= 4 {
+            Ok(cb_payload[0..4].to_vec())
+        } else {
+            Ok(vec![0_u8; 4])
+        };
+    }
     if cb_payload.len() >= 8 {
         Ok(cb_payload[0..8].to_vec())
     } else {

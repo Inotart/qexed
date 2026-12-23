@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use qexed_protocol_test::harness::{MockVerifier, mock_auth, mojang_auth, spawn_local_server};
 use qexed_protocol_test::{
-    HeadlessClientOptions, HeadlessMode, MatrixOptions, run_headless_client,
-    run_headless_client_117, run_headless_client_118, run_parallel_matrix,
+    HeadlessClientOptions, HeadlessClientReport, HeadlessMode, MatrixOptions, run_headless_client,
+    run_headless_client_117, run_headless_client_118, run_headless_client_for_version,
+    run_parallel_matrix,
 };
 use qexed_status::ServerSettings;
 
@@ -212,20 +213,86 @@ async fn headless_vanilla_1_17_1_accepts_dimension_nbt_and_joins() {
     server.stop().await;
 }
 
-/// 一次性并行全版本矩阵回归（覆盖 1.17 / 1.18.2 / 26.4.1 三个映射版无头客户端与对应原版 codec）。
+/// 社区 Yarn 映射无头原版客户端（1.9.1 / 协议 108）端到端回归：
+/// 1.9.1 的 Join Game `dimension` 字段由 i8 变为 i32，服务端不得沿用 1.9 的 G3 布局。
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_vanilla_community_1_9_1_accepts_int_dimension_and_joins() {
+    let server = spawn_local_server(settings(false, 256), mojang_auth())
+        .await
+        .expect("spawn door");
+
+    let options = HeadlessClientOptions {
+        host: server.addr.ip().to_string(),
+        port: server.addr.port(),
+        username: "Headless191".to_string(),
+        mode: HeadlessMode::Login,
+        timeout_ms: 25_000,
+    };
+    let login = tokio::task::spawn_blocking(move || {
+        run_headless_client_for_version("1.9.1", &options)
+    })
+    .await
+    .expect("headless 1.9.1 thread")
+    .expect("run headless vanilla 1.9.1 client");
+
+    assert!(login.ok, "{}", login.summary());
+    assert_eq!(login.outcome, "Play");
+    assert_eq!(login.vanilla_version.as_deref(), Some("1.9.1"));
+    assert_eq!(login.vanilla_protocol, 108);
+    assert_eq!(login.mapping, "community-yarn");
+    assert_eq!(login.compression, Some(256));
+    assert!(login.play_packets.contains(&"onGameJoin".to_string()));
+
+    server.stop().await;
+}
+
+/// 社区 Yarn 映射无头原版客户端代际覆盖（1.7.2 / 1.13.2）回归。
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_vanilla_community_covers_1_7_2_and_1_13_2() {
+    let server = spawn_local_server(settings(false, 256), mojang_auth())
+        .await
+        .expect("spawn door");
+
+    for (version, protocol) in [("1.7.2", 4), ("1.13.2", 404)] {
+        let options = HeadlessClientOptions {
+            host: server.addr.ip().to_string(),
+            port: server.addr.port(),
+            username: "HeadlessCom".to_string(),
+            mode: HeadlessMode::Login,
+            timeout_ms: 25_000,
+        };
+        let login: HeadlessClientReport = tokio::task::spawn_blocking(move || {
+            run_headless_client_for_version(version, &options)
+        })
+        .await
+        .expect("headless community thread")
+        .expect("run headless community client");
+
+        assert!(login.ok, "{}", login.summary());
+        assert_eq!(login.outcome, "Play", "{}", login.summary());
+        assert_eq!(login.vanilla_version.as_deref(), Some(version));
+        assert_eq!(login.vanilla_protocol, protocol);
+        assert_eq!(login.mapping, "community-yarn");
+        assert!(login.play_packets.contains(&"onGameJoin".to_string()));
+    }
+
+    server.stop().await;
+}
+
+/// 一次性并行全版本矩阵回归（覆盖官方映射与社区 Yarn 映射无头客户端与对应原版 codec）。
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_matrix_verifies_all_representative_protocols() {
     let report = run_parallel_matrix(MatrixOptions {
-        protocols: vec![755, 756, 757, 758, 779],
+        protocols: vec![4, 108, 404, 755, 756, 757, 758, 779],
         jobs: 4,
         ..Default::default()
     })
     .await
     .expect("run parallel matrix");
 
-    assert_eq!(report.total, 5);
+    assert_eq!(report.total, 8);
     assert!(report.is_success(), "matrix report: {report:?}");
-    for protocol in [755, 756, 757, 758, 779] {
+    for protocol in [4, 108, 404, 755, 756, 757, 758, 779] {
         let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();
         assert!(row.client_ok && row.ok, "{}", row.display());
         // oracle（ASM 反射帧回放）为诊断信息，不作为硬门槛；见 README 覆盖边界。
@@ -234,5 +301,11 @@ async fn parallel_matrix_verifies_all_representative_protocols() {
     for protocol in [756, 758, 779] {
         let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();
         assert_eq!(row.headless_ok, Some(true), "{}", row.display());
+        assert_eq!(row.headless_mapping.as_deref(), Some("mojang-official"));
+    }
+    for protocol in [4, 108, 404] {
+        let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();
+        assert_eq!(row.headless_ok, Some(true), "{}", row.display());
+        assert_eq!(row.headless_mapping.as_deref(), Some("community-yarn"));
     }
 }

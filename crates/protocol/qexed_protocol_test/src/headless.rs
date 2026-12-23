@@ -1,8 +1,10 @@
-//! 无头原版 Minecraft 客户端（VanillaGradle 26.4.1 / 1.18.2 / 1.17.1）驱动。
+//! 无头原版 Minecraft 客户端（官方映射 26.4.1 / 1.18.2 / 1.17.1 等 + 社区 Yarn 映射 1.7.2–1.14.3）驱动。
 //!
 //! `headless_client/` 是一个使用 `org.spongepowered.gradle.vanilla` 的 Java 工程，
-//! 直接驱动原版 `net.minecraft.network.Connection`、原版协议注册表/codec、
+//! 直接驱动原版 `net.minecraft.network.Connection` / `ClientConnection`、原版协议注册表/codec、
 //! 原版加密与注册表/维度 NBT 解码器，不启动窗口或渲染器。
+//! 1.14.4+ 使用 Mojang 官方映射 `joined-<V>.jar`；1.7.2–1.14.3 使用官方混淆 client jar 经
+//! Legacy Fabric Yarn / Fabric Yarn 扁平化映射的 `flat-named-<V>.jar`。
 //! 本模块负责按版本构建/定位该客户端、以子进程方式运行并解析 JSON 报告。
 
 use std::path::{Path, PathBuf};
@@ -15,6 +17,10 @@ use crate::ProbeError;
 
 /// Java 侧报告行的前缀标记，避免被 log4j/SLF4J 的 `[STDOUT]:` 包装干扰解析。
 pub const REPORT_MARKER: &str = "QEXED_HEADLESS_REPORT:";
+
+fn default_mapping() -> String {
+    "mojang-official".to_string()
+}
 
 /// 原版客户端支持的探测模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,14 +111,18 @@ pub struct HeadlessClientReport {
     pub steps: Vec<String>,
     #[serde(default)]
     pub play_packets: Vec<String>,
+    /// 映射来源：`mojang-official`（官方映射）或 `community-yarn`（社区 Yarn 映射）。
+    #[serde(default = "default_mapping")]
+    pub mapping: String,
 }
 
 impl HeadlessClientReport {
     pub fn summary(&self) -> String {
         format!(
-            "headless vanilla {} ({}): outcome={} ok={} encryption={} compression={:?} registries={}/{} tags={} play={:?}{}{}",
+            "headless vanilla {} ({}, {}): outcome={} ok={} encryption={} compression={:?} registries={}/{} tags={} play={:?}{}{}",
             self.vanilla_version.as_deref().unwrap_or("?"),
             self.vanilla_protocol,
+            self.mapping,
             self.outcome,
             self.ok,
             self.encryption,
@@ -229,13 +239,21 @@ pub fn ensure_headless_client_built_for(version: &str) -> Result<PathBuf, ProbeE
         .join(match version {
             "1.17.1" => "HeadlessVanillaClient117.java",
             "1.18.2" => "HeadlessVanillaClient118.java",
-            _ => "HeadlessVanillaClient.java",
+            "26.4.1" => "HeadlessVanillaClient.java",
+            _ => "HeadlessVanillaClientAny.java",
         });
+    let common_source = dir
+        .join("src")
+        .join("main")
+        .join("java")
+        .join("qexed")
+        .join("headless")
+        .join("HeadlessVanillaClientAny.java");
+    let jar_mtime = client_jar.metadata().and_then(|m| m.modified()).ok();
     let up_to_date = client_jar.is_file()
         && minecraft_jar.is_file()
-        && (!source.is_file()
-            || source.metadata().and_then(|m| m.modified()).ok()
-                <= client_jar.metadata().and_then(|m| m.modified()).ok());
+        && (!source.is_file() || source.metadata().and_then(|m| m.modified()).ok() <= jar_mtime)
+        && (!common_source.is_file() || common_source.metadata().and_then(|m| m.modified()).ok() <= jar_mtime);
     if up_to_date {
         return Ok(libs);
     }
@@ -286,10 +304,21 @@ fn run_headless_client_with(
 ) -> Result<HeadlessClientReport, ProbeError> {
     let java = find_java_25()?;
     let classpath = format!("{}", libs.join("*").display());
+    run_java_report(&java, classpath.as_str(), main_class, None, options)
+}
+
+fn run_java_report(
+    java: &Path,
+    classpath: &str,
+    main_class: &str,
+    version: Option<&str>,
+    options: &HeadlessClientOptions,
+) -> Result<HeadlessClientReport, ProbeError> {
     let output = Command::new(java)
         .arg("-cp")
-        .arg(&classpath)
+        .arg(classpath)
         .arg(main_class)
+        .args(version.into_iter().flat_map(|v| ["--version", v]))
         .arg("--host")
         .arg(&options.host)
         .arg("--port")
@@ -316,8 +345,14 @@ fn run_headless_client_with(
         })?;
     let mut report = serde_json::from_str::<HeadlessClientReport>(line.trim())
         .map_err(|e| ProbeError::InvalidArgument(format!("invalid headless report: {e}: {line}")))?;
-    if !report.ok && !stderr.trim().is_empty() {
-        eprintln!("[headless-vanilla] stderr:\n{stderr}");
+    if !report.ok {
+        eprintln!("[headless-vanilla] steps: {:?}", report.steps);
+        for line in stdout.lines().filter(|l| l.contains("[headless-")) {
+            eprintln!("{line}");
+        }
+        if !stderr.trim().is_empty() {
+            eprintln!("[headless-vanilla] stderr:\n{stderr}");
+        }
     }
     if !report.ok && report.disconnect_reason.is_none() {
         report.disconnect_reason = Some(format!("java stderr: {stderr}"));
@@ -329,6 +364,219 @@ fn run_headless_client_with(
 pub fn run_headless_client(options: &HeadlessClientOptions) -> Result<HeadlessClientReport, ProbeError> {
     let libs = ensure_headless_client_built()?;
     run_headless_client_with(&libs, "qexed.headless.HeadlessVanillaClient", options)
+}
+
+/// Mojang 官方映射起点为 1.14.4（协议 498）；4..=497 无官方映射。
+pub fn has_official_mappings(protocol: i32) -> bool {
+    (498..=779).contains(&protocol)
+}
+
+/// 返回全部具备 Mojang 官方映射的精确原版版本列表（去重、按协议升序）。
+pub fn official_mapped_versions() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for protocol in crate::all_supported_protocols() {
+        if !has_official_mappings(protocol) {
+            continue;
+        }
+        if let Ok(version) = crate::vanilla_oracle::vanilla_version_for_protocol(protocol) {
+            if !out.contains(&version) {
+                out.push(version);
+            }
+        }
+    }
+    out
+}
+
+/// 返回协议表中 498..=779 对应过的全部官方映射版本名（包含同一协议的次要版本别名，如 1.19.2、1.20.1）。
+pub fn official_mapped_version_names() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for protocol in crate::all_supported_protocols() {
+        if !has_official_mappings(protocol) {
+            continue;
+        }
+        for &version in qexed_packet_id_table::versions_of_protocol(protocol as u32) {
+            if !out.contains(&version) {
+                out.push(version);
+            }
+        }
+    }
+    out
+}
+
+/// 返回 20 个无 Mojang 官方映射协议各自的首个原版版本（社区映射目标版本，按协议升序）。
+pub fn community_mapped_versions() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for protocol in crate::all_supported_protocols() {
+        if has_official_mappings(protocol) {
+            continue;
+        }
+        if let Ok(version) = crate::vanilla_oracle::vanilla_version_for_protocol(protocol) {
+            if !out.contains(&version) {
+                out.push(version);
+            }
+        }
+    }
+    out
+}
+
+/// 返回协议表中 4..=497 对应的全部原版版本名（社区映射候选别名）。
+pub fn community_mapped_version_names() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for protocol in crate::all_supported_protocols() {
+        if has_official_mappings(protocol) {
+            continue;
+        }
+        for &version in qexed_packet_id_table::versions_of_protocol(protocol as u32) {
+            if !out.contains(&version) {
+                out.push(version);
+            }
+        }
+    }
+    out
+}
+
+/// 使用指定版本的无头原版客户端（官方 Mojang 映射或社区 Yarn 映射）运行探测。
+///
+/// - 1.14.4..26.4.1：VanillaGradle `joined-<version>.jar` + Mojang 官方映射；
+/// - 1.7.2..1.14.3：官方混淆 client jar + Legacy Fabric Yarn / Fabric Yarn 扁平化社区映射
+///   （`community-libs/<version>/flat-named-<version>.jar`，报告标注 `community-yarn`）。
+///
+/// 两条路径都直接驱动该版本原版 `ClientConnection`/`Connection` 与原版包 codec，
+/// 不以自研 TCP 客户端或反射帧解码冒充。
+pub fn run_headless_client_for_version(
+    version: &str,
+    options: &HeadlessClientOptions,
+) -> Result<HeadlessClientReport, ProbeError> {
+    if community_mapped_versions().contains(&version) {
+        return run_community_headless_client_for_version(version, options);
+    }
+    let main_class = match version {
+        "26.4" | "26.4.1" => "qexed.headless.HeadlessVanillaClient",
+        "1.18.2" => "qexed.headless.HeadlessVanillaClient118",
+        "1.17.1" => "qexed.headless.HeadlessVanillaClient117",
+        _ => "qexed.headless.HeadlessVanillaClientAny",
+    };
+    let libs = ensure_headless_client_built_for(version)?;
+    run_headless_client_with(&libs, main_class, options)
+}
+
+/// 社区 Yarn 映射无头客户端运行库目录（`build/community-libs/<version>`）。
+pub fn community_libs_dir(version: &str) -> PathBuf {
+    headless_client_dir()
+        .join("build")
+        .join("community-libs")
+        .join(version)
+}
+
+/// 社区反射驱动编译目录（`build/community-driver`）。
+fn community_driver_dir() -> PathBuf {
+    headless_client_dir().join("build").join("community-driver")
+}
+
+/// 确保社区 Yarn 映射的无头原版客户端运行库与反射驱动已就绪。
+///
+/// 运行库由 `headless_client/tools/community/prepare.ps1` 从 Mojang 官方混淆 client jar、
+/// Legacy Fabric Yarn / Fabric Yarn 映射和 TinyRemapper 生成；本函数校验产物并按需
+/// 用 `javac` 编译纯反射驱动（不依赖 Gradle）。
+pub fn ensure_community_client_built_for(version: &str) -> Result<PathBuf, ProbeError> {
+    let _guard = headless_build_lock();
+    let libs = community_libs_dir(version);
+    let flat = libs.join(format!("flat-named-{version}.jar"));
+    let index = libs.join(format!("flat-index-{version}.properties"));
+    if !flat.is_file() || !index.is_file() {
+        return Err(ProbeError::InvalidArgument(format!(
+            "community Yarn runtime libs for {version} missing in {}; run `headless_client/tools/community/prepare.ps1 -Version {version}`",
+            libs.display()
+        )));
+    }
+    let driver_dir = community_driver_dir();
+    let source = headless_client_dir()
+        .join("src")
+        .join("main")
+        .join("java")
+        .join("qexed")
+        .join("headless")
+        .join("HeadlessVanillaClientCommunity.java");
+    let class_file = driver_dir
+        .join("qexed")
+        .join("headless")
+        .join("HeadlessVanillaClientCommunity.class");
+    let up_to_date = class_file.is_file()
+        && source.metadata().and_then(|m| m.modified()).ok()
+            <= class_file.metadata().and_then(|m| m.modified()).ok();
+    if !up_to_date {
+        let java = find_java_25()?;
+        let jdk_home = java
+            .parent()
+            .and_then(|p| p.parent())
+            .ok_or_else(|| ProbeError::InvalidArgument("cannot determine JDK_HOME from java".into()))?;
+        let javac_exe = if cfg!(windows) { "javac.exe" } else { "javac" };
+        let javac = jdk_home.join("bin").join(javac_exe);
+        let javac = if javac.is_file() {
+            javac
+        } else {
+            PathBuf::from(javac_exe)
+        };
+        let output = Command::new(javac)
+            .arg("-d")
+            .arg(&driver_dir)
+            .arg(&source)
+            .output()
+            .map_err(ProbeError::Io)?;
+        if !output.status.success() {
+            return Err(ProbeError::InvalidArgument(format!(
+                "javac HeadlessVanillaClientCommunity.java failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+    }
+    Ok(libs)
+}
+
+fn community_classpath(version: &str, libs: &Path, driver: &Path) -> Result<String, ProbeError> {
+    let mut paths = vec![libs.join(format!("flat-named-{version}.jar")), libs.to_path_buf()];
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(libs)
+        .map_err(ProbeError::Io)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !name.ends_with(".jar")
+            || name.starts_with("flat-named-")
+            || name.starts_with("named-")
+            || name.starts_with("mcp-named-")
+        {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths.push(driver.to_path_buf());
+    std::env::join_paths(paths)
+        .map(|s| s.to_string_lossy().into_owned())
+        .map_err(|e| ProbeError::InvalidArgument(format!("community classpath: {e}")))
+}
+
+/// 使用社区 Yarn 映射的无头原版客户端（1.7.2..1.14.3）运行探测。
+pub fn run_community_headless_client_for_version(
+    version: &str,
+    options: &HeadlessClientOptions,
+) -> Result<HeadlessClientReport, ProbeError> {
+    let libs = ensure_community_client_built_for(version)?;
+    let driver = community_driver_dir();
+    let classpath = community_classpath(version, &libs, &driver)?;
+    let java = find_java_25()?;
+    let mut report = run_java_report(
+        &java,
+        &classpath,
+        "qexed.headless.HeadlessVanillaClientCommunity",
+        Some(version),
+        options,
+    )?;
+    if report.mapping == default_mapping() {
+        report.mapping = "community-yarn".to_string();
+    }
+    Ok(report)
 }
 
 /// 运行无头原版 Minecraft 1.17.1（协议 756）客户端并解析其 JSON 报告。

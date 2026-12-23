@@ -169,7 +169,9 @@ impl Door {
                             let authenticator = authenticator.clone();
                             handles.retain(|handle| !handle.is_finished());
                             handles.push(tokio::spawn(async move {
-                                let _ = handle_connection(stream, peer, settings, authenticator).await;
+                                if let Err(err) = handle_connection(stream, peer, settings, authenticator).await {
+                                    eprintln!("qexed_door connection error: {err}");
+                                }
                             }));
                         }
                         Err(_err) => {

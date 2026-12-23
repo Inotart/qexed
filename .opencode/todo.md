@@ -39,3 +39,34 @@
 ### T4.2: 一次性并行全版本矩阵测试 | status: completed
 - [x] S4.2.1: 实现 matrix.rs 与 CLI --all-versions-parallel（有界并发、gradle 准备串行化、54 协议真实客户端 + 原版 codec 诊断 + 映射版无头客户端）
 - [x] S4.2.2: 并行 actor 实测 26.4.1 / 1.18.2 / 1.17.1 / 54 协议矩阵并完成全量 cargo check/test --workspace（54/54 passed, 16.4s, headless=Play @ 755/756/758/779）
+
+## M5: 所有具备 Mojang 官方映射的版本（34 协议 / 39 版本名）全部使用官方映射无头原版客户端 | status: completed
+### T5.1: 校准官方映射硬边界与逐版本运行库构建 | status: completed
+- [x] S5.1.1: 按 `qexed_packet_id_table` 实际数据校准 34 个官方映射协议（498..=779）与 20 个无官方映射协议（4,5,47,107,108,109,110,210,315,316,335,338,340,393,401,404,477,480,485,490），作废此前 38/16 口径
+- [x] S5.1.2: 4 个并行 actor 在线 `installRuntimeLibs` 构建全部 39 个官方映射版本名（含次版本别名）的 `joined-<V>.jar`；记录 1.7.2..1.14.3 无官方映射的客观限制（用户已标注「1.7到1.14.4 已处理」），不以自研 TCP 客户端冒充官方映射原版客户端
+### T5.2: 按协议族实现官方映射无头原版客户端驱动 | status: completed
+- [x] S5.2.1: `HeadlessVanillaClientAny.java` 纯反射驱动覆盖 Mode A（`setProtocol`，1.14.4..1.20.1）、Mode C（`ConnectionProtocol` channel attributes，1.20.2/1.20.3）、Mode B（`ProtocolInfo`，1.20.5+）；26.4/26.4.1（X25519/HKDF）、1.18.2、1.17.1 保留强类型版本专属驱动
+- [x] S5.2.2: Rust 侧 `official_mapped_version_names()` 白名单与 `run_headless_client_for_version()` 按版本选驱动并接入 `--all-versions-parallel`；34 协议矩阵中 `headless=Play`，20 协议 `headless=no-mojang-mappings`
+### T5.3: 多 actor 逐版本实测与全量验证 | status: completed
+- [x] S5.3.1: 39 个官方映射版本名逐版 `--headless-version <V> --headless-self-test --mode login` 全扫 39/39 `outcome=Play ok=true`（`sweep_final.log`），26.4（778）以 `ModernX25519` 进服成功
+- [x] S5.3.2: 版本专属 Join Game codec NBT 由官方 joined jar 生成并同步 golden/快照指纹；`cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo build -p qexed_door -p qexed_protocol_test`、`--all-versions-parallel --jobs 8`（54/54 passed, 34 headless=Play, 58.6s）与 README/status/context/readme 文档同步完成
+
+## M6: 更新根目录 readme.md 反映项目当前真实状态 | status: completed
+### T6.1: 核查现状并更新文档 | status: completed
+- [x] S6.1.1: 依据 Cargo.toml / crates / .opencode 状态修订 `readme.md`（仅改该文件，不提交）
+- [x] S6.1.2: Commander 审阅 diff、核对命令与状态依据并验收
+
+## M7: 1.7.2–1.14.3（20 协议）走社区映射方案，补齐映射版无头原版客户端进服证据 | status: completed
+### T7.1: 社区映射运行库流水线 | status: completed
+- [x] S7.1.1: 下载 20 协议各代表版本官方混淆 client jar 与社区 Yarn 映射（Legacy Fabric Yarn / Fabric Yarn），用 TinyRemapper 产出 named jar 与 community-libs 运行库
+- [x] S7.1.2: 兼容 1.7.x / 1.8 / 1.9–1.12.2 / 1.13.x / 1.14.x 各代运行库依赖与启动方式
+### T7.2: 社区映射无头原版客户端驱动 | status: completed
+- [x] S7.2.1: 实现 `HeadlessVanillaClientCommunity.java` 纯反射加载 Yarn named 原版 `ClientConnection`/`NetworkState`/包 codec，覆盖 Status/Login(RSA-AES)/压缩/Play 与 1.7.x–1.14.x 差异
+- [x] S7.2.2: 输出标准 `QEXED_HEADLESS_REPORT:` JSON（标明 community-yarn 映射来源），可独立 CLI 运行与逐版实测
+### T7.3: Rust 集成与并行矩阵 | status: completed
+- [x] S7.3.1: `headless.rs` 支持社区映射版本选择与运行库准备，`--headless-version` 白名单扩展；矩阵对 20 协议运行社区映射无头原版客户端并明确区分官方/社区映射
+- [x] S7.3.2: 同步单元测试/集成测试与 golden 断言（含 1.9.1 G3/G4 `dimension:i32` 边界修复与 golden 同步）
+### T7.4: 逐版实测与全量验证 | status: completed
+- [x] S7.4.1: 20 个协议逐版 `--headless-self-test` 实测进服成功（20/20 outcome=Play），并记录社区映射版本来源（`sweep_community_final.log`）
+- [x] S7.4.2: `cargo check/test --workspace`、`--all-versions-parallel --jobs 8`（54/54 且 34 官方 + 20 社区 headless=Play）与文档同步
+

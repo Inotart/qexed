@@ -17,8 +17,8 @@ use qexed_protocol_test::harness::{
     MockVerifier, SuiteOptions, mock_auth, mojang_auth, run_suite, spawn_local_server,
 };
 use qexed_protocol_test::headless::{
-    HeadlessClientOptions, HeadlessMode, run_headless_client, run_headless_client_117,
-    run_headless_client_118,
+    HeadlessClientOptions, HeadlessMode, community_mapped_versions, official_mapped_version_names,
+    run_headless_client_for_version,
 };
 use qexed_protocol_test::matrix::{MatrixOptions, run_parallel_matrix};
 use qexed_protocol_test::vanilla_oracle::{
@@ -190,7 +190,7 @@ qexed_protocol_test — 全版本真实客户端进服测试工具 (4..=779, 54 
   --no-strict-play         关闭 Play 初始帧数量严格校验 (用于第三方服务器)
   --no-keep-alive          进入 Play 后不发送客户端保活包
   --headless               使用 VanillaGradle 原版无头客户端探测 --addr
-  --headless-version <V>    无头原版客户端版本 (26.4.1 / 1.18.2 / 1.17.1，默认 26.4.1)
+  --headless-version <V>    无头原版客户端版本（1.14.4+ 官方映射或 1.7.2–1.14.3 社区 Yarn 映射，默认 26.4.1）
   --headless-self-test     启动内置 qexed_door 并用原版无头客户端走 Status + Login
   --vanilla-oracle         用协议对应版本的原版客户端 codec 逐帧验证探测帧（可配合 --self-test / --all-protocols / --protocol）
   --matrix-oracle          在 --all-versions-parallel 中额外执行 ASM 反射 oracle 诊断（较慢，默认关闭）
@@ -297,10 +297,13 @@ fn parse_args() -> Result<Args, String> {
     if args.timeout_secs <= 0.0 {
         return Err("--timeout must be positive".into());
     }
-    if !matches!(args.headless_version.as_str(), "26.4.1" | "1.18.2" | "1.17.1") {
+    let mut supported = official_mapped_version_names();
+    supported.extend(community_mapped_versions());
+    if !supported.contains(&args.headless_version.as_str()) {
         return Err(format!(
-            "unsupported --headless-version {:?} (expected 26.4.1, 1.18.2 or 1.17.1)",
-            args.headless_version
+            "unsupported --headless-version {:?} (requires Mojang official mappings 1.14.4+ or prepared community Yarn mappings 1.7.2–1.14.3; available: {})",
+            args.headless_version,
+            supported.join(", ")
         ));
     }
     Ok(args)
@@ -392,13 +395,11 @@ async fn main() {
                 mode,
                 timeout_ms,
             };
-            let runner = match args.headless_version.as_str() {
-                "26.4.1" => run_headless_client,
-                "1.18.2" => run_headless_client_118,
-                "1.17.1" => run_headless_client_117,
-                _ => unreachable!(),
-            };
-            let report = match tokio::task::spawn_blocking(move || runner(&options)).await {
+            let version = args.headless_version.clone();
+            let report = match tokio::task::spawn_blocking(move || {
+                run_headless_client_for_version(&version, &options)
+            })
+            .await {
                 Ok(Ok(report)) => report,
                 Ok(Err(err)) => {
                     eprintln!("[FAIL] headless vanilla {mode:?}: {err}");
@@ -467,12 +468,24 @@ async fn main() {
             for row in &report.rows {
                 println!("{}", row.display());
             }
+            let mapped_play = report.rows.iter().filter(|r| r.headless_ok == Some(true)).count();
+            let official_play = report
+                .rows
+                .iter()
+                .filter(|r| r.headless_ok == Some(true) && r.headless_mapping.as_deref() != Some("community-yarn"))
+                .count();
+            let community_play = mapped_play - official_play;
+            let no_headless = report.rows.iter().filter(|r| r.headless_ok.is_none()).count();
             println!(
-                "parallel-matrix: {}/{} passed (jobs={}, elapsed={}ms, mapped-headless=26.4.1/1.18.2/1.17.1)",
+                "parallel-matrix: {}/{} passed (jobs={}, elapsed={}ms, mapped-headless={}, official={}, community={}, no-headless={})",
                 report.passed,
                 report.total,
                 report.jobs,
-                report.elapsed_ms
+                report.elapsed_ms,
+                mapped_play,
+                official_play,
+                community_play,
+                no_headless
             );
         }
         if !report.is_success() {

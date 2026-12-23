@@ -3,9 +3,9 @@
 /// qexed_auth 的全部错误。
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    /// OpenSSL 加密 / 摘要 / 随机数错误（如 RSA 密钥生成失败）。
+    /// 加密 / 摘要 / 随机数错误（如 RSA 密钥生成失败）。
     #[error("crypto error: {0}")]
-    Crypto(#[from] openssl::error::ErrorStack),
+    Crypto(String),
 
     /// RSA 私钥解密失败（密文非法、长度不符或 padding 错误）。
     #[error("invalid login key: {0}")]
