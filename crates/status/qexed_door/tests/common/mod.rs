@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::BytesMut;
-use openssl::rsa::{Padding, Rsa};
 use qexed_auth::{
     AuthError, Authenticator, DerivedSession, SessionKeyPair, SessionVerifier,
     derive_client_session, minecraft_server_hash, offline_profile,
@@ -192,13 +191,8 @@ pub fn decode<T: PacketCodec>(frame: &BytesMut) -> T {
 }
 
 pub fn encrypt_with_public_der(public_key_der: &[u8], data: &[u8]) -> Vec<u8> {
-    let public_key = Rsa::public_key_from_der(public_key_der).expect("valid DER public key");
-    let mut out = vec![0_u8; public_key.size() as usize];
-    let len = public_key
-        .public_encrypt(data, &mut out, Padding::PKCS1)
-        .expect("PKCS1 public encrypt");
-    out.truncate(len);
-    out
+    qexed_auth::rsa_pkcs1_encrypt_with_public_der(public_key_der, data)
+        .expect("PKCS1 public encrypt")
 }
 
 pub fn text_component(text: &str) -> Tag {

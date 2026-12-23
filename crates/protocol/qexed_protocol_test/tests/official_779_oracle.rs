@@ -7,8 +7,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use aes::{Aes128, Aes256};
 use bytes::{Buf, BytesMut};
-use openssl::symm::{Cipher, Crypter, Mode};
+use cfb8::{
+    Decryptor, Encryptor,
+    cipher::{Array, KeyIvInit},
+};
 use qexed_network::{
     ConnectionState, PacketSink, PacketStream, ProtocolVersion, split_packet_id, varint_len,
     write_varint,
@@ -497,23 +501,16 @@ fn official_779_frame_cipher_golden() {
     let expected_cipher = frame_golden("aes_cfb8_cipher");
 
     // Java StreamCryptoUtils.getCipher 使用 32 字节 SecretKeySpec → AES-256-CFB8/NoPadding
-    let mut enc = Crypter::new(Cipher::aes_256_cfb8(), Mode::Encrypt, &full_key, Some(&key_iv))
-        .expect("AES-256-CFB8 加密器");
-    enc.pad(false);
-    let mut encrypted = vec![0u8; plain.len() + Cipher::aes_256_cfb8().block_size()];
-    let n = enc.update(&plain, &mut encrypted).expect("加密");
-    let mut tail = [0u8; 16];
-    let fin = enc.finalize(&mut tail).expect("finalize");
-    encrypted.truncate(n + fin);
+    let iv: Array<u8, cfb8::cipher::consts::U16> =
+        Array::try_from(key_iv.as_slice()).expect("16 字节 IV");
+    let key256: Array<u8, cfb8::cipher::consts::U32> =
+        Array::try_from(full_key.as_slice()).expect("32 字节 AES-256 密钥");
+    let mut encrypted = plain.clone();
+    Encryptor::<Aes256>::new(&key256, &iv).encrypt(&mut encrypted);
     assert_eq!(to_hex(&encrypted), expected_cipher);
 
-    let mut dec = Crypter::new(Cipher::aes_256_cfb8(), Mode::Decrypt, &full_key, Some(&key_iv))
-        .expect("AES-256-CFB8 解密器");
-    dec.pad(false);
-    let mut decrypted = vec![0u8; encrypted.len() + Cipher::aes_256_cfb8().block_size()];
-    let n = dec.update(&encrypted, &mut decrypted).expect("解密");
-    let fin = dec.finalize(&mut tail).expect("finalize");
-    decrypted.truncate(n + fin);
+    let mut decrypted = encrypted.clone();
+    Decryptor::<Aes256>::new(&key256, &iv).decrypt(&mut decrypted);
     assert_eq!(to_hex(&decrypted), to_hex(&plain));
 
     // qexed_network 的 ConnectionState 使用 AES-128-CFB8（16B key/iv）分方向会话密钥
@@ -521,14 +518,15 @@ fn official_779_frame_cipher_golden() {
     state
         .enable_encryption_directional(&key_iv, &key_iv, &key_iv, &key_iv)
         .expect("启用 AES-128-CFB8");
-    let mut enc128 = Crypter::new(Cipher::aes_128_cfb8(), Mode::Encrypt, &key_iv, Some(&key_iv))
-        .expect("AES-128-CFB8 加密器");
-    enc128.pad(false);
-    let mut out128 = vec![0u8; plain.len() + 16];
-    let n = enc128.update(&plain, &mut out128).expect("加密");
-    let fin = enc128.finalize(&mut tail).expect("finalize");
-    out128.truncate(n + fin);
-    assert_eq!(to_hex(&out128), frame_golden("aes_cfb8_cipher_128"), "16B key/iv AES-128-CFB8 校验");
+    let key128: Array<u8, cfb8::cipher::consts::U16> =
+        Array::try_from(key_iv.as_slice()).expect("16 字节 AES-128 密钥");
+    let mut out128 = plain.clone();
+    Encryptor::<Aes128>::new(&key128, &iv).encrypt(&mut out128);
+    assert_eq!(
+        to_hex(&out128),
+        frame_golden("aes_cfb8_cipher_128"),
+        "16B key/iv AES-128-CFB8 校验"
+    );
     assert!(state.is_encryption_enabled());
 }
 

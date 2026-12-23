@@ -110,6 +110,30 @@ pub fn parse_mojang_uuid(id: &str) -> Result<uuid::Uuid, AuthError> {
         .map_err(|e| AuthError::Parse(format!("invalid mojang uuid `{id}`: {e}")))
 }
 
+/// 用系统 CSPRNG 填充 `dst`。
+pub fn fill_random(dst: &mut [u8]) -> Result<(), AuthError> {
+    getrandom::getrandom(dst)
+        .map_err(|err| AuthError::Crypto(format!("system random failed: {err}")))
+}
+
+/// 用 X.509 SubjectPublicKeyInfo DER 公钥做 RSAES-PKCS1-v1_5 加密。
+///
+/// 与旧 OpenSSL 实现保持线格式兼容：输出长度为模数字节数（如 1024-bit 密钥 128 B），
+/// 用于 Minecraft 1.7–1.20 登录阶段的 `shared_secret` / `verify_token` 加密。
+pub fn rsa_pkcs1_encrypt_with_public_der(
+    public_key_der: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, AuthError> {
+    use rsa::PublicKey;
+    use rsa::pkcs8::DecodePublicKey;
+
+    let public_key = PublicKey::from_public_key_der(public_key_der)
+        .map_err(|err| AuthError::Crypto(format!("invalid RSA public key DER: {err}")))?;
+    public_key
+        .pkcs1v15_encrypt_with_rng(&mut SystemRng, data)
+        .map_err(|err| AuthError::Crypto(format!("RSA PKCS1 encrypt failed: {err}")))
+}
+
 /// 生成 4 字节随机 verify token（使用系统 CSPRNG）。
 pub fn random_verify_token() -> Vec<u8> {
     let mut token = vec![0_u8; 4];

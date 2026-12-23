@@ -7,39 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use qexed_auth::{
-    AuthConfig, AuthError, Authenticator, MojangSessionVerifier, SessionVerifier, java_signed_hex,
-    minecraft_server_hash, offline_profile, offline_uuid, parse_mojang_uuid, random_verify_token,
+    AuthConfig, AuthError, Authenticator, MojangSessionVerifier, SessionVerifier, fill_random,
+    java_signed_hex, minecraft_server_hash, offline_profile, offline_uuid, parse_mojang_uuid,
+    random_verify_token, rsa_pkcs1_encrypt_with_public_der,
 };
 use qexed_packet::net_types::GameProfile;
-use rsa::pkcs1v15::EncryptingKey;
-use rsa::pkcs8::DecodePublicKey;
-use rsa::traits::{PublicKeyParts, RandomizedEncryptor};
 use rsa::PublicKey;
-
-struct TestRng;
-
-impl rand_core::TryRng for TestRng {
-    type Error = core::convert::Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut bytes = [0_u8; 4];
-        getrandom::getrandom(&mut bytes).expect("system random should be available");
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut bytes = [0_u8; 8];
-        getrandom::getrandom(&mut bytes).expect("system random should be available");
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::getrandom(dst).expect("system random should be available");
-        Ok(())
-    }
-}
-
-impl rand_core::TryCryptoRng for TestRng {}
+use rsa::pkcs8::DecodePublicKey;
+use rsa::traits::PublicKeyParts;
 
 // ─────────────────────────── 离线 UUID / profile ───────────────────────────
 
@@ -206,11 +181,17 @@ impl SessionVerifier for MockVerifier {
 }
 
 fn encrypt_with_public_der(public_key_der: &[u8], data: &[u8]) -> Vec<u8> {
-    let public_key = PublicKey::from_public_key_der(public_key_der).expect("valid DER public key");
-    assert_eq!(public_key.size(), 128);
-    EncryptingKey::new(public_key)
-        .encrypt_with_rng(&mut TestRng, data)
-        .expect("PKCS1 public encrypt")
+    rsa_pkcs1_encrypt_with_public_der(public_key_der, data).expect("PKCS1 public encrypt")
+}
+
+#[test]
+fn fill_random_writes_distinct_bytes() {
+    let mut first = [0_u8; 16];
+    let mut second = [0_u8; 16];
+    fill_random(&mut first).expect("fill_random");
+    fill_random(&mut second).expect("fill_random");
+    assert_ne!(first, [0_u8; 16]);
+    assert_ne!(first, second);
 }
 
 fn assert_send_sync<T: Send + Sync>() {}
