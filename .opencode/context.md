@@ -1,8 +1,12 @@
-# 关键上下文（M1–M14 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
+# 关键上下文（M1–M15 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
 - PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
-- 当前状态：M14（真实 `net.minecraft.client.main.Main` + Java Agent 注入钩子）已完成并验证；`.opencode/todo.md` M1–M14 全勾；`.opencode/docs/plugin-system-design.md` §24 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- 当前状态：M15（修复真实客户端「卡在加载地形中」）已完成并验证，`127.0.0.1:25580` release 服务已用修复后代码重启；`.opencode/todo.md` M1–M15 全勾；`.opencode/docs/plugin-system-design.md` §24.4 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- M15 交付物与证据：
+  - 根因：26.4.1 `ClientboundGameEventPacket$Type.LEVEL_CHUNKS_LOAD_START` ID = **13**（原版 `PlayerList` 发 `13, 0.0F`），客户端 `handleGameEvent` 仅在收到它时调用 `LevelLoadTracker.loadingPacketsReceived()` 从 `WaitingForServer` 转入 `WaitingForPlayerChunk`；`WaitingForServer` 无 `tick()`，否则永远停在「加载地形中」直到 30s 超时断开。服务端原先错发 `game_event_payload(3, 1.0)`（`CHANGE_GAME_MODE`）。
+  - 修复：`qexed_play_world::world::spawn_frames()` 改为 `game_event_payload(13, 0.0)`；Agent 追踪 `LevelLoadTracker.loadingPacketsReceived` 与 `ClientPacketListener.notifyPlayerLoaded`，`AgentReport.player_loaded` 以出站 `ServerboundPlayerLoadedPacket` 为准，新增 `guiMode=none`；`play_break_place.rs` 断言 `player_loaded > 0`。
+  - 证据：`cargo test -p qexed_server --test play_break_place` 2 passed（`outcome=player_loaded events=227 enter=105 out=45 chunks=2 loaded=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`，`agent_e2e_terrain_fixed.log`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（99 套件、0 failed，含真实 Agent E2E，`workspace_test_m15_final.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m15_final.log`）。
 - M14 交付物：
   - `crates/protocol/qexed_protocol_test/client_agent/src/main/java/qexed/agent/ClientAgent.java`：ASM 9.9 `ClassFileTransformer`（`COMPUTE_FRAMES`），`guiMode=window` 拦截 `Window.show` 与 `Gui.addInitialScreens`（`guiMode=screen` 可改拦截 `Minecraft.setScreen`/`Screen.render`/`GameRenderer.render`），监听全部 `Client*PacketListener.handle*` 与 `Connection.send`，捕获 `CrashReport.forThrowable`、包处理异常与未捕获异常，JSONL 落盘。
   - `crates/protocol/qexed_protocol_test/src/client_agent.rs`：`build_client_agent` 自动编译并把 ASM 打进 agent jar，`run_real_client_agent` 从 `runtime-libs/26.4.1/*.jar` + `.minecraft/assets` 以 `-javaagent` + `--quickPlayMultiplayer` 启动真实 `Main` 并汇总 `AgentReport`（过滤原版 `RunningOnDifferentThreadException`）。

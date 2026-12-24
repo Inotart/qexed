@@ -17,14 +17,17 @@
 | 捕获包处理异常 | 上述 `handle*` 原方法外包 try/catch(Throwable)，记录后原样抛出 | `packet_error` |
 | 监听全部出站包 | `net.minecraft.network.Connection.send(Packet)` | `packet_out` |
 | 捕获崩溃 | `net.minecraft.CrashReport.forThrowable` 与线程未捕获异常 | `crash` / `uncaught_exception` |
-| 诊断 | 类转换结果、生命周期方法进入 | `transform_ok` / `transform_error` / `method_enter` |
+| 诊断 | 类转换结果、生命周期方法进入（含 `LevelLoadTracker.loadingPacketsReceived`、`ClientPacketListener.notifyPlayerLoaded`） | `transform_ok` / `transform_error` / `method_enter` |
 
 事件以 JSONL 落盘（`{"seq":N,"type":"...","detail":"..."}`），不影响原版登录、资源加载、tick 与协议解码。
 
 `guiMode` 可选：
 - `window`（默认）：只禁用窗口显示与初始引导/警告屏，保留原版主循环，适合真实进服验证；
+- `none`：保留真实窗口与渲染，仅跳过新手引导屏以便 QuickPlay 直连；
 - `screen`：置空 `Minecraft.setScreen`、`Screen.render`、`GameRenderer.render`；
 - 配合 `noGui=false` 可关闭全部注入，仅保留事件监听。
+
+进世界（解除「加载地形中」）判定：`packet_out` 中出现 `ServerboundPlayerLoadedPacket`（或 `method_enter` 出现 `ClientPacketListener.notifyPlayerLoaded`）。26.4.1 客户端只有收到 `ClientboundGameEventPacket(LEVEL_CHUNKS_LOAD_START=13, 0.0F)` 并通过 `LevelLoadTracker` 后才会发该包。
 
 ## 构建
 

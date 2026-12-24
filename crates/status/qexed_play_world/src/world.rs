@@ -324,7 +324,11 @@ impl PlayWorld {
         ));
         frames.push((PACKET_PLAYER_ABILITIES, player_abilities_payload()));
         frames.push((PACKET_SET_HEALTH, set_health_payload()));
-        frames.push((PACKET_GAME_EVENT, game_event_payload(3, 1.0)));
+        // 26.4.1 官方 ClientboundGameEventPacket.Type.LEVEL_CHUNKS_LOAD_START = 13，参数 0.0F。
+        // 客户端 ClientPacketListener.handleGameEvent 收到它才会调用
+        // LevelLoadTracker.loadingPacketsReceived()，从 WaitingForServer 转入
+        // WaitingForPlayerChunk，否则永远停在「加载地形中」直到 30s 超时断开。
+        frames.push((PACKET_GAME_EVENT, game_event_payload(13, 0.0)));
         frames.push((
             PACKET_CONTAINER_SET_CONTENT,
             container_set_content_payload(&self.inventory),

@@ -142,6 +142,14 @@ fn vanilla_26_4_1_real_main_with_agent_enters_play() {
         "real client must handle level chunk: {}",
         report.summary()
     );
+    // 26.4.1 客户端收到 LEVEL_CHUNKS_LOAD_START(13) 后才会通过 LevelLoadTracker
+    // 发出 ServerboundPlayerLoadedPacket，解除「加载地形中」画面；
+    // 缺少该事件会一直卡住直到 30s 超时断开。
+    assert!(
+        report.player_loaded > 0,
+        "real client must leave Loading terrain screen: {}",
+        report.summary()
+    );
     assert!(report.crashes.is_empty(), "client crash captured: {:?}", report.crashes);
     assert!(report.uncaught.is_empty(), "uncaught exception captured: {:?}", report.uncaught);
     let real_errors = report.real_packet_errors();

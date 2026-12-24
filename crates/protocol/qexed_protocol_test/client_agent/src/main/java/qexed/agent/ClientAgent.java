@@ -195,7 +195,9 @@ public final class ClientAgent {
             boolean crashTarget = captureErrors && className.equals("net/minecraft/CrashReport");
             boolean traceTarget = className.equals("net/minecraft/client/Minecraft")
                     || className.equals("net/minecraft/client/gui/Gui")
-                    || className.equals("net/minecraft/client/quickplay/QuickPlay");
+                    || className.equals("net/minecraft/client/quickplay/QuickPlay")
+                    || className.equals("net/minecraft/client/multiplayer/ClientPacketListener")
+                    || className.equals("net/minecraft/client/multiplayer/LevelLoadTracker");
             if (!guiTarget && !listenerTarget && !outboundTarget && !crashTarget && !traceTarget) return null;
             try {
                 ClassReader reader = new ClassReader(classfileBuffer);
@@ -300,10 +302,17 @@ public final class ClientAgent {
 
         private boolean isTraceMethod(String name) {
             return name.equals("onGameLoadFinished") || name.equals("onResourceLoadFinished")
-                    || name.equals("buildInitialScreens") || name.equals("connect") || name.equals("run");
+                    || name.equals("buildInitialScreens") || name.equals("connect") || name.equals("run")
+                    || name.equals("notifyPlayerLoaded") || name.equals("loadingPacketsReceived");
         }
 
         private boolean isGuiBlockMethod(String name, String descriptor) {
+            if (guiMode.equals("none")) {
+                // 仅跳过新手引导屏以便 QuickPlay 直连，保留真实窗口与渲染管线。
+                return className.equals("net/minecraft/client/gui/Gui")
+                        && name.equals("addInitialScreens")
+                        && descriptor.equals("(Ljava/util/List;)Z");
+            }
             if (guiMode.equals("window")) {
                 if (className.equals("com/mojang/blaze3d/platform/Window")) {
                     return name.equals("show") && descriptor.equals("()V");

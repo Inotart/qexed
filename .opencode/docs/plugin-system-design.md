@@ -1164,4 +1164,11 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 真实 `Main` + Agent 直连 `127.0.0.1:25580`（官方 26.4.1）：819 条事件，18 个 `ClientboundLevelChunkWithLightPacket`，其中主线程解码 9 个全部成功；零 `No value with id 135`、零崩溃。`running_on_different_thread_exception` 是原版网络线程包排队信号，已在报告中过滤。
 - `cargo test -p qexed_server --test play_break_place`（含新 Agent 测试）：2 passed，输出 `real client agent: outcome=chunks_decoded events=209 enter=105 out=30 chunks=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`（`agent_e2e_test3.log`）。
 
+### 24.4 修复「卡在加载地形中」：`LEVEL_CHUNKS_LOAD_START` 事件 ID（2026-12-24）
+
+- 现象：PCL 26.4.1 客户端能连入并解码区块，但界面一直停在「加载地形中」，约 30 秒后提示「连接超时」断开。
+- 根因：26.4.1 官方 `ClientboundGameEventPacket$Type.LEVEL_CHUNKS_LOAD_START` 的 ID 是 **13**（原版 `PlayerList` 发送 `LEVEL_CHUNKS_LOAD_START, 0.0F`），客户端 `ClientPacketListener.handleGameEvent` 仅在收到该事件时调用 `LevelLoadTracker.loadingPacketsReceived()`，把状态从 `WaitingForServer` 推进到 `WaitingForPlayerChunk`；`WaitingForServer` 没有 `tick()` 实现，因此永远无法自行放行。服务端 `qexed_play_world::world::spawn_frames()` 原先发的是 `game_event_payload(3, 1.0)`（`CHANGE_GAME_MODE`），导致状态机卡死。
+- 修复：`world.rs` 改为 `game_event_payload(13, 0.0)`；Agent 增加 `LevelLoadTracker.loadingPacketsReceived` 与 `ClientPacketListener.notifyPlayerLoaded` 追踪，`AgentReport` 增加 `player_loaded`（以出站 `ServerboundPlayerLoadedPacket` 为准），端到端测试断言 `player_loaded > 0`；`guiMode=none` 可保留真实窗口仅跳过引导屏。
+- 验证：`cargo test -p qexed_server --test play_break_place` 2 passed，输出 `real client agent: outcome=player_loaded events=227 enter=105 out=45 chunks=2 loaded=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`（`agent_e2e_terrain_fixed.log`）；`ServerboundPlayerLoadedPacket` 正常发出且无「Timed out while waiting for the client to load chunks」警告，说明是正常进世界而非超时兜底。release 服务已重建并重新监听 `127.0.0.1:25580`。
+
 

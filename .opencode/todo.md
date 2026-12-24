@@ -177,3 +177,10 @@
 - [x] S14.2.1: 结构化事件输出（JSONL）与 Rust 侧启动/解析封装，端到端验证进服、区块加载/移动、报错捕获
 - [x] S14.2.2: 全量验证（`cargo check`/`cargo test --workspace`/`qexed_bench --strict`），同步文档并提交推送
 
+## M15: 修复真实客户端「卡在加载地形中」（LEVEL_CHUNKS_LOAD_START） | status: completed
+### T15.1: 协议根因定位与修复 | status: completed
+- [x] S15.1.1: 按官方 26.4.1 `ClientboundGameEventPacket$Type` 修正 `spawn_frames()` 的 `game_event_payload(13, 0.0)`（`LEVEL_CHUNKS_LOAD_START`），解除 `LevelLoadTracker.WaitingForServer` 卡死
+- [x] S15.1.2: Agent 增加 `LevelLoadTracker.loadingPacketsReceived` / `ClientPacketListener.notifyPlayerLoaded` 追踪与 `AgentReport.player_loaded`（出站 `ServerboundPlayerLoadedPacket`），新增 `guiMode=none` 支持
+### T15.2: 回归验证与交付 | status: completed
+- [x] S15.2.1: `play_break_place.rs` 断言 `player_loaded > 0` 并端到端通过；重建重启 `127.0.0.1:25580` release 服务；全量验证并同步文档提交推送
+

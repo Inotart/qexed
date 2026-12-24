@@ -208,6 +208,7 @@ pub struct AgentReport {
     pub packet_enters: usize,
     pub packet_outs: usize,
     pub level_chunk_handlers: usize,
+    pub player_loaded: usize,
     pub gui_blocks: usize,
     pub packet_errors: Vec<String>,
     pub crashes: Vec<String>,
@@ -221,12 +222,13 @@ pub struct AgentReport {
 impl AgentReport {
     pub fn summary(&self) -> String {
         format!(
-            "outcome={} events={} enter={} out={} chunks={} gui_blocks={} errors={} crashes={} uncaught={}",
+            "outcome={} events={} enter={} out={} chunks={} loaded={} gui_blocks={} errors={} crashes={} uncaught={}",
             self.outcome,
             self.events,
             self.packet_enters,
             self.packet_outs,
             self.level_chunk_handlers,
+            self.player_loaded,
             self.gui_blocks,
             self.packet_errors.len(),
             self.crashes.len(),
@@ -390,8 +392,15 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
                 || (e.event_type == "packet_error"
                     && !e.detail.contains("RunningOnDifferentThreadException"))
         });
-        if opts.stop_after_chunks > 0 && chunks >= opts.stop_after_chunks {
-            outcome = "chunks_decoded";
+        // 26.4.1 客户端通过 LevelLoadTracker 后才发 ServerboundPlayerLoadedPacket，
+        // 解除「加载地形中」画面；缺少它就会一直卡住直到 30s 超时断开。
+        let loaded = events.iter().any(|e| {
+            (e.event_type == "packet_out" && e.detail.contains("ServerboundPlayerLoadedPacket"))
+                || (e.event_type == "method_enter"
+                    && e.detail.contains("ClientPacketListener.notifyPlayerLoaded"))
+        });
+        if opts.stop_after_chunks > 0 && chunks >= opts.stop_after_chunks && loaded {
+            outcome = "player_loaded";
             break;
         }
         if fatal {
@@ -430,6 +439,14 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
             .iter()
             .filter(|e| {
                 e.event_type == "packet_enter" && e.detail.contains("handleLevelChunkWithLight")
+            })
+            .count(),
+        player_loaded: events
+            .iter()
+            .filter(|e| {
+                (e.event_type == "packet_out" && e.detail.contains("ServerboundPlayerLoadedPacket"))
+                    || (e.event_type == "method_enter"
+                        && e.detail.contains("ClientPacketListener.notifyPlayerLoaded"))
             })
             .count(),
         gui_blocks: events.iter().filter(|e| e.event_type == "gui_blocked").count(),
