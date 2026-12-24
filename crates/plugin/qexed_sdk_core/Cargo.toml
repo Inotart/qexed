@@ -1,0 +1,13 @@
+[package]
+name = "qexed_sdk_core"
+version.workspace = true
+authors.workspace = true
+description = "Core SDK for qexed plugins: flat behavior slots, batch ABI, deterministic commands, engine hub, registry writes"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+thiserror.workspace = true

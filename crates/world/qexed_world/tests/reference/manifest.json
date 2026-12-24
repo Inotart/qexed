@@ -1,0 +1,68 @@
+{
+  "source": "vanilla 26.4.1 server, terrain-only datapack (biome.features=[])",
+  "seed": 12345,
+  "data_version": 5141,
+  "dimensions": {
+    "minecraft:overworld": [
+      {
+        "x": -12,
+        "z": -12,
+        "file": "c.-12.-12.nbt.z"
+      },
+      {
+        "x": 0,
+        "z": -12,
+        "file": "c.0.-12.nbt.z"
+      },
+      {
+        "x": 6,
+        "z": -2,
+        "file": "c.6.-2.nbt.z"
+      },
+      {
+        "x": 9,
+        "z": -2,
+        "file": "c.9.-2.nbt.z"
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z"
+      }
+    ],
+    "minecraft:the_nether": [
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z"
+      },
+      {
+        "x": 3,
+        "z": 3,
+        "file": "c.3.3.nbt.z"
+      },
+      {
+        "x": 5,
+        "z": 5,
+        "file": "c.5.5.nbt.z"
+      }
+    ],
+    "minecraft:the_end": [
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z"
+      },
+      {
+        "x": 5,
+        "z": 5,
+        "file": "c.5.5.nbt.z"
+      },
+      {
+        "x": 0,
+        "z": 5,
+        "file": "c.0.5.nbt.z"
+      }
+    ]
+  }
+}

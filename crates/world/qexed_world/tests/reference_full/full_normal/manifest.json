@@ -1,0 +1,2917 @@
+{
+  "source": "vanilla 26.4.1 server, default worldgen (features + structures enabled)",
+  "seed": 12345,
+  "preset_name": "full_normal",
+  "data_version": 5141,
+  "dimensions": {
+    "minecraft:overworld": [
+      {
+        "x": -10,
+        "z": -10,
+        "file": "c.-10.-10.nbt.z",
+        "non_air": 32295,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -10,
+        "file": "c.-9.-10.nbt.z",
+        "non_air": 31019,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": -8,
+        "z": -10,
+        "file": "c.-8.-10.nbt.z",
+        "non_air": 29881,
+        "leaves": 0,
+        "logs": 11
+      },
+      {
+        "x": -7,
+        "z": -10,
+        "file": "c.-7.-10.nbt.z",
+        "non_air": 32230,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -6,
+        "z": -10,
+        "file": "c.-6.-10.nbt.z",
+        "non_air": 32502,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -5,
+        "z": -10,
+        "file": "c.-5.-10.nbt.z",
+        "non_air": 32512,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -10,
+        "file": "c.-4.-10.nbt.z",
+        "non_air": 32512,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -10,
+        "z": -9,
+        "file": "c.-10.-9.nbt.z",
+        "non_air": 32483,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -9,
+        "file": "c.-9.-9.nbt.z",
+        "non_air": 29438,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -8,
+        "z": -9,
+        "file": "c.-8.-9.nbt.z",
+        "non_air": 29043,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -7,
+        "z": -9,
+        "file": "c.-7.-9.nbt.z",
+        "non_air": 32354,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -6,
+        "z": -9,
+        "file": "c.-6.-9.nbt.z",
+        "non_air": 32235,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -5,
+        "z": -9,
+        "file": "c.-5.-9.nbt.z",
+        "non_air": 32232,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -9,
+        "file": "c.-4.-9.nbt.z",
+        "non_air": 32386,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -10,
+        "z": -8,
+        "file": "c.-10.-8.nbt.z",
+        "non_air": 32512,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -8,
+        "file": "c.-9.-8.nbt.z",
+        "non_air": 29641,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -8,
+        "z": -8,
+        "file": "c.-8.-8.nbt.z",
+        "non_air": 27590,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -7,
+        "z": -8,
+        "file": "c.-7.-8.nbt.z",
+        "non_air": 31776,
+        "leaves": 0,
+        "logs": 13
+      },
+      {
+        "x": -6,
+        "z": -8,
+        "file": "c.-6.-8.nbt.z",
+        "non_air": 31197,
+        "leaves": 0,
+        "logs": 8
+      },
+      {
+        "x": -5,
+        "z": -8,
+        "file": "c.-5.-8.nbt.z",
+        "non_air": 31175,
+        "leaves": 0,
+        "logs": 9
+      },
+      {
+        "x": -4,
+        "z": -8,
+        "file": "c.-4.-8.nbt.z",
+        "non_air": 31033,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -10,
+        "z": -7,
+        "file": "c.-10.-7.nbt.z",
+        "non_air": 32512,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -7,
+        "file": "c.-9.-7.nbt.z",
+        "non_air": 32298,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -8,
+        "z": -7,
+        "file": "c.-8.-7.nbt.z",
+        "non_air": 26505,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -7,
+        "z": -7,
+        "file": "c.-7.-7.nbt.z",
+        "non_air": 31503,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -6,
+        "z": -7,
+        "file": "c.-6.-7.nbt.z",
+        "non_air": 32075,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -5,
+        "z": -7,
+        "file": "c.-5.-7.nbt.z",
+        "non_air": 29791,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -4,
+        "z": -7,
+        "file": "c.-4.-7.nbt.z",
+        "non_air": 29333,
+        "leaves": 0,
+        "logs": 7
+      },
+      {
+        "x": -10,
+        "z": -6,
+        "file": "c.-10.-6.nbt.z",
+        "non_air": 32512,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -6,
+        "file": "c.-9.-6.nbt.z",
+        "non_air": 32358,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -8,
+        "z": -6,
+        "file": "c.-8.-6.nbt.z",
+        "non_air": 29954,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -7,
+        "z": -6,
+        "file": "c.-7.-6.nbt.z",
+        "non_air": 25401,
+        "leaves": 0,
+        "logs": 6
+      },
+      {
+        "x": -6,
+        "z": -6,
+        "file": "c.-6.-6.nbt.z",
+        "non_air": 31674,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -5,
+        "z": -6,
+        "file": "c.-5.-6.nbt.z",
+        "non_air": 29158,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -6,
+        "file": "c.-4.-6.nbt.z",
+        "non_air": 31511,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -10,
+        "z": -5,
+        "file": "c.-10.-5.nbt.z",
+        "non_air": 32041,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -5,
+        "file": "c.-9.-5.nbt.z",
+        "non_air": 32335,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -8,
+        "z": -5,
+        "file": "c.-8.-5.nbt.z",
+        "non_air": 31192,
+        "leaves": 0,
+        "logs": 8
+      },
+      {
+        "x": -7,
+        "z": -5,
+        "file": "c.-7.-5.nbt.z",
+        "non_air": 27194,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": -6,
+        "z": -5,
+        "file": "c.-6.-5.nbt.z",
+        "non_air": 27297,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": -5,
+        "z": -5,
+        "file": "c.-5.-5.nbt.z",
+        "non_air": 30274,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": -4,
+        "z": -5,
+        "file": "c.-4.-5.nbt.z",
+        "non_air": 31676,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -10,
+        "z": -4,
+        "file": "c.-10.-4.nbt.z",
+        "non_air": 31750,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -9,
+        "z": -4,
+        "file": "c.-9.-4.nbt.z",
+        "non_air": 32368,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -8,
+        "z": -4,
+        "file": "c.-8.-4.nbt.z",
+        "non_air": 30508,
+        "leaves": 0,
+        "logs": 7
+      },
+      {
+        "x": -7,
+        "z": -4,
+        "file": "c.-7.-4.nbt.z",
+        "non_air": 28867,
+        "leaves": 0,
+        "logs": 17
+      },
+      {
+        "x": -6,
+        "z": -4,
+        "file": "c.-6.-4.nbt.z",
+        "non_air": 27457,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": -5,
+        "z": -4,
+        "file": "c.-5.-4.nbt.z",
+        "non_air": 29899,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -4,
+        "file": "c.-4.-4.nbt.z",
+        "non_air": 28779,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": -3,
+        "z": -4,
+        "file": "c.-3.-4.nbt.z",
+        "non_air": 30964,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -4,
+        "file": "c.-2.-4.nbt.z",
+        "non_air": 31789,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": -1,
+        "z": -4,
+        "file": "c.-1.-4.nbt.z",
+        "non_air": 30357,
+        "leaves": 0,
+        "logs": 5
+      },
+      {
+        "x": 0,
+        "z": -4,
+        "file": "c.0.-4.nbt.z",
+        "non_air": 32177,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -4,
+        "file": "c.1.-4.nbt.z",
+        "non_air": 32286,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -4,
+        "file": "c.2.-4.nbt.z",
+        "non_air": 32312,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -4,
+        "file": "c.3.-4.nbt.z",
+        "non_air": 30704,
+        "leaves": 81,
+        "logs": 18
+      },
+      {
+        "x": -4,
+        "z": -3,
+        "file": "c.-4.-3.nbt.z",
+        "non_air": 25481,
+        "leaves": 0,
+        "logs": 6
+      },
+      {
+        "x": -3,
+        "z": -3,
+        "file": "c.-3.-3.nbt.z",
+        "non_air": 28853,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": -2,
+        "z": -3,
+        "file": "c.-2.-3.nbt.z",
+        "non_air": 28651,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": -1,
+        "z": -3,
+        "file": "c.-1.-3.nbt.z",
+        "non_air": 29123,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": 0,
+        "z": -3,
+        "file": "c.0.-3.nbt.z",
+        "non_air": 31910,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -3,
+        "file": "c.1.-3.nbt.z",
+        "non_air": 31996,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": 2,
+        "z": -3,
+        "file": "c.2.-3.nbt.z",
+        "non_air": 31553,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -3,
+        "file": "c.3.-3.nbt.z",
+        "non_air": 30260,
+        "leaves": 0,
+        "logs": 8
+      },
+      {
+        "x": -4,
+        "z": -2,
+        "file": "c.-4.-2.nbt.z",
+        "non_air": 25540,
+        "leaves": 0,
+        "logs": 7
+      },
+      {
+        "x": -3,
+        "z": -2,
+        "file": "c.-3.-2.nbt.z",
+        "non_air": 24191,
+        "leaves": 0,
+        "logs": 14
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 26769,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 30059,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 31882,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 30681,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": 2,
+        "z": -2,
+        "file": "c.2.-2.nbt.z",
+        "non_air": 30747,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": 3,
+        "z": -2,
+        "file": "c.3.-2.nbt.z",
+        "non_air": 31406,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 6,
+        "z": -2,
+        "file": "c.6.-2.nbt.z",
+        "non_air": 50902,
+        "leaves": 641,
+        "logs": 211
+      },
+      {
+        "x": -4,
+        "z": -1,
+        "file": "c.-4.-1.nbt.z",
+        "non_air": 29788,
+        "leaves": 0,
+        "logs": 15
+      },
+      {
+        "x": -3,
+        "z": -1,
+        "file": "c.-3.-1.nbt.z",
+        "non_air": 31418,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 28456,
+        "leaves": 0,
+        "logs": 16
+      },
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 29986,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 30617,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 31082,
+        "leaves": 0,
+        "logs": 8
+      },
+      {
+        "x": 2,
+        "z": -1,
+        "file": "c.2.-1.nbt.z",
+        "non_air": 32397,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -1,
+        "file": "c.3.-1.nbt.z",
+        "non_air": 31349,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": -4,
+        "z": 0,
+        "file": "c.-4.0.nbt.z",
+        "non_air": 32211,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 0,
+        "file": "c.-3.0.nbt.z",
+        "non_air": 31793,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 30481,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 31003,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 31281,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 30826,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 0,
+        "file": "c.2.0.nbt.z",
+        "non_air": 31408,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 0,
+        "file": "c.3.0.nbt.z",
+        "non_air": 31593,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": -4,
+        "z": 1,
+        "file": "c.-4.1.nbt.z",
+        "non_air": 32445,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 1,
+        "file": "c.-3.1.nbt.z",
+        "non_air": 31930,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 1,
+        "file": "c.-2.1.nbt.z",
+        "non_air": 31778,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 1,
+        "file": "c.-1.1.nbt.z",
+        "non_air": 31878,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 1,
+        "file": "c.0.1.nbt.z",
+        "non_air": 31641,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": 1,
+        "z": 1,
+        "file": "c.1.1.nbt.z",
+        "non_air": 30630,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": 2,
+        "z": 1,
+        "file": "c.2.1.nbt.z",
+        "non_air": 31191,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 1,
+        "file": "c.3.1.nbt.z",
+        "non_air": 31847,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 2,
+        "file": "c.-4.2.nbt.z",
+        "non_air": 31830,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 2,
+        "file": "c.-3.2.nbt.z",
+        "non_air": 31514,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 2,
+        "file": "c.-2.2.nbt.z",
+        "non_air": 32159,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 2,
+        "file": "c.-1.2.nbt.z",
+        "non_air": 31952,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": 0,
+        "z": 2,
+        "file": "c.0.2.nbt.z",
+        "non_air": 31753,
+        "leaves": 0,
+        "logs": 1
+      },
+      {
+        "x": 1,
+        "z": 2,
+        "file": "c.1.2.nbt.z",
+        "non_air": 30931,
+        "leaves": 0,
+        "logs": 4
+      },
+      {
+        "x": 2,
+        "z": 2,
+        "file": "c.2.2.nbt.z",
+        "non_air": 28987,
+        "leaves": 0,
+        "logs": 8
+      },
+      {
+        "x": 3,
+        "z": 2,
+        "file": "c.3.2.nbt.z",
+        "non_air": 31237,
+        "leaves": 0,
+        "logs": 5
+      },
+      {
+        "x": -4,
+        "z": 3,
+        "file": "c.-4.3.nbt.z",
+        "non_air": 31945,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 3,
+        "file": "c.-3.3.nbt.z",
+        "non_air": 30728,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 3,
+        "file": "c.-2.3.nbt.z",
+        "non_air": 31467,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": -1,
+        "z": 3,
+        "file": "c.-1.3.nbt.z",
+        "non_air": 31660,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 3,
+        "file": "c.0.3.nbt.z",
+        "non_air": 30221,
+        "leaves": 0,
+        "logs": 3
+      },
+      {
+        "x": 1,
+        "z": 3,
+        "file": "c.1.3.nbt.z",
+        "non_air": 27648,
+        "leaves": 0,
+        "logs": 2
+      },
+      {
+        "x": 2,
+        "z": 3,
+        "file": "c.2.3.nbt.z",
+        "non_air": 27286,
+        "leaves": 0,
+        "logs": 6
+      },
+      {
+        "x": 3,
+        "z": 3,
+        "file": "c.3.3.nbt.z",
+        "non_air": 28081,
+        "leaves": 0,
+        "logs": 15
+      },
+      {
+        "x": -21,
+        "z": 19,
+        "file": "c.-21.19.nbt.z",
+        "non_air": 33804,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 19,
+        "file": "c.-20.19.nbt.z",
+        "non_air": 37490,
+        "leaves": 53,
+        "logs": 6
+      },
+      {
+        "x": -19,
+        "z": 19,
+        "file": "c.-19.19.nbt.z",
+        "non_air": 41906,
+        "leaves": 7,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 19,
+        "file": "c.-18.19.nbt.z",
+        "non_air": 41904,
+        "leaves": 537,
+        "logs": 47
+      },
+      {
+        "x": -17,
+        "z": 19,
+        "file": "c.-17.19.nbt.z",
+        "non_air": 40986,
+        "leaves": 291,
+        "logs": 24
+      },
+      {
+        "x": -16,
+        "z": 19,
+        "file": "c.-16.19.nbt.z",
+        "non_air": 37315,
+        "leaves": 393,
+        "logs": 46
+      },
+      {
+        "x": -15,
+        "z": 19,
+        "file": "c.-15.19.nbt.z",
+        "non_air": 32767,
+        "leaves": 341,
+        "logs": 29
+      },
+      {
+        "x": -21,
+        "z": 20,
+        "file": "c.-21.20.nbt.z",
+        "non_air": 37525,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 20,
+        "file": "c.-20.20.nbt.z",
+        "non_air": 37719,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 20,
+        "file": "c.-19.20.nbt.z",
+        "non_air": 37017,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 20,
+        "file": "c.-18.20.nbt.z",
+        "non_air": 38745,
+        "leaves": 21,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 20,
+        "file": "c.-17.20.nbt.z",
+        "non_air": 38435,
+        "leaves": 128,
+        "logs": 8
+      },
+      {
+        "x": -16,
+        "z": 20,
+        "file": "c.-16.20.nbt.z",
+        "non_air": 38298,
+        "leaves": 342,
+        "logs": 28
+      },
+      {
+        "x": -15,
+        "z": 20,
+        "file": "c.-15.20.nbt.z",
+        "non_air": 28561,
+        "leaves": 325,
+        "logs": 32
+      },
+      {
+        "x": -21,
+        "z": 21,
+        "file": "c.-21.21.nbt.z",
+        "non_air": 33465,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 21,
+        "file": "c.-20.21.nbt.z",
+        "non_air": 34221,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 21,
+        "file": "c.-19.21.nbt.z",
+        "non_air": 35014,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 21,
+        "file": "c.-18.21.nbt.z",
+        "non_air": 36326,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 21,
+        "file": "c.-17.21.nbt.z",
+        "non_air": 35309,
+        "leaves": 20,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 21,
+        "file": "c.-16.21.nbt.z",
+        "non_air": 36345,
+        "leaves": 334,
+        "logs": 31
+      },
+      {
+        "x": -15,
+        "z": 21,
+        "file": "c.-15.21.nbt.z",
+        "non_air": 28250,
+        "leaves": 336,
+        "logs": 38
+      },
+      {
+        "x": -21,
+        "z": 22,
+        "file": "c.-21.22.nbt.z",
+        "non_air": 31880,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 22,
+        "file": "c.-20.22.nbt.z",
+        "non_air": 32388,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 22,
+        "file": "c.-19.22.nbt.z",
+        "non_air": 32247,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 22,
+        "file": "c.-18.22.nbt.z",
+        "non_air": 31911,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 22,
+        "file": "c.-17.22.nbt.z",
+        "non_air": 32081,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 22,
+        "file": "c.-16.22.nbt.z",
+        "non_air": 34357,
+        "leaves": 577,
+        "logs": 57
+      },
+      {
+        "x": -15,
+        "z": 22,
+        "file": "c.-15.22.nbt.z",
+        "non_air": 34294,
+        "leaves": 238,
+        "logs": 27
+      },
+      {
+        "x": -21,
+        "z": 23,
+        "file": "c.-21.23.nbt.z",
+        "non_air": 32347,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 23,
+        "file": "c.-20.23.nbt.z",
+        "non_air": 33701,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 23,
+        "file": "c.-19.23.nbt.z",
+        "non_air": 32677,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 23,
+        "file": "c.-18.23.nbt.z",
+        "non_air": 31873,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 23,
+        "file": "c.-17.23.nbt.z",
+        "non_air": 31790,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 23,
+        "file": "c.-16.23.nbt.z",
+        "non_air": 32307,
+        "leaves": 204,
+        "logs": 10
+      },
+      {
+        "x": -15,
+        "z": 23,
+        "file": "c.-15.23.nbt.z",
+        "non_air": 33878,
+        "leaves": 355,
+        "logs": 32
+      },
+      {
+        "x": -21,
+        "z": 24,
+        "file": "c.-21.24.nbt.z",
+        "non_air": 38488,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 24,
+        "file": "c.-20.24.nbt.z",
+        "non_air": 37967,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 24,
+        "file": "c.-19.24.nbt.z",
+        "non_air": 34982,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 24,
+        "file": "c.-18.24.nbt.z",
+        "non_air": 32260,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 24,
+        "file": "c.-17.24.nbt.z",
+        "non_air": 32330,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 24,
+        "file": "c.-16.24.nbt.z",
+        "non_air": 31765,
+        "leaves": 5,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 24,
+        "file": "c.-15.24.nbt.z",
+        "non_air": 31524,
+        "leaves": 196,
+        "logs": 20
+      },
+      {
+        "x": -21,
+        "z": 25,
+        "file": "c.-21.25.nbt.z",
+        "non_air": 41676,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 25,
+        "file": "c.-20.25.nbt.z",
+        "non_air": 39883,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 25,
+        "file": "c.-19.25.nbt.z",
+        "non_air": 37017,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 25,
+        "file": "c.-18.25.nbt.z",
+        "non_air": 34530,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 25,
+        "file": "c.-17.25.nbt.z",
+        "non_air": 32384,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 25,
+        "file": "c.-16.25.nbt.z",
+        "non_air": 32481,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 25,
+        "file": "c.-15.25.nbt.z",
+        "non_air": 31633,
+        "leaves": 0,
+        "logs": 0
+      }
+    ],
+    "minecraft:the_nether": [
+      {
+        "x": -3,
+        "z": -3,
+        "file": "c.-3.-3.nbt.z",
+        "non_air": 22004,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -3,
+        "file": "c.-2.-3.nbt.z",
+        "non_air": 25363,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -3,
+        "file": "c.-1.-3.nbt.z",
+        "non_air": 26338,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -3,
+        "file": "c.0.-3.nbt.z",
+        "non_air": 28808,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -3,
+        "file": "c.1.-3.nbt.z",
+        "non_air": 23576,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -3,
+        "file": "c.2.-3.nbt.z",
+        "non_air": 22521,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -3,
+        "file": "c.3.-3.nbt.z",
+        "non_air": 17768,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": -2,
+        "file": "c.-3.-2.nbt.z",
+        "non_air": 24459,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 26157,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 26089,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 21815,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 23363,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -2,
+        "file": "c.2.-2.nbt.z",
+        "non_air": 20208,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -2,
+        "file": "c.3.-2.nbt.z",
+        "non_air": 20307,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": -1,
+        "file": "c.-3.-1.nbt.z",
+        "non_air": 17365,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 25351,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 17972,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 19170,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 21144,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -1,
+        "file": "c.2.-1.nbt.z",
+        "non_air": 22761,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -1,
+        "file": "c.3.-1.nbt.z",
+        "non_air": 24611,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 0,
+        "file": "c.-3.0.nbt.z",
+        "non_air": 22130,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 18550,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 18739,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 13422,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 13176,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 0,
+        "file": "c.2.0.nbt.z",
+        "non_air": 20484,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 0,
+        "file": "c.3.0.nbt.z",
+        "non_air": 21348,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 1,
+        "file": "c.-3.1.nbt.z",
+        "non_air": 24104,
+        "leaves": 0,
+        "logs": 30
+      },
+      {
+        "x": -2,
+        "z": 1,
+        "file": "c.-2.1.nbt.z",
+        "non_air": 23498,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 1,
+        "file": "c.-1.1.nbt.z",
+        "non_air": 22164,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 1,
+        "file": "c.0.1.nbt.z",
+        "non_air": 17489,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 1,
+        "file": "c.1.1.nbt.z",
+        "non_air": 18688,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 1,
+        "file": "c.2.1.nbt.z",
+        "non_air": 26140,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 1,
+        "file": "c.3.1.nbt.z",
+        "non_air": 22692,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 2,
+        "file": "c.-3.2.nbt.z",
+        "non_air": 21696,
+        "leaves": 0,
+        "logs": 34
+      },
+      {
+        "x": -2,
+        "z": 2,
+        "file": "c.-2.2.nbt.z",
+        "non_air": 23328,
+        "leaves": 0,
+        "logs": 13
+      },
+      {
+        "x": -1,
+        "z": 2,
+        "file": "c.-1.2.nbt.z",
+        "non_air": 22821,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 2,
+        "file": "c.0.2.nbt.z",
+        "non_air": 19499,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 2,
+        "file": "c.1.2.nbt.z",
+        "non_air": 22005,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 2,
+        "file": "c.2.2.nbt.z",
+        "non_air": 26139,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 2,
+        "file": "c.3.2.nbt.z",
+        "non_air": 23552,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 3,
+        "file": "c.-3.3.nbt.z",
+        "non_air": 26346,
+        "leaves": 0,
+        "logs": 85
+      },
+      {
+        "x": -2,
+        "z": 3,
+        "file": "c.-2.3.nbt.z",
+        "non_air": 22593,
+        "leaves": 0,
+        "logs": 70
+      },
+      {
+        "x": -1,
+        "z": 3,
+        "file": "c.-1.3.nbt.z",
+        "non_air": 22861,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 3,
+        "file": "c.0.3.nbt.z",
+        "non_air": 22310,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 3,
+        "file": "c.1.3.nbt.z",
+        "non_air": 21392,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 3,
+        "file": "c.2.3.nbt.z",
+        "non_air": 24730,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 3,
+        "file": "c.3.3.nbt.z",
+        "non_air": 24334,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 19,
+        "file": "c.-21.19.nbt.z",
+        "non_air": 15641,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 19,
+        "file": "c.-20.19.nbt.z",
+        "non_air": 15229,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 19,
+        "file": "c.-19.19.nbt.z",
+        "non_air": 15759,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 19,
+        "file": "c.-18.19.nbt.z",
+        "non_air": 13995,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 19,
+        "file": "c.-17.19.nbt.z",
+        "non_air": 14535,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 19,
+        "file": "c.-16.19.nbt.z",
+        "non_air": 13357,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 19,
+        "file": "c.-15.19.nbt.z",
+        "non_air": 14769,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 20,
+        "file": "c.-21.20.nbt.z",
+        "non_air": 16951,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 20,
+        "file": "c.-20.20.nbt.z",
+        "non_air": 16378,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 20,
+        "file": "c.-19.20.nbt.z",
+        "non_air": 16252,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 20,
+        "file": "c.-18.20.nbt.z",
+        "non_air": 14588,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 20,
+        "file": "c.-17.20.nbt.z",
+        "non_air": 13450,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 20,
+        "file": "c.-16.20.nbt.z",
+        "non_air": 13450,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 20,
+        "file": "c.-15.20.nbt.z",
+        "non_air": 13506,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 21,
+        "file": "c.-21.21.nbt.z",
+        "non_air": 19605,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 21,
+        "file": "c.-20.21.nbt.z",
+        "non_air": 16598,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 21,
+        "file": "c.-19.21.nbt.z",
+        "non_air": 14886,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 21,
+        "file": "c.-18.21.nbt.z",
+        "non_air": 14648,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 21,
+        "file": "c.-17.21.nbt.z",
+        "non_air": 15264,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 21,
+        "file": "c.-16.21.nbt.z",
+        "non_air": 14713,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 21,
+        "file": "c.-15.21.nbt.z",
+        "non_air": 15727,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 22,
+        "file": "c.-21.22.nbt.z",
+        "non_air": 20238,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 22,
+        "file": "c.-20.22.nbt.z",
+        "non_air": 16443,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 22,
+        "file": "c.-19.22.nbt.z",
+        "non_air": 14722,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 22,
+        "file": "c.-18.22.nbt.z",
+        "non_air": 15019,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 22,
+        "file": "c.-17.22.nbt.z",
+        "non_air": 16344,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 22,
+        "file": "c.-16.22.nbt.z",
+        "non_air": 15111,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 22,
+        "file": "c.-15.22.nbt.z",
+        "non_air": 13015,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 23,
+        "file": "c.-21.23.nbt.z",
+        "non_air": 23209,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 23,
+        "file": "c.-20.23.nbt.z",
+        "non_air": 22972,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 23,
+        "file": "c.-19.23.nbt.z",
+        "non_air": 22527,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 23,
+        "file": "c.-18.23.nbt.z",
+        "non_air": 20281,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 23,
+        "file": "c.-17.23.nbt.z",
+        "non_air": 18788,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 23,
+        "file": "c.-16.23.nbt.z",
+        "non_air": 15366,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 23,
+        "file": "c.-15.23.nbt.z",
+        "non_air": 12039,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 24,
+        "file": "c.-21.24.nbt.z",
+        "non_air": 26168,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 24,
+        "file": "c.-20.24.nbt.z",
+        "non_air": 27749,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 24,
+        "file": "c.-19.24.nbt.z",
+        "non_air": 28002,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 24,
+        "file": "c.-18.24.nbt.z",
+        "non_air": 26962,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 24,
+        "file": "c.-17.24.nbt.z",
+        "non_air": 23601,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 24,
+        "file": "c.-16.24.nbt.z",
+        "non_air": 14895,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 24,
+        "file": "c.-15.24.nbt.z",
+        "non_air": 12112,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -21,
+        "z": 25,
+        "file": "c.-21.25.nbt.z",
+        "non_air": 29250,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -20,
+        "z": 25,
+        "file": "c.-20.25.nbt.z",
+        "non_air": 30191,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -19,
+        "z": 25,
+        "file": "c.-19.25.nbt.z",
+        "non_air": 28707,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -18,
+        "z": 25,
+        "file": "c.-18.25.nbt.z",
+        "non_air": 29071,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -17,
+        "z": 25,
+        "file": "c.-17.25.nbt.z",
+        "non_air": 25312,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -16,
+        "z": 25,
+        "file": "c.-16.25.nbt.z",
+        "non_air": 15425,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -15,
+        "z": 25,
+        "file": "c.-15.25.nbt.z",
+        "non_air": 14478,
+        "leaves": 0,
+        "logs": 0
+      }
+    ],
+    "minecraft:the_end": [
+      {
+        "x": -4,
+        "z": -4,
+        "file": "c.-4.-4.nbt.z",
+        "non_air": 6330,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": -4,
+        "file": "c.-3.-4.nbt.z",
+        "non_air": 9759,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -4,
+        "file": "c.-2.-4.nbt.z",
+        "non_air": 10775,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -4,
+        "file": "c.-1.-4.nbt.z",
+        "non_air": 11575,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -4,
+        "file": "c.0.-4.nbt.z",
+        "non_air": 12436,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -4,
+        "file": "c.1.-4.nbt.z",
+        "non_air": 12377,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -4,
+        "file": "c.2.-4.nbt.z",
+        "non_air": 11410,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -4,
+        "file": "c.3.-4.nbt.z",
+        "non_air": 10338,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": -4,
+        "file": "c.4.-4.nbt.z",
+        "non_air": 10487,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": -4,
+        "file": "c.5.-4.nbt.z",
+        "non_air": 9351,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -3,
+        "file": "c.-4.-3.nbt.z",
+        "non_air": 7358,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": -3,
+        "file": "c.-3.-3.nbt.z",
+        "non_air": 10913,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -3,
+        "file": "c.-2.-3.nbt.z",
+        "non_air": 11663,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -3,
+        "file": "c.-1.-3.nbt.z",
+        "non_air": 13934,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -3,
+        "file": "c.0.-3.nbt.z",
+        "non_air": 14452,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -3,
+        "file": "c.1.-3.nbt.z",
+        "non_air": 12912,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -3,
+        "file": "c.2.-3.nbt.z",
+        "non_air": 11819,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -3,
+        "file": "c.3.-3.nbt.z",
+        "non_air": 11454,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": -3,
+        "file": "c.4.-3.nbt.z",
+        "non_air": 11245,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": -3,
+        "file": "c.5.-3.nbt.z",
+        "non_air": 10371,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -2,
+        "file": "c.-4.-2.nbt.z",
+        "non_air": 9358,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": -2,
+        "file": "c.-3.-2.nbt.z",
+        "non_air": 12380,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 12452,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 13404,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 13779,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 13407,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -2,
+        "file": "c.2.-2.nbt.z",
+        "non_air": 12619,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -2,
+        "file": "c.3.-2.nbt.z",
+        "non_air": 11349,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": -2,
+        "file": "c.4.-2.nbt.z",
+        "non_air": 11431,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": -2,
+        "file": "c.5.-2.nbt.z",
+        "non_air": 10409,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": -1,
+        "file": "c.-4.-1.nbt.z",
+        "non_air": 11113,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": -1,
+        "file": "c.-3.-1.nbt.z",
+        "non_air": 14036,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 12966,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 13605,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 13931,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 13523,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -1,
+        "file": "c.2.-1.nbt.z",
+        "non_air": 13339,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -1,
+        "file": "c.3.-1.nbt.z",
+        "non_air": 10558,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": -1,
+        "file": "c.4.-1.nbt.z",
+        "non_air": 9650,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": -1,
+        "file": "c.5.-1.nbt.z",
+        "non_air": 9219,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 0,
+        "file": "c.-4.0.nbt.z",
+        "non_air": 11433,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 0,
+        "file": "c.-3.0.nbt.z",
+        "non_air": 13700,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 13212,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 13628,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 13675,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 13619,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 0,
+        "file": "c.2.0.nbt.z",
+        "non_air": 14152,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 0,
+        "file": "c.3.0.nbt.z",
+        "non_air": 10895,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 0,
+        "file": "c.4.0.nbt.z",
+        "non_air": 8752,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": 0,
+        "file": "c.5.0.nbt.z",
+        "non_air": 6656,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 1,
+        "file": "c.-4.1.nbt.z",
+        "non_air": 11447,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 1,
+        "file": "c.-3.1.nbt.z",
+        "non_air": 14296,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 1,
+        "file": "c.-2.1.nbt.z",
+        "non_air": 13841,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 1,
+        "file": "c.-1.1.nbt.z",
+        "non_air": 13568,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 1,
+        "file": "c.0.1.nbt.z",
+        "non_air": 13550,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 1,
+        "file": "c.1.1.nbt.z",
+        "non_air": 14782,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 1,
+        "file": "c.2.1.nbt.z",
+        "non_air": 15598,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 1,
+        "file": "c.3.1.nbt.z",
+        "non_air": 10933,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 1,
+        "file": "c.4.1.nbt.z",
+        "non_air": 8065,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": 1,
+        "file": "c.5.1.nbt.z",
+        "non_air": 3232,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 2,
+        "file": "c.-4.2.nbt.z",
+        "non_air": 11671,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 2,
+        "file": "c.-3.2.nbt.z",
+        "non_air": 12415,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 2,
+        "file": "c.-2.2.nbt.z",
+        "non_air": 12996,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 2,
+        "file": "c.-1.2.nbt.z",
+        "non_air": 13720,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 2,
+        "file": "c.0.2.nbt.z",
+        "non_air": 14594,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 2,
+        "file": "c.1.2.nbt.z",
+        "non_air": 12914,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 2,
+        "file": "c.2.2.nbt.z",
+        "non_air": 12212,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 2,
+        "file": "c.3.2.nbt.z",
+        "non_air": 10057,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 2,
+        "file": "c.4.2.nbt.z",
+        "non_air": 7096,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": 2,
+        "file": "c.5.2.nbt.z",
+        "non_air": 375,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 3,
+        "file": "c.-4.3.nbt.z",
+        "non_air": 11299,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 3,
+        "file": "c.-3.3.nbt.z",
+        "non_air": 12056,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 3,
+        "file": "c.-2.3.nbt.z",
+        "non_air": 12694,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 3,
+        "file": "c.-1.3.nbt.z",
+        "non_air": 12578,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 3,
+        "file": "c.0.3.nbt.z",
+        "non_air": 12403,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 3,
+        "file": "c.1.3.nbt.z",
+        "non_air": 12343,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 3,
+        "file": "c.2.3.nbt.z",
+        "non_air": 11497,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 3,
+        "file": "c.3.3.nbt.z",
+        "non_air": 9044,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 3,
+        "file": "c.4.3.nbt.z",
+        "non_air": 2331,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": 3,
+        "file": "c.5.3.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 4,
+        "file": "c.-4.4.nbt.z",
+        "non_air": 10364,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 4,
+        "file": "c.-3.4.nbt.z",
+        "non_air": 11582,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 4,
+        "file": "c.-2.4.nbt.z",
+        "non_air": 12201,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 4,
+        "file": "c.-1.4.nbt.z",
+        "non_air": 12092,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 4,
+        "file": "c.0.4.nbt.z",
+        "non_air": 11722,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 4,
+        "file": "c.1.4.nbt.z",
+        "non_air": 11561,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 4,
+        "file": "c.2.4.nbt.z",
+        "non_air": 10730,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 4,
+        "file": "c.3.4.nbt.z",
+        "non_air": 7756,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 4,
+        "file": "c.4.4.nbt.z",
+        "non_air": 865,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": 4,
+        "file": "c.5.4.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -4,
+        "z": 5,
+        "file": "c.-4.5.nbt.z",
+        "non_air": 7879,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -3,
+        "z": 5,
+        "file": "c.-3.5.nbt.z",
+        "non_air": 9974,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 5,
+        "file": "c.-2.5.nbt.z",
+        "non_air": 11514,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 5,
+        "file": "c.-1.5.nbt.z",
+        "non_air": 11422,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 5,
+        "file": "c.0.5.nbt.z",
+        "non_air": 10666,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 5,
+        "file": "c.1.5.nbt.z",
+        "non_air": 10040,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 5,
+        "file": "c.2.5.nbt.z",
+        "non_air": 8964,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 5,
+        "file": "c.3.5.nbt.z",
+        "non_air": 4280,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 5,
+        "file": "c.4.5.nbt.z",
+        "non_air": 415,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 5,
+        "z": 5,
+        "file": "c.5.5.nbt.z",
+        "non_air": 0,
+        "leaves": 0,
+        "logs": 0
+      }
+    ]
+  },
+  "coverage": {
+    "overworld": {
+      "chunks": 162,
+      "total_non_air": 5193342,
+      "total_leaves": 5425,
+      "total_logs": 943,
+      "distinct_blocks": 97
+    },
+    "the_end": {
+      "chunks": 100,
+      "total_non_air": 1070843,
+      "total_leaves": 0,
+      "total_logs": 0,
+      "distinct_blocks": 6
+    },
+    "the_nether": {
+      "chunks": 98,
+      "total_non_air": 1980678,
+      "total_leaves": 0,
+      "total_logs": 232,
+      "distinct_blocks": 36
+    }
+  }
+}

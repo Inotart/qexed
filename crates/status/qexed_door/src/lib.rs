@@ -21,6 +21,8 @@
 //!
 //! 所有错误路径仅关闭当前连接，不影响 accept 循环。
 
+pub mod hooks;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +37,8 @@ use qexed_status::ServerSettings;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+pub use hooks::{ConnectionHooks, NoopConnectionHooks};
 
 /// 握手包 `minecraft:intention` 在全部受支持协议（4..=779）中包 ID 均为 0；
 /// proxy 状态下无法按当前协议查表，用固定的参考协议（1.20.2=764）从数据表查询。
@@ -107,11 +111,12 @@ async fn read_frame_timeout<R: tokio::io::AsyncRead + Unpin>(
 
 // ─────────────────────────── Door ───────────────────────────
 
-/// 监听入口：持有 TcpListener 与共享配置 / 认证器。
+/// 监听入口：持有 TcpListener 与共享配置 / 认证器 / 连接钩子。
 pub struct Door {
     listener: TcpListener,
     settings: Arc<ServerSettings>,
     authenticator: Arc<Authenticator>,
+    hooks: Arc<dyn ConnectionHooks>,
 }
 
 impl Door {
@@ -121,11 +126,28 @@ impl Door {
         settings: ServerSettings,
         authenticator: Arc<Authenticator>,
     ) -> Result<Self, DoorError> {
+        Self::bind_with_hooks(
+            addr,
+            settings,
+            authenticator,
+            Arc::new(NoopConnectionHooks),
+        )
+        .await
+    }
+
+    /// 带连接钩子的 [`Self::bind`]。
+    pub async fn bind_with_hooks(
+        addr: &str,
+        settings: ServerSettings,
+        authenticator: Arc<Authenticator>,
+        hooks: Arc<dyn ConnectionHooks>,
+    ) -> Result<Self, DoorError> {
         let listener = qexed_network::bind(addr).await?;
         Ok(Self {
             listener,
             settings: Arc::new(settings),
             authenticator,
+            hooks,
         })
     }
 
@@ -143,6 +165,7 @@ impl Door {
             listener,
             settings,
             authenticator,
+            hooks,
         } = self;
 
         if *shutdown.borrow() {
@@ -167,9 +190,18 @@ impl Door {
                         Ok((stream, peer)) => {
                             let settings = settings.clone();
                             let authenticator = authenticator.clone();
+                            let hooks = hooks.clone();
                             handles.retain(|handle| !handle.is_finished());
                             handles.push(tokio::spawn(async move {
-                                if let Err(err) = handle_connection(stream, peer, settings, authenticator).await {
+                                if let Err(err) = handle_connection_with_hooks(
+                                    stream,
+                                    peer,
+                                    settings,
+                                    authenticator,
+                                    hooks.as_ref(),
+                                )
+                                .await
+                                {
                                     eprintln!("qexed_door connection error: {err}");
                                 }
                             }));
@@ -199,7 +231,48 @@ pub async fn handle_connection(
     settings: Arc<ServerSettings>,
     authenticator: Arc<Authenticator>,
 ) -> Result<(), DoorError> {
+    handle_connection_with_hooks(
+        stream,
+        peer,
+        settings,
+        authenticator,
+        &NoopConnectionHooks,
+    )
+    .await
+}
+
+/// 带连接钩子的 [`handle_connection`]。
+///
+/// 在连接开始/握手/结束时调用 [`ConnectionHooks`] 观测方法，并把
+/// [`ConnectionHooks::packet_hook`] 与各阶段专用钩子接入 Status / Login /
+/// Configuration / Play 流程；传入 [`NoopConnectionHooks`] 时行为与
+/// [`handle_connection`] 完全一致。
+pub async fn handle_connection_with_hooks(
+    stream: TcpStream,
+    peer: SocketAddr,
+    settings: Arc<ServerSettings>,
+    authenticator: Arc<Authenticator>,
+    hooks: &dyn ConnectionHooks,
+) -> Result<(), DoorError> {
+    hooks.on_connection_open(peer);
+    let result =
+        handle_connection_inner(stream, peer, settings, authenticator, hooks).await;
+    hooks.on_connection_close(peer);
+    result
+}
+
+async fn handle_connection_inner(
+    stream: TcpStream,
+    peer: SocketAddr,
+    settings: Arc<ServerSettings>,
+    authenticator: Arc<Authenticator>,
+    hooks: &dyn ConnectionHooks,
+) -> Result<(), DoorError> {
+    use qexed_configuration::{ConfigurationHooks, NoopConfigurationHooks};
+    use qexed_login::{LoginHooks, NoopLoginHooks};
+    use qexed_play::{NoopPlayHooks, PlayHooks};
     use qexed_protocol::packets::intention::IntentionLayout1;
+    use qexed_status::{NoopStatusHooks, StatusHooks};
 
     let _ = stream.set_nodelay(true);
     let (reader, writer) = tokio::io::split(stream);
@@ -233,6 +306,8 @@ pub async fn handle_connection(
     let protocol = intention.protocol_version.0;
     let next_state = intention.next_state.0;
     eprintln!("qexed_door handshake protocol={protocol} next_state={next_state}");
+    hooks.on_handshake(peer, protocol, next_state);
+    state.set_packet_hook(hooks.packet_hook());
 
     // ── 2) 协议支持检查 ──
     if !settings.supported_protocols.contains(&protocol) {
@@ -260,18 +335,28 @@ pub async fn handle_connection(
     // ── 3) 分流 ──
     match next_state {
         1 => {
-            qexed_status::handle_status(&mut packets, &mut sink, &settings).await?;
+            let status_hooks: &dyn StatusHooks =
+                hooks.status_hooks().unwrap_or(&NoopStatusHooks);
+            qexed_status::handle_status_with_hooks(
+                &mut packets,
+                &mut sink,
+                &settings,
+                status_hooks,
+            )
+            .await?;
             let _ = sink.flush().await;
             let _ = sink.shutdown().await;
             Ok(())
         }
         2 | 3 => {
-            let outcome = qexed_login::handle_login(
+            let login_hooks: &dyn LoginHooks = hooks.login_hooks().unwrap_or(&NoopLoginHooks);
+            let outcome = qexed_login::handle_login_with_hooks(
                 &mut packets,
                 &mut sink,
                 &settings,
                 &authenticator,
                 Some(peer.ip()),
+                login_hooks,
             )
             .await;
 
@@ -292,70 +377,115 @@ pub async fn handle_connection(
                         ),
                     );
                     state.set_translator(Some(translator.clone()));
-                    qexed_play::handle_play(
-                        &mut packets, &mut sink, &profile, protocol, &settings,
+                    let play_hooks: &dyn PlayHooks =
+                        hooks.play_hooks().unwrap_or(&NoopPlayHooks);
+                    qexed_play::handle_play_with_hooks(
+                        &mut packets,
+                        &mut sink,
+                        &profile,
+                        protocol,
+                        &settings,
+                        play_hooks,
                     )
                     .await?;
                     let _ = translator;
                 }
-                Ok(qexed_login::LoginOutcome::EnteredConfiguration(profile)) => match protocol {
-                    // 779：779 原生基准配置流程 → Play。
-                    779 => {
-                        qexed_configuration::handle_configuration(
-                            &mut packets, &mut sink, &settings, &profile,
-                        )
-                        .await?;
-                        qexed_play::handle_play(
-                            &mut packets, &mut sink, &profile, protocol, &settings,
-                        )
-                        .await?;
-                    }
-                    // 778：配置阶段就注册转译器，779 权威帧由钩子按 778 表写出/
-                    // 客户端回应按 778 表读入并升级为 779；配置完成后切到 Play 阶段继续。
-                    778 => {
-                        let translator = Arc::new(
-                            qexed_translate::NetworkTranslator::with_default_chain_for_stage(
-                                778,
-                                qexed_packet_id_table::Stage::Configuration,
-                            ),
-                        );
-                        state.set_translator(Some(translator.clone()));
-                        qexed_configuration::handle_configuration(
-                            &mut packets, &mut sink, &settings, &profile,
-                        )
-                        .await?;
-                        translator.set_stage(qexed_packet_id_table::Stage::Play);
-                        qexed_play::handle_play(
-                            &mut packets, &mut sink, &profile, protocol, &settings,
-                        )
-                        .await?;
-                    }
-                    // 764..=777：配置阶段注册含 ProtocolStepLegacy 的转译链，
-                    // 779 权威帧由钩子按目标协议快照投影后写出；配置完成后切 Play 阶段继续。
-                    764..=777 => {
-                        let chain = qexed_translate::ProtocolStepLegacy::chain_excluding_for(protocol);
-                        let translator = Arc::new(
-                            qexed_translate::NetworkTranslator::with_chain_for_stage(
+                Ok(qexed_login::LoginOutcome::EnteredConfiguration(profile)) => {
+                    let configuration_hooks: &dyn ConfigurationHooks =
+                        hooks.configuration_hooks().unwrap_or(&NoopConfigurationHooks);
+                    let play_hooks: &dyn PlayHooks =
+                        hooks.play_hooks().unwrap_or(&NoopPlayHooks);
+                    match protocol {
+                        // 779：779 原生基准配置流程 → Play。
+                        779 => {
+                            qexed_configuration::handle_configuration_with_hooks(
+                                &mut packets,
+                                &mut sink,
+                                &settings,
+                                &profile,
+                                configuration_hooks,
+                            )
+                            .await?;
+                            qexed_play::handle_play_with_hooks(
+                                &mut packets,
+                                &mut sink,
+                                &profile,
                                 protocol,
-                                chain,
-                                qexed_packet_id_table::Stage::Configuration,
-                            ),
-                        );
-                        state.set_translator(Some(translator.clone()));
-                        qexed_configuration::handle_configuration(
-                            &mut packets, &mut sink, &settings, &profile,
-                        )
-                        .await?;
-                        translator.set_stage(qexed_packet_id_table::Stage::Play);
-                        qexed_play::handle_play(
-                            &mut packets, &mut sink, &profile, protocol, &settings,
-                        )
-                        .await?;
+                                &settings,
+                                play_hooks,
+                            )
+                            .await?;
+                        }
+                        // 778：配置阶段就注册转译器，779 权威帧由钩子按 778 表写出/
+                        // 客户端回应按 778 表读入并升级为 779；配置完成后切到 Play 阶段继续。
+                        778 => {
+                            let translator = Arc::new(
+                                qexed_translate::NetworkTranslator::with_default_chain_for_stage(
+                                    778,
+                                    qexed_packet_id_table::Stage::Configuration,
+                                ),
+                            );
+                            state.set_translator(Some(translator.clone()));
+                            qexed_configuration::handle_configuration_with_hooks(
+                                &mut packets,
+                                &mut sink,
+                                &settings,
+                                &profile,
+                                configuration_hooks,
+                            )
+                            .await?;
+                            translator.set_stage(qexed_packet_id_table::Stage::Play);
+                            qexed_play::handle_play_with_hooks(
+                                &mut packets,
+                                &mut sink,
+                                &profile,
+                                protocol,
+                                &settings,
+                                play_hooks,
+                            )
+                            .await?;
+                        }
+                        // 764..=777：配置阶段注册含 ProtocolStepLegacy 的转译链，
+                        // 779 权威帧由钩子按目标协议快照投影后写出；配置完成后切 Play 阶段继续。
+                        764..=777 => {
+                            let chain =
+                                qexed_translate::ProtocolStepLegacy::chain_excluding_for(protocol);
+                            let translator = Arc::new(
+                                qexed_translate::NetworkTranslator::with_chain_for_stage(
+                                    protocol,
+                                    chain,
+                                    qexed_packet_id_table::Stage::Configuration,
+                                ),
+                            );
+                            state.set_translator(Some(translator.clone()));
+                            qexed_configuration::handle_configuration_with_hooks(
+                                &mut packets,
+                                &mut sink,
+                                &settings,
+                                &profile,
+                                configuration_hooks,
+                            )
+                            .await?;
+                            translator.set_stage(qexed_packet_id_table::Stage::Play);
+                            qexed_play::handle_play_with_hooks(
+                                &mut packets,
+                                &mut sink,
+                                &profile,
+                                protocol,
+                                &settings,
+                                play_hooks,
+                            )
+                            .await?;
+                        }
+                        other => {
+                            return Err(DoorError::Configuration(
+                                qexed_configuration::ConfigurationError::UnsupportedProtocol(
+                                    other,
+                                ),
+                            ))
+                        }
                     }
-                    other => return Err(DoorError::Configuration(
-                        qexed_configuration::ConfigurationError::UnsupportedProtocol(other),
-                    )),
-                },
+                }
                 // 兜底：4..=763 现已全量进 Play，Disconnected 分支仅保留兼容。
                 Ok(qexed_login::LoginOutcome::Disconnected) => {}
                 // 失败路径：handle_login 已尽力发送 login_disconnect；关闭当前连接并上报错误。

@@ -29,11 +29,11 @@ use qexed_packet_id_table::{packet_name_of_id, protocol_id_of_packet};
 use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::hooks::{ConfigurationHooks, NoopConfigurationHooks};
 use crate::{ConfigurationError, kick_player_baseline};
 
 const BASELINE_PROTOCOL: i32 = 779;
 const MC_VERSION: &str = "26.4.1";
-const SERVER_BRAND: &str = "qexed";
 const SELECT_KNOWN_PACKS_TIMEOUT: Duration = Duration::from_secs(60);
 const FINISH_CONFIG_TIMEOUT: Duration = Duration::from_secs(60);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -162,9 +162,11 @@ pub(crate) fn frame_of(
 async fn send_frame<W: AsyncWrite + Unpin>(
     sink: &mut PacketSink<W>,
     name: &str,
-    payload: &[u8],
+    mut payload: Vec<u8>,
+    hooks: &dyn ConfigurationHooks,
 ) -> Result<(), ConfigurationError> {
-    sink.send_raw(frame_of(name, payload)?).await?;
+    hooks.on_outbound_frame(name, &mut payload);
+    sink.send_raw(frame_of(name, &payload)?).await?;
     Ok(())
 }
 
@@ -283,6 +285,7 @@ fn tags_payload() -> Result<Vec<u8>, ConfigurationError> {
 async fn wait_known_packs<R, W>(
     packets: &mut PacketStream<R>,
     sink: &mut PacketSink<W>,
+    hooks: &dyn ConfigurationHooks,
 ) -> Result<bool, ConfigurationError>
 where
     R: AsyncRead + Unpin,
@@ -307,7 +310,11 @@ where
             FrameRead::Timeout => {}
             FrameRead::Packet(id, payload) => {
                 last_activity = Instant::now();
-                if serverbound_name(id) == Some("minecraft:select_known_packs") {
+                let name = serverbound_name(id);
+                if let Some(name) = name {
+                    hooks.on_inbound_frame(name, &payload);
+                }
+                if name == Some("minecraft:select_known_packs") {
                     return Ok(accepts_core(&parse_known_packs(&payload)?));
                 }
                 // 旁路包（client_information / keep_alive / pong / custom_payload 等）跳过。
@@ -316,7 +323,7 @@ where
         if Instant::now() >= next_keep_alive {
             let mut ka = Vec::with_capacity(8);
             ka.extend_from_slice(&keep_alive_id.to_be_bytes());
-            send_frame(sink, "minecraft:keep_alive", &ka).await?;
+            send_frame(sink, "minecraft:keep_alive", ka, hooks).await?;
             sink.flush().await?;
             keep_alive_id = keep_alive_id.wrapping_add(1);
             next_keep_alive = Instant::now() + KEEP_ALIVE_INTERVAL;
@@ -326,6 +333,7 @@ where
 
 async fn wait_finish_configuration<R: AsyncRead + Unpin>(
     packets: &mut PacketStream<R>,
+    hooks: &dyn ConfigurationHooks,
 ) -> Result<(), ConfigurationError> {
     // 宽容循环：客户端可能先发 custom_payload("minecraft:mod_list") 等旁路包，跳过直到 ack。
     let deadline = Instant::now() + FINISH_CONFIG_TIMEOUT;
@@ -337,8 +345,12 @@ async fn wait_finish_configuration<R: AsyncRead + Unpin>(
         match read_frame(packets, deadline - now).await? {
             FrameRead::Eof => return Err(ConfigurationError::Closed("client finish_configuration")),
             FrameRead::Timeout => return Err(ConfigurationError::Timeout("client finish_configuration")),
-            FrameRead::Packet(id, _payload) => {
-                if serverbound_name(id) == Some("minecraft:finish_configuration") {
+            FrameRead::Packet(id, payload) => {
+                let name = serverbound_name(id);
+                if let Some(name) = name {
+                    hooks.on_inbound_frame(name, &payload);
+                }
+                if name == Some("minecraft:finish_configuration") {
                     return Ok(());
                 }
             }
@@ -349,6 +361,7 @@ async fn wait_finish_configuration<R: AsyncRead + Unpin>(
 async fn configuration_inner<R, W>(
     packets: &mut PacketStream<R>,
     sink: &mut PacketSink<W>,
+    hooks: &dyn ConfigurationHooks,
 ) -> Result<(), ConfigurationError>
 where
     R: AsyncRead + Unpin,
@@ -357,14 +370,14 @@ where
     // 1) brand
     let mut brand = Vec::new();
     write_string(&mut brand, "minecraft:brand");
-    write_string(&mut brand, SERVER_BRAND);
-    send_frame(sink, "minecraft:custom_payload", &brand).await?;
+    write_string(&mut brand, hooks.server_brand().as_ref());
+    send_frame(sink, "minecraft:custom_payload", brand, hooks).await?;
 
     // 2) update_enabled_features
     let mut features = Vec::new();
     write_varint(&mut features, 1);
     write_string(&mut features, "minecraft:vanilla");
-    send_frame(sink, "minecraft:update_enabled_features", &features).await?;
+    send_frame(sink, "minecraft:update_enabled_features", features, hooks).await?;
 
     // 764/765 有 Configuration 阶段，但无 select_known_packs 包，且 registry_data
     // 为单帧匿名 NBT compound；此时跳过步骤 3/4，步骤 5 发一帧 779 权威触发帧，
@@ -382,11 +395,11 @@ where
         write_string(&mut known, "minecraft");
         write_string(&mut known, "core");
         write_string(&mut known, MC_VERSION);
-        send_frame(sink, "minecraft:select_known_packs", &known).await?;
+        send_frame(sink, "minecraft:select_known_packs", known, hooks).await?;
         sink.flush().await?;
 
         // 4) 客户端 known_packs 协商
-        let accepts_core_pack = wait_known_packs(packets, sink).await?;
+        let accepts_core_pack = wait_known_packs(packets, sink, hooks).await?;
         !accepts_core_pack
     };
 
@@ -394,24 +407,24 @@ where
     //    766..=779 为 N 帧（条数与顺序完全跟随 data/779/registries.json，
     //    按 entry_id 字母序 = 客户端 protocol_id）
     if nbt_registry_data {
-        send_frame(sink, "minecraft:registry_data", &[]).await?;
+        send_frame(sink, "minecraft:registry_data", Vec::new(), hooks).await?;
     } else {
         let registries = registries_doc()["registries"]
             .as_object()
             .ok_or_else(|| ConfigurationError::InvalidData("registries not object".into()))?;
         for (registry_id, entries) in registries {
             let payload = registry_data_payload(registry_id, entries, include_full)?;
-            send_frame(sink, "minecraft:registry_data", &payload).await?;
+            send_frame(sink, "minecraft:registry_data", payload, hooks).await?;
         }
     }
 
     // 6) update_tags（含强制注入的 damage_type/is_fire）
-    send_frame(sink, "minecraft:update_tags", &tags_payload()?).await?;
+    send_frame(sink, "minecraft:update_tags", tags_payload()?, hooks).await?;
 
     // 7) finish_configuration + 等客户端 ack
-    send_frame(sink, "minecraft:finish_configuration", &[]).await?;
+    send_frame(sink, "minecraft:finish_configuration", Vec::new(), hooks).await?;
     sink.flush().await?;
-    wait_finish_configuration(packets).await
+    wait_finish_configuration(packets, hooks).await
 }
 
 /// 779 基准 Configuration 全流程；成功后连接保持、交由上层移交 Play。
@@ -428,8 +441,33 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    handle_configuration_with_hooks(
+        packets,
+        sink,
+        settings,
+        profile,
+        &NoopConfigurationHooks,
+    )
+    .await
+}
+
+/// 带插件钩子的 [`handle_configuration`]。
+///
+/// 钩子可改写服务器品牌、改写/观测 779 权威语义的出站与入站 Configuration 帧；
+/// 传入 [`NoopConfigurationHooks`] 时与 [`handle_configuration`] 行为完全一致。
+pub async fn handle_configuration_with_hooks<R, W>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    profile: &GameProfile,
+    hooks: &dyn ConfigurationHooks,
+) -> Result<(), ConfigurationError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let _ = (settings, profile);
-    let result = configuration_inner(packets, sink).await;
+    let result = configuration_inner(packets, sink, hooks).await;
     if result.is_err() {
         // 以 779 权威帧发送，避免 778 客户端注册 translator 后先按 778 查 ID 再二次转译。
         let _ = kick_player_baseline(sink, "configuration failed").await;

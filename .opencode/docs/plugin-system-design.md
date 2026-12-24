@@ -1,0 +1,1039 @@
+# qexed「万物皆插件」插件系统研究与设计草案
+
+> 状态：研究/设计草案（2026-12-24），尚未落地实现。
+> 目标：在 Rust 服务端 qexed 上实现「万物皆插件」，同时满足 5 个性能场景：
+> 1) 同屏 1 万只僵尸（亿万僵尸） 2) Bukkit API 转译层 3) 自定义注册表
+> 4) 批量计算（熔炉等） 5) 实体/方块/物品 AI 覆盖。
+
+---
+
+## 0. 结论先行（TL;DR）
+
+1. **内核极小化 + 分层插件运行时**：内核只保留引导、插件宿主/生命周期、服务注册表、调度器（tick 阶段）、事件总线、注册表存储、配置/日志、连接与帧编解码；其余（status/login/configuration/play、协议转译、世界生成、区块流送、实体、方块实体、AI、命令、Bukkit 桥）全部是插件。原版玩法本身以「一等内置插件」实现。
+2. **性能关键路径绝不做动态字符串/哈希查表，也不做逐实体 FFI 跨界**：热路径使用按 `RawId(u32)` 索引的扁平函数表 / 数据数组；插件热路径钩子以**批量切片（batch ABI）**调用，一次调用处理一个区域/一批实体。
+3. **四级运行时**（按信任与性能分档）：
+   - T0 静态 Rust 内置插件（编译期，零 FFI 开销）—— 内核周边、原版默认玩法、默认 AI。
+   - T1 原生动态库插件（`abi_stable`/C ABI，受信任，纳秒级调用）—— 高性能第三方玩法。
+   - T2 WASM 插件（wasmtime，沙箱，批量 ABI）—— 不受信任第三方、跨语言。
+   - T3 JVM 插件（JNI 嵌入 OpenJDK，实现 `org.bukkit.*`）—— Bukkit 生态兼容层，定位为兼容路径而非 10k 实体热路径。
+   - T4 脚本（Lua/Rhai）—— 配置/胶水/命令，不进热循环。
+4. **实体规模靠数据导向 ECS + 区域并行 + 流场寻路 + LOD 错峰**：1 万僵尸 ≈ 1 MB 状态，单 tick 并行 AI/物理控制在预算内（8 核目标 AI+物理 ≤ 8–10 ms）；插件 AI 以「每区域每 tick 一次批量调用」进入，WASM 用线性内存零拷贝批量 ABI。
+5. **批量计算靠调度轮 + 活跃集 + 按类型 SoA 批处理**：熔炉等方块实体按类型存储为紧凑数组，只遍历活跃/脏集合，按区域并行；插件以「整批切片处理器」替换默认实现，禁止逐物品回调。
+6. **自定义注册表用稠密 RawId + 追加式稳定编号 + 快照 ArcSwap**：热路径 O(1) 数组索引；网络同步按协议代际生成（1.20.5+ `registry_data`，旧版走转译降级）；世界持久化用命名空间字符串键而非数字 ID。
+7. **AI 覆盖用「行为槽 + 解析期拍平」**：`replace / wrap / add / disable` 在启用/重载时解析成扁平表（`Box<[BehaviorFn]>`，按实体/方块/物品 RawId 索引），tick 中零查找；支持数据驱动行为树 + 代码动作/感知器。
+8. **落地路线**：先静态内置插件化（内核契约 + 注册表 + 调度 + ECS + 基准）→ Play 核心与 1 万僵尸压测 → WASM/原生 SDK → Bukkit 桥。每阶段带可量化验收门槛。
+
+---
+
+## 1. 现状盘点（对设计的约束）
+
+| 模块 | 现状 | 对插件系统的影响 |
+|---|---|---|
+| `qexed_door` | TCP 入口、握手、按协议分流；每连接 `tokio::spawn` | 连接/IO 与逻辑 tick 解耦的天然入口；`handle_connection` 里的流程编排应变成内核 + 插件链 |
+| `qexed_status/login/configuration` | 完整状态机 | 可作为第一批「内置插件」迁移对象 |
+| `qexed_play` | 仅最小 `login` 帧 + 保持连接（无区块/实体/世界） | Play 核心（tick、ECS、注册表、区块流送）是插件系统第一个真正大客户 |
+| `qexed_network` | `PacketStream`/`PacketSink`/`ConnectionState`；已有 `PacketTranslator` 钩子 | `PacketTranslator` 已是插件式扩展点（按连接注册）；可升级为「协议包插件」 |
+| `qexed_translate` | 779 权威语义 + 54 协议转译链 | 每个协议代际的转译步骤可作为插件（版本包） |
+| `qexed_world` | 独立世界生成 crate（`World`/`WorldGenerator`，区块 NBT、region） | 可作为内置「世界生成插件」接入，暴露 `ChunkSource` 服务 |
+| `qexed_packet` / `_macros` / `_id_table` | 包结构定义器 + 54 协议包 ID 表 | 协议插件的数据基础；自定义注册表网络同步需复用版本表 |
+| `qexed_config` / `qexed_toml` / `qexed_doc` | 配置/注释保留/schema | 插件配置与自动文档直接复用 |
+| 依赖面 | 仅 `tokio/serde/bytes/...`；已有 `rustc-hash 2.1`、`smallvec 1.16`、`indexmap 2.15`、`hashbrown 0.17`、`tracing 0.1`；**无** rayon/ecs/wasmtime/jni 等 | 新依赖需逐步引入并记录；优先复用已有轻量依赖 |
+
+关键判断：**目前还没有 tick 循环、ECS、实体、方块实体与注册表**，所以插件系统的内核契约现在设计，迁移成本最低；不要先写一个「Play 大单体」再拆。
+
+---
+
+## 2. 「万物皆插件」的边界
+
+### 2.1 内核（Kernel，不可替换的最小集合）
+
+- 引导与生命周期：配置加载、日志、插件发现/解析/依赖拓扑/启用/禁用/重载。
+- 服务注册表：类型化服务（`Arc<dyn Trait>`），插件既提供也消费。
+- 调度器：tick 阶段（phases）、系统注册、依赖/数据访问声明、并行执行器、任务与定时器（时间轮）。
+- 事件总线：类型化事件、优先级、取消/修改语义、按需订阅（热事件批量形态）。
+- 注册表存储：`Registry<T>`、命名空间键、RawId 分配、快照与网络同步钩子。
+- 存储/资源：世界存档抽象、资源包/数据包加载（供 `qexed_world` 等使用）。
+- 网络基座：`TcpListener`、`PacketStream`/`PacketSink`、连接状态、协议协商、帧编解码核心、每连接入/出站队列。
+
+### 2.2 插件（Plugin）
+
+- 流程插件：status / login / configuration / play 状态机。
+- 协议插件：各协议代际转译包（`qexed_translate` 步骤、包 ID 映射、注册表网络编码）。
+- 世界插件：世界生成（`qexed_world`）、区块流送、光照、存档。
+- 模拟插件：实体系统、方块实体、方块更新、流体、红石、刷怪。
+- 玩法插件：AI/行为、物品使用、合成/熔炉逻辑、命令、权限、聊天、经济。
+- 兼容插件：Bukkit 桥（T3 JVM）、脚本宿主（T4）。
+- 原版内容插件：默认方块/物品/实体/群系/配方注册与默认行为（T0）。
+
+原则：**插件边界放在「粗粒度系统」或「批量接口」上**；任何「每实体每 tick 一次跨插件虚调用/FFI」的设计都视为性能缺陷。
+
+---
+
+## 3. 插件运行时分层
+
+| 层级 | 形态 | 调用开销（量级） | 隔离/安全 | 热重载 | 适用 |
+|---|---|---|---|---|---|
+| T0 | 静态 Rust crate（编译进服务端，trait 注册） | 0（可内联/单态化） | 无（同进程、完全信任） | 重启；或按快照热切换状态 | 内核周边、原版默认玩法、默认 AI、性能基准 |
+| T1 | 原生 `cdylib`（`abi_stable` / `stabby` / 手写 C ABI） | ~ns 级直接调用 | 无（同进程、受信任） | 困难（`dlclose` 泄漏；用代际+隔离/重启） | 高性能第三方玩法、自定义寻路/物理 |
+| T2 | WASM（wasmtime；核心模块批量 ABI / 组件模型 WIT） | 简单函数 ~几十–几百 ns；组件模型更高 | 强（线性内存隔离、能力白名单、fuel/epoch 超时） | 容易（实例销毁重建，状态迁移钩子） | 不受信任第三方、跨语言扩展 |
+| T3 | JVM（`jni` 嵌入 OpenJDK；Bukkit 桥） | JNI ~百 ns–µs；批量/直接缓冲可摊薄 | 弱（同进程；崩溃拖垮服务端，可选子进程隔离） | 插件类加载器卸载有限 | Bukkit/Spigot 生态兼容 |
+| T4 | 脚本（Lua `mlua` / Rhai） | 数十–数百 ns/解释执行 | 中（沙箱/预算） | 容易 | 配置、命令、胶水逻辑，不进热循环 |
+
+选型建议：
+- **默认原版行为全部 T0**：保证基准与零开销；同时作为「插件接口的第一用户」，避免接口设计脱离实际。
+- **热路径第三方**：优先 T1（可信）或 T2 批量 ABI（不可信）。给 T2 同时提供「核心 wasm 模块原始指针批量 ABI」（快）与「组件模型类型化接口」（冷路径/易用）。
+- **Bukkit**：T3 只作为兼容层；文档明确「逐实体事件在 1 万规模下会慢」，靠事件兴趣过滤 + 批量查询 + 直接缓冲 + 每插件计时看门狗兜底。
+- **禁止**在 tick 热循环里调用 T4 脚本或逐实体 T3 回调（除非插件显式选择并承担开销）。
+
+---
+
+## 4. 内核契约（草案）
+
+### 4.1 插件清单与生命周期
+
+```toml
+# plugin.toml
+id = "acme.zombies"
+version = "1.0.0"
+api = "0.1"                 # 内核插件 API 版本（语义化）
+runtime = "wasm"            # static | native | wasm | jvm | script
+entry = "acme_zombies.wasm"
+
+[dependencies]
+"qexed.vanilla" = "^0.1"
+
+[provides]
+services = ["acme.zombies.horde"]
+
+[requires]
+services = ["qexed.world", "qexed.entities"]
+
+[capabilities]
+registry.write = ["acme:zombie_type", "acme:block/*"]
+fs.read = ["data/**"]
+net = false
+tick_budget_ms = 2.0        # 每 tick 预算（看门狗）
+```
+
+生命周期：`resolve（依赖拓扑） → load（实例化） → register（服务/注册表/系统/事件/命令） → enable → [tick…] → disable → unload`。失败回滚已注册项；禁用依赖方时先禁用依赖者（逆拓扑）。
+
+### 4.2 服务注册表
+
+```rust
+pub trait Plugin {
+    fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), PluginError>;
+    fn on_enable(&mut self, ctx: &mut PluginContext) -> Result<(), PluginError>;
+    fn on_disable(&mut self, ctx: &mut PluginContext) -> Result<(), PluginError>;
+}
+
+// 类型化服务：按接口类型取用，无字符串键
+ctx.provide::<dyn ChunkSource>(Arc::new(MyWorldGen::new()?))?;
+let world: Arc<dyn WorldAccess> = ctx.require_service::<dyn WorldAccess>()?;
+```
+
+- 服务接口带 `api_version`，加载期校验兼容范围。
+- 热路径拿到的是已解析的具体 `Arc<dyn Trait>`（或函数指针表），不在 tick 中查注册表。
+
+### 4.3 调度器与 tick 阶段
+
+```rust
+pub enum Phase {
+    NetworkIngest,   // 入站包解码 → 命令队列（IO 线程侧完成，tick 边界同步）
+    PreTick,         // 时间/天气/全局状态
+    Entities,        // 区域并行：感知/决策/移动/物理/伤害
+    BlockTicks,      // 计划刻 + 活跃方块实体（按类型批处理）
+    PostTick,        // 命令应用、生成/销毁、区块卸载
+    Sync,            // 出站快照 → 每连接批量编码/压缩/发送
+}
+```
+
+- 系统声明数据访问（读/写组件集、资源集），调度器自动并行化无冲突系统；有冲突保持声明顺序（Bevy 风格，但保持轻量）。
+- **区域所有权**：每个区域（如 16×16 区块或 8×8 区块的「region」）同一阶段只有一个写者；跨区域交互走只读快照或延迟命令（命令在阶段末按固定顺序应用）。
+- tick 时长目标：20 TPS = 50 ms 预算；服务端记录每阶段/每插件耗时。
+
+### 4.4 事件总线：冷/热分离
+
+- **冷事件**（低频，可字符串/类型化、可取消）：登录、方块破坏、玩家命令、物品使用、实体死亡、自定义事件。带优先级与 `pre/post` 阶段。
+- **热事件**（高频）：实体 tick、方块 tick、伤害结算、邻居更新。**不提供逐实例事件总线**；改为：
+  - 编译/解析期订阅表：插件启用时声明感兴趣的实体/方块/物品 RawId 集合与回调；内核在冻结时把回调拍平进 dispatch 表。
+  - 批量形态：`fn on_entity_tick_batch(&self, ctx, &mut [EntityState])`，一次处理一片。
+  - 伤害等管线化：`DamagePipeline` 阶段列表（免疫 → 护甲 → 附魔 → 药水 → 插件修正 → 应用），每阶段是扁平函数指针列表，无分配。
+
+### 4.5 配置、文档与权限
+
+- 插件配置复用 `qexed_config`/`qexed_toml`（注释保留、热重载），schema 由 `qexed_doc` 生成。
+- 能力清单（`[capabilities]`）在加载期校验；T2/T3/T4 强制执行（WASM 由宿主 WIT 接口天然限制；JVM 用独立 ClassLoader + 仅暴露桥接 API，可选进程隔离）。
+
+### 4.6 热重载与代际切换
+
+- 配置/注册表/行为表用 `ArcSwap<Snapshot>` 持有；重载流程：构建新快照 → 在 tick 边界（阶段间）切换 → 旧快照引用计数归零后释放；状态迁移通过显式 `migrate(old, new)`。
+- 注册表只允许「追加条目」热重载；删除/重编号需重启或断开客户端重同步。
+- 原生动态库热重载不 `dlclose`（避免 UB/泄漏），采用代际泄漏或「重启进程」策略；WASM 可完整重建实例。
+
+---
+
+## 5. 场景 1：同屏 1 万只僵尸（亿万僵尸）
+
+### 5.1 数据布局
+
+- 实体 ID：`EntityId { index: u32, generation: u16 }`（slot map / 世代索引），`HashMap` 仅用于外部句柄映射（玩家/插件句柄），模拟内部用稠密数组。
+- 组件按 SoA 存于区域/世界（或 ECS archetype 列）：
+  - `ZombieState` 约 80–128 B：位置(12B f32×3)、速度(12B)、偏航/俯仰(8B)、AI 状态(4B)、目标实体(8B)、冷却/计时(8B)、血量(4B)、属性引用(4B)、RNG 状态(8B)、标志位(4B)。
+  - 1 万只 ≈ 1 MB，常驻 L2/L3，顺序遍历即可。
+- 空间索引：按区块/子区块（如 8×8×8 或 16×16 列）的均匀网格 + 每格实体链表/紧凑数组；感知/索敌/近战/避让查询 O(邻居格数量)。增量更新（移动跨格才迁移）。
+
+### 5.2 AI 与寻路
+
+- 默认 AI：数据驱动「目标（goal）+ 感知器 + 动作」编译为状态机；每实体独立 RNG（种子由实体 UUID/ID + 世界种子派生，xoshiro/legacy 与 `qexed_world` 的 RNG 对齐）。
+- **流场寻路**：1 万只不可能每只 A*。按目标（玩家/据点）计算 16×16 区块或更粗的代价流场（多源 BFS/Dijkstra），同一目标的所有僵尸共享；流场按需/摊销更新（如目标移动超过阈值或每 N tick）；宏观层用区域门户图，局部用转向 + 局部避让（空间网格采样）。
+- 插件可注册自定义 `PathPlanner` 服务（T1/T2/T0），内核默认流场作为 fallback。
+
+### 5.3 并行与确定性
+
+- 系统切分：感知（空间查询）→ 决策（状态机）→ 转向/避让 → 移动/碰撞 → 伤害结算 → 同步。
+- 任务单元 = 区域（例如 8×8 区块）；每区域独立实体集合，区域间只读邻居快照；跨区域效果（攻击命中、生成）写入延迟命令队列，阶段末按 `(tick, region, seq)` 排序应用 → **确定性**（同种子同输入同结果）。
+- 线程池：固定大小 rayon/自建 worker；tick 线程只做阶段栅栏与合并，不做重计算；IO（tokio）线程不参与模拟。
+
+### 5.4 LOD 与错峰
+
+- 按距离玩家的模拟等级：近（≤32 格）每 tick 全量；中（≤64）每 2–4 tick；远（≤128）每 8–20 tick 或仅做简化移动；更远休眠（仅保留数据，不 tick）。
+- 错峰：实体按 `(id % stride)` 分桶，避免同 tick 尖峰；动画/位置同步也按等级降频。
+- 生成/销毁：批量命令，区域加载时一次性生成。
+
+### 5.5 网络同步（1 万实体的真正瓶颈之一）
+
+- 每玩家追踪范围（如 48–64 格）+ 视锥可选；每 tick 只同步可见集合。
+- 包合并与复用：每连接一个出站缓冲，同 tick 的生成/移动/元数据包批量写入，统一压缩；避免每包一次分配/锁；`PacketSink` 增加批量写接口。
+- 增量：位置/朝向按阈值（`delta > ε`）与降频发送；元数据仅变化时发；远距实体不发送移动包。
+- 预算参考：1 万可见实体 × 20 TPS 的包量与压缩后带宽需实测（目标：单连接出站编码 ≤ 2–3 ms/tick；CPU 主要花在压缩，可把压缩放到 IO 线程池并行）。
+
+### 5.6 插件 AI 接口（批量、零跨界）
+
+```rust
+/// 由插件注册，按实体类型 RawId 解析成扁平表；每区域每 tick 调用一次。
+pub trait EntityBehavior: Send + Sync {
+    fn on_spawn(&self, ctx: &mut SpawnCtx, e: &mut EntityState) { let _ = (ctx, e); }
+
+    /// 批量 tick：输入/输出都在切片上；禁止逐实体回调插件。
+    fn tick_batch(&self, ctx: &mut BehaviorCtx, entities: &mut [EntityState]);
+
+    fn on_damage(&self, ctx: &mut DamageCtx, e: &mut EntityState, dmg: &mut Damage) { let _ = (ctx, e, dmg); }
+}
+```
+
+- T1 原生：直接传 `&mut [EntityState]`（布局用 `#[repr(C)]` + 版本号校验）。
+- T2 WASM：guest 预分配线性内存缓冲区，宿主 `memcpy` 整批输入/输出（1 万 × 96 B ≈ 1 MB，约 0.1 ms 量级），一次调用 `tick_batch(ptr, len, tick)`；组件模型路径用 `list<entity>` 仅用于冷接口。
+- T3 JVM：热路径用直接 `ByteBuffer` 共享批数组 + 每 tick 一次 JNI 调用；不提供逐实体 tick 回调（默认禁用，需显式开启并计入看门狗）。
+
+### 5.7 验收基准（草案）
+
+- 硬件基准机（如 8 核桌面 CPU）上，10,000 只僵尸、50 名玩家（或模拟追踪）、脚本化 AI：
+  - 模拟阶段（感知+决策+转向+移动+伤害）≤ 10 ms/tick（P99），整 tick ≤ 50 ms。
+  - 内存：实体状态 ≤ 2 MB；每 tick 临时分配趋近 0（用计数分配器断言）。
+  - 网络：出站编码 ≤ 3 ms/tick/连接（模拟 64 格内可见）。
+- 压测工具：`qexed-bench zombies --count 10000 --ticks 600 --seed 12345`，输出每阶段耗时与分配统计；CI 设回归阈值（如 +15% 报警）。
+
+---
+
+## 6. 场景 2：Bukkit API 转译层
+
+### 6.1 目标与边界
+
+- 让常见 Bukkit/Spigot 插件（`plugin.yml` + jar）在 qexed 上加载运行，API 通过桥接层翻译到内核服务。
+- **不支持** CraftBukkit/NMS 内部类（`net.minecraft.*` / `org.bukkit.craftbukkit.*`）；明确文档化。Paper API 子集按需扩展。
+
+### 6.2 架构
+
+```
+qexed_kernel ──(JNI)── qexed_bukkit_bridge.jar (Java)
+   │                     ├─ org.bukkit.* 实现（Server/World/Player/Entity/Block/ItemStack/Event/Scheduler/...）
+   │                     └─ PluginClassLoader（每插件一个 URLClassLoader，父加载器 = bridge）
+   └─ 服务：WorldAccess / EntityAccess / RegistryAccess / Scheduler / EventBus / Commands / Permissions
+```
+
+- 嵌入方式：`jni` crate 创建 JVM（OpenJDK 21/25，`-Xmx` 可配），Java 侧常驻桥线程 + 回调注册表；内核在 tick 边界把待处理调用批量投递到 JVM，JVM 结果在阶段末回传。
+- **隔离备选**：独立 JVM 子进程 + 共享内存（mmap）+ 控制通道（管道/socket）。优点：JVM 崩溃/卡死不拖垮服务端，可热重启；代价：跨进程 µs 级延迟与显式共享布局。建议抽象出 `BridgeTransport`，先做进程内 JNI，保留切换子进程的能力。
+- 线程模型：Bukkit 的「主线程」语义映射为内核的 `BukkitSync` 阶段（单线程串行执行同步任务）；区域并行 tick 期间禁止 Java 回调直接访问世界（通过快照/批量视图）；异步任务走内核异步执行器。文档明确与 Paper/Folia 的线程语义差异。
+
+### 6.3 关键转译点
+
+1. **插件加载**：解析 `plugin.yml`（`name/main/depend/softdepend/loadbefore/api-version/commands/permissions`），映射为内核插件清单与依赖拓扑；每插件独立 ClassLoader（支持 `/reload` 式卸载需丢弃 ClassLoader 并清理静态引用，尽力而为）。
+2. **类型映射**：`Material`/`NamespacedKey` ↔ 内核 `ResourceKey`；旧版数字 ID/材料名 → 现代命名空间映射表（随注册表生成）；`Location`/`Block`/`Entity`/`ItemStack` 是薄句柄（缓存 ID，延迟取数据，避免跨 JNI 拷贝）。
+3. **事件**：Java 监听器注册时反射读取 `@EventHandler` 得到事件类集合 → 桥接层把「兴趣集合」上报内核 → 内核只为被订阅的事件类型生成/转发（**未订阅的事件零开销**）；热事件（伤害/方块物理/实体移动）在 Java 侧合并或降频，禁止在 10k 规模下逐实体派发；可取消事件返回 `cancel` 标志；自定义事件双向桥接。
+4. **调度器**：`BukkitScheduler` 同步/异步/延迟/重复任务映射到内核 tick 调度器（时间轮）与异步线程池；`runTask` 进入 `BukkitSync` 阶段；`runTaskTimer` 按 tick 计。
+5. **世界/方块/实体 API**：批量读取接口（如 `getBlocks(region) -> byte[]`/直接缓冲）优先；单点 API 走缓存句柄 + 原生 ID 查表；区块数据用直接 `ByteBuffer` 零拷贝。
+6. **命令/权限/配置**：映射到内核命令服务/权限服务；`FileConfiguration`（YAML）由 Java 侧实现，读写走插件数据目录。
+7. **注册表联动**：Bukkit 自定义物品/方块（通过桥接 API 或数据包）落到内核注册表，同步给客户端（见场景 3）。
+
+### 6.4 性能护栏
+
+- **每插件 tick 耗时统计 + 看门狗**：超预算（如 10 ms）记录/告警，可选自动禁用；`tick_budget_ms` 清单声明。
+- JNI 跨界成本控制：批量/直接缓冲；缓存 `jmethodID`/`jfieldID`；对象池；避免每调用创建 `jstring`/数组。
+- 明确性能分级：事件订阅过滤（只转发被监听类型）、热事件默认合并/降频、逐实体 tick 回调默认关闭。
+- 压测用例：1 个「每 tick 遍历附近实体」的典型 Bukkit 插件在 1 万实体下的退化曲线；与纯 Rust/WASM 插件对比，作为文档数据。
+
+### 6.5 验证
+
+- 真实插件集成测试：最小 `plugin.yml` 插件（监听事件、调度任务、改方块、发消息、注册命令/权限、读写配置）；用公开的轻量插件样本（或自写等价插件）做回归；黄金行为断言。
+
+---
+
+## 7. 场景 3：自定义注册表
+
+### 7.1 模型
+
+```rust
+pub struct ResourceKey { pub namespace: Arc<str>, pub path: Arc<str> } // "acme:my_block"
+pub struct RawId(u32); // 稠密索引，注册表内唯一
+
+pub struct Registry<T> {
+    entries: Box<[T]>,          // 按 RawId 索引，热路径直接切片
+    by_key: HashMap<ResourceKey, RawId, FxBuildHasher>, // 仅冷路径（命令/配置/网络/存档）
+    frozen: bool,
+}
+```
+
+- 注册表种类：方块、方块状态、物品、实体类型、方块实体类型、群系、维度、属性、粒子、声音事件、配方、附魔、药水效果、村民职业、伤害类型等。
+- **稳定编号**：原版条目先按协议/数据包固定顺序分配；插件条目在启用期按 `(namespace, path)` 排序追加；**只追加不重排**；热重载新增条目追加到末尾，删除需重启或重连重同步。
+- 快照：`ArcSwap<RegistrySnapshot>`；tick 内读取无锁；重载在 tick 边界切换。
+- 世界持久化：区块/物品/实体 NBT 中存**命名空间字符串键**（或调色板表 + 字符串），不直接依赖 RawId，保证插件增删不损坏存档。
+
+### 7.2 自定义方块/物品的协议同步
+
+- **1.20.5+（协议 766+）**：Configuration 阶段 `registry_data` 包携带完整注册表（含插件自定义条目 NBT/网络编码）；物品/方块状态 ID 随注册表顺序确定；需要为每个协议代际生成编码器（复用 `qexed_packet_id_table` 与 `qexed_translate` 版本知识）。
+- **1.13–1.20.4**：无通用注册表同步；自定义方块需借原版方块状态映射（如 note_block 状态 / 展示实体 / 资源包）或客户端 mod；自定义物品用 `custom_model_data` + 资源包；在文档中明确各协议代际能力矩阵。
+- **1.7–1.12**：数字 ID/元数据受限；通过 `qexed_translate` 做降级映射或拒绝同步（仅服务端逻辑可用）。
+- 客户端资源包：自定义方块模型/贴图/语言由插件提供资源包，服务端合并并通过 `resource_pack` 下发（支持多插件资源包合并与 SHA-1 校验）。
+
+### 7.3 注册 API 与校验
+
+- 声明式（数据包 JSON/TOML，如 `data/<ns>/qexed/block/*.toml`）+ 代码 API（T0/T1/T2 通过 WIT/服务调用）。
+- 校验：重复键、缺少依赖条目（如方块缺物品、物品缺模型）、标签引用、父类型存在、数值范围；失败则回滚该插件的全部注册项。
+- 依赖顺序：插件 A 注册的方块可被插件 B 的配方/群系引用（B 声明依赖 A）；跨插件引用按拓扑解析。
+- 标签/扩展：其他插件可向已有标签追加条目（追加式，冲突检测）。
+
+### 7.4 性能
+
+- 热路径：`registry.block_by_state(state_id)` → `entries[raw_id]` 数组索引；方块状态用紧凑表（u32 state id → 属性位打包 + 默认方块行为 RawId），无哈希。
+- 行为表按 RawId 索引（`Box<[BlockBehaviorFn]>`），解析期填充（见场景 5）。
+- 注册表冻结后只读；重载用 ArcSwap 换表，旧表引用归零释放。
+
+---
+
+## 8. 场景 4：批量计算（熔炉/漏斗/作物等）
+
+### 8.1 问题
+
+逐方块实体 `HashMap<Pos, Box<dyn BlockEntity>>` + 每 tick 虚调用 + 全局扫描，在 10 万–100 万规模下不可行。
+
+### 8.2 设计
+
+- **存储**：方块实体按类型分桶，区块本地 SoA 数组（如 `FurnaceState { pos, cook, fuel, burn, input: ItemSlot, fuel_slot, output, dirty: bool }`），全局 `BlockEntityId` 索引；非活跃（未燃烧/无变化）不进入 tick 循环。
+- **活跃集与脏位图**：`active: BitSet`（每类型/每区块）；只有活跃项被遍历；进入/离开活跃在状态转换时更新；发送同步只发 `dirty` 项（`block_entity_data` 批量写）。
+- **计划刻（Scheduled Ticks）**：时间轮/环形桶（`Vec<Vec<ScheduledTick>>` 按 tick 模 N），避免每 tick 全量扫描；支持「在某个未来 tick 唤醒」的惰性计算（如燃料耗尽时排一个 wake-up，而不是每 tick 轮询）。
+- **批处理系统**：`FurnaceSystem` 是注册到 `BlockTicks` 阶段的系统：按区域切分，`for_each_region_parallel(|region| process_furnaces(region.furnaces_slice, &recipes, &mut cmds))`；纯函数式（无锁），输出写入延迟命令缓冲（产物入箱/弹出、方块状态变化、音效/粒子），阶段末按确定顺序应用。
+- **漏斗/网络**：不做每 tick 逐漏斗轮询；把漏斗网络建成图，变更/定时唤醒时做队列传播（BFS/事件驱动），每 tick 限制处理预算（如每网络最多 N 次转移）。
+- **插件覆盖**：插件可为某方块实体类型注册 `BatchProcessor`（替换/包裹默认），接口是整批切片：
+
+```rust
+pub trait BlockEntityBatch: Send + Sync {
+    fn tick_batch(&self, ctx: &mut BlockEntityCtx, states: &mut [FurnaceState]);
+}
+```
+
+- 并行：不同区域可并行；同一容器/网络内部保持顺序（按坐标排序）；跨区域转移用命令缓冲。
+
+### 8.3 验收基准（草案）
+
+- 100,000 个活跃熔炉（每 tick 都在烧）≤ 1 ms/tick（8 核）；1,000,000 个空闲熔炉 ≈ 0（不遍历）。
+- 10,000 个漏斗网络每 tick 传播 ≤ 1 ms。
+- 分配统计：稳态每 tick 临时分配趋近 0。
+
+---
+
+## 9. 场景 5：实体/方块/物品 AI 覆盖
+
+### 9.1 行为槽与覆盖语义
+
+- 每种实体/方块/物品类型有一组**行为槽**（slot）：`spawn`、`tick`（批量）、`damage`、`interact`、`use_item`、`block_place`、`block_break`、`block_tick`、`neighbor_update`、`target_select` 等。
+- 插件注册声明：`(target RawId 或标签, slot, op, priority)`：
+  - `replace`：替换槽实现（精确键）；
+  - `wrap`：包裹前一个实现（链式，前→后）；
+  - `add`：追加并行/附加目标（如 AI goal 列表加一项）；
+  - `disable`：禁用某槽（显式）。
+- **解析期拍平**：插件启用/重载时按 `priority`（内核 < 原版 < 插件按加载序/显式优先级）解析成最终表：`Box<[SlotImpl]>`，按 `RawId` 直接索引；tick 中零字符串查找、零 `HashMap`、零动态注册。
+- 冲突诊断：同优先级同键冲突报错/警告并给出解析结果；`wrap` 链深度限制。
+
+### 9.2 数据驱动 + 代码动作
+
+- 数据驱动：行为树/目标表（JSON/TOML）描述「条件（感知器）→ 动作（移动/攻击/播放动画/放方块）」；内核解释执行（编译为扁平状态机字节码，避免逐节点虚调用）；适合大多数 AI 覆盖。
+- 代码动作/感知器：T1/T2 插件注册自定义动作（函数指针/批量调用）；与数据驱动混用：数据定义流程，代码提供原子动作。
+- 自定义实体类型（场景 3 注册）必须注册行为槽，否则用类型默认/占位行为。
+
+### 9.3 伤害与交互管线
+
+- 伤害：固定阶段列表（免疫/无敌帧 → 难度/游戏模式 → 护甲 → 附魔/抗性 → 药水/状态 → 插件修正 → 应用与死亡），每阶段扁平列表，仅当有订阅者时执行；`Damage` 结构栈上/池化，无分配。
+- 方块交互/物品使用：`ItemUse` 行为表按物品 RawId 索引；未注册走默认（原版）行为；冷路径，可单次调用（不要求批量）。
+- 热重载：行为表随注册表快照在 tick 边界切换；旧表释放。
+
+### 9.4 沙箱与预算
+
+- T2 WASM 行为调用受 fuel/epoch 限制（每 tick 预算），超时中断并记录，降级为默认行为；不阻塞 tick。
+- 每插件每 tick 耗时统计（看门狗），超 `tick_budget_ms` 告警/禁用。
+
+---
+
+## 10. 横切设计
+
+### 10.1 线程模型
+
+```
+tokio runtime (IO)                       simulation pool (fixed, e.g. N-2 cores)
+  per-connection read task ──(inbound)──▶ tick 线程/阶段栅栏 ──▶ region jobs (rayon/crossbeam)
+  per-connection write task ◀─(outbound)── Sync 阶段批量编码/压缩
+```
+
+- 入站：IO 任务只做帧读取/解密/解压/基础包 ID 识别，把解码后的命令放入每 tick 队列；tick 开始时统一应用（登录/状态等非 tick 阶段可按需即时处理）。
+- 出站：模拟阶段产生「每连接出站缓冲」（或按区域的增量），Sync 阶段批量编码/压缩，IO 任务发送；压缩可在 IO 线程池并行。
+- 无锁热路径：区域单写者、ArcSwap 快照、原子队列；锁只出现在冷边界（连接注册、插件重载、日志）。
+
+### 10.2 内存与分配纪律
+
+- tick 内使用 bump/arena 分配器（每 tick 重置）或对象池；热路径避免 `Vec`/`String`/`HashMap` 新分配；`SmallVec`、`rustc-hash`、`IndexMap`/稠密数组。
+- 实体/方块实体/物品用句柄与槽位数组；网络包复用缓冲。
+- 断言工具：测试/基准里挂计数分配器，稳态 tick 分配数 = 0（或极小阈值）。
+
+### 10.3 确定性与可复现
+
+- 实体 RNG 独立且可播种；并行结果与区域划分无关（跨区域效果延迟命令 + 固定排序）；避免 `HashMap` 迭代顺序影响模拟（用有序/索引容器）；重放/回放测试可用于回归。
+
+### 10.4 可观测性与性能门槛
+
+- `tracing` span：每阶段、每系统、每插件耗时；`/qexed profile` 命令导出最近 tick 统计。
+- 基准套件（criterion 或自带 bench 二进制）：10k 僵尸、100k 熔炉、10k 注册表条目查表、WASM/原生/JNI 批量调用开销、插件事件派发；CI 阈值回归报警。
+- 看门狗：每插件 tick 预算与总耗时统计；超时记录（可选自动禁用）。
+
+### 10.5 安全
+
+- T2 WASM：线性内存隔离 + 能力清单（WIT 接口仅暴露允许的服务）+ fuel/epoch 超时。
+- T1 原生：受信任，文档明确同进程风险；可选签名校验与来源白名单。
+- T3 JVM：进程内 JNI 共享风险；可选子进程隔离；Java 插件仅能访问桥接 API（自定义 ClassLoader + 不暴露内核类）。
+- 插件数据目录隔离（`plugins/<id>/`），配置校验。
+
+---
+
+## 11. 分期路线图（结合当前仓库）
+
+### Stage 0：内核契约与内置插件化（T0）
+
+- 新 crate：`qexed_kernel`（插件宿主/生命周期/服务注册表/配置/能力清单）、`qexed_schedule`（tick 阶段 + 并行调度 + 时间轮）、`qexed_registry`（注册表 + 原版数据）、`qexed_ecs`（实体/组件/空间网格，或先最小自研）。
+- 把 `qexed_status` / `qexed_login` / `qexed_configuration` / `qexed_door` 的流程编排、`qexed_translate` 的转译链、`qexed_world` 包装为 T0 插件/服务，保持现有 54 协议测试全绿。
+- 基准骨架（分配计数、阶段计时、空插件开销测试）。
+- 验收：现有 `cargo test --workspace` 与 54 协议矩阵不回退；插件空 tick 开销 < 1 µs；注册表查表 < 5 ns。
+
+### Stage 1：Play 核心与规模压测
+
+- 区块流送（`qexed_world` 生成 → 网络区块包）、玩家/实体同步基础、10k 僵尸压测（脚本 AI）、100k 熔炉批处理、行为槽/扁平表、批量网络出站。
+- 验收：10k 僵尸 20 TPS（模拟 ≤ 10 ms/tick）；100k 活跃熔炉 ≤ 1 ms/tick；内存/分配达标。
+
+### Stage 2：动态插件（T1/T2）
+
+- 原生 SDK（`abi_stable` 或 C ABI + 版本校验）；WASM 运行时（wasmtime + 批量 ABI + 组件模型冷接口）；`qexed-plugin` CLI 模板；沙箱能力/预算。
+- 验收：同一 10k 僵尸/100k 熔炉基准下，WASM 批量 AI 额外开销 ≤ 10–15%（相对 T0），原生 ≤ 2%；超预算插件被中断不拖垮 tick。
+
+### Stage 3：Bukkit 桥（T3）
+
+- JNI 桥 + Java bridge jar（loader/events/scheduler/world/entity/block/item/inventory/commands/permissions/config）；事件兴趣过滤；每插件计时；集成测试插件集。
+- 验收：测试插件集全部通过；热事件未订阅时零转发；1 万实体场景下桥接层开销有基线数据与文档限制。
+
+### Stage 4：自定义注册表网络同步与生态
+
+- 自定义方块/物品/实体注册 + 协议代际网络编码（779 起，逐步覆盖 54 协议降级矩阵）；资源包合并；插件市场式清单/校验。
+- 验收：自定义方块/物品在 779 客户端可见可用；旧协议按矩阵降级不崩溃；存档跨插件增删可读。
+
+---
+
+## 12. 依赖选型（待 `cargo add` 实测版本）
+
+- 已有可复用：`rustc-hash`、`smallvec`、`indexmap`、`hashbrown`、`tracing`、`serde`、`bytes`、`tokio`、`flate2`。
+- 需新增（按需引入，避免一次性堆叠）：
+  - 并行：`rayon`（或自建 crossbeam worker）。
+  - 快照：`arc-swap`。
+  - ECS：优先自研最小 SoA/archetype（可控、编译快）；若选 `hecs`/`bevy_ecs` 需评估编译时间与调度语义（bevy_ecs 自带并行调度/变更检测，但依赖重）。
+  - WASM：`wasmtime`（+ `wit-bindgen` 组件模型）；AOT 预编译缓存（Cranelift cache）。
+  - 原生 ABI：`abi_stable`（或 `stabby`；C ABI + `cbindgen` 最稳但手写多）。
+  - JVM：`jni` crate + 运行时 OpenJDK（可选子进程 IPC：共享内存 `memmap2`）。
+  - 脚本：`mlua`（Lua/Luau）或 `rhai`。
+  - 基准/剖析：`criterion`（dev-dep）、`tracing-subscriber`。
+
+---
+
+## 13. 风险与对策
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| 「万物插件」过度抽象导致热路径虚调用/查表 | 10k 实体掉 TPS | 内核只提供粗粒度/批量契约；行为表按 RawId 拍平；性能预算进 CI |
+| WASM 逐调用开销高 | 批量 AI 慢 | 批量 ABI + 线性内存零拷贝；热路径首选 T1/T0；组件模型仅冷接口 |
+| Bukkit API 面巨大且线程语义不同 | 兼容成本高、行为不一致 | 明确支持子集与线程模型文档；事件兴趣过滤；热事件降频；进程隔离备选 |
+| JNI 嵌入 JVM 崩溃/卡死 | 整服不可用 | 抽象 `BridgeTransport`，可切子进程隔离；看门狗 |
+| 自定义方块旧协议不可见 | 玩家看不到 | 按协议代际能力矩阵降级（资源包/展示实体/拒绝）并文档化 |
+| 原生插件 ABI 随 Rust 版本漂移 | 崩溃/UB | 版本化 C ABI/abi_stable 校验；工具链 pin；不热卸载 |
+| 并行 tick 破坏确定性/引入竞态 | 难复现 bug | 区域单写者 + 延迟命令固定排序 + 独立 RNG + 回放测试 |
+| 注册表热重载重编号 | 存档/客户端错乱 | 只追加编号；持久化用命名空间键；删除需重启/重同步 |
+| 压缩/发包成为 10k 实体瓶颈 | 带宽/CPU 爆 | 追踪范围 + 降频 + 批量缓冲 + IO 线程并行压缩 + 增量 |
+
+---
+
+## 14. 待决策问题
+
+1. 目标硬件与最低 TPS/SLA（决定 10k 僵尸预算按几核、多少玩家可见计算）。
+2. 是否允许受信任的原生动态库（T1）插件，还是只允许 T0/T2/T3？
+3. Bukkit 兼容目标是「常见插件可用子集」还是「尽量不改 Spigot jar 全量运行」？是否接受 JVM 进程内嵌入（或要求子进程隔离）？
+4. 是否需要热重载（配置/注册表/行为表/WASM 实例）；原生插件是否可接受「重载需重启」？
+5. 自定义方块/物品是否必须对原版客户端可见（决定资源包与协议降级投入）；最低支持哪些协议？
+6. 是否需要确定性模拟（回放/反作弊/多服一致）？
+7. 「万物皆插件」的范围是否包含协议转译步骤/网络包处理（建议包含，但以 T0 静态插件形式保证性能）。
+
+---
+
+## 15. 附录：WASM 异步、批量与订阅 API 设计（区块 / 变化订阅 / 红石）
+
+### 15.1 异步模型：两条路线，默认宿主驱动
+
+**模型 A（默认推荐）：宿主驱动的事件/拉取模型**
+- WASM guest 只导出同步、短小、无阻塞的函数（`on_enable`、`on_tick`、`on_chunk_changes`、`on_async_results`…），没有 `await`。
+- 异步工作（区块加载/生成、磁盘、网络、HTTP/DB）由宿主在 tokio / worker 线程池执行；结果在 **tick 边界**批量投递回 guest。
+- guest 用「请求 token + 完成事件」表达异步流程：发起请求立即返回 `token`，后续 tick 收到 `AsyncResult { token, status, payload }`，guest 自己维护状态机。
+- 优点：不阻塞 tick、投递顺序可控（确定性）、API 简单、调用快；缺点：多步异步流程要写成状态机。
+
+**模型 B（冷路径可选）：wasmtime async 挂起 guest 栈**
+- 用 wasmtime 的 async 支持（`Config::async_support(true)`、`Func::call_async`、`func_wrap_async`）：guest 调用的宿主函数可以是 async，宿主 await 时 wasmtime 挂起 guest 执行栈，guest 看起来像「同步阻塞调用」。
+- 只允许运行在**插件专属 worker actor** 上（每个实例一个串行消息循环），绝不能跑在 tick 线程；结果与命令在 tick 边界由内核应用。
+- 适合：插件命令/后台任务里的多步异步（读配置 → 拉 HTTP → 写数据库）；热路径仍用模型 A 的批量函数。
+- 注意：组件模型异步接口仍在演进，需按实际 wasmtime 版本验证；不依赖 guest 侧自带 async 运行时或实验性 stack switching。
+
+**两条铁律**
+1. tick 线程永不 `await`、永不阻塞、永不等待 WASM 异步结果。
+2. 一个 WASM 实例同一时刻只有一个执行上下文（单写者）：tick 调用与异步结果投递都经实例消息队列串行化。
+
+### 15.2 调用约定与线性内存批量 ABI
+
+- 所有宿主 import 都是同步、非阻塞、O(1) 的：写入命令队列、返回 token、读写 guest 线性内存；**禁止**在 import 里做磁盘/网络/等待。
+- 批量数据用**版本化二进制布局**（小端、固定字段、带 header `{abi_version, kind, count, stride}`），guest 侧用 `bytemuck`/手写解码直接切片读取。
+- 数据传递：guest 导出 `alloc(len) -> ptr`（或预分配固定缓冲 + `reserve(len)`），宿主 `Memory::data_mut()` 直接 `memcpy` 写入后调用 guest 回调；反向同理。1 MB 拷贝 ≈ 0.05–0.1 ms 量级，远低于逐元素跨界。
+- 不提供「逐方块/逐事件」的跨界 API（`get_block(x,y,z)` 只作为冷路径便利函数，热路径禁用）。
+- 每插件限制：单次 payload 上限（如 16 MB）、每 tick 调用次数/总字节上限、未完成请求上限（如 64）、墙钟超时（epoch/fuel + 看门狗）。
+- 命令缓冲：guest 返回 `CommandBatch`（`SetBlock`/`SetBlockBatch`/`SetBlockEntityData`/`SetPower`/`ScheduleBlockTick`/`SpawnEntity`/`PlaySound`…），内核在阶段末校验（权限/边界/区域所有权）并按 `(tick, region, seq)` 排序应用；命令携带 `origin_plugin`，用于订阅防反馈环。
+
+### 15.3 获取区块（批量）
+
+```text
+request_chunk_batch(region: ChunkRect, layers: Layers, filter: BlockFilter) -> token
+```
+
+- `region`：区块矩形（建议上限如 32×32，超大用游标分批）；`layers`：`states | block_entities | light | heightmap | biomes`；`filter`：`Any | Ids(&[u32]) | Tags(&[&str]) | NonAir` 等，宿主只提取插件需要的层与方块，减少体积。
+- 宿主侧在 worker 线程并行加载/生成/提取；完成时在 tick 边界投递：
+
+```text
+on_async_results(ptr: i32, len: i32)   // AsyncResult[]，按 token 排序
+  AsyncResult { token, status(Ok/Err/Cancelled), kind: ChunkBatch, ptr, len }
+```
+
+- `ChunkBatch` 布局：每个区块含 `min_y/height`、按 section 的调色板（`palette: u32[]` + 位打包索引 `data: u64[]` + `bits_per_entry`），或按 `filter` 扁平输出 `(local_pos, state)`；附 `version/tick` 快照标记，过期可重取。
+- 同步读取：在 tick 回调中可 `chunk_batch_read(handle, dst_ptr, cap) -> len` 读已完成结果；大区域用游标 `next_chunk_slice(handle, max_chunks)` 分批取。
+- 多插件请求同一区块时宿主合并加载（coalesce），按订阅/请求者分发。
+
+### 15.4 订阅区块/方块变化
+
+```text
+subscribe_chunk_changes(region: ChunkRect, filter: ChangeFilter, opts) -> sub_id
+unsubscribe(sub_id)
+```
+
+- `ChangeFilter`：方块 RawId 集合/标签（如 `#minecraft:redstone_components`）、变化种类（`block_state | block_entity | light | biome | section_load | section_unload`）、`exclude_origin`（不接收自己命令引起的变化）。
+- 内核维护「订阅表 + 区块位图」；区块写入热路径先做 O(1) 位图判定，**没有订阅者则零额外开销**。
+- 投递：每 tick 在 `PostTick` 阶段收集脏记录 → 按位置合并（默认保留最终态，可选 `old→new` 链）→ 按 `(tick, chunk, pos)` 排序 → 过滤 → 打包 → 一次调用：
+
+```text
+on_chunk_changes(sub_id: u32, ptr: i32, len: i32)
+  ChangeRecord { chunk_x, chunk_z, local_pos, old_state, new_state, kind, cause, origin_plugin, tick }
+```
+
+- 无变化不调用；同一 tick 同一位置多次变化默认合并为一条，降低红石/流体刷屏。
+- 背压：guest 处理慢时只保留每个位置的最新态（可配置丢中间态）、队列上限、超限告警/限流；订阅在插件禁用/卸载时自动取消。
+- 区块加载/卸载事件单独批量回调 `on_chunk_lifecycle(ptr, len)`，便于插件维护按区块的状态缓存。
+
+### 15.5 红石
+
+- 红石引擎是内核 T0 系统（原版语义：邻居更新扇出、信号传播、计划刻、准连接性、充能/弱充能等）；**不逐邻居回调 WASM**。
+- 读：
+  - `subscribe_redstone(region, filter) -> sub_id`，每 tick 合并净变化后批量投递 `SignalChange { pos, block, old_power, new_power, cause }`；
+  - `read_power(region) -> PowerBatch`（`u8` 数组，按区域批量）。
+- 写：命令 `SetPower`、`ScheduleBlockTick`、`NotifyNeighbors`；阶段末统一应用，避免插件在回调中直接改世界。
+- 自定义红石元件：注册方块行为槽（按 RawId 拍平），批量接口：
+  - `signal_query_batch(&[SignalQuery]) -> &[SignalOutput]`（弱充能/强充能查询）
+  - `neighbor_update_batch(&mut [NeighborUpdate])`（整区域一批）
+  - `signal_emit_batch(&mut [SignalEmit])`
+  - `tick_batch(&mut [BlockState])`（计划刻）
+  每批受 fuel/epoch 与插件 tick 预算约束。
+- 级联：同一 tick 内的红石级联由内核引擎完成，插件默认看到合并后的净变化；需要中间态可开 `raw_updates`（有序、带 cause 链、限额）。
+- 性能量级：1 万个红石元件变化 ≈ 每条记录 16–24 B，合计几百 KB；宿主并行收集，guest 一次回调处理。
+
+### 15.6 并发与实例池
+
+- 单实例 = 单线程串行执行；热批量（区域并行）需要**实例池**：按 region worker 分片实例化同一组件（`InstancePre` + pooling allocator），插件热状态放内核组件列或宿主共享存储，guest 静态变量只放只读缓存。
+- 池大小可配（如 = min(区域 worker 数, 4)）；跨实例协作只能通过内核服务（命令、共享存储、订阅）。
+- 异步结果投递顺序确定性：按 `(tick, token)` 排序；需要真实并发的插件显式声明非确定性。
+- 实例崩溃/陷阱：该实例销毁重建，插件状态从内核快照恢复或禁用插件；不影响 tick。
+
+### 15.7 伪代码（Rust WASM guest，模型 A）
+
+```rust
+#[no_mangle] pub extern "C" fn on_enable() {
+    // 订阅出生点周围 16×16 区块的方块变化，只关心红石元件与自身方块
+    let filter = ChangeFilter::tags(&["minecraft:redstone_components"])
+        .exclude_origin(true);
+    subscribe_chunk_changes(ChunkRect::around(0, 0, 16), filter, Default::default());
+    // 异步请求区块（宿主生成/加载，完成后事件投递）
+    let token = request_chunk_batch(
+        ChunkRect::around(0, 0, 4),
+        Layers::STATES | Layers::BLOCK_ENTITIES,
+        BlockFilter::NonAir,
+    );
+    STATE.pending.insert(token);
+}
+
+#[no_mangle] pub extern "C" fn on_async_results(ptr: *const u8, len: usize) {
+    for r in decode_async_results(ptr, len) {
+        if let Some(batch) = r.chunk_batch() {
+            for chunk in batch.chunks() {
+                // 调色板/位打包直接在 guest 内解码，无逐方块跨界调用
+                for (pos, state) in chunk.non_air_blocks() {
+                    if is_redstone_lamp(state) { STATE.lamps.insert(pos); }
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle] pub extern "C" fn on_chunk_changes(sub: u32, ptr: *const u8, len: usize) {
+    let mut cmds = CommandBatch::new();
+    for c in decode_changes(ptr, len) {
+        if STATE.lamps.contains(&c.pos) && c.new_power() != c.old_power() {
+            cmds.set_block(c.pos, lit_state(c.new_power()));
+        }
+    }
+    submit_commands(&cmds); // 内核在阶段末应用
+}
+
+#[no_mangle] pub extern "C" fn on_tick(tick: u64) {
+    // 处理订阅/异步完成之外的轻量逻辑；重活留给批量回调或异步请求
+}
+```
+
+WIT/组件模型接口（冷路径，可读性好、类型安全）可包装同一语义；热路径仍走上述核心模块批量 ABI，避免组件模型逐字段编解码开销。
+
+### 15.8 与 T1/T3 的对照
+
+- **T1 原生插件**：Rust async 自然可用；tick 批量回调直接拿 `&mut [T]` 零拷贝；区块/变化/红石走同一套订阅与批量语义（宿主回调直接传切片视图），可真正多线程并行（每区域一个实例或同一插件的 `Sync` 行为）。
+- **T3 JVM 插件**：不提供逐方块/逐红石回调；用直接 `ByteBuffer` 批量视图 + 每 tick 一次 JNI 调用；事件兴趣过滤 + 合并；热事件默认关闭。
+- **T0 内置插件**：直接用内核内部类型与引用，无拷贝；仍遵守阶段/命令/订阅规则，保证可替换性与确定性。
+
+---
+
+## 16. 附录：性能优化类插件（以红石引擎为例）
+
+### 16.1 需求变化：优化插件不是「旁观者」
+
+如果红石引擎写死在 T0 内核里，插件最多只能订阅/统计，无法真正优化（去重、合并、换算法、改调度、缓存、限流）。所以：
+
+> **红石引擎本身必须是可替换服务**，默认原版实现也是一个 T0 插件（`qexed.redstone.vanilla`）；优化插件可以替换它，或在它前后挂中间件。
+
+### 16.2 三个切入档位
+
+| 档位 | 接口 | 能做什么 | 风险/性能 |
+|---|---|---|---|
+| A 中间件 | `RedstoneMiddleware`（有序链） | 邻居更新去重/合并、计划刻去重、限流/预算、审计统计、dry-run | 不改核心语义则安全；能直接看到批量更新数组；适合 WASM/T1 |
+| B 完整引擎替换 | `RedstoneEngine` 服务 | 换传播算法（Alternate Current 等）、增量传播、wire 缓存、并行/分片、数据结构重写 | 能力最大；需兼容性测试、预算、回退；推荐 T1 原生或 T0 |
+| C 组件级 | 方块行为槽（`signal_query_batch` / `neighbor_update_batch` / `tick_batch`） | 自定义红石元件 | 前文 15.5 已有 |
+
+中间件与完整引擎可组合：优化插件通常是「中间件做去重/预算 + 可选引擎替换」。
+
+### 16.3 `RedstoneEngine` 契约草案
+
+```rust
+pub trait RedstoneEngine: Send + Sync {
+    /// 世界方块状态变化（玩家/插件/自然）进入引擎；引擎更新派生状态并产出命令。
+    fn on_world_change(&self, ctx: &mut EngineCtx, batch: &[BlockChange]);
+    /// 邻居更新扇出：引擎决定传播，输出 SetBlock/SetPower/NotifyNeighbors/ScheduleTick 命令。
+    fn on_neighbor_updates(&self, ctx: &mut EngineCtx, batch: &mut [NeighborUpdate]);
+    /// 每 tick：处理计划刻/级联/超时预算；输出命令。
+    fn tick(&self, ctx: &mut EngineCtx, tick: u64);
+    /// 功率查询（比较器/活塞/红石灯/漏斗等系统都走这里）。
+    fn query_power(&self, ctx: &EngineCtx, batch: &mut [PowerQuery]);
+    /// 交换/回退用：导出与导入引擎无关的派生状态（可选，计划刻归内核）。
+    fn export_state(&self) -> Option<Box<[u8]>> { None }
+    fn import_state(&self, _state: &[u8]) -> bool { false }
+    fn reset(&self, ctx: &mut EngineCtx) {}
+}
+```
+
+规则：
+- **世界方块状态是唯一真相**（内核 `WorldBlocks` 持有）；引擎只持有派生状态（功率、连接缓存、脏集合），**通过 `EngineCtx` 只读快照 + 写命令缓冲**工作，不直接改世界。
+- **单权威**：所有系统查询红石功率必须走 `RedstoneEngine` 服务；替换引擎后查询语义一致，不读引擎内部字段。
+- **内核不做红石逻辑**：世界变化 → 通知引擎 → 引擎产出 `SetBlock`/`NotifyNeighbors` 命令 → 内核阶段末应用 → 再通知引擎（带 `origin/seq`），避免双扇出与死循环；级联步数受每 tick 预算上限约束。
+- **计划刻队列归内核**（时间轮 + 持久化），引擎通过 API 增删查；这样引擎热切换/回退时队列不丢。
+- 引擎实例按插件归属；同一时刻单实例单写者（或按区域实例池）；命令按 `(tick, region, seq)` 排序保证确定性。
+
+### 16.4 常见优化手段 → 对应 API 需求
+
+| 优化手段 | 需要的 API |
+|---|---|
+| 邻居更新去重/合并（同 tick 同位置同类型） | 中间件 `filter_neighbor_updates`、批量 `NeighborUpdate[]` |
+| 增量传播（只重算受影响子图/wire 组件缓存/强连通分量） | 引擎 `on_world_change` 精确失效通知 + 批量方块读 |
+| Alternate Current（DFS 替代 BFS、减少重复评估） | 完整引擎替换；兼容档 `alternate-current` |
+| 计划刻优化（时间轮/桶、同位置去重、惰性唤醒） | 内核计划刻 API + 中间件 `filter_scheduled_ticks` |
+| 限流/预算（每 tick 最大更新数、远距降频/休眠） | 引擎/中间件配置 + `RedstoneStats`；必须声明语义档位 |
+| SoA 功率数组、位掩码邻居、密集索引 | 引擎内部自由实现；对外批量查询数组 |
+| 区域并行（区域内独立子图；跨区域延迟命令） | 区域单写者 + 命令缓冲 + 确定性排序 |
+| 缓存与精确失效 | 区块加载/卸载/方块变化批量通知（15.4） |
+| 审计/追踪/回放 | `RedstoneStats`、`RedstoneTrace` 可选开启、差分测试框架 |
+
+中间件接口：
+
+```rust
+pub trait RedstoneMiddleware: Send + Sync {
+    fn filter_neighbor_updates(&self, ctx: &MiddlewareCtx, updates: &mut Vec<NeighborUpdate>);
+    fn filter_scheduled_ticks(&self, ctx: &MiddlewareCtx, ticks: &mut Vec<ScheduledTick>);
+    fn on_tick_end(&self, ctx: &MiddlewareCtx, stats: &RedstoneStats);
+}
+```
+
+按优先级排序执行；只允许修改批量数组/产生命令，不可直接读世界；`dry-run/audit` 模式只记录「将会丢弃/合并多少」，便于验证与调参。
+
+### 16.5 运行时档位选择
+
+- **T1 原生：完整引擎替换首选**——直接拿 `&mut [T]` 批量视图、零拷贝、可按区域并行。
+- **T2 WASM**：
+  - 中间件/策略/配置/审计：完全可行，批量数组进线性内存，每 tick 一次调用。
+  - 完整引擎替换：**仅当走整块快照批量 ABI**（宿主把区域方块/红石派生状态/计划刻批量写入 guest 线性内存，guest 计算后返回命令批）才可行；任何「逐方块宿主 import 查询」都会把性能吃光；跨区域/任意世界查询会迫使大量 host 调用，因此建议 WASM 引擎限定在区域局部或只做中间件；受 fuel/epoch 与预算约束。
+- **T3 JVM**：不适合做红石引擎（逐方块 JNI 不可行）；只能做低频配置/统计/管理。
+- **T0**：第一方可直接内置「vanilla-optimized」模式作为默认优化引擎，第三方插件可替换/覆盖。
+
+### 16.6 兼容性、确定性与回退
+
+- **兼容档位**：`strict-vanilla`（必须通过 golden 差分测试）、`alternate-current`（文档化差异，类似 Paper 选项）、`custom`（允许自定义语义，仅服主显式启用）。
+- **差分测试框架**：同一世界 + 脚本化输入（红石装置语料：中继器/比较器/观察者/活塞/准连接/0-tick/更新顺序/跨区块线路），记录可观察事件序列（方块变化、功率查询、计划刻、音效/粒子）与 tick；对比 vanilla 引擎与优化引擎；按档位声明允许差异。先跑 `dry-run` 统计合并/丢弃量，再开真实替换。
+- **确定性**：引擎内禁止 HashMap 迭代顺序影响结果；并行仅区域内；跨区域命令固定排序；异步预计算不得改变当 tick 结果（否则标记非确定模式）。
+- **热切换/回退**：tick 边界静默；计划刻队列在内核可导出/导入；派生状态可丢弃重建（按区域从世界方块状态惰性重算）；插件超时/陷阱/错误 → 自动切回 vanilla 引擎并记录；插件禁用时同流程。
+- **看门狗**：引擎每 tick 预算与总耗时统计；超预算告警/降级/回退。
+
+### 16.7 验收基准（草案）
+
+- 严格档：装置语料事件序列 100% 一致。
+- 性能：10k 活跃红石元件 / 1k 更新每 tick 场景，优化插件邻居更新数下降 ≥ 5×、tick 耗时 ≤ 2 ms（8 核基准机）；输出 updates、dedup ratio、max cascade、time。
+- 回退：注入超时/panic，服务端 1 tick 内切回 vanilla 并继续运行，世界状态一致。
+
+### 16.8 通用化：不只红石
+
+同一模式可推广到所有性能优化插件：**内核定义可替换引擎服务 + 中间件管线 + 行为槽**。例如：
+- 实体 AI/寻路引擎（默认流场 T0 插件，可换 T1 原生寻路）；
+- 区块生成引擎（`qexed_world` 作为默认 T0 插件，可替换/并行化）；
+- 流体/方块刻/容器批处理引擎；
+- 网络压缩/分包策略（每连接中间件）。
+
+原则不变：引擎接口以「批量快照 + 命令缓冲 + 确定性 + 可回退」为核心，性能优化插件才能安全地替换热路径而不是被挡在边界外。
+
+---
+
+## 17. 附录：MC 插件市场全景、Pumpkin 对照与 SDK 合理性审查
+
+> 调研时间 2026-12-24，参考 Pumpkin-MC/Pumpkin master 的 `crates/pumpkin-plugin-wit/v0.2/*.wit`、`crates/pumpkin-core/src/plugin/*`、`crates/pumpkin-wasm-host/src/plugin.rs`（本地副本 `%TEMP%\opencode\pumpkin`）。
+
+### 17.1 现有 MC 插件/扩展市场全景
+
+| 生态 | 形态 | API 风格 | 市场占比/特点 | 对 qexed SDK 的硬约束 |
+|---|---|---|---|---|
+| Bukkit / Spigot / Paper / Purpur | JVM 插件 jar + `plugin.yml` | OOP 句柄（Player/World/Block/Entity/ItemStack/Inventory）+ 事件 + 调度器 + 命令/权限 + YAML 配置 | **最大生态**（数万插件：经济、领地、聊天、反作弊、RPG、小游戏、箱子菜单、计分板、全息、NPC、任务、商店、公会、地皮、战斗、掉落、传送、家园、副本、协议扩展） | Bukkit 桥必须做，且要覆盖事件/调度器/配置/命令/权限/物品/方块/实体/背包/计分板/BossBar/文本/粒子/声音；它是 T3 兼容层，不是 10k 热路径 |
+| Folia / Paper 区域线程 | JVM + 区域调度器 | 同 Bukkit + RegionScheduler/EntityScheduler | 增长中，但大量插件未适配 | 我们的区域并行语义要文档化；可提供 Folia 风格区域调度 API 作为可选桥接 |
+| Fabric | 客户端/服务端模组 + Mixins | 直接调原版类 + Fabric API 事件 | 版本跟进最快、模组生态大 | 插件不得依赖原版内部类；用版本化事件/API + 数据包/资源包替代 Mixin；明确服务端 mod 与插件边界 |
+| Forge / NeoForge | 模组加载器 | 注册表（DeferredRegister）+ 事件总线 + Capability + 数据组件 | **内容扩展最强**（方块/物品/实体/维度/配方/附魔/群系/能力） | 自定义注册表必须支持声明式注册、依赖/标签、数据驱动、跨插件引用；能力/数据组件模型对齐 1.20.5+ data components |
+| Sponge | SpongeAPI + 实现 | 事件 + DataManipulator + 注册表 | 设计干净但生态小 | 数据组件/不可变值对象/事件语义可参考 |
+| Minestom | Java 服务端库（无 Bukkit 包袱） | 事件 + Instance/Entity OOP | 现代、可控、性能较好 | 证明「内核小 + 插件实现玩法」可行；但 OOP 模型不能作为性能层唯一形态 |
+| Velocity / BungeeCord / Waterfall | 代理插件 | 事件/命令/调度/插件消息 | 跨服生态刚需 | 需要 IPC、插件消息通道、代理兼容事件（登录/切换/踢出/转发） |
+| KubeJS / Skript / CraftScript | 脚本 | 事件/脚本 + 数据驱动 | 低门槛、热更新、服务器管理员最爱 | T4 脚本层定位正确；数据驱动配置优先；脚本不进热循环 |
+| Datapacks | JSON/函数/谓词/战利品表/配方/标签 | 声明式 | 原版兼容、可热重载、零代码 | 自定义注册表/行为应优先兼容 datapack 语义与目录布局；数据包热重载走快照切换 |
+| Bedrock Addons（行为包/资源包/脚本） | JSON + JS | 事件 + 数据 | 跨平台（若支持基岩版） | 若要支持基岩版需单独 API 层（Pumpkin 已有 bedrock-packets/forms），否则明确只做 Java |
+| 分发/市场 | 签名、付费、版本兼容、依赖 | — | 商业插件市场刚需 | 插件清单、签名/来源校验、API 版本范围、协议版本范围、依赖拓扑、市场元数据 |
+
+市场结论：
+1. **覆盖面决定生态**：Bukkit/Paper 事件与对象模型是事实标准；Forge/Fabric 的注册表与数据组件是内容扩展事实标准；数据包/脚本是低门槛事实标准。SDK 若只提供 Rust 批量 ABI，只能服务少数性能/系统插件，无法承接现有市场。
+2. **性能与兼容天然分层**：市场 90% 插件是低频事件/命令/配置/经济/聊天/领地/GUI 类，逐事件 OOP API 足够；10k 实体/红石优化/自定义引擎/批量熔炉属于少数高要求场景，必须批量 ABI + 可替换引擎。
+3. **跨版本是常态**：插件按 MC 版本分支（1.8 PvP、1.12 科技、1.20+ 数据组件）；SDK 必须暴露协议版本/能力查询与包级事件，并把 54 协议差异封在转译层。
+4. **热重载/依赖/权限/签名/管理命令**是服主选型硬指标，不是可选项。
+
+### 17.2 Pumpkin SDK 解剖（v0.2.1，2026-12 现状）
+
+**形态**：插件 = WASM Component（WIT 类型化接口，`wit-bindgen` 多语言绑定）+ 可选原生 `cdylib`（`libloading`）。
+
+**加载器与生命周期**（`crates/pumpkin-core/src/plugin/loader`、`mod.rs`、`reloading.rs`）：
+- `PluginLoader` trait：`load`（返回 `Arc<dyn Plugin>` + `PluginMetadata` + loader data）、`can_load`（按扩展名）、`unload`、`can_unload`（Windows 原生返回 false）、`is_signed`、`on_tick`、`binding_language`。
+- `PluginManager`：`load_plugins`/`try_load_plugin`/`reload_all_plugins`/`unload`/`tick_loaders`/`start_watcher`（`notify` 监听 `.wasm` 热重载）/`PluginState`/`PluginStatus`/`PluginEntry`/`wait_for_plugin`/`wait_for_all_plugins`；加载失败保留 `inactive` 记录并重试；卸载时处理 `LibraryInUse`/`CommandsResident`（保留库到重启）。
+- 版本校验：`PLUGIN_API_VERSION: u32 = 16`；WASM 侧按 WIT package 版本（`pumpkin:plugin@0.2.1`，v0.1/v0.2 并存）分派；`scan_component_names` 在编译前从组件导出读取 metadata 版本 + `producers` 语言识别（Rust/C/C++/Go/C#/Python/JS/Java…）。
+- 缓存：组件 AOT 缓存（`cache.rs` + `calculate_hash_for_bytes`）。
+- 权限（`permissions.rs`）：`network.dns/tcp/udp/connect/bind/loopback/outbound`、`http.outbound`、`fs.read.data`/`fs.write.data`（仅插件数据目录）、`sys.env`（可前缀）、`sys.info.{cpu,ram,os}`、`server.shutdown`；加载前确认/缓存决策。
+- 市场/签名：`context.get-marketplace-metadata()`（marketplace URL、plugin/dev/user id、license key、paid 标记）；`is_signed` 钩子。
+
+**WIT 接口面**（v0.2 目录共 48 个 `.wit`）：
+- 核心导出（`plugin.wit`）：`init-plugin`、`on-load`(async)、`on-unload`(async)、`metadata`、`handle-event`(async)、`handle-command`(async)、`handle-command-suggestion`、`handle-task`(async)、`handle-ipc-message`(async)、`handle-ai-goal-can-start/should-continue/start/tick/stop`(async，逐实体)、`handle-generate-phase`(async，`chunk-buffer` 可写 16×16 列)、`gametest-callbacks`。
+- 宿主导入（约 40 个接口）：`logging`、`gui`、`scoreboard`、`server`、`text`、`command`、`context`、`i18n`、`scheduler`、`world`、`entity`、`boss-bar`、`forms`（Bedrock）、`java-dialogs`、`status-effect`、`block-entity`、`ipc`、`attributes`、`player`、`advancement`、`recipe`、`inventory`、`datapack`、`enchantments`、`damage-types`、`screens`、`statistics`、`display`、`game-rules`、`game-events`、`potions`、`entity-statuses`、`gametest`。
+- 事件：`event.wit` 约 98 KB，**290 个事件 record** + `event-type` enum（约 300 项：玩家/方块/实体/容器/熔炉/酿造/红石/载具/结构/世界/协议包 `packet-received/sent`、`java-connection-packet-*`、`bedrock-connection-packet-*`、`server-tick-start/end`、`async-structure-*`、`entities-load/unload` 等）；`event-priority`（highest..lowest）；blocking handler 可写、non-blocking 只读；`context.register-event(handler-id, event-type, priority, blocking)`。
+- 世界/实体：`world.wit` 约 59 KB、356 个函数；`entity`/`living-entity`/`mob` 资源句柄（`get-position`、`set-velocity`、`get-nearby-entities -> list<entity>`、`get-entities-in-box`、`teleport`(async)、`navigate-to-pos`、`add-ai-goal`、`add-custom-ai-goal`…）；`%world` 资源逐调用 `get-block-state-id`/`set-block-state`(async)/`break-block`(async)/`spawn-entity`(async)/`get-block-entity-nbt`/`play-sound`/`spawn-particle`/`create-explosion`(async) 等；注册表查询 `get-block-by-name`/`is-block-in-tag`/`get-blocks-in-tag` 等。
+- 命令：`command-node` 资源树（literal/argument、argument-type 约 40 种原版参数类型）、`consumed-args`、`suggestion-request`、`command-error`。
+- 调度器：`schedule-delayed-task`/`schedule-repeating-task`/`cancel-task`（handler-id 回调 `handle-task`）。
+- IPC：`ipc-message`、`plugin-id`、`handle-ipc-message`。
+- 跨版本：`context.register-java-versions(list<java-minecraft-version>)`、`register-bedrock-versions(list<u32>)`——插件可在连接/包事件里自行翻译其他协议版本。
+
+**事件分发实现**（`plugin/mod.rs`）：
+- `handlers: ArcSwap<HashMap<&'static str, Vec<Arc<dyn DynEventHandler>>>>`（rcu 更新）；`fire<E>` 先 `load()` 查表，**无 handler 直接返回**；blocking handler 顺序 `await`（独占写锁），non-blocking `join_all` 并发（只读锁）；`fire_blocking` 在 tokio runtime 内 `block_in_place`。
+- 事件/命令/任务/AI goal 回调都是 `async`，经 wasmtime 组件调用。
+
+**Pumpkin 做对了什么（应借鉴）**：
+1. 用 WIT 组件模型做**版本化、类型化、多语言**的 SDK 契约（`@since` + package 版本 + metadata 预扫描），工具链成熟（`wit-bindgen`、`cargo-component`、componentize-*）。
+2. `PluginLoader` 抽象 + WASM/原生双后端 + AOT 缓存 + 热重载 watcher + 加载失败重试/状态机 + 不可卸载库保留策略。
+3. 权限清单 + 签名/市场元数据 + 插件数据目录隔离。
+4. 极宽的事件面（~300 事件，含协议包事件与 tick 前后事件）与基础服务面（命令/调度/IPC/GUI/计分板/BossBar/文本/显示实体/数据包查询/配方/附魔/属性/药水/统计/游戏规则）。
+5. 跨版本插件注册（`register-java-versions`）与 Bedrock 支持。
+6. AI「内置 goal 列表 + 自定义 goal」双层模式；`context` 里 `register-event` 只按 handler-id 回调，宿主统一调度。
+
+**Pumpkin 的局限（我们不能照抄）**：
+1. **粒度是逐事件/逐实体 OOP 调用**：`handle-event` 每事件一次 async 组件调用；`handle-ai-goal-tick` 每实体每 tick 一次 async 调用；`entity.get-nearby-entities` 返回 `list<entity>`；`world.set-block-state` 逐方块 async。10k 僵尸 = 20 万次/秒组件调用 + 资源句柄分配，必然掉 TPS。
+2. **纯组件模型承载热路径**：canonical ABI 逐字段编解码、`list`/`resource` 表操作，冷接口很好，热循环开销大；无核心模块批量 ABI。
+3. **async 事件回调**：每次调用创建 future、非阻塞 handler `join_all` 并发（顺序不确定）；没有 tick 线程同步批量路径。
+4. **无批量事件/订阅表拍平**：事件表按 `&'static str` 哈希 + `Vec` 逐个调用，无“整批实体/方块变化/红石净变化”形态。
+5. **无引擎替换/性能优化插件模型**：红石/寻路/区块生成是内置实现，插件只能加 goal/生成阶段/监听事件；没有兼容档、差分测试、回退、预算隔离。
+6. **权限仅宿主能力**：缺世界区域读写、注册表写、热事件订阅预算、协议包注入等细粒度权限；无每插件 tick 预算看门狗。
+7. **原生 ABI 是 Rust trait object 跨 dylib**（`Box<dyn Plugin>` + `PUMPKIN_API_VERSION` u32），要求宿主与插件同编译器/Rust ABI，脆弱。
+8. **API 偏 OOP 句柄**，对 Rust 侧资源生命周期/性能要求高；缺少数据驱动 AI/行为树与批量数据视图。
+
+### 17.3 我们的 SDK 设计合理性审查
+
+**合理/应坚持**：
+- 极小内核 + T0–T4 分层运行时，与市场现实（JVM 兼容层 / 原生高性能 / WASM 沙箱 / 脚本低门槛）一致。
+- 冷热分离、批量切片 ABI、解析期拍平、`RawId` 稠密数组、ArcSwap 快照、区域单写者 + 延迟命令 + 确定性排序——直击 5 个性能场景，Pumpkin 未解决。
+- 可替换引擎服务 + 中间件 + 兼容档 + 差分测试 + 回退，是相对现有市场（Bukkit/Fabric/Forge 都做不到）的差异化。
+- 协议代际能力矩阵、注册表命名空间持久化、资源包合并，符合跨版本市场现实。
+- 插件清单/依赖/权限/预算/签名/热重载/看门狗方向正确（需补产品化细节）。
+
+**不足/必须修正**：
+1. **只有“高性能层”，缺“易用层”SDK**：现稿以 Rust trait / 批量切片 / WIT 冷接口为主，普通插件作者（Bukkit/脚本背景）无法上手。必须做**双层 SDK**（见 17.4）。
+2. **事件与 API 面覆盖不足**：现稿只列了事件分类，未给出像 Pumpkin 那样的事件清单/字段/优先级/取消语义；缺协议包事件、tick 前后事件、GUI/计分板/BossBar/文本/显示实体/配方/附魔/属性/药水/统计/游戏规则/数据包查询等“市场插件天天用”的 API。
+3. **Bukkit 语义映射未落到接口**：事件名/优先级/`ignoreCancelled`/`EventCancelled`、调度器（sync/async/delayed/repeating/区域）、`plugin.yml` 命令/权限/依赖、YAML 配置、Vault/PlaceholderAPI 最小桥接、ClassLoader 隔离、Folia 差异、NMS 拒绝策略都需成表。
+4. **版本/清单/分发/管理不完整**：API 版本协商（semver 范围、WIT/native/JVM bridge 版本）、插件清单字段（authors/website/license/dependencies/softdepend/loadbefore/api-version/protocol-versions/minecraft-versions/permissions/commands/config）、签名/来源校验、市场元数据、加载状态机/失败重试/`/plugins` 管理命令、不可卸载库保留策略。
+5. **热重载边界要写死**：WASM 实例可重建；原生不卸载（Windows 锁 DLL）；JVM ClassLoader 尽力卸载；被引用服务/事件/命令需等引用释放或保留到重启（借鉴 `LibraryInUse`/`CommandsResident`）。
+6. **权限过粗**：需要世界区域读写、注册表写、事件订阅（热事件需显式声明并计预算）、协议包注入、网络/文件/系统/IPC/资源包等细粒度能力；每插件 tick 预算/内存/调用数/未完成请求上限；WASM fuel/epoch、JVM 看门狗。
+7. **“万物皆插件”边界要写死**：tick 主循环/阶段栅栏、区域所有权、分配器、帧编解码热路径、注册表 RawId 分配/快照、热事件分发、时间轮、命令缓冲应用、确定性排序、看门狗**不可插件化**；否则插件可破坏确定性与性能。
+8. **多语言与工具链**：只给 Rust SDK 会限制生态；易用层建议走 WIT 组件模型（多语言）+ 生成绑定，高性能层走核心模块批量 ABI（Rust/C 为主，组件内嵌批量内存接口）。需要 `qexed-plugin new` 模板、ABI 版本检查、打包/签名、WIT 文档生成。
+9. **缺少示例与基准验证 SDK**：至少 3 个参考插件（Bukkit 风格易用层插件；10k 僵尸 T0/T1/WASM 三版本批量 AI；红石去重中间件 + 差分测试）来证明 SDK 可用且达标。
+10. **AI 覆盖模型与市场习惯的衔接**：市场（Bukkit NMS / Forge goal / Pumpkin goal）习惯“添加/替换 goal 列表”；我们的行为槽需提供 `add_goal/remove_goal/replace_goal` 的声明式 API，编译期拍平到批量表，避免插件作者直接写 SoA。
+11. **代理/跨服/IPC/Bedrock**：代理生态需要插件消息/IPC；Bedrock 若支持需单独 API 层，否则明确范围。
+12. **协议包级事件**：反作弊/自定义 GUI/协议扩展依赖 raw packet 事件；需提供 T0/T1 级包钩子（批量/每连接中间件）而非逐包 WASM 回调。
+
+### 17.4 结论与修订：双层 SDK（Friendly + Core）+ Bukkit Bridge
+
+**结论**：现稿大方向合理，且在性能/引擎替换/批量 ABI 上强于 Pumpkin；但作为“面向 MC 市场全部插件”的 SDK 不合理——**只有高性能层，没有易用层与足够宽的事件/API 面，也没有产品化的版本/权限/分发/管理**。直接按现稿实现会出现“性能很强但生态写不了插件”。
+
+修订后的 SDK 分层：
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│ 生态层                                                       │
+│  Bukkit/Paper 桥 (T3 JVM)  │ 脚本 (T4) │ 数据包/资源包 │ 原生/WASM 第三方 │
+├─────────────────────────────────────────────────────────────┤
+│ Friendly SDK（易用层，WIT 组件模型 / 多语言 / OOP 句柄）      │
+│  Player/World/Entity/Block/Inventory/ItemStack/Text/         │
+│  Scoreboard/BossBar/GUI/Command/Permission/Scheduler/Config/ │
+│  Event(290+ 清单, priority, cancel, ignoreCancelled)/IPC     │
+│  → 内部翻译为内核命令/批量操作；热路径自动合并/降频/拒绝逐实体  │
+├─────────────────────────────────────────────────────────────┤
+│ Core SDK（高性能层，核心模块批量 ABI + 原生 C ABI/abi_stable）│
+│  批量切片、命令缓冲、订阅表、行为槽、可替换引擎、注册表写、     │
+│  协议包中间件、确定性命令、预算/看门狗                        │
+├─────────────────────────────────────────────────────────────┤
+│ Kernel（不可插件化）：tick 阶段栅栏/区域所有权/内存/帧编解码/   │
+│  注册表 RawId/时间轮/命令应用/确定性排序/看门狗/连接管理        │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**借鉴 Pumpkin（抄）**：
+- WIT 组件模型 + `@since`/package 版本 + metadata 预扫描 + AOT 缓存；
+- `PluginLoader` trait（WASM/native/JVM/script）+ 状态机 + 失败重试 + 热重载 watcher + 不可卸载保留；
+- 权限清单（fs/network/env/sys/server.shutdown + 我们的世界/注册表/热事件预算扩展）；
+- 签名/市场元数据/插件数据目录；
+- 事件清单与字段规范（以 Pumpkin 290 事件 + Bukkit 事件为底表，映射到统一内部事件）；
+- 命令树/参数类型/补全、调度器、IPC、GUI/计分板/BossBar/文本/显示实体/数据包查询/配方/附魔/属性/药水/统计/游戏规则；
+- 跨版本翻译插件注册 + 协议包事件（改为连接级中间件/批量）；
+- 内置 goal + 自定义 goal 双层 AI 模式（改为声明式 goal + 解析期拍平 + 批量 tick）。
+
+**不照抄 Pumpkin（避坑）**：
+- 逐事件/逐实体 async WASM 调用不作唯一/默认热路径模型；
+- 纯组件模型不承载热循环（组件模型只做 Friendly SDK/冷接口）；
+- 实体/世界 API 不只有逐调用句柄，必须同时有批量视图；
+- 不放弃可替换引擎/兼容档/差分测试/回退；
+- 权限不只有宿主能力，必须有世界/注册表/热事件预算/协议注入；
+- 原生 ABI 不用 Rust trait object 跨 dylib，走版本化 C ABI/abi_stable + 布局校验。
+
+**落地优先级调整**：
+1. 先定**统一内部事件/服务模型**（事件清单、字段、优先级/取消、批量形态；服务接口清单），这是 Friendly/Core/Bukkit 三层的共同底座。
+2. 先做 **Core SDK**（批量 ABI、行为槽、引擎服务、注册表、调度/命令缓冲）与 3 个基准插件，证明 5 个性能场景。
+3. 同时做 **Friendly SDK 最小面**（WIT 组件模型：事件、命令、调度、配置、世界/实体/背包/文本/计分板/BossBar 查询与操作、数据文件夹、IPC），覆盖 90% 市场插件需求；在 Friendly 层加“热路径护栏”（逐实体 tick 回调需显式开启并计预算，默认合并/降频）。
+4. 再做 **Bukkit Bridge**（基于 Friendly SDK 实现 `org.bukkit.*`/Paper 子集 + Vault/PlaceholderAPI 最小桥接 + Folia 区域调度器可选 + NMS 明确拒绝）。
+5. 最后做自定义注册表网络同步/资源包/签名分发/管理命令。
+
+### 17.5 待决策（新增）
+
+8. Friendly SDK 是否采用 WIT 组件模型（多语言、开发成本高但生态大），还是先只提供 Rust 宿主 SDK + 后续补 WIT？
+9. 是否把 Bukkit 事件/对象模型作为 Friendly SDK 的一等参考（即 Friendly API 尽量贴近 Bukkit 命名与语义），还是保持 qexed 自有命名再映射？
+10. 是否需要协议包级事件（raw packet）以及其运行时档位（仅 T0/T1 中间件，还是 T2 WASM 批量）？
+11. 是否支持 Bedrock/代理生态，还是明确只做 Java 服务端？
+12. 插件分发是否要签名/市场元数据/付费校验（Pumpkin 已有），还是先做本地清单 + 哈希校验？
+
+---
+
+## 18. 现有代码 hook 落地清单（Stage 0，2026-12-24）
+
+本轮只预留默认零行为变化的扩展点，不实现完整插件加载器；所有钩子默认 Noop/None，54 协议行为与既有测试零回退。
+
+| 位置 | 钩子 / 扩展点 | 默认行为 | 测试 |
+|---|---|---|---|
+| `crates/kernel/qexed_kernel` | `PluginManifest`（TOML/校验/能力清单）、`Plugin`/`PluginHost`（拓扑启用/禁用/回滚/失败重试）、`ServiceRegistry`（`dyn Trait` 服务）、`EventBus` + `HotEventTable<T>` + `SubscriptionMask`、`Scheduler`（6 阶段固定栅栏、`SystemDescriptor`/`DataAccess`/`CommandQueue`）、`Registry<T>`（只追加 `RawId`/freeze/快照）、`EngineSlot<T>`（Compatibility/Optimized/Differential + fallback）、`ChunkSource`/`RedstoneEngine`/`RedstoneMiddleware`/`PathPlanner`/`BehaviorTable`/`DamagePipeline`、`PluginBudget`、`PluginPaths` | 未被调用即无副作用 | `cargo test -p qexed_kernel` 14 passed |
+| `crates/network/qexed_network/src/hook.rs`、`state.rs` | `PacketHook::{on_outbound,on_inbound}`（`Ok(None)` 丢帧）、`ConnectionState::{packet_hook,set_packet_hook,clear_packet_hook}`；出站 `hook → translator`，入站 `translator → hook` | `None` 直通 | `tests/packet_hook.rs` 4 passed |
+| `crates/status/qexed_status/src/hooks.rs` | `StatusHooks::{on_status_response,on_ping}`、`handle_status_with_hooks` | `NoopStatusHooks` | `tests/status_hooks.rs` 3 passed |
+| `crates/status/qexed_login/src/hooks.rs` | `LoginHooks::{on_login_begin,on_username,on_profile,on_login_success,on_login_error}`、`handle_login_with_hooks` | `NoopLoginHooks` | `tests/login_hooks.rs` 3 passed |
+| `crates/status/qexed_configuration/src/hooks.rs` | `ConfigurationHooks::{server_brand,on_outbound_frame,on_inbound_frame}`、`handle_configuration_with_hooks`（779 权威语义，版本转译仍由 translator 完成） | `NoopConfigurationHooks` | `tests/configuration_hooks.rs` 2 passed |
+| `crates/status/qexed_play/src/hooks.rs` | `PlayHooks::{on_play_enter,tick_interval,on_tick,on_clientbound,on_serverbound,on_play_exit}`、`handle_play_with_hooks` | `NoopPlayHooks`（`tick_interval=None`，保持原阻塞读取 + `io_timeout`） | `tests/play_hooks.rs` 2 passed |
+| `crates/status/qexed_door/src/hooks.rs` | `ConnectionHooks::{on_connection_open,on_handshake,on_connection_close,packet_hook,status_hooks,login_hooks,configuration_hooks,play_hooks}`、`Door::bind_with_hooks`、`handle_connection_with_hooks` | `NoopConnectionHooks` | `tests/connection_hooks.rs` 2 passed |
+| `crates/world/qexed_world/src/hooks.rs` | `ChunkGenerationHook::{on_chunk_generated,on_chunk_decorated}`、`World::{set_hook,clear_hook}` | `hook=None` 输出逐字节不变 | `tests/chunk_hooks.rs` 1 passed |
+| `crates/config/qexed_config/src/config_path.rs` | `plugin_root_at` / `plugin_config_file_at` / `plugin_data_dir_at`（`plugins/<id>/{config,data}`，拒绝路径穿越） | 纯路径推导 | 单测 2 passed |
+| `crates/status/qexed_translate/src/chain.rs` | `TranslationChain::replace_step_shared`（插件注入 `Arc<dyn ProtocolStep>`），模块文档说明插件扩展点；连接级包改写走 `PacketHook` | 默认 Identity 链不变 | `tests/chain.rs` 9 passed |
+
+验证证据：`cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（0 failed，日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_hooks.log`）。
+
+后续阶段（未做）：按 §17.4 优先级实现统一内部事件/服务模型 → Core SDK 批量 ABI/行为槽/引擎服务/注册表/调度与命令缓冲 → Friendly SDK 最小面（WIT 组件模型）→ Bukkit Bridge → 自定义注册表同步/签名分发。
+
+---
+
+## 19. 插件系统 v1 落地（T0 静态运行时，2026-12-24）
+
+本轮在 §18 hook 预留基础上实现可用的 T0 静态插件运行时：插件发现/加载、多插件钩子聚合、统一冷事件、示例插件与插件化服务端入口；54 协议默认行为零回退。
+
+### 19.1 新增 crate
+
+| crate | 职责 |
+|---|---|
+| `crates/plugin/qexed_plugin` | `HookRegistry`（多插件钩子聚合 + `ConnectionHooks` 实现 + 冷事件发布）、`PluginLoader`/`StaticLoader`（`plugins/*/plugin.toml` 发现 + 工厂/内建清单 + 错误收集）、`PluginManager`/`LoadReport`（发现→加载→拓扑启用→退出清理） |
+| `crates/plugin/qexed_plugin_example` | 示例 T0 插件 `qexed.example`：连接/Status/登录/Play 统计、Status JSON `qexed_example` 字段、brand `qexed-example`、内嵌 `plugin.toml`、`on_cleanup` 回滚 |
+| `crates/plugin/qexed_server` | 插件化服务端入口：`QEXED_ROOT`（默认 `.`）/`QEXED_PLUGINS_DIR`（默认 `<root>/plugins`）、注册内建示例插件、加载失败仅记录不中断、`Door::bind_with_hooks(Arc::new(manager.hooks()))`、退出 `manager.shutdown()` |
+
+### 19.2 内核补强（`qexed_kernel`）
+
+- `PluginContext` 跟踪 `provided` 服务、`systems`、`subscriptions`、`cleanups`；插件启用失败/禁用/卸载时回滚（cleanup 逆序执行 → 取消冷事件订阅 → 注销 tick 系统 → 移除服务）。
+- `Scheduler::unregister` / `KernelShared::unregister_system`；`PluginHost::{disable_all,unload_all}`（逆依赖拓扑顺序）。
+- 禁用后 `registered` 重置：重新启用会重新执行 `on_register`；`Failed` 重试同样从头执行。
+- `qexed_kernel::events`：统一内部事件 `ConnectionOpened`/`HandshakeReceived`/`ConnectionClosed`/`LoginSucceeded`/`LoginFailed`/`PlayEntered`/`PlayExited`（`Event` 实现，走冷事件总线）。
+
+### 19.3 钩子聚合语义（`HookRegistry`）
+
+- 注册 API：`register_status`/`register_login`/`register_configuration`/`register_play`/`register_connection`（仅生命周期观测）/`register_packet_hook`，按插件 id upsert；`remove_plugin` 按插件 id 移除全部钩子；`clear` 清空。
+- 顺序：按注册顺序依次调用；Login `on_login_begin` 首个 `Err(reason)` 立即拒绝；Configuration `server_brand` 后注册且非 `"qexed"` 者覆盖（`Cow` 返回），无覆盖时为 `"qexed"`；Play `tick_interval` 取最小正值，`on_tick` 帧按插件顺序拼接，`on_clientbound`/`on_serverbound` 任一返回 `false` 即丢弃（仍通知其余插件）；PacketHook 链式处理，任一 `Ok(None)` 即丢帧。
+- 冷事件发布节点：连接 open/handshake/close、登录成功/失败（`LoginFailed.reason` 为 `LoginError` 显示文本）、Play enter/exit。
+- 无任何钩子时 `packet_hook()` 与各阶段 `*_hooks()` 返回 `None`，保持 `Noop*` 零行为路径。
+
+### 19.4 插件开发约定（T0）
+
+1. `Plugin::on_register` 中 `let hooks = ctx.require::<HookRegistry>()?;`（`PluginManager::new` 已将 `HookRegistry` 注册为服务）；
+2. 将实现各阶段钩子 trait 的共享状态（`Arc<T>`）注册到 `hooks`；
+3. 通过 `ctx.on_cleanup(move || { hooks.remove_plugin(&id); })` 注册回滚回调；
+4. 磁盘插件在 `<plugins_dir>/<dir>/plugin.toml` 声明清单（`runtime = "static"`），并在代码中通过 `StaticLoader::register(id, factory)` 注册工厂；内建插件用 `register_builtin(manifest, factory)`。
+
+### 19.5 测试与证据
+
+| 测试 | 结果 |
+|---|---|
+| `cargo test -p qexed_kernel` | 17 passed（新增失败回滚/重试/`disable_all`/`unload_all` 与统一事件测试） |
+| `qexed_plugin` `tests/hooks.rs` | 5 passed（聚合顺序/拒绝/品牌/tick/包钩子链/冷事件/连接观测） |
+| `qexed_plugin` `tests/manager.rs` | 3 passed（目录发现与清单错误、失败回滚与依赖阻断、重复 id/缺失依赖） |
+| `qexed_plugin_example` `tests/example.rs` | 2 passed（钩子聚合与统计、经 `Door` 的真实 TCP Status/ping 端到端） |
+| `cargo check --workspace --all-targets` | 0 |
+| `cargo test --workspace` | 0（0 failed，日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m9.log`） |
+| `cargo build -p qexed_server -p qexed_door` | 0 |
+
+### 19.6 尚未实现（后续迭代）
+
+- T1 原生 `cdylib`（版本化 C ABI/abi_stable）与 T2 WASM（wasmtime；核心模块批量 ABI + 组件模型冷接口）加载器；`PluginRuntime::Native/Wasm/Jvm/Script` 目前仅清单声明，无加载器会记录 `no plugin loader for runtime`。
+- Core SDK 批量 ABI、行为槽/引擎服务接入 tick 循环（当前仓库尚无 Play tick/ECS/世界模拟循环）、热事件批量表与基准插件。
+- 插件热重载 watcher、插件命令/配置/GUI、自定义注册表网络同步与签名分发。
+- 运行期 `PluginManager` 未做并发共享封装（启动期加载与退出清理为独占；`HookRegistry` 为 `Clone` 共享且线程安全，可跨连接并发使用）。
+
+---
+
+## 20. Core SDK v1 与基准插件落地（2026-12-24）
+
+本轮按 §17.4 优先级 2 落地 Core SDK 与 3 个基准插件，验证批量 ABI、行为槽覆盖、可替换引擎服务、注册表写与确定性命令缓冲；54 协议默认行为保持零回退。
+
+### 20.1 新增 crate
+
+| crate | 职责 |
+|---|---|
+| `crates/plugin/qexed_sdk_core` | Core SDK 门面 `CoreSdk`（`Clone` 共享）：`slot`（`SlotKind` 10 槽、`BehaviorOp::{Replace,Wrap,Add,Disable}`、优先级、同优先级 replace 冲突诊断、`MAX_WRAP_DEPTH=16`、解析期拍平 `FlatBehaviorTable` 按 `RawId * 10 + slot` 稠密索引）、`abi`（批量 ABI v1：16B header `QBA1`、`EntityRecord` 96B、`BlockRecord` 20B、缓冲复用编解码与格式校验）、`command`（`CommandBuffer`/`CoreCommand` FIFO 确定性命令，支持重入 apply）、`registry`（按 `Capabilities::allows_registry_write` 校验的只追加注册表写 API，方块/物品/实体/方块实体）、`furnace`（`FurnaceState`、`ActiveSet` 活跃位图、`FurnaceBatch`/`BlockEntityBatch` 批处理器，空闲零遍历）、`engine`（`EngineHub` 封装 ChunkSource/RedstoneEngine/PathPlanner 引擎槽 + 红石中间件链 + 热切换/回退/差分）、`remove_plugin` 回滚 |
+| `crates/plugin/qexed_bench_plugins` | 3 个基准插件（`ZombiePlugin`、`FurnacePlugin`、`RedstonePlugin`，含内嵌 `manifests/*.toml`）+ `qexed_bench` 可执行基准工具 |
+
+`qexed_plugin::PluginManager::new` 现将 `CoreSdk` 与 `HookRegistry` 一并注册为内核服务，并暴露 `core()`；退出 `shutdown()` 兜底调用 `core.clear_runtime()`。插件在 `on_register` 中 `ctx.require::<CoreSdk>()?` 取用，并在 `ctx.on_cleanup` 中 `CoreSdk::remove_plugin(&id)` 回滚行为槽、中间件、红石引擎切换与熔炉批处理器（注册表条目按只追加语义保留）。`CoreError` 实现 `Into<KernelError>` 以支持 `?`。
+
+### 20.2 内核补强（`qexed_kernel`）
+
+- `RedstoneMiddleware` 增加 `filter_scheduled_ticks` / `filter_signal_changes` 默认空操作方法，使中间件可在引擎执行前对区域批次做去重/合并/限流，而不破坏既有 `on_*` 观测实现。
+- `BlockPos` 派生 `Default`（便于紧凑状态数组初始化）。
+
+### 20.3 三个基准插件与 5 大性能场景覆盖
+
+| 插件 | 覆盖场景 | 实现要点 |
+|---|---|---|
+| `qexed.bench.zombies` | 场景 1（1 万僵尸）+ 场景 5（行为槽） | 僵尸 RawId 注册 Spawn/Tick/Damage/TargetSelect 槽；批量 AI 处理整片 `&mut [EntityState]`，按实体 id 奇偶错峰、接近目标时向命令缓冲压 `Damage`，无逐实体回调/字符串查表 |
+| `qexed.bench.furnaces` | 场景 4（100k 活跃熔炉 + 1M 空闲） | `FurnaceBatch` 活跃位图 + `BlockEntityBatch`，仅活跃项进入 tick 循环，空闲自动移出活跃集 |
+| `qexed.bench.redstone` | 场景 3（自定义注册表）+ 场景 5（引擎替换） | 按 `Capabilities::registry.write = ["acme:*"]` 写入 `acme:redstone_optimizer`；`DedupMiddleware` 计划刻去重/限流；`OptimizedSignalEngine` 替换红石主引擎并提供差分/回退基线 |
+
+热事件批量能力基于内核 `HotEventTable<T>`（按 RawId 稠密索引、整批回调，零逐实体 FFI），由 `qexed_bench hot-events` 度量。场景 2（Bukkit API 转译层）需要 JVM 桥接，当前仓库未提供，仍属未证明项（见 §20.6）。
+
+### 20.4 基准数据（`qexed_bench all --strict`，release 构建）
+
+| 场景 | 规模 | avg / tick | p99 / tick | 关键统计 |
+|---|---|---|---|---|
+| `zombies` | 10,000 实体 × 600 tick | 0.2273 ms | 0.5963 ms | 96B/entity 批量 ABI |
+| `furnaces` | 100,000 活跃 + 1,000,000 空闲 × 600 tick | 0.5089 ms | 1.0472 ms | processed 20,100,000 / produced 100,000 / active_now 0 |
+| `redstone` | 100 区域 × 128 计划刻 × 600 tick | 0.7817 ms | 1.2640 ms | signals 1,228,800 / deduped 5,222,400 / engine_ticks 2,457,600 |
+| `hot-events` | 10,000 实体 × 600 tick | 0.0224 ms | 0.0484 ms | 整批回调，零逐实体 FFI |
+| `registry-write` | 1,000 条目 | 0.728 us/entry | — | 能力清单校验 + 只追加 RawId |
+| `registry-read` | 100,000 次 RawId 查表 | 3.26 ns/lookup | — | 满足 < 5 ns 目标 |
+| `tick` | 6 阶段调度 + 10k AI + 10k 活跃熔炉 + 1024 ABI 往返 | 0.2269 ms | 0.4632 ms | 组合负载 |
+| `empty-tick` | 空调度 + 未订阅 RawId 分发 | 0.0002 ms | 0.0003 ms | 约 0.3 µs，满足 < 1 µs Stage 0 门禁 |
+
+`--strict` 为保守的 smoke 回归门禁（非设计文档 §5.7 中 8 核基准机的 20 TPS 硬件验收目标）；全部场景 `STRICT_OK`。
+
+### 20.5 测试与证据
+
+| 检查 | 结果 |
+|---|---|
+| `cargo test -p qexed_sdk_core -p qexed_kernel` | kernel 17 passed + sdk_core 11 passed（单测） |
+| `cargo test -p qexed_sdk_core --test core_sdk` | 2 passed（门面行为拍平/回滚、注册表能力校验、引擎中间件/差分/回退、熔炉批处理） |
+| `cargo test -p qexed_bench_plugins --all-targets` | 3 passed（经 `PluginManager` 加载/启用/清理、僵尸行为与 ABI 缓冲复用、熔炉与红石批次） |
+| `qexed_plugin` `tests/manager.rs` | 4 passed（新增 CoreSdk 服务注册与 shutdown 清理） |
+| `cargo check --workspace --all-targets` | 0 |
+| `cargo test --workspace` | 0（0 failed） |
+| `cargo build --release -p qexed_bench_plugins --bin qexed_bench` | 0 |
+
+### 20.6 限制与后续
+
+- 仓库仍无 Play tick/ECS/世界实体模拟循环，Core SDK 与基准插件通过独立数据切片 + `Scheduler` 调度器驱动验证，尚未接入真实服务端世界 tick；`qexed_server` 仍只加载示例插件（基准插件按需通过 `qexed_bench` 独立运行）。
+- 场景 2（Bukkit API 转译层）与 T1 原生 `cdylib` / T2 WASM ABI 落地依赖 JVM 桥与原生/WASM 加载器，本轮未实现。
+- 熔炉批处理 v1 仅覆盖熔炉单一状态切片；多类型方块实体表、自定义注册表网络同步/签名分发、热重载 watcher 留待后续迭代。

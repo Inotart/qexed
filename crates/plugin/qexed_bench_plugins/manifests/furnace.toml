@@ -1,0 +1,8 @@
+id = "qexed.bench.furnaces"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_bench_plugins::FurnacePlugin"
+
+[capabilities]
+tick_budget_ms = 5.0

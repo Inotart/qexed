@@ -1,0 +1,117 @@
+//! qexed_server：插件化服务端入口。
+//!
+//! 在 `qexed_door` 入口基础上接入插件运行时（T0 静态插件）：
+//! 1. 创建 [`StaticLoader`]，注册内建示例插件 `qexed.example`（同时支持
+//!    `<plugins_dir>/<dir>/plugin.toml` 发现的静态插件，需代码内注册对应工厂）；
+//! 2. [`PluginManager::load_all`] 发现 → 加载 → 按依赖拓扑启用 → 钩子注册；
+//!    加载失败仅记录日志，不中断服务；
+//! 3. 将 [`PluginManager::hooks`] 交给 `Door::bind_with_hooks`；
+//! 4. 服务退出时 [`PluginManager::shutdown`] 逆序禁用/卸载插件并清理钩子。
+//!
+//! 环境变量：
+//! - `QEXED_BIND`（默认 `0.0.0.0:25565`）
+//! - `QEXED_MOTD`（默认 `A Qexed Server`）
+//! - `QEXED_ONLINE_MODE`（默认 `false`；`true`/`1` 启用正版校验）
+//! - `QEXED_COMPRESSION_THRESHOLD`（默认 `256`；负数关闭压缩）
+//! - `QEXED_KICK_MESSAGE`（默认 `This server is not accepting players yet.`）
+//! - `QEXED_MIN_PROTOCOL`（默认 `4`）
+//! - `QEXED_MAX_PROTOCOL`（默认 `779`）
+//! - `QEXED_ROOT`（默认 `.`；插件数据/配置根目录，插件目录默认为 `<root>/plugins`）
+//! - `QEXED_PLUGINS_DIR`（可选；覆盖插件清单扫描目录，相对路径按当前工作目录解析）
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use qexed_auth::{AuthConfig, Authenticator};
+use qexed_door::{ConnectionHooks, Door};
+use qexed_plugin::{PluginManager, StaticLoader};
+use qexed_plugin_example::ExamplePlugin;
+use qexed_status::ServerSettings;
+use tokio::sync::watch;
+
+fn env_string(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn env_i32(name: &str, default: i32) -> Result<i32, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(raw) => raw
+            .trim()
+            .parse::<i32>()
+            .map_err(|err| format!("invalid {name} `{raw}`: {err}").into()),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" | "" => Ok(false),
+            other => Err(format!("invalid {name} `{other}` (expected true/false)").into()),
+        },
+        Err(_) => Ok(default),
+    }
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let defaults = ServerSettings::default();
+    let bind = env_string("QEXED_BIND", "0.0.0.0:25565");
+    let motd = env_string("QEXED_MOTD", &defaults.motd);
+    let online_mode = env_bool("QEXED_ONLINE_MODE", false)?;
+    let compression_threshold =
+        env_i32("QEXED_COMPRESSION_THRESHOLD", defaults.compression_threshold)?;
+    let kick_message = env_string("QEXED_KICK_MESSAGE", &defaults.kick_message);
+    let min_protocol = env_i32("QEXED_MIN_PROTOCOL", 4)?;
+    let max_protocol = env_i32("QEXED_MAX_PROTOCOL", 779)?;
+    let root = env_string("QEXED_ROOT", ".");
+    let plugins_dir = match std::env::var("QEXED_PLUGINS_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(&root).join("plugins"),
+    };
+
+    let settings = ServerSettings {
+        motd,
+        online_mode,
+        compression_threshold,
+        supported_protocols: min_protocol..=max_protocol,
+        kick_message,
+        ..defaults
+    };
+
+    // ── 插件运行时：发现 / 加载 / 启用 ──
+    let loader = StaticLoader::new();
+    loader.register_builtin(ExamplePlugin::manifest(), || Box::new(ExamplePlugin::new()))?;
+    let mut manager = PluginManager::new(&root);
+    manager.add_loader(Box::new(loader));
+    let report = manager.load_all(&plugins_dir).clone();
+    for failure in &report.failures {
+        eprintln!("qexed_server plugin error: {failure}");
+    }
+    println!(
+        "qexed_server plugins: discovered={} enabled={} failed={}",
+        report.discovered.len(),
+        report.enabled.len(),
+        report.failures.len()
+    );
+
+    // Mojang 认证器：即使 online_mode=false 也构造（只生成 RSA 密钥，不发网络请求）。
+    let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
+    let hooks: Arc<dyn ConnectionHooks> = Arc::new(manager.hooks());
+    let door = Door::bind_with_hooks(&bind, settings, authenticator, hooks).await?;
+    let local_addr = door.local_addr()?;
+    println!("qexed_server listening on {local_addr}");
+
+    // 发送端保持存活：服务一直运行直到进程被终止。
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let result = door.run(shutdown_rx).await;
+
+    // 退出清理：逆依赖顺序卸载插件并清理钩子。
+    for (id, err) in manager.shutdown() {
+        eprintln!("qexed_server plugin shutdown error: {id}: {err}");
+    }
+    result?;
+    Ok(())
+}

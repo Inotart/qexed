@@ -47,6 +47,48 @@ pub fn config_doc_path(path: &str, name: &str) -> Result<PathBuf, ConfigError> {
     Ok(dir.join(name))
 }
 
+/// 插件隔离根目录：`<base>/plugins/<plugin_id>`。
+///
+/// 插件 id 允许字母数字与 `.`、`_`、`-`（与 `qexed_kernel::PluginManifest` 一致），
+/// 拒绝路径分隔符与 `..`。
+pub fn plugin_root_at(
+    base: &std::path::Path,
+    plugin_id: &str,
+) -> Result<PathBuf, ConfigError> {
+    validate_plugin_id(plugin_id)?;
+    build_safe_path(base, &format!("plugins/{plugin_id}"))
+}
+
+/// 插件配置文件路径：`<base>/plugins/<plugin_id>/config/<name>.toml`。
+pub fn plugin_config_file_at(
+    base: &std::path::Path,
+    plugin_id: &str,
+    name: &str,
+) -> Result<PathBuf, ConfigError> {
+    validate_config_name(name)?;
+    let dir = plugin_root_at(base, plugin_id)?.join("config");
+    Ok(dir.join(format!("{name}.toml")))
+}
+
+/// 插件数据目录：`<base>/plugins/<plugin_id>/data`。
+pub fn plugin_data_dir_at(
+    base: &std::path::Path,
+    plugin_id: &str,
+) -> Result<PathBuf, ConfigError> {
+    Ok(plugin_root_at(base, plugin_id)?.join("data"))
+}
+
+fn validate_plugin_id(plugin_id: &str) -> Result<(), ConfigError> {
+    if !plugin_id.is_empty()
+        && plugin_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Ok(());
+    }
+    Err(ConfigError::InvalidName(plugin_id.to_string()))
+}
+
 fn build_safe_relative(path: &str) -> Result<PathBuf, ConfigError> {
     let sub_trimmed = path.trim_start_matches('/');
     let sub_path = std::path::Path::new(sub_trimmed);
@@ -96,4 +138,45 @@ fn build_safe_path(base: &std::path::Path, path: &str) -> Result<PathBuf, Config
     }
 
     Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_paths_are_isolated_under_plugins_dir() {
+        let base = std::path::Path::new("server");
+        assert_eq!(
+            plugin_root_at(base, "acme.zombies").unwrap(),
+            std::path::absolute(base).unwrap().join("plugins").join("acme.zombies")
+        );
+        assert_eq!(
+            plugin_config_file_at(base, "acme.zombies", "main").unwrap(),
+            std::path::absolute(base)
+                .unwrap()
+                .join("plugins")
+                .join("acme.zombies")
+                .join("config")
+                .join("main.toml")
+        );
+        assert_eq!(
+            plugin_data_dir_at(base, "acme.zombies").unwrap(),
+            std::path::absolute(base)
+                .unwrap()
+                .join("plugins")
+                .join("acme.zombies")
+                .join("data")
+        );
+    }
+
+    #[test]
+    fn plugin_paths_reject_traversal_and_bad_names() {
+        let base = std::path::Path::new("server");
+        for bad in ["", "../evil", "a/b", "a\\b", "acme zombies"] {
+            assert!(plugin_root_at(base, bad).is_err(), "should reject {bad:?}");
+        }
+        assert!(plugin_config_file_at(base, "acme.zombies", "../evil").is_err());
+        assert!(plugin_data_dir_at(base, "..").is_err());
+    }
 }

@@ -8,6 +8,8 @@
 //! 配置加载界面，但无法完整进入可游玩世界；完整 Play 世界与 764..777 Play 转译
 //! 属于后续阶段工作。
 
+pub mod hooks;
+
 use bytes::BytesMut;
 use qexed_network::error::TcpConnectError;
 use qexed_network::{Direction, PacketSink, PacketStream, Stage};
@@ -15,6 +17,8 @@ use qexed_packet::net_types::GameProfile;
 use qexed_packet_id_table::protocol_id_of_packet;
 use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+pub use hooks::{NoopPlayHooks, PlayHooks};
 
 const BASELINE_PROTOCOL: i32 = 779;
 const OVERWORLD: &str = "minecraft:overworld";
@@ -222,21 +226,108 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let _ = profile;
-    let baseline = initial_play_baseline(protocol, settings);
-    for (name, payload) in &baseline {
-        let frame = frame_of(name, payload)?;
-        sink.send_raw(frame).await?;
-    }
+    handle_play_with_hooks(packets, sink, profile, protocol, settings, &NoopPlayHooks).await
+}
+
+/// 带插件钩子的 [`handle_play`]。
+///
+/// - `on_play_enter` 在基线帧发送前调用，可改写/追加/删除基线帧；
+/// - `tick_interval` 返回 `Some` 时驱动周期 tick（`on_tick` 返回本 tick 要发送的帧）；
+/// - `on_clientbound` / `on_serverbound` 过滤双向 779 权威 Play 帧；
+/// - `on_play_exit` 在离开 Play 时调用一次。
+///
+/// 传入 [`NoopPlayHooks`] 时与 [`handle_play`] 行为完全一致（不驱动 tick、不改写帧）。
+pub async fn handle_play_with_hooks<R, W>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    profile: &GameProfile,
+    protocol: i32,
+    settings: &ServerSettings,
+    hooks: &dyn PlayHooks,
+) -> Result<(), PlayError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut baseline = initial_play_baseline(protocol, settings);
+    hooks.on_play_enter(protocol, profile, &mut baseline);
+    send_play_frames(sink, protocol, baseline, hooks).await?;
     sink.flush().await?;
 
+    let result = play_loop(packets, sink, profile, protocol, settings, hooks).await;
+    hooks.on_play_exit(protocol);
+    result
+}
+
+async fn send_play_frames<W: AsyncWrite + Unpin>(
+    sink: &mut PacketSink<W>,
+    protocol: i32,
+    frames: Vec<(&'static str, Vec<u8>)>,
+    hooks: &dyn PlayHooks,
+) -> Result<(), PlayError> {
+    for (name, mut payload) in frames {
+        if !hooks.on_clientbound(protocol, name, &mut payload) {
+            continue;
+        }
+        let frame = frame_of(name, &payload)?;
+        sink.send_raw(frame).await?;
+    }
+    Ok(())
+}
+
+async fn play_loop<R, W>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    profile: &GameProfile,
+    protocol: i32,
+    settings: &ServerSettings,
+    hooks: &dyn PlayHooks,
+) -> Result<(), PlayError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let tick_interval = hooks.tick_interval();
+    let Some(interval) = tick_interval else {
+        // 默认路径：无 tick，与原实现完全一致。
+        loop {
+            match tokio::time::timeout(settings.io_timeout, packets.read_packet()).await {
+                Err(_) => return Ok(()),
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(_)) => return Ok(()),
+                Ok(Ok(Some(mut frame))) => {
+                    // 尚未实现 Play 业务包处理；保持连接直至客户端断开或超时。
+                    let _ = hooks.on_serverbound(protocol, &mut frame);
+                }
+            }
+        }
+    };
+
+    let mut tick: u64 = 0;
+    let mut last_activity = tokio::time::Instant::now();
+    let mut next_tick = tokio::time::Instant::now() + interval;
     loop {
-        match tokio::time::timeout(settings.io_timeout, packets.read_packet()).await {
-            Err(_) => return Ok(()),
+        let now = tokio::time::Instant::now();
+        let idle_deadline = last_activity + settings.io_timeout;
+        if now >= idle_deadline {
+            return Ok(());
+        }
+        if now >= next_tick {
+            tick += 1;
+            let frames = hooks.on_tick(protocol, tick, profile);
+            send_play_frames(sink, protocol, frames, hooks).await?;
+            sink.flush().await?;
+            next_tick = tokio::time::Instant::now() + interval;
+            continue;
+        }
+        let wake = next_tick.min(idle_deadline);
+        match tokio::time::timeout(wake - now, packets.read_packet()).await {
+            Err(_) => continue,
             Ok(Ok(None)) => return Ok(()),
             Ok(Err(_)) => return Ok(()),
-            Ok(Ok(Some(_frame))) => {
-                // 尚未实现 Play 业务包处理；保持连接直至客户端断开或超时。
+            Ok(Ok(Some(mut frame))) => {
+                last_activity = tokio::time::Instant::now();
+                let _ = hooks.on_serverbound(protocol, &mut frame);
             }
         }
     }

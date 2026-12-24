@@ -1,0 +1,190 @@
+{
+  "source": "vanilla 26.4.1 server, default worldgen (features + structures enabled)",
+  "seed": 12345,
+  "preset_name": "full_flat",
+  "data_version": 5141,
+  "dimensions": {
+    "minecraft:overworld": [
+      {
+        "x": -1,
+        "z": -1,
+        "file": "c.-1.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": -2,
+        "file": "c.-1.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -1,
+        "z": 0,
+        "file": "c.-1.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -1,
+        "file": "c.-2.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": -2,
+        "file": "c.-2.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": -2,
+        "z": 0,
+        "file": "c.-2.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -1,
+        "file": "c.0.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": -2,
+        "file": "c.0.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 0,
+        "z": 0,
+        "file": "c.0.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -1,
+        "file": "c.1.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": -2,
+        "file": "c.1.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 1,
+        "z": 0,
+        "file": "c.1.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -1,
+        "file": "c.2.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": -2,
+        "file": "c.2.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 2,
+        "z": 0,
+        "file": "c.2.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -1,
+        "file": "c.3.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": -2,
+        "file": "c.3.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 3,
+        "z": 0,
+        "file": "c.3.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": -1,
+        "file": "c.4.-1.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": -2,
+        "file": "c.4.-2.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      },
+      {
+        "x": 4,
+        "z": 0,
+        "file": "c.4.0.nbt.z",
+        "non_air": 1024,
+        "leaves": 0,
+        "logs": 0
+      }
+    ],
+    "minecraft:the_nether": [],
+    "minecraft:the_end": []
+  },
+  "located": {},
+  "coverage": {
+    "overworld": {
+      "chunks": 21,
+      "total_non_air": 21504,
+      "total_leaves": 0,
+      "total_logs": 0,
+      "distinct_blocks": 4
+    }
+  }
+}

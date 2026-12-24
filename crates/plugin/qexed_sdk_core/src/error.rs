@@ -1,0 +1,29 @@
+//! Core SDK 错误类型。
+
+use qexed_kernel::{KernelError, RegistryError};
+
+/// Core SDK 操作错误。
+#[derive(Debug, thiserror::Error)]
+pub enum CoreError {
+    /// 插件能力清单不允许写入该注册表键。
+    #[error("registry write denied for key `{0}`")]
+    RegistryWriteDenied(String),
+    /// 行为槽注册非法（空目标/非法参数等）。
+    #[error("invalid behavior registration: {0}")]
+    InvalidBehavior(String),
+    /// 批量 ABI 编解码错误。
+    #[error("batch abi error: {0}")]
+    Abi(String),
+    /// 内核注册表错误。
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+    /// 内核错误（如服务缺失）。
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+}
+
+impl From<CoreError> for KernelError {
+    fn from(err: CoreError) -> Self {
+        KernelError::Plugin(err.to_string())
+    }
+}

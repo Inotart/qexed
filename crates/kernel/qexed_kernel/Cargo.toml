@@ -1,0 +1,14 @@
+[package]
+name = "qexed_kernel"
+version.workspace = true
+authors.workspace = true
+description = "Minimal plugin kernel contracts and hook points for qexed (manifest, lifecycle, services, events, scheduler, registries, engine slots)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+toml_edit = { workspace = true, features = ["serde"] }

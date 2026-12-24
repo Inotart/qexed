@@ -15,6 +15,7 @@ use bytes::BytesMut;
 use cfb8::{Decryptor, Encryptor, cipher::Array, cipher::KeyIvInit};
 
 use crate::error::TcpConnectError;
+use crate::hook::PacketHook;
 use crate::protocol::{ProtocolVersion, ProtocolVersionError};
 use crate::translator::PacketTranslator;
 
@@ -66,6 +67,9 @@ struct Inner {
     /// 可选的包转译插件：由上层在 Configuration 入口安装、进入 Play 时保持、退出时清除。
     /// 只同步短持有 `RwLock` 取出 `Arc`，绝不跨 `.await`。
     translator: RwLock<Option<Arc<dyn PacketTranslator>>>,
+    /// 可选的连接级包钩子：面向权威语义帧（translator 之前出站 / 之后入站）。
+    /// 默认 `None`，零行为变化。
+    hook: RwLock<Option<Arc<dyn PacketHook>>>,
 }
 
 /// 单条连接的共享状态。
@@ -118,6 +122,7 @@ impl ConnectionState {
                 max_packet_size: AtomicUsize::new(MAX_PACKET_SIZE),
                 encryption: Mutex::new(EncryptionState::default()),
                 translator: RwLock::new(None),
+                hook: RwLock::new(None),
             }),
         }
     }
@@ -263,11 +268,45 @@ impl ConnectionState {
         self.set_translator(None);
     }
 
+    // ---------------- optional packet hook ----------------
+
+    /// 返回当前注册的连接级包钩子（未注册时为 `None`）。
+    pub fn packet_hook(&self) -> Option<Arc<dyn PacketHook>> {
+        let guard = self
+            .inner
+            .hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    }
+
+    /// 安装或替换连接级包钩子（`None` 等价于 [`Self::clear_packet_hook`]）。
+    ///
+    /// 共享同一 `ConnectionState` 的读写两侧立即可见；锁仅在此同步调用内短暂持有。
+    pub fn set_packet_hook(&self, hook: Option<Arc<dyn PacketHook>>) {
+        let mut guard = self
+            .inner
+            .hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard = hook;
+    }
+
+    /// 清除连接级包钩子（恢复默认直通行为）。
+    pub fn clear_packet_hook(&self) {
+        self.set_packet_hook(None);
+    }
+
     /// 写侧出站转译钩子入口（压缩与加密之前）；`Ok(None)` 表示跳过该帧。
+    ///
+    /// 顺序：`PacketHook::on_outbound`（权威语义）→ `PacketTranslator::translate_outbound`（版本转译）。
     pub(crate) fn translate_outbound(
         &self,
         frame: BytesMut,
     ) -> Result<Option<BytesMut>, TcpConnectError> {
+        let Some(frame) = self.hook_outbound(frame)? else {
+            return Ok(None);
+        };
         match self.translator() {
             Some(translator) => translator
                 .translate_outbound(frame)
@@ -277,13 +316,37 @@ impl ConnectionState {
     }
 
     /// 读侧入站转译钩子入口（解密与解压之后）；`Ok(None)` 表示跳过该帧。
+    ///
+    /// 顺序：`PacketTranslator::translate_inbound`（版本转译）→ `PacketHook::on_inbound`（权威语义）。
     pub(crate) fn translate_inbound(
         &self,
         frame: BytesMut,
     ) -> Result<Option<BytesMut>, TcpConnectError> {
-        match self.translator() {
+        let frame = match self.translator() {
             Some(translator) => translator
                 .translate_inbound(frame)
+                .map_err(|err| TcpConnectError::Translation(err.to_string()))?,
+            None => Some(frame),
+        };
+        let Some(frame) = frame else {
+            return Ok(None);
+        };
+        self.hook_inbound(frame)
+    }
+
+    fn hook_outbound(&self, frame: BytesMut) -> Result<Option<BytesMut>, TcpConnectError> {
+        match self.packet_hook() {
+            Some(hook) => hook
+                .on_outbound(frame)
+                .map_err(|err| TcpConnectError::Translation(err.to_string())),
+            None => Ok(Some(frame)),
+        }
+    }
+
+    fn hook_inbound(&self, frame: BytesMut) -> Result<Option<BytesMut>, TcpConnectError> {
+        match self.packet_hook() {
+            Some(hook) => hook
+                .on_inbound(frame)
                 .map_err(|err| TcpConnectError::Translation(err.to_string())),
             None => Ok(Some(frame)),
         }
@@ -452,6 +515,7 @@ impl fmt::Debug for ConnectionState {
             .field("max_packet_size", &self.max_packet_size())
             .field("encryption_enabled", &self.is_encryption_enabled())
             .field("translator", &self.translator().is_some())
+            .field("packet_hook", &self.packet_hook().is_some())
             .finish()
     }
 }

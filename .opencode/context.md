@@ -1,11 +1,17 @@
-# 关键上下文与恢复要点（M1–M7 已完成）
+# 关键上下文（M1–M10 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
-- 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`（工作目录 `E:\code\qexed_r1`）。
-- 提交与 PR 状态（2026-12-24）：功能提交 `b6c16a20`（84 文件，+4804/−521）；已合并 `upstream/r1`（`071dba4c`，其树与本地 `124d0c48` 完全一致）生成合并提交 `53003651`（tree 与 `b6c16a20` 相同 `6f031f02…`，无代码变更）并推送 `origin/r1`。PR #34（`Inotart:r1` → `qexed:r1`，https://github.com/qexed/qexed/pull/34）已更新标题/正文，`mergeable=MERGEABLE`，`mergeStateStatus=BLOCKED`（规则集「主分支」要求 last-push 审批 / 线性历史 / Code Quality，仅允许 squash 或 rebase 合并，管理员可绕过）。未跟踪 `mappings/`（1.46 MB 临时缓存）未提交。`gh` 已重新登录为 `Inotart`（keyring 有效）。
-- 目标：映射版无头原版客户端证明全 54 协议进服；1.14.4+ 用 Mojang 官方映射、1.7.2–1.14.3 走社区 Yarn 映射；修复 1.18.2/1.17 维度 NBT；一次性并行跑完 54 协议；按版本派多 actor；不以自研客户端或帧解码冒充原版客户端，明确区分官方/社区映射。
-- 状态：`.opencode/todo.md` 40/40 叶子 `[x]`、18/18 父任务 `completed`；`.opencode/status.md` `status: completed`；无未完成工作、无阻塞；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
-- 覆盖口径：34 官方映射协议（498..=779）`mapping="mojang-official"` / `headless=Play`，39 官方版本名全扫 39/39 Play；20 社区协议（4,5,47,107,108,109,110,210,315,316,335,338,340,393,401,404,477,480,485,490）`mapping="community-yarn"` / `headless=Play[community-yarn]`，20 版本全扫 20/20 Play。「38/16」「no-mojang-mappings」旧口径作废。
-- 关键证据：`C:\Users\12198\AppData\Local\Temp\opencode\{sweep_final.log,sweep_community_final.log,matrix_final_m7.log}`；`--all-versions-parallel --jobs 8` → `54/54 passed (jobs=8, elapsed=74939ms, mapped-headless=54, official=34, community=20, no-headless=0)`；`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（0 failed）、`cargo build -p qexed_door -p qexed_protocol_test`=0。
-- 关键路径：`crates/protocol/qexed_protocol_test/{src/{headless,matrix,main,lib}.rs,headless_client/tools/community/prepare.ps1,headless_client/src/main/java/qexed/headless/HeadlessVanillaClientCommunity.java,README.md}`；社区运行库 `headless_client/build/community-libs/<V>/{flat-named-<V>.jar,flat-index-<V>.properties}`；JDK 25 `C:\Users\12198\.jdks\openjdk-25.0.2`。
-- 关键假设：离线测试跳过 Mojang 外网会话校验，在线分支由 `MockVerifier` 覆盖；社区classpath 必须含 `flat-named-<V>.jar`、`<V>` 目录与依赖 jar；重编 `qexed_door` 前先停止残留进程；`gen_codec.py` 会覆写 1.19.3 前 `assets/codec/<V>.nbt` 为 `0a000000`，恢复用 `GenCodecForVersion.java`。
-- 后续修复（1.7.2/1.7.10 刚进 Play 即断线）：根因是 1.7.x 的 `move_player_pos`/`move_player_pos_rot` 线序为 `x, y, stance, z`（33B/41B）、`keep_alive` 为 i32（4B），而 `ProtocolStepLegacyPlay` 复用 1.8+ 布局的 `verify_serverbound` 并 `ensure_consumed()`，真实 1.7.x 客户端收到 PosLook 后发 41B C06 触发 `TranslateError`，`handle_play` 收到 `Err` 立即关闭连接。已在 `crates/status/qexed_translate/src/steps/protocol_legacy_play.rs` 新增 `upgrade_g1_serverbound`（丢弃 stance 重编码为 779 布局、keep_alive i32→i64），同步更新 `tests/protocol_legacy_play.rs` 与 `qexed_protocol_test/src/client.rs` 探针 1.7.x keep_alive 载荷；实测 1.7.10 发 41B C06 后不再立即断开，持续到 10s 空闲超时。
+- 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
+- PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
+- 当前状态：M10（Core SDK v1 + 3 个基准插件）已完成并验证；`.opencode/todo.md` M10 待全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §20 已追加（本轮唯一未提交改动）；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在；无外部阻塞。
+- M10 交付物：
+  - `crates/plugin/qexed_sdk_core`：`CoreSdk` 门面、`slot`（replace/wrap/add/disable + 冲突/超深诊断 + `FlatBehaviorTable` 拍平）、`abi`（v1 16B header + 96B/20B 记录）、`command`（FIFO `CommandBuffer`）、`registry`（能力校验 + 只追加 RawId）、`furnace`（活跃位图 + `FurnaceBatch`/`BlockEntityBatch`）、`engine`（`EngineHub` 引擎槽/中间件/切换/回退/差分）、`CoreError: Into<KernelError>`。
+  - `crates/plugin/qexed_bench_plugins`：`ZombiePlugin`/`FurnacePlugin`/`RedstonePlugin`（内嵌 `manifests/*.toml`）+ `qexed_bench`（`all|zombies|furnaces|redstone|hot-events|registry|tick|empty-tick`，`--strict`/`--json`）。
+  - `qexed_kernel`：`RedstoneMiddleware` 加 `filter_scheduled_ticks`/`filter_signal_changes` 默认方法；`BlockPos: Default`。
+  - `qexed_plugin::PluginManager`：提供 `CoreSdk` 服务并暴露 `core()`；`shutdown` 调用 `core.clear_runtime()`。
+- M10 验证证据：
+  - `cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m10_final.log`）；`cargo build --release -p qexed_bench_plugins --bin qexed_bench` = 0。
+  - `qexed_kernel` 17 passed、`qexed_sdk_core` 单测 11 passed + 集成 2 passed、`qexed_bench_plugins` 集成 3 passed、`qexed_plugin` `tests/manager.rs` 4 passed。
+  - `qexed_bench all --strict`（release）全 `STRICT_OK`：10k 僵尸 p99 0.5963 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 1.0472 ms/tick；红石 12800 计划刻 p99 1.2640 ms/tick；10k 热事件 p99 0.0484 ms/tick；RawId 查表 3.26 ns；空 tick ~0.3 µs；日志 `C:\Users\12198\AppData\Local\Temp\opencode\bench_m10_release.log`。
+  - 54 协议全量测试无回退（全量 workspace 第一次运行时 `compression_disabled_all_54_protocols` 出现一次 flaky 失败，单独重跑与第二次全量均通过）。
+- 已知限制：仓库无 Play tick/ECS/世界模拟循环，Core SDK 通过独立数据切片 + `Scheduler` 验证；场景 2（Bukkit API 转译层）与 T1/T2 加载器未实现。
+- 关键约束：始终简体中文回复；代码/命令/路径原文；无人值守禁交互等待；热路径不做动态字符串/哈希查表、不做逐实体 FFI。

@@ -1,0 +1,26 @@
+[package]
+name = "qexed_plugin"
+version.workspace = true
+authors.workspace = true
+description = "Plugin runtime for qexed: loader/discovery, hook aggregation across plugins, lifecycle management"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+qexed_sdk_core.workspace = true
+qexed_door.workspace = true
+qexed_status.workspace = true
+qexed_login.workspace = true
+qexed_configuration.workspace = true
+qexed_play.workspace = true
+qexed_network.workspace = true
+qexed_packet.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

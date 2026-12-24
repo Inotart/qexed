@@ -1,0 +1,18 @@
+[package]
+name = "qexed_bench_plugins"
+version.workspace = true
+authors.workspace = true
+description = "Core SDK benchmark plugins (10k zombies, 100k furnaces, redstone optimizer) and qexed_bench CLI"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+qexed_sdk_core.workspace = true
+
+[[bin]]
+name = "qexed_bench"
+path = "src/main.rs"

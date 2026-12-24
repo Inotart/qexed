@@ -12,6 +12,11 @@
 //!   [`TranslationChain::translate_serverbound`]（v → 779 升级），出站调用
 //!   [`TranslationChain::translate_clientbound`]（779 → v 降级）。
 //! - 包名 ↔ ID 由 `qexed_packet_id_table` 的 54 协议全版本表提供。
+//!
+//! 插件扩展点：自定义协议跳通过 [`TranslationChain::register`] /
+//! [`TranslationChain::replace_step_shared`] 注入，再经
+//! [`NetworkTranslator::with_chain_for_stage`] 注册到连接；连接级包改写/丢帧
+//! 走 `qexed_network::PacketHook`（见各阶段 hook crate）。
 
 pub mod chain;
 pub mod context;

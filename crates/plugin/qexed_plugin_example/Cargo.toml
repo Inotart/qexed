@@ -1,0 +1,25 @@
+[package]
+name = "qexed_plugin_example"
+version.workspace = true
+authors.workspace = true
+description = "Example T0 static plugin for qexed plugin system"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+qexed_door.workspace = true
+qexed_status.workspace = true
+qexed_login.workspace = true
+qexed_configuration.workspace = true
+qexed_play.workspace = true
+qexed_packet.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+qexed_auth.workspace = true
+tokio.workspace = true

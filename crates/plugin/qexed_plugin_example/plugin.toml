@@ -1,0 +1,11 @@
+# qexed 示例插件清单（同时作为 T0 磁盘清单格式示例）。
+# 内建示例插件通过 `include_str!` 内嵌本清单，因此与代码保持一致。
+id = "qexed.example"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_plugin_example::ExamplePlugin"
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0
