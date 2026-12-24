@@ -1,4 +1,4 @@
-## M1: 完善 qexed_protocol_test 全版本真实客户端测试工具 | status: completed
+﻿## M1: 完善 qexed_protocol_test 全版本真实客户端测试工具 | status: completed
 ### T1.1: 实现全版本真实客户端库与 CLI | status: completed
 - [x] S1.1.1: 实现版本分类、线格式辅助与真实客户端状态机（status/login/configuration/play）
 - [x] S1.1.2: 实现本地服务器 harness 与全版本套件驱动
@@ -107,21 +107,22 @@
 
 
 
-## M10: Core SDK v1 + 3 个基准插件（批量 ABI / 行为槽 / 引擎服务 / 注册表 / 命令缓冲） | status: in_progress
-### T10.1: Core SDK crate `crates/plugin/qexed_sdk_core` | status: pending
-- [ ] S10.1.1: 行为槽覆盖语义（`SlotKind`/`BehaviorOp::{Replace,Wrap,Add,Disable}`/优先级/同优先级 replace 冲突诊断/wrap 深度上限）与解析期拍平 `BehaviorRegistry` → `FlatBehaviorTable`（按 `RawId` 稠密索引、零字符串/哈希查找）
-- [ ] S10.1.2: 批量 ABI v1（`BatchHeader {magic,abi_version,kind,count,stride}`、`EntityRecord` 96B、`BlockRecord` 20B、编码/解码与缓冲复用、格式错误校验）
-- [ ] S10.1.3: 确定性命令缓冲 `CommandBuffer`/`CoreCommand`、熔炉批量处理 `FurnaceState`/`ActiveSet`/`FurnaceBatch`/`BlockEntityBatch`、`CoreSdk` 门面（行为/注册表/引擎/熔炉批处理 + `remove_plugin` 回滚）
-- [ ] S10.1.4: 引擎服务 `EngineHub`（ChunkSource/RedstoneEngine/PathPlanner 槽、中间件链、热切换/回退/差分）；内核 `RedstoneMiddleware` 增加 `filter_scheduled_ticks`/`filter_signal_changes` 默认方法
-- [ ] S10.1.5: `qexed_sdk_core` 集成测试（行为槽、ABI、注册表能力校验、引擎/中间件、熔炉批量、命令缓冲）
-### T10.2: 基准插件 crate `crates/plugin/qexed_bench_plugins` | status: pending
-- [ ] S10.2.1: `ZombiePlugin`（行为槽 Tick/Spawn/Damage、批量 AI 脚本、10k 僵尸基准）
-- [ ] S10.2.2: `FurnacePlugin`（`BlockEntityBatch` 100k 活跃熔炉 + 1M 空闲跳过基准）
-- [ ] S10.2.3: `RedstoneOptimizerPlugin`（自定义注册表条目 + 去重中间件 + 可替换红石引擎差分/回退）
-- [ ] S10.2.4: 基准工具 `qexed_bench` 可执行（zombies/furnaces/redstone/hot-events/registry/tick，`--strict` 阈值检查）
-- [ ] S10.2.5: 基准插件集成测试（经 `PluginManager` 加载/启用/清理、CoreSdk 服务可用、行为/批处理/中间件/注册表生效与回滚）
-### T10.3: `qexed_plugin` 接入 CoreSdk | status: pending
-- [ ] S10.3.1: `PluginManager::new` 提供 `CoreSdk` 服务并暴露 `core()`；插件可在 `on_register` 中 `ctx.require::<CoreSdk>()`；测试清理回滚
-### T10.4: 验证与文档 | status: pending
-- [ ] S10.4.1: `cargo test -p qexed_kernel -p qexed_sdk_core -p qexed_bench_plugins -p qexed_plugin` 全绿；`cargo check --workspace --all-targets`；`cargo test --workspace`；运行 `qexed_bench --strict` 并记录数据
-- [ ] S10.4.2: 同步 `.opencode/todo.md`、`.opencode/context.md`、`.opencode/status.md` 与设计文档 §20（Core SDK v1 落地、基准数据、限制）
+## M10: Core SDK v1 + 3 个基准插件（批量 ABI / 行为槽 / 引擎服务 / 注册表 / 命令缓冲） | status: completed
+### T10.1: Core SDK crate `crates/plugin/qexed_sdk_core` | status: completed
+- [x] S10.1.1: 行为槽覆盖语义（`SlotKind`/`BehaviorOp::{Replace,Wrap,Add,Disable}`/优先级/同优先级 replace 冲突诊断/wrap 深度上限）与解析期拍平 `BehaviorRegistry` → `FlatBehaviorTable`（按 `RawId` 稠密索引、零字符串/哈希查找）
+- [x] S10.1.2: 批量 ABI v1（`BatchHeader {magic,abi_version,kind,count,stride}`、`EntityRecord` 96B、`BlockRecord` 20B、编码/解码与缓冲复用、格式错误校验）
+- [x] S10.1.3: 确定性命令缓冲 `CommandBuffer`/`CoreCommand`、熔炉批量处理 `FurnaceState`/`ActiveSet`/`FurnaceBatch`/`BlockEntityBatch`、`CoreSdk` 门面（行为/注册表/引擎/熔炉批处理 + `remove_plugin` 回滚）
+- [x] S10.1.4: 引擎服务 `EngineHub`（ChunkSource/RedstoneEngine/PathPlanner 槽、中间件链、热切换/回退/差分）；内核 `RedstoneMiddleware` 增加 `filter_scheduled_ticks`/`filter_signal_changes` 默认方法
+- [x] S10.1.5: `qexed_sdk_core` 集成测试（行为槽、ABI、注册表能力校验、引擎/中间件、熔炉批量、命令缓冲）
+### T10.2: 基准插件 crate `crates/plugin/qexed_bench_plugins` | status: completed
+- [x] S10.2.1: `ZombiePlugin`（行为槽 Tick/Spawn/Damage、批量 AI 脚本、10k 僵尸基准）
+- [x] S10.2.2: `FurnacePlugin`（`BlockEntityBatch` 100k 活跃熔炉 + 1M 空闲跳过基准）
+- [x] S10.2.3: `RedstoneOptimizerPlugin`（自定义注册表条目 + 去重中间件 + 可替换红石引擎差分/回退）
+- [x] S10.2.4: 基准工具 `qexed_bench` 可执行（zombies/furnaces/redstone/hot-events/registry/tick/empty-tick，`--strict`/`--json` 阈值检查）
+- [x] S10.2.5: 基准插件集成测试（经 `PluginManager` 加载/启用/清理、CoreSdk 服务可用、行为/批处理/中间件/注册表生效与回滚）
+### T10.3: `qexed_plugin` 接入 CoreSdk | status: completed
+- [x] S10.3.1: `PluginManager::new` 提供 `CoreSdk` 服务并暴露 `core()`；插件可在 `on_register` 中 `ctx.require::<CoreSdk>()`；测试清理回滚
+### T10.4: 验证与文档 | status: completed
+- [x] S10.4.1: `cargo test -p qexed_kernel -p qexed_sdk_core -p qexed_bench_plugins -p qexed_plugin` 全绿；`cargo check --workspace --all-targets`；`cargo test --workspace`；运行 `qexed_bench --strict` 并记录数据
+- [x] S10.4.2: 同步 `.opencode/todo.md`、`.opencode/context.md`、`.opencode/status.md` 与设计文档 §20（Core SDK v1 落地、基准数据、限制）
+

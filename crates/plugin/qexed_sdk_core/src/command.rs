@@ -27,10 +27,11 @@ pub enum CoreCommand {
     },
 }
 
-/// 确定性命令缓冲（FIFO）。
+/// 确定性命令缓冲（FIFO，双缓冲支持重入 apply 且稳态复用容量）。
 #[derive(Debug, Default, Clone)]
 pub struct CommandBuffer {
     commands: Vec<CoreCommand>,
+    spare: Vec<CoreCommand>,
 }
 
 impl CommandBuffer {
@@ -43,6 +44,7 @@ impl CommandBuffer {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             commands: Vec::with_capacity(capacity),
+            spare: Vec::with_capacity(capacity),
         }
     }
 
@@ -76,25 +78,27 @@ impl CommandBuffer {
         self.commands.drain(..)
     }
 
-    /// 按 FIFO 顺序应用命令；回调可继续向缓冲入队（新命令在本轮之后继续处理）。
+    /// 按 FIFO 顺序应用命令；回调可继续向缓冲入队（新命令在本轮之后按 FIFO 处理）。
+    /// 双缓冲交替复用容量，稳态不重新分配。
     pub fn apply<F>(&mut self, mut apply: F) -> usize
     where
         F: FnMut(&mut CommandBuffer, CoreCommand),
     {
         let mut applied = 0;
-        let mut pending = std::mem::take(&mut self.commands);
         loop {
-            if pending.is_empty() {
+            std::mem::swap(&mut self.commands, &mut self.spare);
+            if self.spare.is_empty() {
+                std::mem::swap(&mut self.commands, &mut self.spare);
                 break;
             }
-            for command in pending.drain(..) {
+            let mut current = std::mem::take(&mut self.spare);
+            for command in current.drain(..) {
                 apply(self, command);
                 applied += 1;
             }
-            pending = std::mem::take(&mut self.commands);
+            current.clear();
+            self.spare = current;
         }
-        // 恢复已分配容量供下一轮复用。
-        self.commands = pending;
         applied
     }
 
@@ -150,5 +154,20 @@ mod tests {
         buffer.push(CoreCommand::RemoveEntity { entity_id: 1 });
         assert_eq!(buffer.len(), 1);
         assert_eq!(buffer.drain().count(), 1);
+
+        // 连续多轮 apply（含回调重入）容量稳定。
+        let capacity = buffer.commands.capacity();
+        for _ in 0..16 {
+            buffer.push(CoreCommand::SetBlock { pos, state: 1 });
+            let applied = buffer.apply(|buffer, command| {
+                if matches!(command, CoreCommand::SetBlock { .. }) {
+                    buffer.push(CoreCommand::RemoveEntity { entity_id: 2 });
+                }
+            });
+            assert_eq!(applied, 2);
+            assert!(buffer.is_empty());
+            assert_eq!(buffer.commands.capacity(), capacity);
+            assert_eq!(buffer.spare.capacity(), capacity);
+        }
     }
 }

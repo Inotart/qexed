@@ -974,3 +974,66 @@ pub trait RedstoneMiddleware: Send + Sync {
 - Core SDK 批量 ABI、行为槽/引擎服务接入 tick 循环（当前仓库尚无 Play tick/ECS/世界模拟循环）、热事件批量表与基准插件。
 - 插件热重载 watcher、插件命令/配置/GUI、自定义注册表网络同步与签名分发。
 - 运行期 `PluginManager` 未做并发共享封装（启动期加载与退出清理为独占；`HookRegistry` 为 `Clone` 共享且线程安全，可跨连接并发使用）。
+
+---
+
+## 20. Core SDK v1 与基准插件落地（2026-12-24）
+
+本轮按 §17.4 优先级 2 落地 Core SDK 与 3 个基准插件，验证批量 ABI、行为槽覆盖、可替换引擎服务、注册表写与确定性命令缓冲；54 协议默认行为保持零回退。
+
+### 20.1 新增 crate
+
+| crate | 职责 |
+|---|---|
+| `crates/plugin/qexed_sdk_core` | Core SDK 门面 `CoreSdk`（`Clone` 共享）：`slot`（`SlotKind` 10 槽、`BehaviorOp::{Replace,Wrap,Add,Disable}`、优先级、同优先级 replace 冲突诊断、`MAX_WRAP_DEPTH=16`、解析期拍平 `FlatBehaviorTable` 按 `RawId * 10 + slot` 稠密索引）、`abi`（批量 ABI v1：16B header `QBA1`、`EntityRecord` 96B、`BlockRecord` 20B、缓冲复用编解码与格式校验）、`command`（`CommandBuffer`/`CoreCommand` FIFO 确定性命令，支持重入 apply）、`registry`（按 `Capabilities::allows_registry_write` 校验的只追加注册表写 API，方块/物品/实体/方块实体）、`furnace`（`FurnaceState`、`ActiveSet` 活跃位图、`FurnaceBatch`/`BlockEntityBatch` 批处理器，空闲零遍历）、`engine`（`EngineHub` 封装 ChunkSource/RedstoneEngine/PathPlanner 引擎槽 + 红石中间件链 + 热切换/回退/差分）、`remove_plugin` 回滚 |
+| `crates/plugin/qexed_bench_plugins` | 3 个基准插件（`ZombiePlugin`、`FurnacePlugin`、`RedstonePlugin`，含内嵌 `manifests/*.toml`）+ `qexed_bench` 可执行基准工具 |
+
+`qexed_plugin::PluginManager::new` 现将 `CoreSdk` 与 `HookRegistry` 一并注册为内核服务，并暴露 `core()`；退出 `shutdown()` 兜底调用 `core.clear_runtime()`。插件在 `on_register` 中 `ctx.require::<CoreSdk>()?` 取用，并在 `ctx.on_cleanup` 中 `CoreSdk::remove_plugin(&id)` 回滚行为槽、中间件、红石引擎切换与熔炉批处理器（注册表条目按只追加语义保留）。`CoreError` 实现 `Into<KernelError>` 以支持 `?`。
+
+### 20.2 内核补强（`qexed_kernel`）
+
+- `RedstoneMiddleware` 增加 `filter_scheduled_ticks` / `filter_signal_changes` 默认空操作方法，使中间件可在引擎执行前对区域批次做去重/合并/限流，而不破坏既有 `on_*` 观测实现。
+- `BlockPos` 派生 `Default`（便于紧凑状态数组初始化）。
+
+### 20.3 三个基准插件与 5 大性能场景覆盖
+
+| 插件 | 覆盖场景 | 实现要点 |
+|---|---|---|
+| `qexed.bench.zombies` | 场景 1（1 万僵尸）+ 场景 5（行为槽） | 僵尸 RawId 注册 Spawn/Tick/Damage/TargetSelect 槽；批量 AI 处理整片 `&mut [EntityState]`，按实体 id 奇偶错峰、接近目标时向命令缓冲压 `Damage`，无逐实体回调/字符串查表 |
+| `qexed.bench.furnaces` | 场景 4（100k 活跃熔炉 + 1M 空闲） | `FurnaceBatch` 活跃位图 + `BlockEntityBatch`，仅活跃项进入 tick 循环，空闲自动移出活跃集 |
+| `qexed.bench.redstone` | 场景 3（自定义注册表）+ 场景 5（引擎替换） | 按 `Capabilities::registry.write = ["acme:*"]` 写入 `acme:redstone_optimizer`；`DedupMiddleware` 计划刻去重/限流；`OptimizedSignalEngine` 替换红石主引擎并提供差分/回退基线 |
+
+热事件批量能力基于内核 `HotEventTable<T>`（按 RawId 稠密索引、整批回调，零逐实体 FFI），由 `qexed_bench hot-events` 度量。场景 2（Bukkit API 转译层）需要 JVM 桥接，当前仓库未提供，仍属未证明项（见 §20.6）。
+
+### 20.4 基准数据（`qexed_bench all --strict`，release 构建）
+
+| 场景 | 规模 | avg / tick | p99 / tick | 关键统计 |
+|---|---|---|---|---|
+| `zombies` | 10,000 实体 × 600 tick | 0.2273 ms | 0.5963 ms | 96B/entity 批量 ABI |
+| `furnaces` | 100,000 活跃 + 1,000,000 空闲 × 600 tick | 0.5089 ms | 1.0472 ms | processed 20,100,000 / produced 100,000 / active_now 0 |
+| `redstone` | 100 区域 × 128 计划刻 × 600 tick | 0.7817 ms | 1.2640 ms | signals 1,228,800 / deduped 5,222,400 / engine_ticks 2,457,600 |
+| `hot-events` | 10,000 实体 × 600 tick | 0.0224 ms | 0.0484 ms | 整批回调，零逐实体 FFI |
+| `registry-write` | 1,000 条目 | 0.728 us/entry | — | 能力清单校验 + 只追加 RawId |
+| `registry-read` | 100,000 次 RawId 查表 | 3.26 ns/lookup | — | 满足 < 5 ns 目标 |
+| `tick` | 6 阶段调度 + 10k AI + 10k 活跃熔炉 + 1024 ABI 往返 | 0.2269 ms | 0.4632 ms | 组合负载 |
+| `empty-tick` | 空调度 + 未订阅 RawId 分发 | 0.0002 ms | 0.0003 ms | 约 0.3 µs，满足 < 1 µs Stage 0 门禁 |
+
+`--strict` 为保守的 smoke 回归门禁（非设计文档 §5.7 中 8 核基准机的 20 TPS 硬件验收目标）；全部场景 `STRICT_OK`。
+
+### 20.5 测试与证据
+
+| 检查 | 结果 |
+|---|---|
+| `cargo test -p qexed_sdk_core -p qexed_kernel` | kernel 17 passed + sdk_core 11 passed（单测） |
+| `cargo test -p qexed_sdk_core --test core_sdk` | 2 passed（门面行为拍平/回滚、注册表能力校验、引擎中间件/差分/回退、熔炉批处理） |
+| `cargo test -p qexed_bench_plugins --all-targets` | 3 passed（经 `PluginManager` 加载/启用/清理、僵尸行为与 ABI 缓冲复用、熔炉与红石批次） |
+| `qexed_plugin` `tests/manager.rs` | 4 passed（新增 CoreSdk 服务注册与 shutdown 清理） |
+| `cargo check --workspace --all-targets` | 0 |
+| `cargo test --workspace` | 0（0 failed） |
+| `cargo build --release -p qexed_bench_plugins --bin qexed_bench` | 0 |
+
+### 20.6 限制与后续
+
+- 仓库仍无 Play tick/ECS/世界实体模拟循环，Core SDK 与基准插件通过独立数据切片 + `Scheduler` 调度器驱动验证，尚未接入真实服务端世界 tick；`qexed_server` 仍只加载示例插件（基准插件按需通过 `qexed_bench` 独立运行）。
+- 场景 2（Bukkit API 转译层）与 T1 原生 `cdylib` / T2 WASM ABI 落地依赖 JVM 桥与原生/WASM 加载器，本轮未实现。
+- 熔炉批处理 v1 仅覆盖熔炉单一状态切片；多类型方块实体表、自定义注册表网络同步/签名分发、热重载 watcher 留待后续迭代。
