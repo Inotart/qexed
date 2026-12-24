@@ -1,0 +1,19 @@
+[package]
+name = "qexed_world_plugin"
+version.workspace = true
+authors.workspace = true
+description = "Default T0 vanilla world-generation plugin (qexed_world as ChunkSource)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+qexed_nbt.workspace = true
+qexed_plugin.workspace = true
+qexed_sdk_core.workspace = true
+qexed_world.workspace = true
+
+[dev-dependencies]
+qexed_kernel.workspace = true

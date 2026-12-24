@@ -1,7 +1,9 @@
 //! qexed_server：插件化服务端入口。
 //!
 //! 在 `qexed_door` 入口基础上接入插件运行时（T0 静态插件）：
-//! 1. 创建 [`StaticLoader`]，注册内建示例插件 `qexed.example`（同时支持
+//! 1. 创建 [`StaticLoader`]，注册内建默认原版世界插件 `qexed.world.vanilla`
+//!    （`QEXED_WORLD_*` 环境变量透传；默认 `minecraft:normal` / `minecraft:overworld` /
+//!    seed `12345` / 官方 26.4.1 数据包）与内建示例插件 `qexed.example`（同时支持
 //!    `<plugins_dir>/<dir>/plugin.toml` 发现的静态插件，需代码内注册对应工厂）；
 //! 2. [`PluginManager::load_all`] 发现 → 加载 → 按依赖拓扑启用 → 钩子注册；
 //!    加载失败仅记录日志，不中断服务；
@@ -18,6 +20,10 @@
 //! - `QEXED_MAX_PROTOCOL`（默认 `779`）
 //! - `QEXED_ROOT`（默认 `.`；插件数据/配置根目录，插件目录默认为 `<root>/plugins`）
 //! - `QEXED_PLUGINS_DIR`（可选；覆盖插件清单扫描目录，相对路径按当前工作目录解析）
+//! - `QEXED_WORLD_SEED`（默认 `12345`；原版世界种子）
+//! - `QEXED_WORLD_PRESET`（默认 `minecraft:normal`；世界预设）
+//! - `QEXED_WORLD_DIMENSION`（默认 `minecraft:overworld`；维度）
+//! - `QEXED_WORLD_DATA`（可选；覆盖内嵌的官方 26.4.1 数据包根目录）
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -28,6 +34,7 @@ use qexed_door::{ConnectionHooks, Door};
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_plugin_example::ExamplePlugin;
 use qexed_status::ServerSettings;
+use qexed_world_plugin::VanillaWorldPlugin;
 use tokio::sync::watch;
 
 fn env_string(name: &str, default: &str) -> String {
@@ -82,7 +89,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     // ── 插件运行时：发现 / 加载 / 启用 ──
+    // 默认原版世界插件：`VanillaWorldPlugin::new()` 从 `QEXED_WORLD_*` 读取配置。
     let loader = StaticLoader::new();
+    loader.register_builtin(VanillaWorldPlugin::manifest(), || {
+        Box::new(VanillaWorldPlugin::new())
+    })?;
     loader.register_builtin(ExamplePlugin::manifest(), || Box::new(ExamplePlugin::new()))?;
     let mut manager = PluginManager::new(&root);
     manager.add_loader(Box::new(loader));

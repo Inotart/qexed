@@ -43,6 +43,8 @@ pub struct EngineHub {
     chunk: EngineSlot<dyn ChunkSource>,
     redstone: EngineSlot<dyn RedstoneEngine>,
     path: EngineSlot<dyn PathPlanner>,
+    chunk_owner: Option<PluginId>,
+    chunk_fallback_owner: Option<PluginId>,
     redstone_middlewares: Vec<(PluginId, Arc<dyn RedstoneMiddleware>)>,
     redstone_owner: Option<PluginId>,
 }
@@ -61,6 +63,8 @@ impl EngineHub {
             chunk: EngineSlot::new(chunk_active, chunk_fallback),
             redstone: EngineSlot::new(redstone_active, redstone_fallback),
             path: EngineSlot::new(path_active, path_fallback),
+            chunk_owner: None,
+            chunk_fallback_owner: None,
             redstone_middlewares: Vec::new(),
             redstone_owner: None,
         }
@@ -120,13 +124,32 @@ impl EngineHub {
         self.redstone.activate_fallback()
     }
 
-    /// 热切换区块引擎。
-    pub fn switch_chunk(&mut self, engine: Arc<dyn ChunkSource>, mode: EngineMode) {
+    /// 安装默认区块引擎：同时作为主实现与兼容回退实现（默认原版地形）。
+    pub fn install_chunk(
+        &mut self,
+        plugin: PluginId,
+        engine: Arc<dyn ChunkSource>,
+        mode: EngineMode,
+    ) {
+        self.chunk = EngineSlot::with_mode(engine.clone(), engine, mode);
+        self.chunk_owner = Some(plugin.clone());
+        self.chunk_fallback_owner = Some(plugin);
+    }
+
+    /// 热切换区块主引擎并记录归属插件；回退实现保持不变。
+    pub fn switch_chunk(
+        &mut self,
+        plugin: PluginId,
+        engine: Arc<dyn ChunkSource>,
+        mode: EngineMode,
+    ) {
         self.chunk.switch(engine, mode);
+        self.chunk_owner = Some(plugin);
     }
 
     /// 回退区块引擎。
     pub fn fallback_chunk(&mut self) -> Arc<dyn ChunkSource> {
+        self.chunk_owner = None;
         self.chunk.activate_fallback()
     }
 
@@ -167,9 +190,9 @@ impl EngineHub {
         }
     }
 
-    /// 移除插件安装的中间件；若红石主引擎归属该插件则回退到参考引擎。
+    /// 移除插件安装的中间件；若红石/区块主引擎或区块回退引擎归属该插件则回退到参考引擎。
     ///
-    /// 返回移除的中间件数量 + 是否重置引擎（0/1）。
+    /// 返回移除的注册项数量（中间件条数 + 引擎归属数）。
     pub fn remove_plugin(&mut self, plugin: &PluginId) -> usize {
         let before = self.redstone_middlewares.len();
         self.redstone_middlewares
@@ -180,6 +203,20 @@ impl EngineHub {
             self.redstone_owner = None;
             removed += 1;
         }
+        if self.chunk_owner.as_ref() == Some(plugin) {
+            self.chunk.activate_fallback();
+            self.chunk_owner = None;
+            removed += 1;
+        }
+        if self.chunk_fallback_owner.as_ref() == Some(plugin) {
+            self.chunk.set_fallback(Arc::new(NoopChunkSource));
+            self.chunk_fallback_owner = None;
+            if self.chunk_owner.is_none() {
+                // 当前主实现即该插件安装的回退引擎，恢复空操作默认。
+                self.chunk.activate_fallback();
+            }
+            removed += 1;
+        }
         removed
     }
 
@@ -188,6 +225,15 @@ impl EngineHub {
         self.redstone_middlewares.clear();
         if self.redstone_owner.take().is_some() {
             self.redstone.activate_fallback();
+        }
+        if self.chunk_owner.take().is_some() {
+            self.chunk.activate_fallback();
+        }
+        if self.chunk_fallback_owner.take().is_some() {
+            self.chunk.set_fallback(Arc::new(NoopChunkSource));
+            if self.chunk.mode() == EngineMode::Compatibility {
+                self.chunk.activate_fallback();
+            }
         }
     }
 }

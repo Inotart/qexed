@@ -1037,3 +1037,28 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 仓库仍无 Play tick/ECS/世界实体模拟循环，Core SDK 与基准插件通过独立数据切片 + `Scheduler` 调度器驱动验证，尚未接入真实服务端世界 tick；`qexed_server` 仍只加载示例插件（基准插件按需通过 `qexed_bench` 独立运行）。
 - 场景 2（Bukkit API 转译层）与 T1 原生 `cdylib` / T2 WASM ABI 落地依赖 JVM 桥与原生/WASM 加载器，本轮未实现。
 - 熔炉批处理 v1 仅覆盖熔炉单一状态切片；多类型方块实体表、自定义注册表网络同步/签名分发、热重载 watcher 留待后续迭代。
+
+## 21. `qexed_world` 作为默认 T0 插件接入（2026-12-24）
+
+按「`qexed_world` 作为插件接入，默认是原版地形」实现 M11：`qexed_world` 保持纯世界生成 crate，新增 `crates/plugin/qexed_world_plugin` T0 静态插件将其包装为内核 `dyn ChunkSource` 服务并安装为 `CoreSdk` 默认/回退区块引擎；`qexed_server` 内建注册该插件，启动即为原版地形，其他插件热替换后卸载即自动回退原版。
+
+### 21.1 内核与 Core SDK 补强
+
+- `qexed_kernel::EngineSlot::set_fallback`：引擎槽记录主引擎与回退引擎；`EngineHub` 新增 `chunk_owner` / `chunk_fallback_owner`、`install_chunk` / `switch_chunk` / `fallback_chunk`，并在 `remove_plugin` / `clear_runtime` 中按归属插件回滚主/回退归属。
+- `CoreSdk` 暴露 `install_chunk` / `switch_chunk` / `fallback_chunk` / `chunk_source` / `chunk_fallback` / `chunk_mode` / `chunk_generation` / `chunk_fallback_activations` / `generate_chunk(s)` 门面；新增 `facade_chunk_engine_install_switch_and_fallback` 测试。
+- `qexed_nbt` 新增 `to_vec_canonical` / `NbtIo::to_writer_canonical`：所有层级 compound key 按字典序输出（`write_compound_content_canonical` 递归），保证同一 NBT 树逐字节确定性（原 `to_vec` 行为不变）；配套单测 `canonical_to_vec_is_byte_deterministic_for_nested_compounds`。
+
+### 21.2 `qexed_world_plugin`
+
+- 内嵌清单 `plugin.toml`：`id = "qexed.world.vanilla"`、`runtime = "static"`、`provides.services = ["qexed:chunk_source"]`、`capabilities.env = ["QEXED_WORLD_DATA", "QEXED_WORLD_SEED", "QEXED_WORLD_PRESET", "QEXED_WORLD_DIMENSION"]`。
+- `WorldConfig`：`DEFAULT_SEED = 12345`、`DEFAULT_PRESET = "minecraft:normal"`、`DEFAULT_DIMENSION = "minecraft:overworld"`，默认 `VanillaData::bundled()`（官方 26.4.1 数据包），可由 `QEXED_WORLD_*` 覆盖。
+- `VanillaChunkSource`：`OnceLock` 惰性初始化，`Box::leak` 固定 `&'static VanillaData` 供 `Mutex<World<'static>>` 持有；`set_hook` / `clear_hook` 转发 `qexed_world::ChunkGenerationHook`；`generate_chunk` 返回单区块地形 NBT、`generate_chunks` 走完整 3×3 邻域 + 特征装饰流水线；输出均为 26.4.1 命名 NBT（`DataVersion=5141`，`status=minecraft:full`），可用 `decode_chunk_nbt` 解码。
+- `VanillaWorldPlugin`：`on_register` 中 `ctx.provide::<dyn ChunkSource>` + `core.install_chunk(&id, source, EngineMode::Compatibility)`（默认主引擎兼回退引擎），`on_cleanup` 调用 `core.remove_plugin(&id)` 回滚。
+
+### 21.3 服务端接入与验证证据
+
+- `qexed_server` 注册内建 `VanillaWorldPlugin::new()`（透传 `QEXED_WORLD_*`），启动 smoke：`discovered=2 enabled=2 failed=0`，惰性初始化不阻塞启动。
+- `cargo test -p qexed_world_plugin` 3 passed（`tests/vanilla_world.rs`：经 `PluginManager` 默认原版 NBT 与 `qexed_world` 直接生成逐字节一致、替换优化引擎后禁用回退原版、`ChunkGenerationHook` 生效与清除）。
+- `cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（123 个测试套件全绿，54 协议无回退）；`cargo build -p qexed_server` = 0；`qexed_bench all --strict` 全 `STRICT_OK`（10k 僵尸 p99 0.3501 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 0.8302 ms/tick；RawId 查表 3.26 ns；空 tick ~0.3 µs）。
+- 限制：`ChunkSource` 输出为命名 NBT 字节而非协议编码的区块包；`qexed_world` 的 `generate_chunk`（地形）与 `generate_chunks`（含装饰）语义差异沿袭原 crate；仓库尚无 Play tick/世界循环，区块引擎经 `CoreSdk` 门面与 `PluginManager` 验证。
+

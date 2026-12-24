@@ -44,6 +44,24 @@ impl NbtIo {
         enc.write_compound_content(map)?;
         enc.finish()
     }
+
+    /// 与 [`Self::to_writer`] 相同，但 compound 按 key 字典序输出（逐字节确定性）。
+    pub fn to_writer_canonical<W: Write>(
+        mut writer: W,
+        name: &str,
+        tag: &Tag,
+    ) -> Result<(), NbtError> {
+        let Tag::Compound(map) = tag else {
+            return Err(NbtError::Serialize(
+                "named NBT root must be Compound".into(),
+            ));
+        };
+        let mut enc = Encoder::new(&mut writer);
+        enc.write_u8(tag_id::COMPOUND)?;
+        enc.write_str(name)?;
+        enc.write_compound_content_canonical(map)?;
+        enc.finish()
+    }
 }
 
 /// Reads a named NBT file, transparently decompressing gzip.
@@ -121,4 +139,60 @@ pub fn to_vec(name: &str, tag: &Tag) -> Result<Vec<u8>, NbtError> {
     enc.write_str(name)?;
     enc.write_compound_content(map)?;
     Ok(enc.finish_owned())
+}
+
+/// [`to_vec`] 的逐字节确定性版本（所有层级 compound key 按字典序输出）。
+pub fn to_vec_canonical(name: &str, tag: &Tag) -> Result<Vec<u8>, NbtError> {
+    let Tag::Compound(map) = tag else {
+        return Err(NbtError::Serialize(
+            "named NBT root must be Compound".into(),
+        ));
+    };
+    let mut enc = Encoder::owned();
+    enc.write_u8(tag_id::COMPOUND)?;
+    enc.write_str(name)?;
+    enc.write_compound_content_canonical(map)?;
+    Ok(enc.finish_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn nested(seed: u8) -> Tag {
+        let mut inner = HashMap::new();
+        for i in 0..8u8 {
+            let k = (i + seed) % 8;
+            inner.insert(format!("k{k}"), Tag::Int(k as i32));
+        }
+        // 用真实嵌套 compound/list 覆盖递归排序路径
+        let mut list_items = Vec::new();
+        for i in 0..4u8 {
+            let mut m = HashMap::new();
+            for j in 0..6u8 {
+                let k = (j + seed + i) % 6;
+                m.insert(format!("inner{k}"), Tag::Int((k as i32) + (i as i32) * 10));
+            }
+            list_items.push(Tag::Compound(Arc::new(m)));
+        }
+        let mut root = HashMap::new();
+        root.insert(
+            "list".into(),
+            Tag::new_list(tag_id::COMPOUND, list_items).unwrap(),
+        );
+        root.insert("nested".into(), Tag::Compound(Arc::new(inner)));
+        root.insert("z".into(), Tag::String("last".into()));
+        root.insert("a".into(), Tag::Byte(1));
+        Tag::Compound(Arc::new(root))
+    }
+
+    #[test]
+    fn canonical_to_vec_is_byte_deterministic_for_nested_compounds() {
+        let a = to_vec_canonical("", &nested(0)).unwrap();
+        let b = to_vec_canonical("", &nested(5)).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(from_slice(&a).unwrap().1, nested(0));
+    }
 }

@@ -1,8 +1,15 @@
-# 关键上下文（M1–M10 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
+# 关键上下文（M1–M11 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
 - PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
-- 当前状态：M10（Core SDK v1 + 3 个基准插件）已完成并验证；`.opencode/todo.md` M10 待全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §20 已追加（本轮唯一未提交改动）；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在；无外部阻塞。
+- 当前状态：M11（`qexed_world` 作为默认 T0 插件接入）已完成并验证；`.opencode/todo.md` M1–M11 全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §21 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在；无外部阻塞。M11 改动待提交/推送。
+- M11 交付物：
+  - `crates/plugin/qexed_world_plugin`（新 workspace 成员，内嵌清单 `qexed.world.vanilla`）：`WorldConfig`（`DEFAULT_SEED=12345`/`minecraft:normal`/`minecraft:overworld`/官方 26.4.1 数据包，`QEXED_WORLD_*` 覆盖）、`VanillaChunkSource`（`OnceLock` 惰性初始化 + `Box::leak` 的 `&'static VanillaData` + `Mutex<World<'static>>` + `ChunkGenerationHook` + 命名 NBT `DataVersion=5141`）、`VanillaWorldPlugin`（`ctx.provide::<dyn ChunkSource>` + `core.install_chunk(..., EngineMode::Compatibility)`，`on_cleanup` 回滚）。
+  - `qexed_kernel` `EngineSlot::set_fallback`；`qexed_sdk_core` `EngineHub` 归属回滚与 `CoreSdk` 区块引擎门面；`qexed_nbt::to_vec_canonical` 递归确定性序列化（修复嵌套 compound 的 HashMap 迭代顺序，使插件输出与 `qexed_world` 直接生成逐字节一致）。
+  - `qexed_server` 注册内建 `VanillaWorldPlugin::new()` 并透传 `QEXED_WORLD_*`；启动 smoke `discovered=2 enabled=2 failed=0`。
+- M11 验证证据：
+  - `cargo test -p qexed_world_plugin` 3 passed（`tests/vanilla_world.rs`）；`cargo test -p qexed_nbt` 1 passed；`cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（123 套件全绿，日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m11.log`）；`cargo build -p qexed_server` = 0。
+  - `qexed_bench all --strict`（release）全 `STRICT_OK`：10k 僵尸 p99 0.3501 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 0.8302 ms/tick；红石 12800 计划刻 p99 0.9755 ms/tick；10k 热事件 p99 0.0293 ms/tick；RawId 查表 3.26 ns；空 tick ~0.3 µs；日志 `C:\Users\12198\AppData\Local\Temp\opencode\bench_m11.log`。
 - M10 交付物：
   - `crates/plugin/qexed_sdk_core`：`CoreSdk` 门面、`slot`（replace/wrap/add/disable + 冲突/超深诊断 + `FlatBehaviorTable` 拍平）、`abi`（v1 16B header + 96B/20B 记录）、`command`（FIFO `CommandBuffer`）、`registry`（能力校验 + 只追加 RawId）、`furnace`（活跃位图 + `FurnaceBatch`/`BlockEntityBatch`）、`engine`（`EngineHub` 引擎槽/中间件/切换/回退/差分）、`CoreError: Into<KernelError>`。
   - `crates/plugin/qexed_bench_plugins`：`ZombiePlugin`/`FurnacePlugin`/`RedstonePlugin`（内嵌 `manifests/*.toml`）+ `qexed_bench`（`all|zombies|furnaces|redstone|hot-events|registry|tick|empty-tick`，`--strict`/`--json`）。

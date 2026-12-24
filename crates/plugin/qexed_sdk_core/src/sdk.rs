@@ -12,7 +12,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use qexed_kernel::{
-    Capabilities, DifferentialOutcome, EngineMode, PluginId, RawId, RedstoneEngine,
+    Capabilities, ChunkSource, DifferentialOutcome, EngineMode, PluginId, RawId, RedstoneEngine,
     RedstoneMiddleware, RedstoneRegion, RegistrySnapshot,
 };
 
@@ -159,6 +159,68 @@ impl CoreSdk {
 
     // ── 引擎服务 ──
 
+    /// 安装默认区块引擎（同时作为主实现与兼容回退实现，归属插件卸载时回退）。
+    pub fn install_chunk(
+        &self,
+        plugin: &PluginId,
+        engine: Arc<dyn ChunkSource>,
+        mode: EngineMode,
+    ) {
+        self.write_engines()
+            .install_chunk(plugin.clone(), engine, mode);
+    }
+
+    /// 热切换区块主引擎并记录归属插件；参考/回退实现保持不变。
+    pub fn switch_chunk(
+        &self,
+        plugin: &PluginId,
+        engine: Arc<dyn ChunkSource>,
+        mode: EngineMode,
+    ) {
+        self.write_engines()
+            .switch_chunk(plugin.clone(), engine, mode);
+    }
+
+    /// 立即回退到区块参考/兼容引擎（通常为默认原版地形）。
+    pub fn fallback_chunk(&self) -> Arc<dyn ChunkSource> {
+        self.write_engines().fallback_chunk()
+    }
+
+    /// 当前区块主引擎。
+    pub fn chunk_source(&self) -> Arc<dyn ChunkSource> {
+        self.read_engines().chunk().active()
+    }
+
+    /// 当前区块参考/回退引擎。
+    pub fn chunk_fallback(&self) -> Arc<dyn ChunkSource> {
+        self.read_engines().chunk().fallback()
+    }
+
+    /// 区块引擎当前模式。
+    pub fn chunk_mode(&self) -> EngineMode {
+        self.read_engines().chunk().mode()
+    }
+
+    /// 区块引擎代际（每次切换递增）。
+    pub fn chunk_generation(&self) -> u64 {
+        self.read_engines().chunk().generation()
+    }
+
+    /// 区块引擎回退激活次数。
+    pub fn chunk_fallback_activations(&self) -> u64 {
+        self.read_engines().chunk().fallback_activations()
+    }
+
+    /// 用当前区块引擎生成一个区块的序列化载荷。
+    pub fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        self.chunk_source().generate_chunk(x, z)
+    }
+
+    /// 用当前区块引擎批量生成区块的序列化载荷。
+    pub fn generate_chunks(&self, targets: &[(i32, i32)]) -> Result<Vec<Vec<u8>>, String> {
+        self.chunk_source().generate_chunks(targets)
+    }
+
     /// 安装红石中间件（归属插件，`remove_plugin` 时自动移除）。
     pub fn add_redstone_middleware(&self, plugin: &PluginId, middleware: Arc<dyn RedstoneMiddleware>) {
         self.write_engines()
@@ -236,7 +298,7 @@ impl CoreSdk {
     // ── 回滚 ──
 
     /// 移除插件在 Core SDK 中的全部注册：行为槽声明（并重新拍平）、红石中间件、
-    /// 由该插件切换的红石引擎（回退参考引擎）与熔炉批处理器（恢复默认）。
+    /// 由该插件切换的红石/区块引擎（回退参考引擎）与熔炉批处理器（恢复默认）。
     ///
     /// 返回移除的注册项数量（注册表条目按只追加语义保留，不计入）。
     pub fn remove_plugin(&self, plugin: &PluginId) -> usize {

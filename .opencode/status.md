@@ -1,10 +1,20 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
 - M8 追加目标：按 `.opencode/docs/plugin-system-design.md` 在现有代码中预留默认零行为变化的插件 hook（内核基础 crate、网络包钩子、Status/Login/Configuration/Play 阶段钩子、连接入口钩子、世界生成钩子、插件配置/数据路径、转译跳扩展点），为后续「万物皆插件」实现铺路。
 - M9 追加目标：实现插件系统 v1（T0 静态插件运行时、多插件钩子聚合、统一冷事件、示例插件与 `qexed_server` 入口），保持 54 协议行为与既有测试零回退。
 - M10 追加目标：按 §17.4 优先级 2 实现 Core SDK v1（行为槽、批量 ABI、注册表写、引擎服务、命令缓冲、熔炉批处理）与 3 个基准插件 + `qexed_bench`，证明 5 大性能场景中的可落地部分（场景 1/3/4/5；场景 2 Bukkit 转译层需 JVM 桥，如实标注未证明）。
+- M11 追加目标：将 `qexed_world` 作为默认 T0 静态插件接入（`qexed.world.vanilla`），默认原版地形（官方 26.4.1 数据包、`minecraft:normal` / `minecraft:overworld`、seed `12345`），支持其他插件热替换区块引擎与卸载自动回退；`qexed_server` 默认启用。
+
+## M11 `qexed_world` 默认插件结果与证据
+
+- `qexed_kernel`：`EngineSlot::set_fallback`；`EngineHub` 新增 `chunk_owner`/`chunk_fallback_owner`、`install_chunk`/`switch_chunk`/`fallback_chunk` 与按归属插件回滚；`qexed_sdk_core`：`CoreSdk` 区块引擎门面 + `facade_chunk_engine_install_switch_and_fallback` 测试。
+- `qexed_nbt`：新增 `to_vec_canonical` / `NbtIo::to_writer_canonical`（所有层级 compound 按 key 字典序递归确定性序列化，原 `to_vec` 不变）+ 单测。
+- `crates/plugin/qexed_world_plugin`（新 workspace 成员）：内嵌清单 `qexed.world.vanilla`、`WorldConfig`（`QEXED_WORLD_*` 环境变量）、`VanillaChunkSource`（`OnceLock` 惰性初始化 + `Box::leak` 的 `&'static VanillaData` + `Mutex<World<'static>>` + `ChunkGenerationHook` + 26.4.1 命名 NBT `DataVersion=5141`）、`VanillaWorldPlugin`（`on_register` 提供 `dyn ChunkSource` 并安装为默认/回退区块引擎，`on_cleanup` 回滚）。
+- `qexed_server`：注册内建 `VanillaWorldPlugin::new()` 并透传 `QEXED_WORLD_*`；启动 smoke `discovered=2 enabled=2 failed=0`（惰性初始化，不阻塞启动）。
+- 测试与全量：`cargo test -p qexed_world_plugin` 3 passed（经 `PluginManager` 默认原版 NBT 与 `qexed_world` 直接生成逐字节一致、替换/回退、`ChunkGenerationHook`）；`cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（123 套件全绿，54 协议无回退）；`cargo build -p qexed_server` = 0；`qexed_bench all --strict` 全 `STRICT_OK`（10k 僵尸 p99 0.3501 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 0.8302 ms/tick；RawId 查表 3.26 ns；空 tick ~0.3 µs）。
+- 文档同步：`.opencode/docs/plugin-system-design.md` §21、`.opencode/todo.md`、`.opencode/context.md`。
 
 ## M10 Core SDK v1 与基准插件结果与证据
 

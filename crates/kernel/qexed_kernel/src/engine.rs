@@ -103,6 +103,11 @@ impl<T: ?Sized> EngineSlot<T> {
         self.active.clone()
     }
 
+    /// 替换参考/回退实现（不改变当前主实现与模式）。
+    pub fn set_fallback(&mut self, fallback: Arc<T>) {
+        self.fallback = fallback;
+    }
+
     /// 差分运行：同一输入分别交给主实现与参考实现并比较结果。
     pub fn differential<In, Out, F, G>(
         &self,

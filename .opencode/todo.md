@@ -126,3 +126,18 @@
 - [x] S10.4.1: `cargo test -p qexed_kernel -p qexed_sdk_core -p qexed_bench_plugins -p qexed_plugin` 全绿；`cargo check --workspace --all-targets`；`cargo test --workspace`；运行 `qexed_bench --strict` 并记录数据
 - [x] S10.4.2: 同步 `.opencode/todo.md`、`.opencode/context.md`、`.opencode/status.md` 与设计文档 §20（Core SDK v1 落地、基准数据、限制）
 
+## M11: `qexed_world` 作为默认 T0 插件接入（原版地形） | status: completed
+### T11.1: `qexed_kernel` / `qexed_sdk_core` 区块引擎槽与归属回滚 | status: completed
+- [x] S11.1.1: `EngineSlot::set_fallback`；`EngineHub::install_chunk` / `switch_chunk`（记录归属插件）/ `fallback_chunk` 与 `remove_plugin` / `clear_runtime` 回滚
+- [x] S11.1.2: `CoreSdk` 暴露 `install_chunk` / `switch_chunk` / `fallback_chunk` / `generate_chunk(s)` / `chunk_mode` 等门面方法并补测试
+### T11.2: `qexed_world_plugin` T0 静态插件 | status: completed
+- [x] S11.2.1: 新建 crate `crates/plugin/qexed_world_plugin`（内嵌清单 `qexed.world.vanilla`、默认原版 `minecraft:normal` / `minecraft:overworld` / 官方 26.4.1 数据包、seed 与数据根可配置）
+- [x] S11.2.2: `VanillaChunkSource` 实现 `dyn ChunkSource`（惰性初始化、单区块地形与批量全流程装饰、NBT 载荷、`ChunkGenerationHook` 支持、可解码校验；`qexed_nbt::to_vec_canonical` 递归确定性序列化）
+- [x] S11.2.3: `VanillaWorldPlugin` 在 `on_register` 提供 `dyn ChunkSource` 服务并安装为 `CoreSdk` 默认/回退区块引擎，`on_cleanup` 回滚
+### T11.3: `qexed_server` 默认接入与文档 | status: completed
+- [x] S11.3.1: `qexed_server` 注册内建 `qexed.world.vanilla` 插件并透传世界配置环境变量
+- [x] S11.3.2: 同步 `.opencode/docs/plugin-system-design.md` §21、todo/context/status
+### T11.4: 验证 | status: completed
+- [x] S11.4.1: `qexed_world_plugin` 集成测试（经 `PluginManager` 默认原版地形、引擎替换/回退、`ChunkGenerationHook`、NBT 与 `qexed_world` 直接生成一致）
+- [x] S11.4.2: `cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo build -p qexed_server`、运行 `qexed_bench all --strict` 无回退
+

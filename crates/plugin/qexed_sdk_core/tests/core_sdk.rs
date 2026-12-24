@@ -240,3 +240,48 @@ fn facade_engine_middleware_differential_fallback_and_furnace_rollback() {
     assert_eq!(commands.len(), 1);
     assert_eq!(commands.apply(|_, _| {}), 1);
 }
+
+struct TaggedChunkSource(&'static str);
+
+impl qexed_kernel::ChunkSource for TaggedChunkSource {
+    fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        Ok(format!("{}:{x},{z}", self.0).into_bytes())
+    }
+}
+
+#[test]
+fn facade_chunk_engine_install_switch_and_fallback() {
+    let sdk = CoreSdk::new();
+    let vanilla = PluginId::new("qexed.world.vanilla");
+    let optimizer = PluginId::new("acme.fast_chunk");
+
+    sdk.install_chunk(
+        &vanilla,
+        Arc::new(TaggedChunkSource("vanilla")),
+        EngineMode::Compatibility,
+    );
+    assert_eq!(sdk.chunk_mode(), EngineMode::Compatibility);
+    assert_eq!(sdk.generate_chunk(1, 2).unwrap(), b"vanilla:1,2");
+    assert_eq!(sdk.generate_chunks(&[(0, 0)]).unwrap(), vec![b"vanilla:0,0".to_vec()]);
+    assert_eq!(sdk.chunk_fallback().generate_chunk(0, 0).unwrap(), b"vanilla:0,0");
+
+    // 优化插件热切换主引擎，回退仍为原版。
+    sdk.switch_chunk(
+        &optimizer,
+        Arc::new(TaggedChunkSource("optimized")),
+        EngineMode::Optimized,
+    );
+    assert_eq!(sdk.chunk_mode(), EngineMode::Optimized);
+    assert_eq!(sdk.generate_chunk(1, 2).unwrap(), b"optimized:1,2");
+    assert_eq!(sdk.chunk_fallback().generate_chunk(1, 2).unwrap(), b"vanilla:1,2");
+
+    // 优化插件卸载 → 自动回退原版地形。
+    assert_eq!(sdk.remove_plugin(&optimizer), 1);
+    assert_eq!(sdk.chunk_mode(), EngineMode::Compatibility);
+    assert_eq!(sdk.chunk_fallback_activations(), 1);
+    assert_eq!(sdk.generate_chunk(1, 2).unwrap(), b"vanilla:1,2");
+
+    // 默认原版插件自身卸载 → 引擎回到空操作默认。
+    assert_eq!(sdk.remove_plugin(&vanilla), 1);
+    assert!(sdk.generate_chunk(1, 2).is_err());
+}

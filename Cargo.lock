@@ -1193,6 +1193,7 @@ dependencies = [
  "qexed_plugin",
  "qexed_plugin_example",
  "qexed_status",
+ "qexed_world_plugin",
  "tokio",
 ]
 
@@ -1250,6 +1251,17 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+]
+
+[[package]]
+name = "qexed_world_plugin"
+version = "0.0.1"
+dependencies = [
+ "qexed_kernel",
+ "qexed_nbt",
+ "qexed_plugin",
+ "qexed_sdk_core",
+ "qexed_world",
 ]
 
 [[package]]
