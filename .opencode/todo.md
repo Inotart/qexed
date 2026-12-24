@@ -70,3 +70,58 @@
 - [x] S7.4.1: 20 个协议逐版 `--headless-self-test` 实测进服成功（20/20 outcome=Play），并记录社区映射版本来源（`sweep_community_final.log`）
 - [x] S7.4.2: `cargo check/test --workspace`、`--all-versions-parallel --jobs 8`（54/54 且 34 官方 + 20 社区 headless=Play）与文档同步
 
+## M8: 为「万物皆插件」预留现有代码 hook（插件系统 Stage 0） | status: completed
+### T8.1: 内核基础 crate（qexed_kernel） | status: completed
+- [x] S8.1.1: 新建 `crates/kernel/qexed_kernel`（manifest/plugin/service/event/schedule/registry/engine/budget/paths/error）并接入 workspace 成员与依赖
+- [x] S8.1.2: `cargo test -p qexed_kernel` 14 passed / 0 failed（manifest 2、service 2、event 2、schedule 2、registry 1、engine 1、budget 1、paths 1、plugin 2）
+### T8.2: 网络与 Status 阶段钩子 | status: completed
+- [x] S8.2.1: `qexed_network` 新增 `PacketHook`（hook → translator 出站 / translator → hook 入站，`Ok(None)` 丢帧）与 `ConnectionState::{packet_hook,set_packet_hook,clear_packet_hook}`；`tests/packet_hook.rs` 4 passed
+- [x] S8.2.2: `qexed_status` 新增 `StatusHooks`（status JSON / pong time 改写）+ `handle_status_with_hooks`；`tests/status_hooks.rs` 3 passed
+### T8.3: Login / Configuration / Play 阶段钩子 | status: completed
+- [x] S8.3.1: `qexed_login` 新增 `LoginHooks`（begin 拒绝 / username / profile / success / error）+ `handle_login_with_hooks`；`tests/login_hooks.rs` 3 passed
+- [x] S8.3.2: `qexed_configuration` 新增 `ConfigurationHooks`（brand / 出站帧改写 / 入站帧观测）+ `handle_configuration_with_hooks`；`tests/configuration_hooks.rs` 2 passed
+- [x] S8.3.3: `qexed_play` 新增 `PlayHooks`（enter / tick_interval / on_tick / clientbound / serverbound / exit）+ `handle_play_with_hooks`，默认 `tick_interval=None` 保持原阻塞路径；`tests/play_hooks.rs` 2 passed
+### T8.4: 连接入口、世界、配置与转译扩展点 | status: completed
+- [x] S8.4.1: `qexed_door` 新增 `ConnectionHooks`（open/handshake/close、packet_hook、status/login/configuration/play 钩子）与 `Door::bind_with_hooks` / `handle_connection_with_hooks`；`tests/connection_hooks.rs` 2 passed
+- [x] S8.4.2: `qexed_world` 新增 `ChunkGenerationHook`（on_chunk_generated / on_chunk_decorated）+ `World::{set_hook,clear_hook}`；`tests/chunk_hooks.rs` 1 passed（无钩子/清钩子输出一致）
+- [x] S8.4.3: `qexed_config` 新增 `plugin_root_at` / `plugin_config_file_at` / `plugin_data_dir_at`（隔离到 `plugins/<id>/{config,data}`，拒绝路径穿越）；单测 2 passed
+- [x] S8.4.4: `qexed_translate` 新增 `TranslationChain::replace_step_shared` 供插件注入 `Arc<dyn ProtocolStep>`，模块文档补充插件扩展点；`tests/chain.rs` 9 passed
+### T8.5: 全量验证与文档同步 | status: completed
+- [x] S8.5.1: `cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（0 failed，含 54 协议 flow 回归与全部新 hook 测试）
+- [x] S8.5.2: 更新 `.opencode/todo.md`、`.opencode/context.md`、`.opencode/status.md` 与 `.opencode/docs/plugin-system-design.md`（§18 hook 落地清单）
+
+## M9: 实现插件系统 v1（T0 插件运行时 + 钩子聚合 + 统一事件 + 服务端接入） | status: completed
+### T9.1: 内核生命周期回滚与统一事件 | status: completed
+- [x] S9.1.1: `PluginContext` 跟踪 systems/subscriptions/cleanups 并回滚；`Scheduler::unregister`；修复 disable→re-enable 与失败重试（`registered` 重置）；新增 `disable_all` / `unload_all`；`cargo test -p qexed_kernel` 17 passed（新增失败回滚/重试/卸载全部/逆序禁用测试）
+- [x] S9.1.2: `qexed_kernel::events` 统一内部事件（`ConnectionOpened`/`HandshakeReceived`/`ConnectionClosed`/`LoginSucceeded`/`LoginFailed`/`PlayEntered`/`PlayExited`）与冷事件总线测试（`events::tests` 1 passed）
+### T9.2: qexed_plugin 运行时 crate | status: completed
+- [x] S9.2.1: `HookRegistry` 聚合 `ConnectionHooks` 与各阶段钩子（多插件顺序、Login 首错拒绝、PacketHook 链与丢帧、brand 后注册覆盖、tick 间隔取最小/帧拼接、clientbound/serverbound 任一丢帧、连接生命周期观测、冷事件发布、按插件 id 移除）；`tests/hooks.rs` 5 passed
+- [x] S9.2.2: `PluginLoader` trait + `StaticLoader`（工厂注册 + 内建清单）+ `plugins/*/plugin.toml` 目录发现/错误收集 + `PluginManager` 生命周期与失败回滚/退出清理；`tests/manager.rs` 3 passed
+- [x] S9.2.3: `ConfigurationHooks::server_brand` 改为 `Cow<'_, str>` 以支持多插件聚合；同步 `qexed_configuration` 流程与测试
+### T9.3: 示例插件与服务端入口 | status: completed
+- [x] S9.3.1: `qexed_plugin_example` 示例 T0 插件（连接/Status/登录/Play 统计 + Status JSON `qexed_example` 字段 + brand `qexed-example` + 内嵌示例清单 `plugin.toml` + cleanup 回滚）；`tests/example.rs` 2 passed（含经 `Door` 的真实 TCP Status 端到端）
+- [x] S9.3.2: `qexed_server` 可执行入口（`QEXED_ROOT`/`QEXED_PLUGINS_DIR` 环境变量 + 内建示例插件 + 加载 `plugins/` + `Door::bind_with_hooks` + 退出 `shutdown` 清理）；`cargo build -p qexed_server` = 0
+### T9.4: 测试与文档 | status: completed
+- [x] S9.4.1: 单元/集成测试（kernel 回滚、hooks 聚合、loader/manager、示例插件、Door 端到端 status）全部通过
+- [x] S9.4.2: `cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（0 failed，日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m9.log`）；同步 todo/context/status/设计文档 §19
+
+
+
+## M10: Core SDK v1 + 3 个基准插件（批量 ABI / 行为槽 / 引擎服务 / 注册表 / 命令缓冲） | status: in_progress
+### T10.1: Core SDK crate `crates/plugin/qexed_sdk_core` | status: pending
+- [ ] S10.1.1: 行为槽覆盖语义（`SlotKind`/`BehaviorOp::{Replace,Wrap,Add,Disable}`/优先级/同优先级 replace 冲突诊断/wrap 深度上限）与解析期拍平 `BehaviorRegistry` → `FlatBehaviorTable`（按 `RawId` 稠密索引、零字符串/哈希查找）
+- [ ] S10.1.2: 批量 ABI v1（`BatchHeader {magic,abi_version,kind,count,stride}`、`EntityRecord` 96B、`BlockRecord` 20B、编码/解码与缓冲复用、格式错误校验）
+- [ ] S10.1.3: 确定性命令缓冲 `CommandBuffer`/`CoreCommand`、熔炉批量处理 `FurnaceState`/`ActiveSet`/`FurnaceBatch`/`BlockEntityBatch`、`CoreSdk` 门面（行为/注册表/引擎/熔炉批处理 + `remove_plugin` 回滚）
+- [ ] S10.1.4: 引擎服务 `EngineHub`（ChunkSource/RedstoneEngine/PathPlanner 槽、中间件链、热切换/回退/差分）；内核 `RedstoneMiddleware` 增加 `filter_scheduled_ticks`/`filter_signal_changes` 默认方法
+- [ ] S10.1.5: `qexed_sdk_core` 集成测试（行为槽、ABI、注册表能力校验、引擎/中间件、熔炉批量、命令缓冲）
+### T10.2: 基准插件 crate `crates/plugin/qexed_bench_plugins` | status: pending
+- [ ] S10.2.1: `ZombiePlugin`（行为槽 Tick/Spawn/Damage、批量 AI 脚本、10k 僵尸基准）
+- [ ] S10.2.2: `FurnacePlugin`（`BlockEntityBatch` 100k 活跃熔炉 + 1M 空闲跳过基准）
+- [ ] S10.2.3: `RedstoneOptimizerPlugin`（自定义注册表条目 + 去重中间件 + 可替换红石引擎差分/回退）
+- [ ] S10.2.4: 基准工具 `qexed_bench` 可执行（zombies/furnaces/redstone/hot-events/registry/tick，`--strict` 阈值检查）
+- [ ] S10.2.5: 基准插件集成测试（经 `PluginManager` 加载/启用/清理、CoreSdk 服务可用、行为/批处理/中间件/注册表生效与回滚）
+### T10.3: `qexed_plugin` 接入 CoreSdk | status: pending
+- [ ] S10.3.1: `PluginManager::new` 提供 `CoreSdk` 服务并暴露 `core()`；插件可在 `on_register` 中 `ctx.require::<CoreSdk>()`；测试清理回滚
+### T10.4: 验证与文档 | status: pending
+- [ ] S10.4.1: `cargo test -p qexed_kernel -p qexed_sdk_core -p qexed_bench_plugins -p qexed_plugin` 全绿；`cargo check --workspace --all-targets`；`cargo test --workspace`；运行 `qexed_bench --strict` 并记录数据
+- [ ] S10.4.2: 同步 `.opencode/todo.md`、`.opencode/context.md`、`.opencode/status.md` 与设计文档 §20（Core SDK v1 落地、基准数据、限制）

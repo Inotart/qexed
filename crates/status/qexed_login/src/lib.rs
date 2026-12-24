@@ -47,6 +47,10 @@ use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
+pub mod hooks;
+
+pub use hooks::{LoginHooks, NoopLoginHooks};
+
 /// 4..=763 全部 38 个「Login 原生直进 Play」协议集合
 /// （P2 G1/G2 4/5/47 + 340 + P0 G3..G6 共 20 个 + P1 NBT 族 G7..G13 共 14 个）。
 pub const DIRECT_PLAY_PROTOCOLS: &[i32] = &[
@@ -91,6 +95,9 @@ pub enum LoginError {
     /// 内部状态提交点拒绝非法跃迁或底层加密安装失败（正常情况下不可达）。
     #[error(transparent)]
     StateCommit(#[from] LoginStateError),
+    /// 插件在 [`LoginHooks::on_login_begin`] 中拒绝登录。
+    #[error("login rejected: {0}")]
+    Rejected(String),
 }
 
 impl LoginError {
@@ -390,11 +397,42 @@ pub async fn handle_login<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     authenticator: &Arc<Authenticator>,
     peer_ip: Option<IpAddr>,
 ) -> Result<LoginOutcome, LoginError> {
-    match handle_login_inner(packets, sink, settings, authenticator, peer_ip).await {
-        Ok(outcome) => Ok(outcome),
+    handle_login_with_hooks(
+        packets,
+        sink,
+        settings,
+        authenticator,
+        peer_ip,
+        &NoopLoginHooks,
+    )
+    .await
+}
+
+/// 带插件钩子的 [`handle_login`]。
+///
+/// 钩子可拒绝登录、改写用户名与游戏档案，并观测成功/失败；
+/// 传入 [`NoopLoginHooks`] 时与 [`handle_login`] 行为完全一致。
+pub async fn handle_login_with_hooks<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    authenticator: &Arc<Authenticator>,
+    peer_ip: Option<IpAddr>,
+    hooks: &dyn LoginHooks,
+) -> Result<LoginOutcome, LoginError> {
+    let protocol = sink
+        .effective_protocol()
+        .map(|protocol| protocol as i32)
+        .unwrap_or(-1);
+    match handle_login_inner(packets, sink, settings, authenticator, peer_ip, hooks).await {
+        Ok(outcome) => {
+            hooks.on_login_success(protocol, &outcome);
+            Ok(outcome)
+        }
         Err(err) => {
             // 走当前连接状态（明文 / 已启用加密；压缩若有）通知客户端，失败则忽略。
             let _ = send_login_disconnect(sink, &err.disconnect_text()).await;
+            hooks.on_login_error(protocol, &err);
             Err(err)
         }
     }
@@ -406,11 +444,13 @@ async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     settings: &ServerSettings,
     authenticator: &Arc<Authenticator>,
     peer_ip: Option<IpAddr>,
+    hooks: &dyn LoginHooks,
 ) -> Result<LoginOutcome, LoginError> {
     let protocol = sink.effective_protocol()? as i32;
     if !settings.supported_protocols.contains(&protocol) {
         return Err(LoginError::UnsupportedProtocol(protocol));
     }
+    hooks.on_login_begin(protocol).map_err(LoginError::Rejected)?;
 
     // 单一状态提交点：与 sink/packets 共享同一 ConnectionState，阶段从 Plain 起。
     let mut commit = LoginStateCommit::new(sink.connection_state());
@@ -425,6 +465,7 @@ async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 authenticator,
                 peer_ip,
                 protocol,
+                hooks,
             )
             .await
         }
@@ -437,6 +478,7 @@ async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 authenticator,
                 peer_ip,
                 protocol,
+                hooks,
             )
             .await
         }
@@ -449,6 +491,7 @@ async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 authenticator,
                 peer_ip,
                 protocol,
+                hooks,
             )
             .await
         }
@@ -461,6 +504,7 @@ async fn handle_login_inner<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                 authenticator,
                 peer_ip,
                 protocol,
+                hooks,
             )
             .await
         }
@@ -476,6 +520,7 @@ async fn read_hello_username<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     sink: &PacketSink<W>,
     settings: &ServerSettings,
     protocol: i32,
+    hooks: &dyn LoginHooks,
 ) -> Result<String, LoginError> {
     use qexed_protocol::packets::hello::{
         HelloLayout4, HelloLayout5, HelloLayout6, HelloLayout7, HelloLayout8,
@@ -505,6 +550,8 @@ async fn read_hello_username<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         764..=779 => decode_payload::<HelloLayout8>(&payload)?.username,
         other => return Err(LoginError::UnsupportedProtocol(other)),
     };
+    let mut username = username;
+    hooks.on_username(protocol, &mut username);
     Ok(username)
 }
 
@@ -522,10 +569,11 @@ async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     authenticator: &Arc<Authenticator>,
     peer_ip: Option<IpAddr>,
     protocol: i32,
+    hooks: &dyn LoginHooks,
 ) -> Result<LoginOutcome, LoginError> {
-    let username = read_hello_username(packets, sink, settings, protocol).await?;
+    let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
-    let profile = if settings.online_mode {
+    let mut profile = if settings.online_mode {
         online_rsa_auth(
             packets,
             sink,
@@ -540,6 +588,7 @@ async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     } else {
         offline_profile(&username)
     };
+    hooks.on_profile(protocol, &mut profile);
 
     let threshold = settings.compression_threshold;
     // 协议 4/5（1.7.2–1.7.10）的 login.clientbound ID 表不含 minecraft:login_compression，
@@ -628,8 +677,9 @@ async fn handle_login_immediate_kick<R: AsyncRead + Unpin, W: AsyncWrite + Unpin
     authenticator: &Arc<Authenticator>,
     peer_ip: Option<IpAddr>,
     protocol: i32,
+    hooks: &dyn LoginHooks,
 ) -> Result<LoginOutcome, LoginError> {
-    let username = read_hello_username(packets, sink, settings, protocol).await?;
+    let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
     if settings.online_mode {
         // 旧 RSA 流程：发送加密请求 → 读 key 响应 → 启用加密 → 会话校验。
@@ -662,10 +712,11 @@ async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + U
     authenticator: &Arc<Authenticator>,
     peer_ip: Option<IpAddr>,
     protocol: i32,
+    hooks: &dyn LoginHooks,
 ) -> Result<LoginOutcome, LoginError> {
-    let username = read_hello_username(packets, sink, settings, protocol).await?;
+    let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
-    let profile = if settings.online_mode {
+    let mut profile = if settings.online_mode {
         online_rsa_auth(
             packets,
             sink,
@@ -680,6 +731,7 @@ async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + U
     } else {
         offline_profile(&username)
     };
+    hooks.on_profile(protocol, &mut profile);
 
     // 压缩：`login_compression` 本身不压缩，发送后共享状态才启用压缩。
     let threshold = settings.compression_threshold;
@@ -909,6 +961,7 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     authenticator: &Arc<Authenticator>,
     peer_ip: Option<IpAddr>,
     protocol: i32,
+    hooks: &dyn LoginHooks,
 ) -> Result<LoginOutcome, LoginError> {
     use qexed_protocol::packets::apply_options::ApplyOptionsLayout1;
     use qexed_protocol::packets::key::{KeyLayout1, KeyLayout6};
@@ -917,7 +970,7 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     use qexed_protocol::packets::setup_compression::SetupCompressionLayout1;
 
     // 1) hello（username + player_uuid）
-    let username = read_hello_username(packets, sink, settings, protocol).await?;
+    let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
     // 2) 生成 X25519 会话密钥对与盐，发送 key CB（明文）
     let key_pair = SessionKeyPair::generate()?;
@@ -966,7 +1019,7 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     }
 
     // 4) 离线档案 / 在线校验 authentication_digest（此时仍未启用加密，失败为明文断开）
-    let profile = if should_authenticate {
+    let mut profile = if should_authenticate {
         match tokio::time::timeout(
             settings.session_verify_timeout,
             authenticator.verify_session_with_hash(
@@ -984,6 +1037,7 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     } else {
         offline_profile(&username)
     };
+    hooks.on_profile(protocol, &mut profile);
 
     // 5) apply_options{ENCRYPTION}（明文）→ 读 options_applied（明文）→ 启用分方向加密。
     sink.send_by_name(

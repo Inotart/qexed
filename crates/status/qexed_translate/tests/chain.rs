@@ -234,6 +234,26 @@ fn replace_step_overrides_default_identity_step_without_registration_order_trick
 }
 
 #[test]
+fn replace_step_shared_accepts_plugin_arc_step() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let step: Arc<dyn ProtocolStep> = Arc::new(RecordingStep::new(772, 773, log.clone()));
+    let mut chain = TranslationChain::with_default_identity_chain();
+    chain.replace_step_shared(772, 773, step);
+    assert_eq!(chain.step_count(), 53);
+    let path = chain.find_path(772, 779).unwrap();
+    assert_eq!((path[0].from_version(), path[0].to_version()), (772, 773));
+    let mut ctx = TranslationContext::new(772);
+    let mut packet = TranslatedPacket::new(
+        "minecraft:probe",
+        Stage::Play,
+        Direction::Serverbound,
+        BytesMut::new(),
+    );
+    path[0].translate_serverbound(&mut packet, &mut ctx).unwrap();
+    assert_eq!(*log.lock().unwrap(), vec!["sb:772->773"]);
+}
+
+#[test]
 fn builder_excluding_identity_pairs_accepts_real_step() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let chain = TranslationChain::builder()

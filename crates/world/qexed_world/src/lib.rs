@@ -22,6 +22,7 @@ pub mod decoration;
 pub mod density;
 pub mod error;
 pub mod generator;
+pub mod hooks;
 pub mod material;
 pub mod math;
 pub mod noise;
@@ -29,6 +30,9 @@ pub mod region;
 pub mod volume;
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+pub use hooks::{ChunkGenerationHook, NoopChunkGenerationHook};
 
 use crate::chunk::Chunk;
 use crate::data::VanillaData;
@@ -52,6 +56,7 @@ pub struct World<'a> {
     pub preset: String,
     pub seed: i64,
     pub features: FeatureRegistry,
+    pub hook: Option<Arc<dyn ChunkGenerationHook>>,
 }
 
 impl<'a> World<'a> {
@@ -85,11 +90,22 @@ impl<'a> World<'a> {
             preset: preset.to_string(),
             seed,
             features,
+            hook: None,
         })
     }
 
+    /// 安装区块生成钩子（替换已有钩子）。
+    pub fn set_hook(&mut self, hook: Arc<dyn ChunkGenerationHook>) {
+        self.hook = Some(hook);
+    }
+
+    /// 移除区块生成钩子，恢复默认生成行为。
+    pub fn clear_hook(&mut self) {
+        self.hook = None;
+    }
+
     pub fn generate_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> WorldResult<Chunk> {
-        chunk::generate_chunk(
+        let mut chunk = chunk::generate_chunk(
             self.data,
             &mut self.generator,
             &self.rule,
@@ -97,7 +113,11 @@ impl<'a> World<'a> {
             self.seed,
             chunk_x,
             chunk_z,
-        )
+        )?;
+        if let Some(hook) = &self.hook {
+            hook.on_chunk_generated(chunk_x, chunk_z, &mut chunk)?;
+        }
+        Ok(chunk)
     }
 
     /// Generates terrain for one chunk (biomes + terrain + heightmaps only).
@@ -173,9 +193,12 @@ impl<'a> World<'a> {
         }
         let mut out = Vec::with_capacity(targets.len());
         for &(cx, cz) in targets {
-            let c = all.remove(&(cx, cz)).ok_or_else(|| {
+            let mut c = all.remove(&(cx, cz)).ok_or_else(|| {
                 crate::error::WorldError::Data(format!("missing generated chunk ({cx},{cz})"))
             })?;
+            if let Some(hook) = &self.hook {
+                hook.on_chunk_decorated(cx, cz, &mut c)?;
+            }
             out.push(c);
         }
         Ok(out)

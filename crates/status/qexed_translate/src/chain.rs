@@ -59,13 +59,18 @@ impl TranslationChain {
     ///
     /// 移除所有匹配的旧跳后重建索引，再注册新跳，不依赖 BFS 注册顺序。
     pub fn replace_step<S: ProtocolStep + 'static>(&mut self, from: i32, to: i32, step: S) {
+        self.replace_step_shared(from, to, Arc::new(step));
+    }
+
+    /// 以共享句柄替换 `(from, to)` 段上的跳，供插件复用已构建的 `Arc<dyn ProtocolStep>`。
+    pub fn replace_step_shared(&mut self, from: i32, to: i32, step: Arc<dyn ProtocolStep>) {
         self.steps
             .retain(|s| s.from_version() != from || s.to_version() != to);
         self.index.clear();
         for (i, s) in self.steps.iter().enumerate() {
             self.index.entry(s.from_version()).or_default().push(i);
         }
-        self.register(step);
+        self.register_shared(step);
     }
 
     /// 已注册跳数量。

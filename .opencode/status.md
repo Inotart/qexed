@@ -1,7 +1,37 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7 完成）
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
+- M8 追加目标：按 `.opencode/docs/plugin-system-design.md` 在现有代码中预留默认零行为变化的插件 hook（内核基础 crate、网络包钩子、Status/Login/Configuration/Play 阶段钩子、连接入口钩子、世界生成钩子、插件配置/数据路径、转译跳扩展点），为后续「万物皆插件」实现铺路。
+- M9 追加目标：实现插件系统 v1（T0 静态插件运行时、多插件钩子聚合、统一冷事件、示例插件与 `qexed_server` 入口），保持 54 协议行为与既有测试零回退。
+
+## M9 插件系统 v1（T0）结果与证据
+
+- 内核 `qexed_kernel`：`PluginContext` 记录服务/系统/冷事件订阅/清理回调并在失败/禁用/卸载时回滚（cleanup 逆序 → 取消订阅 → 注销系统 → 移除服务）；`Scheduler::unregister` / `KernelShared::unregister_system`；`PluginHost::{disable_all,unload_all}`；禁用后重新启用重新执行 `on_register`；`events` 模块统一内部事件（`ConnectionOpened`/`HandshakeReceived`/`ConnectionClosed`/`LoginSucceeded`/`LoginFailed`/`PlayEntered`/`PlayExited`）；`cargo test -p qexed_kernel` 17 passed。
+- `qexed_configuration`：`ConfigurationHooks::server_brand` 改为 `Cow<'_, str>`（默认仍 `"qexed"`，多插件聚合可返回合成品牌）；流程与既有测试同步。
+- `crates/plugin/qexed_plugin`（新 workspace 成员）：
+  - `HookRegistry`：聚合 Status/Login/Configuration/Play/Connection 生命周期/PacketHook；实现 `ConnectionHooks` 接入 `Door`；在连接 open/handshake/close、登录成功/失败、Play enter/exit 发布统一冷事件；支持按插件 id 移除（`remove_plugin`）与清空；`tests/hooks.rs` 5 passed。
+  - `loader`：`PluginLoader` trait、`StaticLoader`（磁盘 `plugins/*/plugin.toml` + 工厂注册 + 内建清单）、`Discovery`/`LoadFailure` 错误收集；`tests/manager.rs` 3 passed。
+  - `manager`：`PluginManager`（提供 `HookRegistry` 服务、发现→加载→依赖拓扑启用、单插件失败不影响独立插件、`shutdown` 逆序卸载并清钩子）；`LoadReport`。
+- `crates/plugin/qexed_plugin_example`：示例 T0 插件（连接/Status/登录/Play 统计、Status JSON `qexed_example` 字段、brand `qexed-example`、内嵌清单 `plugin.toml`、`on_cleanup` 移除钩子）；`tests/example.rs` 2 passed（含经 `Door` 的真实 TCP Status/ping 端到端）。
+- `crates/plugin/qexed_server`：插件化服务端入口（`QEXED_ROOT`/`QEXED_PLUGINS_DIR`，注册内建示例插件并加载 `plugins/`，`Door::bind_with_hooks(Arc::new(manager.hooks()))`，退出 `manager.shutdown()`）。
+- 全量验证：`cargo check --workspace --all-targets` → `CHECK_EXIT=0`；`cargo test --workspace` → `TEST_EXIT=0`（0 failed，日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m9.log`）；`cargo build -p qexed_server -p qexed_door` → `BUILD_EXIT=0`。
+- 文档同步：`.opencode/docs/plugin-system-design.md` §19、`.opencode/todo.md`、`.opencode/context.md`。M8/M9 改动均尚未提交。
+
+## M8 插件 hook 预留结果与证据
+
+- `crates/kernel/qexed_kernel`（新 workspace 成员）：`manifest`/`plugin`/`service`/`event`/`schedule`/`registry`/`engine`/`budget`/`paths`/`error`；`cargo test -p qexed_kernel` 14 passed。
+- `qexed_network` `PacketHook` + `ConnectionState` 钩子：`tests/packet_hook.rs` 4 passed。
+- `qexed_status` `StatusHooks` + `handle_status_with_hooks`：`tests/status_hooks.rs` 3 passed。
+- `qexed_login` `LoginHooks` + `handle_login_with_hooks`：`tests/login_hooks.rs` 3 passed。
+- `qexed_configuration` `ConfigurationHooks` + `handle_configuration_with_hooks`：`tests/configuration_hooks.rs` 2 passed。
+- `qexed_play` `PlayHooks`（enter/tick/exit/clientbound/serverbound）+ `handle_play_with_hooks`：`tests/play_hooks.rs` 2 passed。
+- `qexed_door` `ConnectionHooks` + `Door::bind_with_hooks` / `handle_connection_with_hooks`：`tests/connection_hooks.rs` 2 passed。
+- `qexed_world` `ChunkGenerationHook` + `World::{set_hook,clear_hook}`：`tests/chunk_hooks.rs` 1 passed（约 68s）。
+- `qexed_config` `plugin_root_at` / `plugin_config_file_at` / `plugin_data_dir_at`：单测 2 passed。
+- `qexed_translate` `TranslationChain::replace_step_shared`：`tests/chain.rs` 9 passed。
+- 全量：`cargo check --workspace --all-targets` → EXIT=0；`cargo test --workspace` → EXIT=0（0 failed；日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_hooks.log`）。
+- 所有 hook 默认 Noop/None 零行为变化；M8 改动尚未提交。
 
 ## 覆盖口径（54/54 映射版无头原版客户端进服）
 

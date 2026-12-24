@@ -896,6 +896,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_bench_plugins"
+version = "0.0.1"
+dependencies = [
+ "qexed_kernel",
+ "qexed_plugin",
+ "qexed_sdk_core",
+]
+
+[[package]]
 name = "qexed_config"
 version = "0.3.0"
 dependencies = [
@@ -972,6 +981,15 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "qexed_kernel"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "thiserror",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1085,6 +1103,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_plugin"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_configuration",
+ "qexed_door",
+ "qexed_kernel",
+ "qexed_login",
+ "qexed_network",
+ "qexed_packet",
+ "qexed_play",
+ "qexed_sdk_core",
+ "qexed_status",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "qexed_plugin_example"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_auth",
+ "qexed_configuration",
+ "qexed_door",
+ "qexed_kernel",
+ "qexed_login",
+ "qexed_packet",
+ "qexed_play",
+ "qexed_plugin",
+ "qexed_status",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "qexed_protocol"
 version = "0.0.1"
 dependencies = [
@@ -1119,6 +1174,26 @@ dependencies = [
  "thiserror",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "qexed_sdk_core"
+version = "0.0.1"
+dependencies = [
+ "qexed_kernel",
+ "thiserror",
+]
+
+[[package]]
+name = "qexed_server"
+version = "0.0.1"
+dependencies = [
+ "qexed_auth",
+ "qexed_door",
+ "qexed_plugin",
+ "qexed_plugin_example",
+ "qexed_status",
+ "tokio",
 ]
 
 [[package]]

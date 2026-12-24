@@ -11,7 +11,9 @@ pub mod error;
 
 pub use config::Config;
 
-pub use config_path::config_doc_path;
+pub use config_path::{
+    config_doc_path, plugin_config_file_at, plugin_data_dir_at, plugin_root_at,
+};
 #[cfg(feature = "global-root")]
 pub use config_path::config_path;
 #[cfg(feature = "global-root")]

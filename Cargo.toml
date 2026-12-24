@@ -9,6 +9,8 @@ members = [
     "crates/protocol/*",
     "crates/status/*",
     "crates/world/*",
+    "crates/kernel/*",
+    "crates/plugin/*",
 ]
 [workspace.package]
 version = "0.0.1"
@@ -48,6 +50,10 @@ qexed_door.path = "crates/status/qexed_door"
 qexed_play.path = "crates/status/qexed_play"
 qexed_translate = { path = "crates/status/qexed_translate" }
 qexed_world.path = "crates/world/qexed_world"
+qexed_kernel.path = "crates/kernel/qexed_kernel"
+qexed_plugin.path = "crates/plugin/qexed_plugin"
+qexed_plugin_example.path = "crates/plugin/qexed_plugin_example"
+qexed_sdk_core.path = "crates/plugin/qexed_sdk_core"
 
 serde = { "version" = "1", features = ["derive"] }
 serde_json = { "version" = "1" }

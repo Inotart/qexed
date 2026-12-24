@@ -1,0 +1,17 @@
+[package]
+name = "qexed_server"
+version.workspace = true
+authors.workspace = true
+description = "Plugin-enabled qexed server entrypoint (loads plugins/ and wires hooks into Door)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_auth.workspace = true
+qexed_door.workspace = true
+qexed_plugin.workspace = true
+qexed_plugin_example.workspace = true
+qexed_status.workspace = true
+tokio.workspace = true

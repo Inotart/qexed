@@ -10,6 +10,7 @@
 //!   （`Tag::Compound{"text": reason}`）。
 
 mod flow;
+pub mod hooks;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,7 +20,8 @@ use qexed_network::error::TcpConnectError;
 use qexed_network::{Direction, PacketSink, Stage};
 use tokio::io::AsyncWrite;
 
-pub use flow::handle_configuration;
+pub use flow::{handle_configuration, handle_configuration_with_hooks};
+pub use hooks::{ConfigurationHooks, NoopConfigurationHooks};
 
 /// Configuration 阶段错误。
 #[derive(Debug, thiserror::Error)]

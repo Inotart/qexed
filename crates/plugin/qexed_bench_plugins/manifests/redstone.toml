@@ -1,0 +1,9 @@
+id = "qexed.bench.redstone"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_bench_plugins::RedstonePlugin"
+
+[capabilities]
+"registry.write" = ["acme:*"]
+tick_budget_ms = 5.0

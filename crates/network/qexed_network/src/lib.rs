@@ -1,6 +1,7 @@
 mod bind;
 pub mod config;
 pub mod error;
+pub mod hook;
 mod packet_read;
 mod packet_write;
 pub mod protocol;
@@ -18,6 +19,7 @@ pub use protocol::{
 };
 pub use qexed_packet_id_table::{Direction, Stage};
 pub use state::ConnectionState;
+pub use hook::PacketHook;
 pub use translator::PacketTranslator;
 pub struct Animate {
     pub entity_id: VarInt,

@@ -19,6 +19,10 @@ use qexed_packet::error::PacketError;
 use qexed_packet::{PacketCodec, PacketReader};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub mod hooks;
+
+pub use hooks::{NoopStatusHooks, StatusHooks};
+
 // ─────────────────────────── 共享配置 ───────────────────────────
 
 /// 服务端流程共享配置（status / login / configuration / door 共用，放本叶子 crate 避免环依赖）。
@@ -122,6 +126,19 @@ pub async fn handle_status<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     sink: &mut PacketSink<W>,
     settings: &ServerSettings,
 ) -> Result<(), StatusError> {
+    handle_status_with_hooks(packets, sink, settings, &NoopStatusHooks).await
+}
+
+/// 带插件钩子的 [`handle_status`]。
+///
+/// 钩子可改写 `status_response` JSON 与 `pong_response` 回显时间；
+/// 传入 [`NoopStatusHooks`] 时与 [`handle_status`] 行为完全一致。
+pub async fn handle_status_with_hooks<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    hooks: &dyn StatusHooks,
+) -> Result<(), StatusError> {
     use qexed_protocol::packets::ping_request::PingRequest1_20_2StatusServerbound;
     use qexed_protocol::packets::pong_response::PongResponse1_20_2StatusClientbound;
     use qexed_protocol::packets::status_request::StatusRequest1_20_2StatusServerbound;
@@ -147,7 +164,7 @@ pub async fn handle_status<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let game_version = qexed_packet_id_table::game_version_of_protocol(protocol as u32)
         .unwrap_or("unknown")
         .to_string();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "version": {
             "name": game_version,
             "protocol": protocol,
@@ -162,6 +179,7 @@ pub async fn handle_status<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         },
         "enforcesSecureChat": false,
     });
+    hooks.on_status_response(protocol, &mut body);
     sink.send_by_name(
         "minecraft:status_response",
         Stage::Status,
@@ -190,7 +208,8 @@ pub async fn handle_status<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             actual: id,
         });
     }
-    let ping: PingRequest1_20_2StatusServerbound = decode_payload(payload)?;
+    let mut ping: PingRequest1_20_2StatusServerbound = decode_payload(payload)?;
+    hooks.on_ping(protocol, &mut ping.time);
     sink.send_by_name(
         "minecraft:pong_response",
         Stage::Status,
