@@ -128,6 +128,7 @@ fn vanilla_26_4_1_real_main_with_agent_enters_play() {
         port,
         mc_dir,
         asset_index,
+        gui_mode: "none".to_string(), // 保留真实 SDL 窗口与渲染管线，仅跳过新手引导屏
         timeout_ms: 90_000,
         stop_after_chunks: 2,
         ..Default::default()
@@ -135,13 +136,34 @@ fn vanilla_26_4_1_real_main_with_agent_enters_play() {
     .expect("run real 26.4.1 Main with -javaagent");
 
     eprintln!("real client agent: {}", report.summary());
+    // 优先输出自动诊断：失败时直接指出窗口不存在、卡在哪个状态机阶段、缺哪个协议事件。
+    if let Some(diagnosis) = report.diagnose() {
+        panic!("real client failed to enter world: {diagnosis}\n{}", report.summary());
+    }
     assert!(report.transform_errors.is_empty(), "agent transform failed: {:?}", report.transform_errors);
-    assert!(report.gui_blocks > 0, "agent must intercept GUI: {}", report.summary());
+    assert!(report.gui_blocks > 0, "agent must intercept initial screens: {}", report.summary());
+    assert_eq!(
+        report.window_suppressed, 0,
+        "real SDL window must not be suppressed: {}",
+        report.summary()
+    );
+    assert!(
+        report.window_shown > 0 && report.ok,
+        "real SDL window must exist (handle != 0, size > 0): {}",
+        report.summary()
+    );
     assert!(
         report.level_chunk_handlers > 0,
         "real client must handle level chunk: {}",
         report.summary()
     );
+    assert!(
+        report.game_event_types.iter().any(|t| t == "LEVEL_CHUNKS_LOAD_START"),
+        "server must send LEVEL_CHUNKS_LOAD_START(13): {}",
+        report.summary()
+    );
+    assert!(report.level_load_started > 0, "LevelLoadTracker must advance: {}", report.summary());
+    assert!(report.client_loaded, "client must set clientLoaded=true: {}", report.summary());
     // 26.4.1 客户端收到 LEVEL_CHUNKS_LOAD_START(13) 后才会通过 LevelLoadTracker
     // 发出 ServerboundPlayerLoadedPacket，解除「加载地形中」画面；
     // 缺少该事件会一直卡住直到 30s 超时断开。

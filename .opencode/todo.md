@@ -184,3 +184,9 @@
 ### T15.2: 回归验证与交付 | status: completed
 - [x] S15.2.1: `play_break_place.rs` 断言 `player_loaded > 0` 并端到端通过；重建重启 `127.0.0.1:25580` release 服务；全量验证并同步文档提交推送
 
+## M16: 自动化测试工具加固（真实窗口探针 + 自动诊断） | status: in_progress
+### T16.1: 捕获「窗口不存在」与精确失败诊断 | status: in_progress
+- [x] S16.1.1: Agent `Window.show()` 探针（`window_shown`/`window_suppressed`）、`client_loaded`、`game_event type`，默认 `guiMode=none`
+- [x] S16.1.2: `AgentReport` 窗口字段与 `diagnose_events()` 分阶段根因诊断、5 个单元测试、启动卡死有界重试
+- [x] S16.1.3: 全量验证（`cargo check`/`cargo test --workspace`/`qexed_bench --strict`），同步文档并提交推送
+

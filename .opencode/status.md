@@ -1,4 +1,4 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）+ 自动化测试工具加固：真实窗口探针与自动诊断（M16）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
@@ -9,6 +9,12 @@
 - M12 追加目标：推进 Play 阶段，使玩家可以放置和破坏方块；由 `CoreSdk` 当前区块引擎驱动 26.4.1（779）原生可玩世界，官方映射 codec 逐字节验证，54 协议零回归。
 - M13 追加目标：推进「走遍地图都能正常加载」，实现动态流式加载/卸载；修复真实 26.4.1 PCL 客户端进服 `No value with id 135`（`LevelChunkSection.readBiomes`）崩溃，补齐官方 section 级验证。
 - M14 追加目标：启动真正的 `net.minecraft.client.main.Main` 进程，用 `-javaagent` 注入钩子拦截 GUI、监听全部包事件并捕获报错，端到端复验 M13 修复。
+
+## M16 测试工具加固结果与证据
+
+- 窗口探针：Agent 默认 `guiMode=none`（保留真实 SDL 窗口与渲染，仅跳过新手引导屏），`Window.show()` 插桩发 `window_shown`（含 SDL `handle`、`width x height`、`framebuffer` 尺寸），noop 路径发 `window_suppressed`；新增 `client_loaded` 与 `ClientboundGameEventPacket type=<NAME>` 语义字段。
+- 自动诊断：`AgentReport` 增加 `window_shown` / `window_suppressed` / `window_detail` / `attempts`，`ok` 要求真实窗口有效且 `player_loaded > 0`；`diagnose_events()` 按「窗口 → 启动/资源加载 → 连接/收包 → LEVEL_CHUNKS_LOAD_START(13) → loadingPacketsReceived → setClientLoaded(true) → ServerboundPlayerLoadedPacket」给出具体根因；仅对 Windows SDL/Vulkan 启动阶段卡死自动重试一次。5 个纯函数单元测试覆盖各分支。
+- 验证：`cargo test -p qexed_protocol_test --lib client_agent` 5 passed；`cargo test -p qexed_server --test play_break_place` 2 passed（`outcome=player_loaded events=224 enter=105 out=40 chunks=2 loaded=2 client_loaded=true level_load_started=1 game_events=["LEVEL_CHUNKS_LOAD_START", "LEVEL_CHUNKS_LOAD_START"] gui_blocks=1 attempts=1 window=1 window_suppressed=0 window_detail="...handle=2149654695696 size=854x480 fb=854x480" errors=49 crashes=0 uncaught=0`，`agent_e2e_window_probe_final.log`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（99 套件、0 failed，含真实 Agent E2E，`workspace_test_m16_final.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m16_final.log`）。
 
 ## M15 修复「卡在加载地形中」结果与证据
 

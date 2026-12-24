@@ -162,6 +162,7 @@ pub struct RealClientAgentOptions {
     pub java_home: Option<PathBuf>,
     /// 已编译的 agent jar；为 `None` 时自动构建到临时目录。
     pub agent_jar: Option<PathBuf>,
+    /// `none`（默认）：保留真实窗口与渲染，仅跳过新手引导屏；`window`：noop 窗口显示以无头运行；`screen`：禁用 GUI 渲染。
     pub gui_mode: String,
     pub timeout_ms: u64,
     /// 达到该收包数即认为已进服并解码完区块，提前结束（0 表示等到超时）。
@@ -182,7 +183,7 @@ impl Default for RealClientAgentOptions {
             asset_index: "26.4.1".to_string(),
             java_home: None,
             agent_jar: None,
-            gui_mode: "window".to_string(),
+            gui_mode: "none".to_string(),
             timeout_ms: 90_000,
             stop_after_chunks: 0,
         }
@@ -209,7 +210,14 @@ pub struct AgentReport {
     pub packet_outs: usize,
     pub level_chunk_handlers: usize,
     pub player_loaded: usize,
+    pub client_loaded: bool,
+    pub level_load_started: usize,
+    pub game_event_types: Vec<String>,
     pub gui_blocks: usize,
+    pub attempts: usize,
+    pub window_shown: usize,
+    pub window_suppressed: usize,
+    pub window_detail: String,
     pub packet_errors: Vec<String>,
     pub crashes: Vec<String>,
     pub uncaught: Vec<String>,
@@ -222,14 +230,21 @@ pub struct AgentReport {
 impl AgentReport {
     pub fn summary(&self) -> String {
         format!(
-            "outcome={} events={} enter={} out={} chunks={} loaded={} gui_blocks={} errors={} crashes={} uncaught={}",
+            "outcome={} events={} enter={} out={} chunks={} loaded={} client_loaded={} level_load_started={} game_events={:?} gui_blocks={} attempts={} window={} window_suppressed={} window_detail={:?} errors={} crashes={} uncaught={}",
             self.outcome,
             self.events,
             self.packet_enters,
             self.packet_outs,
             self.level_chunk_handlers,
             self.player_loaded,
+            self.client_loaded,
+            self.level_load_started,
+            self.game_event_types,
             self.gui_blocks,
+            self.attempts,
+            self.window_shown,
+            self.window_suppressed,
+            self.window_detail,
             self.packet_errors.len(),
             self.crashes.len(),
             self.uncaught.len()
@@ -243,6 +258,120 @@ impl AgentReport {
             .filter(|e| !e.contains("RunningOnDifferentThreadException"))
             .collect()
     }
+
+    /// 对失败给出可直接定位的根因；成功返回 `None`。
+    pub fn diagnose(&self) -> Option<String> {
+        diagnose_events(&self.key_events)
+    }
+}
+
+fn is_player_loaded(event: &AgentEvent) -> bool {
+    (event.event_type == "packet_out" && event.detail.contains("ServerboundPlayerLoadedPacket"))
+        || (event.event_type == "method_enter"
+            && event.detail.contains("ClientPacketListener.notifyPlayerLoaded"))
+}
+
+/// 解析 `window_shown` 事件里的 SDL 句柄与尺寸（`handle=<i64> size=<w>x<h>`）。
+fn parse_window_detail(detail: &str) -> Option<(i64, u32, u32)> {
+    let handle = detail
+        .split("handle=")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse::<i64>()
+        .ok()?;
+    let size = detail.split("size=").nth(1)?.split_whitespace().next()?;
+    let (w, h) = size.split_once('x')?;
+    Some((handle, w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+}
+
+fn diagnose_window_events(events: &[AgentEvent]) -> Option<String> {
+    if let Some(e) = events.iter().find(|e| e.event_type == "window_suppressed") {
+        return Some(format!("real SDL window suppressed (no window exists): {}", e.detail));
+    }
+    if let Some(e) = events.iter().find(|e| e.event_type == "window_shown") {
+        match parse_window_detail(&e.detail) {
+            Some((handle, w, h)) if handle != 0 && w > 0 && h > 0 => None,
+            _ => Some(format!("real SDL window invalid (no usable window): {}", e.detail)),
+        }
+    } else if events.iter().any(|e| e.event_type == "agent_start") {
+        Some("real SDL window was never shown (Window.show not reached)".to_string())
+    } else {
+        None
+    }
+}
+
+/// 纯函数诊断：根据 Agent 事件流判断客户端为何没有解除「加载地形中」。
+///
+/// 这样测试失败时直接输出根因（例如漏发 `LEVEL_CHUNKS_LOAD_START(13)`、窗口被 noop 抑制），
+/// 而不是只报一个笼统的断言失败。
+fn diagnose_events(events: &[AgentEvent]) -> Option<String> {
+    for (kind, label) in [
+        ("crash", "client crash"),
+        ("uncaught_exception", "uncaught exception"),
+    ] {
+        if let Some(e) = events.iter().find(|e| e.event_type == kind) {
+            return Some(format!("{label}: {}", e.detail));
+        }
+    }
+    if let Some(e) = events
+        .iter()
+        .find(|e| e.event_type == "packet_error" && !e.detail.contains("RunningOnDifferentThreadException"))
+    {
+        return Some(format!("packet handler error: {}", e.detail));
+    }
+    if !events.iter().any(|e| e.event_type == "agent_start") {
+        return Some("agent did not start".to_string());
+    }
+    if let Some(window_diag) = diagnose_window_events(events) {
+        return Some(window_diag);
+    }
+    if !events.iter().any(|e| {
+        e.event_type == "method_enter" && e.detail.contains("Minecraft.onGameLoadFinished")
+    }) && !events.iter().any(|e| e.event_type == "gui_blocked") {
+        return Some(
+            "client stalled before game load finished (bootstrap/resource loading; no connection attempted)"
+                .to_string(),
+        );
+    }
+    if !events.iter().any(|e| e.event_type == "packet_enter") {
+        return Some(
+            "client finished loading but never received any server packet (connection not established)"
+                .to_string(),
+        );
+    }
+    if events.iter().any(is_player_loaded) {
+        return None;
+    }
+    let game_events: Vec<&str> = events
+        .iter()
+        .filter(|e| e.event_type == "packet_enter" && e.detail.contains("ClientboundGameEventPacket"))
+        .filter_map(|e| e.detail.split("type=").nth(1))
+        .filter_map(|tail| tail.split_whitespace().next())
+        .collect();
+    if !game_events.contains(&"LEVEL_CHUNKS_LOAD_START") {
+        return Some(format!(
+            "stuck in LevelLoadTracker.WaitingForServer: LEVEL_CHUNKS_LOAD_START(13) missing; observed game_event types={game_events:?}"
+        ));
+    }
+    if !events.iter().any(|e| {
+        e.event_type == "method_enter" && e.detail.contains("LevelLoadTracker.loadingPacketsReceived")
+    }) {
+        return Some(
+            "LEVEL_CHUNKS_LOAD_START observed but LevelLoadTracker.loadingPacketsReceived() never called"
+                .to_string(),
+        );
+    }
+    if !events
+        .iter()
+        .any(|e| e.event_type == "client_loaded" && e.detail.contains("loaded=true"))
+    {
+        return Some(
+            "stuck in LevelLoadTracker.WaitingForPlayerChunk: setClientLoaded(true) / ServerboundPlayerLoadedPacket never fired"
+                .to_string(),
+        );
+    }
+    Some("setClientLoaded(true) observed but ServerboundPlayerLoadedPacket missing".to_string())
 }
 
 fn read_tail(path: &Path, max_bytes: usize) -> String {
@@ -295,11 +424,17 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
         )));
     }
 
+    // Windows 下 SDL/Vulkan 建窗后偶发资源加载卡死（未连服），对这类启动阶段卡死做一次有界重试；
+    // 协议阶段失败不重试，避免掩盖真实回归。
+    for attempt in 1..=2_u32 {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let work = std::env::temp_dir().join(format!("qexed-real-agent-{}-{unique}", std::process::id()));
+    let work = std::env::temp_dir().join(format!(
+        "qexed-real-agent-{}-{unique}-a{attempt}",
+        std::process::id()
+    ));
     let game_dir = work.join("game");
     fs::create_dir_all(&game_dir)?;
     let events_path = work.join("events.jsonl");
@@ -394,11 +529,7 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
         });
         // 26.4.1 客户端通过 LevelLoadTracker 后才发 ServerboundPlayerLoadedPacket，
         // 解除「加载地形中」画面；缺少它就会一直卡住直到 30s 超时断开。
-        let loaded = events.iter().any(|e| {
-            (e.event_type == "packet_out" && e.detail.contains("ServerboundPlayerLoadedPacket"))
-                || (e.event_type == "method_enter"
-                    && e.detail.contains("ClientPacketListener.notifyPlayerLoaded"))
-        });
+        let loaded = events.iter().any(is_player_loaded);
         if opts.stop_after_chunks > 0 && chunks >= opts.stop_after_chunks && loaded {
             outcome = "player_loaded";
             break;
@@ -417,17 +548,25 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
     if outcome == "timeout" && events.iter().any(|e| e.event_type == "agent_start") {
         outcome = "completed";
     }
-    let keys: HashSet<&str> = ["agent_start", "gui_blocked", "method_enter", "crash", "uncaught_exception", "transform_error"]
-        .into_iter()
-        .collect();
+    let keys: HashSet<&str> = [
+        "agent_start", "gui_blocked", "method_enter", "crash", "uncaught_exception",
+        "transform_error", "packet_enter", "packet_out", "client_loaded", "packet_error",
+        "window_shown", "window_suppressed",
+    ]
+    .into_iter()
+    .collect();
     let key_events = events
         .iter()
         .filter(|e| keys.contains(e.event_type.as_str()))
         .cloned()
         .collect();
 
+    let player_loaded = events.iter().filter(|e| is_player_loaded(e)).count();
+    let window_valid = diagnose_window_events(&events).is_none();
     let report = AgentReport {
         ok: outcome != "timeout"
+            && window_valid
+            && player_loaded > 0
             && events.iter().any(|e| {
                 e.event_type == "packet_enter" && e.detail.contains("handleLevelChunkWithLight")
             }),
@@ -441,15 +580,33 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
                 e.event_type == "packet_enter" && e.detail.contains("handleLevelChunkWithLight")
             })
             .count(),
-        player_loaded: events
+        player_loaded,
+        client_loaded: events
+            .iter()
+            .any(|e| e.event_type == "client_loaded" && e.detail.contains("loaded=true")),
+        level_load_started: events
             .iter()
             .filter(|e| {
-                (e.event_type == "packet_out" && e.detail.contains("ServerboundPlayerLoadedPacket"))
-                    || (e.event_type == "method_enter"
-                        && e.detail.contains("ClientPacketListener.notifyPlayerLoaded"))
+                e.event_type == "method_enter"
+                    && e.detail.contains("LevelLoadTracker.loadingPacketsReceived")
             })
             .count(),
+        game_event_types: events
+            .iter()
+            .filter(|e| e.event_type == "packet_enter" && e.detail.contains("ClientboundGameEventPacket"))
+            .filter_map(|e| e.detail.split("type=").nth(1))
+            .filter_map(|tail| tail.split_whitespace().next())
+            .map(str::to_string)
+            .collect(),
         gui_blocks: events.iter().filter(|e| e.event_type == "gui_blocked").count(),
+        attempts: attempt as usize,
+        window_shown: events.iter().filter(|e| e.event_type == "window_shown").count(),
+        window_suppressed: events.iter().filter(|e| e.event_type == "window_suppressed").count(),
+        window_detail: events
+            .iter()
+            .find(|e| e.event_type == "window_shown")
+            .map(|e| e.detail.clone())
+            .unwrap_or_default(),
         packet_errors: events
             .iter()
             .filter(|e| e.event_type == "packet_error")
@@ -474,5 +631,118 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
         stdout_tail: read_tail(&stdout_path, 8_192),
         stderr_tail: read_tail(&stderr_path, 4_096),
     };
-    Ok(report)
+    if let Some(diag) = report.diagnose() {
+        if attempt == 1 && diag.contains("stalled before game load finished") {
+            eprintln!("real client agent bootstrap stalled, retrying once: {}", report.summary());
+            continue;
+        }
+    }
+    return Ok(report);
+    }
+    unreachable!("loop always returns")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diagnose_events, AgentEvent};
+
+    fn event(seq: u64, event_type: &str, detail: &str) -> AgentEvent {
+        AgentEvent {
+            seq,
+            event_type: event_type.to_string(),
+            detail: detail.to_string(),
+        }
+    }
+
+    const WINDOW: (&str, &str) = (
+        "window_shown",
+        "window=com.mojang.blaze3d.platform.Window handle=140737488355328 size=854x480 fb=854x480",
+    );
+    const GAME_LOADED: (&str, &str) = (
+        "method_enter",
+        "net/minecraft/client/Minecraft.onGameLoadFinished",
+    );
+
+    /// 回归 M15：如果服务端又错发 game_event(3)，诊断必须直接指出缺失 13。
+    #[test]
+    fn diagnose_catches_missing_level_chunks_load_start() {
+        let events = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, WINDOW.0, WINDOW.1),
+            event(3, GAME_LOADED.0, GAME_LOADED.1),
+            event(4, "packet_enter", "listener=ClientPacketListener method=handleGameEvent packet=net.minecraft.network.protocol.game.ClientboundGameEventPacket type=CHANGE_GAME_MODE"),
+            event(3, "packet_enter", "listener=ClientPacketListener method=handleLevelChunkWithLight packet=net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket"),
+            event(4, "packet_error", "listener=ClientPacketListener method=handleGameEvent net.minecraft.server.RunningOnDifferentThreadException"),
+        ];
+        let diag = diagnose_events(&events).expect("must detect stuck client");
+        assert!(diag.contains("LEVEL_CHUNKS_LOAD_START(13) missing"), "{diag}");
+        assert!(diag.contains("CHANGE_GAME_MODE"), "{diag}");
+    }
+
+    /// 区分「没收到 13」与「收到 13 但卡在等待玩家 section 编译」。
+    #[test]
+    fn diagnose_catches_stuck_waiting_for_player_chunk() {
+        let events = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, WINDOW.0, WINDOW.1),
+            event(3, GAME_LOADED.0, GAME_LOADED.1),
+            event(4, "packet_enter", "listener=ClientPacketListener method=handleGameEvent packet=net.minecraft.network.protocol.game.ClientboundGameEventPacket type=LEVEL_CHUNKS_LOAD_START"),
+            event(5, "method_enter", "net/minecraft/client/multiplayer/LevelLoadTracker.loadingPacketsReceived"),
+            event(6, "client_loaded", "loaded=false"),
+        ];
+        let diag = diagnose_events(&events).expect("must detect stuck client");
+        assert!(diag.contains("WaitingForPlayerChunk"), "{diag}");
+    }
+
+    #[test]
+    fn diagnose_ok_when_player_loaded() {
+        let events = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, WINDOW.0, WINDOW.1),
+            event(3, GAME_LOADED.0, GAME_LOADED.1),
+            event(4, "packet_enter", "listener=ClientPacketListener method=handleGameEvent packet=net.minecraft.network.protocol.game.ClientboundGameEventPacket type=LEVEL_CHUNKS_LOAD_START"),
+            event(5, "client_loaded", "loaded=true"),
+            event(6, "packet_out", "packet=net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"),
+        ];
+        assert_eq!(diagnose_events(&events), None);
+    }
+
+    /// 自动化测试必须捕获「窗口根本不存在」：noop Window.show() 不再被当成成功。
+    #[test]
+    fn diagnose_catches_suppressed_or_missing_window() {
+        let suppressed = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, "window_suppressed", "com/mojang/blaze3d/platform/Window.show"),
+            event(3, "packet_out", "packet=net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"),
+        ];
+        let diag = diagnose_events(&suppressed).expect("must detect suppressed window");
+        assert!(diag.contains("window suppressed"), "{diag}");
+
+        let missing = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, "packet_out", "packet=net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"),
+        ];
+        let diag = diagnose_events(&missing).expect("must detect missing window");
+        assert!(diag.contains("never shown"), "{diag}");
+
+        let zero_handle = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, "window_shown", "window=com.mojang.blaze3d.platform.Window handle=0 size=0x0 fb=0x0"),
+            event(3, "packet_out", "packet=net.minecraft.network.protocol.game.ServerboundPlayerLoadedPacket"),
+        ];
+        let diag = diagnose_events(&zero_handle).expect("must detect invalid window");
+        assert!(diag.contains("window invalid"), "{diag}");
+    }
+
+    /// 窗口已创建但还没连服时，不能误报「缺 LEVEL_CHUNKS_LOAD_START(13)」。
+    #[test]
+    fn diagnose_catches_bootstrap_stall_before_connection() {
+        let events = vec![
+            event(1, "agent_start", "java=25.0.2"),
+            event(2, WINDOW.0, WINDOW.1),
+            event(3, "method_enter", "net/minecraft/client/Minecraft.run"),
+        ];
+        let diag = diagnose_events(&events).expect("must detect bootstrap stall");
+        assert!(diag.contains("stalled before game load finished"), "{diag}");
+    }
 }

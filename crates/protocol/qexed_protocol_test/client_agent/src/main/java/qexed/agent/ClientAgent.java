@@ -97,8 +97,12 @@ public final class ClientAgent {
 
     /** 由被注入的字节码调用，避免 ClassFileTransformer 持有 Agent 类引用。 */
     public static void onPacketEnter(String listener, String method, Object packet) {
-        String detail = packet == null ? "null" : safeClass(packet);
-        emit("packet_enter", "listener=" + simple(listener) + " method=" + method + " packet=" + detail);
+        emit("packet_enter", "listener=" + simple(listener) + " method=" + method + " packet=" + packetDetail(packet));
+    }
+
+    /** 记录 ClientPacketListener.setClientLoaded(boolean)，即「加载地形中」是否解除。 */
+    public static void onClientLoaded(boolean loaded) {
+        emit("client_loaded", "loaded=" + loaded);
     }
 
     public static void onPacketError(String listener, String method, Object packet, Throwable error) {
@@ -116,6 +120,38 @@ public final class ClientAgent {
 
     public static void onGuiBlocked(String target) {
         emit("gui_blocked", target);
+        if (target.contains("Window.show")) {
+            emit("window_suppressed", target);
+        }
+    }
+
+    /** 记录真实窗口 show() 的 SDL 句柄与尺寸，供测试断言窗口确实存在。 */
+    public static void onWindowShown(Object window) {
+        String detail = "window=" + safeClass(window);
+        if (window != null) {
+            try {
+                Class<?> cls = window.getClass();
+                detail += " handle=" + readLong(cls, window, "handle")
+                        + " size=" + readInt(cls, window, "width") + "x" + readInt(cls, window, "height")
+                        + " fb=" + readInt(cls, window, "framebufferWidth") + "x"
+                        + readInt(cls, window, "framebufferHeight");
+            } catch (Throwable t) {
+                detail += " reflect_error=" + describe(t);
+            }
+        }
+        emit("window_shown", detail);
+    }
+
+    private static long readLong(Class<?> cls, Object target, String name) throws Exception {
+        java.lang.reflect.Field field = cls.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.getLong(target);
+    }
+
+    private static int readInt(Class<?> cls, Object target, String name) throws Exception {
+        java.lang.reflect.Field field = cls.getDeclaredField(name);
+        field.setAccessible(true);
+        return field.getInt(target);
     }
 
     public static void onMethodEnter(String target) {
@@ -132,6 +168,27 @@ public final class ClientAgent {
             return value.getClass().getName();
         } catch (Throwable ignored) {
             return "<unknown>";
+        }
+    }
+
+    /** 对关键包输出语义字段，便于自动定位协议错配（如 game_event 的 Type 名称）。 */
+    private static String packetDetail(Object packet) {
+        String base = safeClass(packet);
+        if (packet == null || !base.equals("net.minecraft.network.protocol.game.ClientboundGameEventPacket")) {
+            return base;
+        }
+        try {
+            Object event = packet.getClass().getMethod("getEvent").invoke(packet);
+            for (java.lang.reflect.Field field : packet.getClass().getFields()) {
+                if (field.getType().isInstance(event) && field.get(null) == event) {
+                    return base + " type=" + field.getName();
+                }
+            }
+            java.lang.reflect.Field id = event.getClass().getDeclaredField("id");
+            id.setAccessible(true);
+            return base + " eventId=" + id.getInt(event);
+        } catch (Throwable ignored) {
+            return base;
         }
     }
 
@@ -257,6 +314,15 @@ public final class ClientAgent {
             }
             MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
             if (mv == null) return null;
+            if (className.equals("com/mojang/blaze3d/platform/Window")
+                    && !isAbstract && name.equals("show") && descriptor.equals("()V")
+                    && !isGuiBlockMethod(name, descriptor)) {
+                return new WindowHook(mv);
+            }
+            if (className.equals("net/minecraft/client/multiplayer/ClientPacketListener")
+                    && !isAbstract && name.equals("setClientLoaded") && descriptor.equals("(Z)V")) {
+                return new ClientLoadedHook(mv);
+            }
             if (outboundTarget && !isAbstract && name.equals("send")
                     && descriptor.startsWith("(Lnet/minecraft/network/protocol/Packet;)")) {
                 return new OutboundHook(mv);
@@ -446,6 +512,42 @@ public final class ClientAgent {
             super.visitVarInsn(Opcodes.ALOAD, 0);
             super.visitMethodInsn(Opcodes.INVOKESTATIC, "qexed/agent/ClientAgent",
                     "onCrash", "(Ljava/lang/Throwable;)V", false);
+        }
+    }
+
+    private static final class WindowHook extends MethodVisitor {
+        private boolean emitted;
+
+        WindowHook(MethodVisitor next) {
+            super(Opcodes.ASM9, next);
+        }
+
+        @Override
+        public void visitCode() {
+            super.visitCode();
+            if (emitted) return;
+            emitted = true;
+            super.visitVarInsn(Opcodes.ALOAD, 0);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, "qexed/agent/ClientAgent",
+                    "onWindowShown", "(Ljava/lang/Object;)V", false);
+        }
+    }
+
+    private static final class ClientLoadedHook extends MethodVisitor {
+        private boolean emitted;
+
+        ClientLoadedHook(MethodVisitor next) {
+            super(Opcodes.ASM9, next);
+        }
+
+        @Override
+        public void visitCode() {
+            super.visitCode();
+            if (emitted) return;
+            emitted = true;
+            super.visitVarInsn(Opcodes.ILOAD, 1);
+            super.visitMethodInsn(Opcodes.INVOKESTATIC, "qexed/agent/ClientAgent",
+                    "onClientLoaded", "(Z)V", false);
         }
     }
 

@@ -1171,4 +1171,11 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 修复：`world.rs` 改为 `game_event_payload(13, 0.0)`；Agent 增加 `LevelLoadTracker.loadingPacketsReceived` 与 `ClientPacketListener.notifyPlayerLoaded` 追踪，`AgentReport` 增加 `player_loaded`（以出站 `ServerboundPlayerLoadedPacket` 为准），端到端测试断言 `player_loaded > 0`；`guiMode=none` 可保留真实窗口仅跳过引导屏。
 - 验证：`cargo test -p qexed_server --test play_break_place` 2 passed，输出 `real client agent: outcome=player_loaded events=227 enter=105 out=45 chunks=2 loaded=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`（`agent_e2e_terrain_fixed.log`）；`ServerboundPlayerLoadedPacket` 正常发出且无「Timed out while waiting for the client to load chunks」警告，说明是正常进世界而非超时兜底。release 服务已重建并重新监听 `127.0.0.1:25580`。
 
+### 24.5 测试工具加固：真实窗口探针与自动诊断（2026-12-25）
+
+- 问题：M14 的「进服成功」断言只检查区块解码，客户端卡在 `LevelLoadingScreen` 仍报绿；noop `Window.show()` 掩盖了「窗口根本不存在」，且失败时无法区分启动卡死与协议状态机卡死。
+- Agent 增强：`ClientAgent.java` 不再默认 noop `Window.show()`（`guiMode=none` 为默认，保留真实窗口与渲染，仅跳过 `Gui.addInitialScreens`），而是在 `Window.show()` 插桩反射读取 SDL `handle` / `width` / `height` / framebuffer 尺寸发出 `window_shown`；noop 抑制路径发 `window_suppressed`；新增 `client_loaded` 事件（`ClientPacketListener.setClientLoaded(boolean)`）与 `packet_enter` 的 `ClientboundGameEventPacket type=<NAME>` 语义字段。
+- Rust 报告增强：`AgentReport` 增加 `window_shown` / `window_suppressed` / `window_detail` / `attempts`，`ok` 要求真实窗口有效且 `player_loaded > 0`；`diagnose_events()` 按「窗口 → 启动/资源加载 → 连接/收包 → `LEVEL_CHUNKS_LOAD_START(13)` → `loadingPacketsReceived` → `setClientLoaded(true)` → `ServerboundPlayerLoadedPacket`」顺序给出具体根因；仅对 Windows SDL/Vulkan 建窗偶发的启动阶段卡死自动重试一次。5 个纯函数单元测试覆盖各诊断分支。
+- 验证：`cargo test -p qexed_protocol_test --lib client_agent` 5 passed；`cargo test -p qexed_server --test play_break_place` 2 passed，输出 `real client agent: outcome=player_loaded events=224 enter=105 out=40 chunks=2 loaded=2 client_loaded=true level_load_started=1 game_events=["LEVEL_CHUNKS_LOAD_START", "LEVEL_CHUNKS_LOAD_START"] gui_blocks=1 attempts=1 window=1 window_suppressed=0 window_detail="window=com.mojang.blaze3d.platform.Window handle=2149654695696 size=854x480 fb=854x480" errors=49 crashes=0 uncaught=0`（`agent_e2e_window_probe_final.log`）。
+
 

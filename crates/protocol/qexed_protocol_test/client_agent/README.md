@@ -13,6 +13,8 @@
 | 能力 | 目标 | 事件类型 |
 |---|---|---|
 | 隐藏 GUI | `com.mojang.blaze3d.platform.Window.show()`、`net.minecraft.client.gui.Gui.addInitialScreens(List)` 置空 | `gui_blocked` |
+| 窗口探针 | `com.mojang.blaze3d.platform.Window.show()` 不置空时插桩读取 SDL `handle` / `width` / `height` / framebuffer 尺寸 | `window_shown`；noop 抑制时 `window_suppressed` |
+| 记录加载状态 | `ClientPacketListener.setClientLoaded(boolean)` | `client_loaded` |
 | 拦截全部入站包 | `ClientStatusPacketListener` / `ClientLoginPacketListener` / `ClientConfigurationPacketListener` / `ClientGamePacketListener` / `ClientCommonPacketListener` 及其客户端实现类的 `handle*` | `packet_enter` |
 | 捕获包处理异常 | 上述 `handle*` 原方法外包 try/catch(Throwable)，记录后原样抛出 | `packet_error` |
 | 监听全部出站包 | `net.minecraft.network.Connection.send(Packet)` | `packet_out` |
@@ -22,12 +24,14 @@
 事件以 JSONL 落盘（`{"seq":N,"type":"...","detail":"..."}`），不影响原版登录、资源加载、tick 与协议解码。
 
 `guiMode` 可选：
-- `window`（默认）：只禁用窗口显示与初始引导/警告屏，保留原版主循环，适合真实进服验证；
-- `none`：保留真实窗口与渲染，仅跳过新手引导屏以便 QuickPlay 直连；
+- `none`（默认，测试与真实进服验证使用）：保留真实窗口与渲染，仅跳过新手引导屏以便 QuickPlay 直连；`Window.show()` 插桩发出 `window_shown`，测试断言 `handle != 0 && width/height > 0` 且 `window_suppressed == 0`；
+- `window`：noop `Window.show()` 与初始引导/警告屏，发 `window_suppressed`，适合纯无头协议验证（不能作为「真实窗口进服」证据）；
 - `screen`：置空 `Minecraft.setScreen`、`Screen.render`、`GameRenderer.render`；
 - 配合 `noGui=false` 可关闭全部注入，仅保留事件监听。
 
 进世界（解除「加载地形中」）判定：`packet_out` 中出现 `ServerboundPlayerLoadedPacket`（或 `method_enter` 出现 `ClientPacketListener.notifyPlayerLoaded`）。26.4.1 客户端只有收到 `ClientboundGameEventPacket(LEVEL_CHUNKS_LOAD_START=13, 0.0F)` 并通过 `LevelLoadTracker` 后才会发该包。
+
+`AgentReport::diagnose()` 根据事件流自动给出可定位根因：窗口被 noop/未创建/句柄为 0、卡在启动资源加载（未连服）、`LEVEL_CHUNKS_LOAD_START(13)` 缺失（并返回实际收到的 `game_event` 类型）、`LevelLoadTracker` 未推进、卡在 `WaitingForPlayerChunk`。测试失败直接输出诊断，而不是笼统断言。Windows 下 SDL/Vulkan 建窗偶发的启动阶段卡死会自动重试一次（协议阶段失败不重试）。
 
 ## 构建
 

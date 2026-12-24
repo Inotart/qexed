@@ -1,8 +1,10 @@
-# 关键上下文（M1–M15 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
+# 关键上下文（M1–M16 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
 - PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
 - 当前状态：M15（修复真实客户端「卡在加载地形中」）已完成并验证，`127.0.0.1:25580` release 服务已用修复后代码重启；`.opencode/todo.md` M1–M15 全勾；`.opencode/docs/plugin-system-design.md` §24.4 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- 当前状态：M16（测试工具加固：真实窗口探针 + 自动诊断）已完成并验证；`.opencode/todo.md` M1–M16 全勾；`.opencode/docs/plugin-system-design.md` §24.5 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- M16 交付物与证据：Agent 默认 `guiMode=none` 保留真实窗口，`Window.show()` 反射记录 SDL `handle`/尺寸发 `window_shown`（noop 时 `window_suppressed`），新增 `client_loaded` 与 `game_event type=`；`AgentReport` 增 `window_shown`/`window_suppressed`/`window_detail`/`attempts`，`diagnose_events()` 分阶段给出根因，启动卡死有界重试一次；5 个单元测试 + `cargo test -p qexed_server --test play_break_place` 2 passed（`outcome=player_loaded ... window=1 window_suppressed=0 window_detail="...handle=2149654695696 size=854x480 fb=854x480"`，`agent_e2e_window_probe_final.log`）；全量 `cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（99 套件、0 failed，`workspace_test_m16_final.log`）、`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m16_final.log`）。
 - M15 交付物与证据：
   - 根因：26.4.1 `ClientboundGameEventPacket$Type.LEVEL_CHUNKS_LOAD_START` ID = **13**（原版 `PlayerList` 发 `13, 0.0F`），客户端 `handleGameEvent` 仅在收到它时调用 `LevelLoadTracker.loadingPacketsReceived()` 从 `WaitingForServer` 转入 `WaitingForPlayerChunk`；`WaitingForServer` 无 `tick()`，否则永远停在「加载地形中」直到 30s 超时断开。服务端原先错发 `game_event_payload(3, 1.0)`（`CHANGE_GAME_MODE`）。
   - 修复：`qexed_play_world::world::spawn_frames()` 改为 `game_event_payload(13, 0.0)`；Agent 追踪 `LevelLoadTracker.loadingPacketsReceived` 与 `ClientPacketListener.notifyPlayerLoaded`，`AgentReport.player_loaded` 以出站 `ServerboundPlayerLoadedPacket` 为准，新增 `guiMode=none`；`play_break_place.rs` 断言 `player_loaded > 0`。
