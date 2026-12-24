@@ -1,4 +1,4 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
@@ -8,6 +8,14 @@
 - M11 追加目标：将 `qexed_world` 作为默认 T0 静态插件接入（`qexed.world.vanilla`），默认原版地形（官方 26.4.1 数据包、`minecraft:normal` / `minecraft:overworld`、seed `12345`），支持其他插件热替换区块引擎与卸载自动回退；`qexed_server` 默认启用。
 - M12 追加目标：推进 Play 阶段，使玩家可以放置和破坏方块；由 `CoreSdk` 当前区块引擎驱动 26.4.1（779）原生可玩世界，官方映射 codec 逐字节验证，54 协议零回归。
 - M13 追加目标：推进「走遍地图都能正常加载」，实现动态流式加载/卸载；修复真实 26.4.1 PCL 客户端进服 `No value with id 135`（`LevelChunkSection.readBiomes`）崩溃，补齐官方 section 级验证。
+- M14 追加目标：启动真正的 `net.minecraft.client.main.Main` 进程，用 `-javaagent` 注入钩子拦截 GUI、监听全部包事件并捕获报错，端到端复验 M13 修复。
+
+## M14 真实原版客户端进程 + Java Agent 钩子结果与证据
+
+- 交付物：`crates/protocol/qexed_protocol_test/client_agent/`（ASM 9.9 注入，`guiMode=window` 拦截 `Window.show`/`Gui.addInitialScreens`，监听 `Client*PacketListener.handle*` 与 `Connection.send`，捕获 `CrashReport.forThrowable`/包处理异常/未捕获异常，JSONL 落盘）；`crates/protocol/qexed_protocol_test/src/client_agent.rs`（自动编译打包 + 启动真实 `Main` + 解析事件）；`play_break_place.rs::vanilla_26_4_1_real_main_with_agent_enters_play` 端到端测试。
+- 关键突破：真实 `Main`+Agent 经 `--quickPlayMultiplayer` 完成 Login → Configuration → Play（绕过 dummy token 微软凭据/引导屏阻塞），主线程成功解码 18 个 `ClientboundLevelChunkWithLightPacket` 中的 9 个，零 `No value with id 135`、零崩溃，闭环验证 M13 调色板修复。
+- 验证证据：`cargo test -p qexed_server --test play_break_place` 2 passed（`real client agent: outcome=chunks_decoded events=209 enter=105 out=30 chunks=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`，`agent_e2e_test3.log`）；`cargo check --workspace --all-targets`=0（`check_m14_final.log`）；`cargo test --workspace`=0（99 测试套件，0 failed，`workspace_test_m14_final.log`）；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m14_final.log`）。
+- 限制：`QEXED_REAL_CLIENT_MC_DIR` 未提供时 Agent 端到端测试跳过（不影响离线全量套件）；`RunningOnDifferentThreadException` 是原版网络线程包排队信号，已在报告中过滤。
 
 ## M13 动态流式加载/卸载与真实客户端修复结果与证据
 

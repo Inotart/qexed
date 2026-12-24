@@ -1222,6 +1222,7 @@ dependencies = [
  "qexed_protocol_test",
  "qexed_status",
  "qexed_world_plugin",
+ "serde_json",
  "tokio",
 ]
 

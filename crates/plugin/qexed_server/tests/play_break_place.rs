@@ -100,3 +100,59 @@ fn vanilla_26_4_1_client_play_break_place_and_chunk_streaming() {
         );
     }
 }
+
+/// 真实原版 `net.minecraft.client.main.Main` + Java Agent 注入端到端复验。
+///
+/// 需要本机 `.minecraft` 资源目录（设置 `QEXED_REAL_CLIENT_MC_DIR`），未设置时跳过。
+/// 该测试直接运行真实客户端进程与原版 `ClientPacketListener.handleLevelChunkWithLight`，
+/// 是 26.4.1 区块调色板崩溃（`No value with id 135`）的最终回归验证。
+#[test]
+fn vanilla_26_4_1_real_main_with_agent_enters_play() {
+    let Ok(mc_dir) = std::env::var("QEXED_REAL_CLIENT_MC_DIR") else {
+        eprintln!("skip real Main + agent test: set QEXED_REAL_CLIENT_MC_DIR to a .minecraft directory");
+        return;
+    };
+    let mc_dir = std::path::PathBuf::from(mc_dir);
+    let version_json = mc_dir.join("versions").join("26.4.1").join("26.4.1.json");
+    let version: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&version_json)
+            .unwrap_or_else(|e| panic!("read {}: {e}", version_json.display())),
+    )
+    .expect("parse 26.4.1.json");
+    let asset_index = version["assetIndex"]["id"].as_str().unwrap_or("36").to_string();
+
+    let port = free_port();
+    let _guard = start_server(port);
+    let report = qexed_protocol_test::run_real_client_agent(&qexed_protocol_test::RealClientAgentOptions {
+        host: "127.0.0.1".to_string(),
+        port,
+        mc_dir,
+        asset_index,
+        timeout_ms: 90_000,
+        stop_after_chunks: 2,
+        ..Default::default()
+    })
+    .expect("run real 26.4.1 Main with -javaagent");
+
+    eprintln!("real client agent: {}", report.summary());
+    assert!(report.transform_errors.is_empty(), "agent transform failed: {:?}", report.transform_errors);
+    assert!(report.gui_blocks > 0, "agent must intercept GUI: {}", report.summary());
+    assert!(
+        report.level_chunk_handlers > 0,
+        "real client must handle level chunk: {}",
+        report.summary()
+    );
+    assert!(report.crashes.is_empty(), "client crash captured: {:?}", report.crashes);
+    assert!(report.uncaught.is_empty(), "uncaught exception captured: {:?}", report.uncaught);
+    let real_errors = report.real_packet_errors();
+    assert!(
+        real_errors.is_empty(),
+        "real packet handler errors: {real_errors:?}\n{}",
+        report.summary()
+    );
+    assert!(
+        !report.stdout_tail.contains("No value with id")
+            && !report.stderr_tail.contains("No value with id"),
+        "palette regression detected in client log"
+    );
+}

@@ -169,3 +169,11 @@
 - [x] S13.3.1: `cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（127 套件）、`cargo build -p qexed_server`/`--release`=0、`qexed_bench all --strict` 8 项 `STRICT_OK`
 - [x] S13.3.2: 同步设计文档 §23 与 todo/context/status，提交并推送 `origin/r1`
 
+## M14: 真实原版客户端进程 + Java Agent 钩子（拦截 GUI / 监听全部事件 / 捕获报错） | status: completed
+### T14.1: Agent 最小原型与真实进程登录验证 | status: completed
+- [x] S14.1.1: 实现 `-javaagent` 入口（ASM `ClassFileTransformer`）：拦截 GUI 渲染/窗口显示，监听 `Client*PacketListener.handle*`，捕获未处理异常与 `CrashReport`
+- [x] S14.1.2: 用真实 `net.minecraft.client.main.Main` 启动 26.4.1 并连入 `qexed_server`，定位并解决登录超时，确认能进入 Play 且无网络协议错误
+### T14.2: 事件总线、集成测试与全量验证 | status: completed
+- [x] S14.2.1: 结构化事件输出（JSONL）与 Rust 侧启动/解析封装，端到端验证进服、区块加载/移动、报错捕获
+- [x] S14.2.2: 全量验证（`cargo check`/`cargo test --workspace`/`qexed_bench --strict`），同步文档并提交推送
+

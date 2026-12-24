@@ -1141,3 +1141,27 @@ pub trait RedstoneMiddleware: Send + Sync {
 
 真机 PCL 客户端验证：release 服务已启动于 `127.0.0.1:25580`（25565 被 IDE 端口转发占用），客户端需连接该端口；上述官方 section 级验证覆盖了真实客户端 `LevelChunkSection.read` 的完整路径。
 
+## 24. 真实原版客户端进程 + Java Agent 钩子（M14，2026-12-24）
+
+### 24.1 目标与定位
+
+`headless_client/` 是「驱动原版网络层的无头测试外壳」，不启动 `net.minecraft.client.main.Main`，因此覆盖不到原版主循环、窗口/资源加载与真实登录链路。M14 新增 `client_agent/`，改为**启动真正的原版客户端进程**，通过 `-javaagent` 注入钩子：
+
+- 拦截 GUI 显示（`Window.show`、`Gui.addInitialScreens` 置空），不显示窗口，保留原版登录、资源加载、渲染与 tick；
+- 监听全部入站包（`Client*PacketListener.handle*` 及其客户端实现类）与全部出站包（`Connection.send`）；
+- 捕获包处理异常（try/catch 包裹原方法后原样抛出）、`CrashReport.forThrowable` 与未捕获异常；
+- 事件以 JSONL 落盘，供 Rust 侧解析与断言。
+
+### 24.2 实现要点
+
+- `client_agent/src/main/java/qexed/agent/ClientAgent.java`：ASM 9.9 `ClassFileTransformer`，`ClassWriter.COMPUTE_FRAMES` 保证 Java 25 栈映射帧合法；把 `asm-9.9.jar` 打包进 agent jar，避免 `-javaagent` 系统类加载器看不到应用 `-cp`。
+- `crates/protocol/qexed_protocol_test/src/client_agent.rs`：`build_client_agent` 自动编译打包，`run_real_client_agent` 从 `runtime-libs/26.4.1/*.jar` + `.minecraft/assets` 以 `--quickPlayMultiplayer` 启动真实 `Main`，轮询 JSONL 并汇总 `AgentReport`。
+- `guiMode=window` 为默认；`guiMode=screen` 可改为拦截 `Minecraft.setScreen` / `Screen.render` / `GameRenderer.render`。
+- 端到端测试 `play_break_place.rs::vanilla_26_4_1_real_main_with_agent_enters_play`（需 `QEXED_REAL_CLIENT_MC_DIR`）：真实主进程完成 Login → Configuration → Play，收到并解码 `ClientboundLevelChunkWithLightPacket`，无 `crash`、`uncaught_exception` 或真实 `packet_error`。
+
+### 24.3 验证证据
+
+- 真实 `Main` + Agent 直连 `127.0.0.1:25580`（官方 26.4.1）：819 条事件，18 个 `ClientboundLevelChunkWithLightPacket`，其中主线程解码 9 个全部成功；零 `No value with id 135`、零崩溃。`running_on_different_thread_exception` 是原版网络线程包排队信号，已在报告中过滤。
+- `cargo test -p qexed_server --test play_break_place`（含新 Agent 测试）：2 passed，输出 `real client agent: outcome=chunks_decoded events=209 enter=105 out=30 chunks=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`（`agent_e2e_test3.log`）。
+
+

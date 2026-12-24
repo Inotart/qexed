@@ -1,8 +1,14 @@
-# 关键上下文（M1–M13 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
+# 关键上下文（M1–M14 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
 - PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
-- 当前状态：M13（走遍地图动态流式加载/卸载 + 真实 26.4.1 PCL 客户端 `No value with id 135` 崩溃修复）已完成并验证；`.opencode/todo.md` M1–M13 全勾；`.opencode/docs/plugin-system-design.md` §23 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- 当前状态：M14（真实 `net.minecraft.client.main.Main` + Java Agent 注入钩子）已完成并验证；`.opencode/todo.md` M1–M14 全勾；`.opencode/docs/plugin-system-design.md` §24 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- M14 交付物：
+  - `crates/protocol/qexed_protocol_test/client_agent/src/main/java/qexed/agent/ClientAgent.java`：ASM 9.9 `ClassFileTransformer`（`COMPUTE_FRAMES`），`guiMode=window` 拦截 `Window.show` 与 `Gui.addInitialScreens`（`guiMode=screen` 可改拦截 `Minecraft.setScreen`/`Screen.render`/`GameRenderer.render`），监听全部 `Client*PacketListener.handle*` 与 `Connection.send`，捕获 `CrashReport.forThrowable`、包处理异常与未捕获异常，JSONL 落盘。
+  - `crates/protocol/qexed_protocol_test/src/client_agent.rs`：`build_client_agent` 自动编译并把 ASM 打进 agent jar，`run_real_client_agent` 从 `runtime-libs/26.4.1/*.jar` + `.minecraft/assets` 以 `-javaagent` + `--quickPlayMultiplayer` 启动真实 `Main` 并汇总 `AgentReport`（过滤原版 `RunningOnDifferentThreadException`）。
+  - `play_break_place.rs::vanilla_26_4_1_real_main_with_agent_enters_play` 端到端回归（需 `QEXED_REAL_CLIENT_MC_DIR`）。
+- M14 验证证据：真实 `Main` + Agent 直连 `127.0.0.1:25580` 819 事件 / 18 个 `ClientboundLevelChunkWithLightPacket`，主线程解码 9 个全成功，零 `No value with id 135`、零崩溃；`cargo test -p qexed_server --test play_break_place` 2 passed（`real client agent: outcome=chunks_decoded events=209 enter=105 out=30 chunks=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`，`agent_e2e_test3.log`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（99 测试套件全绿，`workspace_test_m14_final.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m14_final.log`）。
+- M13（走遍地图动态流式加载/卸载 + 真实 26.4.1 PCL 客户端 `No value with id 135` 崩溃修复）已完成并验证，提交 `cd08d0c38` 已推送 `origin/r1`。
 - M13 交付物：
   - `PlayWorld` 以玩家中心 `center` + `sent` + `view_radius` 差量下发新区块、发 `forget_level_chunk` 卸载离开视距区块，保留 `dirty` 玩家改动（`MAX_DIRTY_CHUNKS=512`）；`QEXED_PLAY_VIEW_RADIUS`（0..3，默认 1）优先于 `QEXED_PLAY_SPAWN_RADIUS`；后台工作线程持 `Weak` 异步生成视距区块，`poll_ready()` 批量下发，`pending_work()` 刷新 `last_activity`。
   - 真实客户端崩溃根因：`codec.rs` 的 `PalettedContainer` 线格式与官方 26.4.1 `Strategy$1`/`Strategy$3` 不符——`bits=0` 单值调色板多写长度前缀；biomes `distinct>3` 错用 Global 7 位且把调色板索引当全局 ID，导致客户端 `readBiomes` 位流错位并抛 `No value with id 135`。已按 `javap` 官方字节码修正。
