@@ -27,6 +27,7 @@ pub struct Registry {
     item_ids: HashMap<String, u32>,
     biomes: Vec<String>,
     biome_ids: HashMap<String, u32>,
+    fluid_states: Vec<bool>,
     heightmap_send_to_client: [bool; 6],
 }
 
@@ -89,6 +90,7 @@ impl Registry {
             }
         }
 
+        let fluid_states = block_states.iter().map(|raw| is_fluid_state(raw)).collect();
         let block_state_ids = block_states
             .iter()
             .enumerate()
@@ -112,6 +114,7 @@ impl Registry {
             item_ids,
             biomes,
             biome_ids,
+            fluid_states,
             heightmap_send_to_client,
         }
     }
@@ -126,6 +129,11 @@ impl Registry {
 
     pub fn block_state_name(&self, id: u32) -> Option<&str> {
         self.block_states.get(id as usize).map(String::as_str)
+    }
+
+    /// 该方块状态是否计入 `LevelChunkSection.fluidCount`（参考旧版 `has_fluid`）。
+    pub fn is_fluid(&self, id: u32) -> bool {
+        self.fluid_states.get(id as usize).copied().unwrap_or(false)
     }
 
     pub fn item_count(&self) -> usize {
@@ -159,6 +167,20 @@ impl Registry {
 /// 26.4.1 `minecraft:air` 的方块状态 ID。
 pub const AIR_STATE_ID: u16 = 0;
 
+fn is_fluid_state(raw: &str) -> bool {
+    let (base, props) = raw.split_once('[').unwrap_or((raw, ""));
+    matches!(
+        base,
+        "minecraft:water"
+            | "minecraft:lava"
+            | "minecraft:bubble_column"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+    ) || props.contains("waterlogged=true")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +198,16 @@ mod tests {
         assert_eq!(r.biome_count(), 68);
         assert!(r.heightmap_send_to_client(1)); // WORLD_SURFACE
         assert!(!r.heightmap_send_to_client(2)); // OCEAN_FLOOR_WG
+    }
+
+    #[test]
+    fn fluid_state_flags_match_old_servers_has_fluid() {
+        let r = Registry::get();
+        assert!(r.is_fluid(r.block_state_id("minecraft:water[level=0]").unwrap()));
+        assert!(r.is_fluid(r.block_state_id("minecraft:lava[level=0]").unwrap()));
+        assert!(!r.is_fluid(1)); // minecraft:stone
+        assert!(!r.is_fluid(0)); // minecraft:air
+        assert!(is_fluid_state("minecraft:oak_stairs[waterlogged=true]"));
+        assert!(!is_fluid_state("minecraft:oak_stairs[waterlogged=false]"));
     }
 }

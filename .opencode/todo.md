@@ -198,3 +198,11 @@
 - [x] S17.2.1: Agent `autoWalk=<步数>` 经 `Minecraft.execute` 在 `LocalPlayer.setPos` 逐块移动、等新区块到达再推进；`AgentReport` 增移动/keepalive 字段
 - [x] S17.2.2: 新增 `moving_center_streams_new_chunks_and_unloads_old_ones` 与 `vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive` 回归，全量验证并同步文档提交推送
 
+## M18: 真实客户端区块光数据/流体计数/视距修复与画面证据 | status: completed
+### T18.1: 区块光数据与流体计数按 26.4.1/旧版对齐 | status: completed
+- [x] S18.1.1: `codec.rs` 将 6 字节空光数据改为 `static_light_data()`（24 section 全天空光 0xff、空方块光，按 `ByteBufCodecs.BIT_SET` 与旧版 `light_for_mode(Static)`）；新增单测验证 49213B 布局
+- [x] S18.1.2: `registry.rs` 新增 `fluid_states`/`is_fluid`，`nbt_chunk.rs` 传入 `Registry::get()`，`level_chunk_with_light_payload` 按 section 统计真实 `fluidCount`；新增单测对齐旧版 `has_fluid`
+### T18.2: 视距对齐、真实客户端画面验证与交付 | status: completed
+- [x] S18.2.1: `world.rs` 默认视距由 1 改为 3（对齐旧版 `World::default().view_distance`）；用官方 `DecodeChunk.java` 验证整包 `remaining=0` 与 24 section `LEFT=0`，用客户端内探针确认 `pos=(8.5,63.0,8.5) loadedChunks=49 sec7=water[level=0] sec6=stone` 并按物理 DPI 截取完整窗口画面（水面/水下地形/天空/云/快捷栏）
+- [x] S18.2.2: `cargo test -p qexed_play_world --lib` 10 passed、`--tests` 2 passed、`cargo test -p qexed_server --test play_break_place` 3 passed、`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0、`qexed_bench all --strict` 8 项 `STRICT_OK`；重建重启 `127.0.0.1:25580`，同步文档并提交推送
+

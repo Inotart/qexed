@@ -65,7 +65,7 @@ impl PlayWorld {
             .or_else(|_| std::env::var("QEXED_PLAY_SPAWN_RADIUS"))
             .ok()
             .and_then(|raw| raw.trim().parse::<i32>().ok())
-            .unwrap_or(1);
+            .unwrap_or(3);
         Self::with_spawn_radius(core, raw)
     }
 

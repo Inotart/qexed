@@ -233,6 +233,7 @@ impl ChunkData {
                 (4, &self.heightmaps[4]),
                 (5, &self.heightmaps[5]),
             ],
+            registry: Registry::get(),
         })
     }
 }

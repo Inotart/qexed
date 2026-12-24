@@ -1070,7 +1070,7 @@ pub trait RedstoneMiddleware: Send + Sync {
 
 - `DumpPlayData.java`（JDK 25 + 官方映射 `joined-26.4.1.jar`）离线导出 `data/779/{block_states,items,heightmap_types,biomes}.tsv` 并合并压缩为 `registry_779.gz`（raw 3,507,789 B → gz 257,852 B）；`Registry::get()` 惰性解压，全局 ID 与官方一致（如 `minecraft:plains` = 42）。
 - `VerifyPlayPacket.java` 用官方 `Clientbound*Packet.STREAM_CODEC` 对 12 类导出帧逐字节解码并校验无尾随字节：`level_chunk_with_light` 19,291 B、`container_set_content` 148 B（36×`64 minecraft:stone`）、`block_update` 9 B、`block_changed_ack` 1 B（sequence=11）、`player_position` 61 B `(8.5,63.0,8.5)`、`set_default_spawn_position`、`player_abilities`、`set_health`、`game_event`、`chunk_batch_start`、`chunk_batch_finished`、`set_held_slot`。
-- 关键 779 线格式：`BlockPos` = `(x&0x3FFFFFF)<<38 | (y&0xFFF) | (z&0x3FFFFFF)<<12`；`Direction`（DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5）；空光数据为 6 个零字节。`PalettedContainer` 精确策略（含 M13 真机修复）见 §23.3。
+- 关键 779 线格式：`BlockPos` = `(x&0x3FFFFFF)<<38 | (y&0xFFF) | (z&0x3FFFFFF)<<12`；`Direction`（DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5）；M12 初版使用 6 个零字节的空光数据，M18 已改为 24 section 全天空光（见 §24.7）。`PalettedContainer` 精确策略（含 M13 真机修复）见 §23.3。
 
 ### 22.2 `qexed_play_world` 架构
 
@@ -1189,5 +1189,18 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 端到端回归：`play_break_place.rs::vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive` 断言真实窗口、自动移动发包、`SetChunkCacheCenter` / `ForgetLevelChunk` / `LevelChunkWithLight` 流式加载卸载，以及 keepalive 往返与延迟回写；`qexed_play_world/tests/play_world.rs::moving_center_streams_new_chunks_and_unloads_old_ones` 覆盖服务端移动中心异步生成链路。
 - 性能观察：默认原版地形单个区块（384 高 + 生物群系）生成约 9–10s（debug/release 相近），因此自动移动按「等新区块到达」推进而非固定短间隔。
 - 验证：`cargo test -p qexed_play_world --lib` 8 passed；`cargo test -p qexed_server --test play_break_place` 3 passed（`real client walk agent: outcome=player_loaded events=787 enter=127 out=568 chunks=6 loaded=2 ... auto_walk_steps=2 auto_walk_done=true move_outs=27 keepalives=2 keepalive_acks=2 player_info_updates=4 errors=57 crashes=0 uncaught=0`，`agent_e2e_walk_keepalive_final.log`，`errors` 均为原版 `RunningOnDifferentThreadException`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`。
+
+### 24.7 真实客户端区块光数据/流体计数/视距修复与画面证据（2026-12-25）
+
+- 问题：PCL 26.4.1 进服后虽解除「加载地形中」，画面仍以天空与云为主，疑似区块渲染异常。逐字节解码与客户端内探针排除区块载荷/位置包错位，定位到三处与旧版/26.4.1 不一致的实现。
+- 修复（`crates/status/qexed_play_world`）：
+  - `codec.rs`：`empty_light_data()`（6 字节全零）改为 `static_light_data()`，按旧版 `qexed::world::light::light_for_mode(WorldLightMode::Static)`（sky=15、block=0）与 26.4.1 `ClientboundLightUpdatePacketData` 的 `ByteBufCodecs.BIT_SET` 格式写 4 个 BitSet（skyYMask/emptyBlockYMask = 3B `0xFF,0xFF,0xFF`）、24×2048B 全 0xff 天空光数组与 0 个方块光更新（共 49213B）。全空光数据不会让客户端 `ClientLevel.queueLightUpdate` 填充天空光。
+  - `registry.rs` / `nbt_chunk.rs` / `codec.rs`：`LevelChunkSection.fluidCount` 原硬编码 0；新增 `Registry::fluid_states` 与 `is_fluid`（`minecraft:water` / `lava` / `bubble_column` / `kelp` / `kelp_plant` / `seagrass` / `tall_seagrass` 及 `waterlogged=true`），在 `ChunkPacketInput` 传入 `Registry::get()` 按 section 统计真实流体数，对齐旧版 `has_fluid`。
+  - `world.rs`：默认视距 `1` → `3`，对齐旧版 `World::default().view_distance = 3`（`QEXED_PLAY_VIEW_RADIUS` / `QEXED_PLAY_SPAWN_RADIUS` 仍可覆盖，范围 0..3）。
+- 官方 codec 与客户端证据：
+  - `DecodeChunk.java`（`joined-26.4.1.jar`）解码 `level_chunk_with_light_payload` 输出 `DECODE_OK x=0 z=0 remaining=0`，高度图 `[WORLD_SURFACE, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES]`，24 section 全部 `LEFT=0`，光数据 `skyY={0..23} blockY={} emptySkyY={} emptyBlockY={0..23} skyUpdates=24 blockUpdates=0`。
+  - 临时诊断 Agent 在客户端主线程读取：`pos=(8.5, 63.0, 8.5) sections=24 sec7Air=false sec7(8,14,8)=Block{minecraft:water}[level=0] sec6(8,15,8)=Block{minecraft:stone} eyePos=(8.5, 64.62000000476837, 8.5) loadedChunks=49`；服务端 `LAND_COLUMNS=0` 证实出生区块 (0,0)（seed 12345）为海洋，故视野以水面、水下地形与天空/云为主。
+  - 完整窗口截图（`C:\Users\12198\AppData\Local\Temp\opencode\pcl_25580_dpiaware\dpiaware_small.jpg`）可见水面、水下地形、天空与云、快捷栏及手持方块；此前「只看到天空与云」还叠加了 150% DPI 下截图仅覆盖窗口上半部分与默认视距 1 雾化过近，非区块未解码或位置包错位。
+- 验证：`cargo test -p qexed_play_world --lib` 10 passed（新增 `static_light_data_matches_26_4_1_bit_set_and_sky_arrays`、`fluid_state_flags_match_old_servers_has_fluid`）；`cargo test -p qexed_play_world --tests` 2 passed；`cargo test -p qexed_server --test play_break_place` 3 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`（`final_m18.log`）。release 服务重建并监听 `127.0.0.1:25580`。
 
 

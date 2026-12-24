@@ -362,9 +362,31 @@ pub fn default_inventory(registry: &Registry) -> Vec<(u32, i32)> {
     vec![(stone, 64); 36]
 }
 
-/// 空光数据（`ClientboundLightUpdatePacketData`）：4 个空 BitSet + 2 个空 byte[] 列表。
-fn empty_light_data() -> Vec<u8> {
-    vec![0; 6]
+/// 26.4.1 `ClientboundLightUpdatePacketData`：静态日光（sky=15, block=0）。
+///
+/// 参考旧版 `qexed::world::light::light_for_mode(WorldLightMode::Static)`：
+/// 24 个 section（384/16）的天空光全部 15、方块光全部 0；若发送全空光数据，
+/// 客户端 `ClientLevel.queueLightUpdate` 不会填充天空光，地形在画面中呈暗蓝色/全黑。
+/// 26.4.1 的 `ByteBufCodecs.BIT_SET` 使用 `BitSet.toByteArray()` + `writeByteArray`
+/// （小端字节数组），与旧版 `Vec<u64>` 的 `writeLongArray` 不同，需按 779 线格式编码。
+fn static_light_data() -> Vec<u8> {
+    const LIGHT_ARRAY_BYTES: usize = 2048;
+    // BitSet(0..24).toByteArray() = [0xFF, 0xFF, 0xFF]
+    let full_mask = [0xff_u8; (SECTION_COUNT + 7) / 8];
+    let mut out = Vec::with_capacity(8 + SECTION_COUNT * (1 + LIGHT_ARRAY_BYTES));
+    write_varint(&mut out, full_mask.len() as i32); // skyYMask
+    out.extend_from_slice(&full_mask);
+    write_varint(&mut out, 0); // blockYMask
+    write_varint(&mut out, 0); // emptySkyYMask
+    write_varint(&mut out, full_mask.len() as i32); // emptyBlockYMask
+    out.extend_from_slice(&full_mask);
+    write_varint(&mut out, SECTION_COUNT as i32); // skyUpdates
+    for _ in 0..SECTION_COUNT {
+        write_varint(&mut out, LIGHT_ARRAY_BYTES as i32);
+        out.extend_from_slice(&[0xff_u8; LIGHT_ARRAY_BYTES]);
+    }
+    write_varint(&mut out, 0); // blockUpdates
+    out
 }
 
 /// `ClientboundLevelChunkWithLightPacket` 有效负载。
@@ -378,6 +400,8 @@ pub struct ChunkPacketInput<'a> {
     /// 4 个发往客户端的高度图（WORLD_SURFACE / MOTION_BLOCKING /
     /// MOTION_BLOCKING_NO_LEAVES 的顺序任意），每项 36 个 i64（9 bits × 256）。
     pub heightmaps: &'a [(usize, &'a [i64])],
+    /// 用于统计每 section 的 `fluidCount`（旧版由 `has_fluid` 计算，不能恒为 0）。
+    pub registry: &'a Registry,
 }
 
 pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
@@ -403,9 +427,13 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
         let mut distinct_blocks: Vec<u32> = Vec::new();
         let mut block_idx = vec![0u32; SECTION_VOLUME];
         let mut non_air = 0u16;
+        let mut fluid_count = 0u16;
         for (i, &state) in block_slice.iter().enumerate() {
             if state != AIR_STATE_ID as u32 {
                 non_air += 1;
+            }
+            if input.registry.is_fluid(state) {
+                fluid_count += 1;
             }
             let idx = match distinct_blocks.iter().position(|&v| v == state) {
                 Some(idx) => idx as u32,
@@ -446,7 +474,7 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
 
         // LevelChunkSection.write
         sections_buf.extend_from_slice(&non_air.to_be_bytes()); // nonEmptyBlockCount
-        sections_buf.extend_from_slice(&0_i16.to_be_bytes()); // fluidCount
+        sections_buf.extend_from_slice(&fluid_count.to_be_bytes()); // fluidCount
         write_paletted_container(
             &mut sections_buf,
             block_entries,
@@ -470,7 +498,7 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
     out.extend_from_slice(&input.chunk_x.to_be_bytes());
     out.extend_from_slice(&input.chunk_z.to_be_bytes());
     out.extend_from_slice(&chunk_data);
-    out.extend_from_slice(&empty_light_data());
+    out.extend_from_slice(&static_light_data());
     out
 }
 
@@ -529,6 +557,29 @@ mod tests {
         assert_eq!(biome_palette_bits(4), (2, false));
         assert_eq!(biome_palette_bits(68), (7, false));
         assert_eq!(biome_palette_bits(257), (7, true));
+    }
+
+    #[test]
+    fn static_light_data_matches_26_4_1_bit_set_and_sky_arrays() {
+        let data = static_light_data();
+        let mut pos = 0;
+        // 4 个 BitSet 使用 BitSet.toByteArray() + writeByteArray（24 位 = 3 字节）。
+        assert_eq!(read_varint(&data, &mut pos), Some(3));
+        assert_eq!(&data[pos..pos + 3], &[0xff, 0xff, 0xff]);
+        pos += 3;
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockYMask
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // emptySkyYMask
+        assert_eq!(read_varint(&data, &mut pos), Some(3)); // emptyBlockYMask
+        assert_eq!(&data[pos..pos + 3], &[0xff, 0xff, 0xff]);
+        pos += 3;
+        assert_eq!(read_varint(&data, &mut pos), Some(SECTION_COUNT as i32));
+        for _ in 0..SECTION_COUNT {
+            assert_eq!(read_varint(&data, &mut pos), Some(2048));
+            assert!(data[pos..pos + 2048].iter().all(|&b| b == 0xff));
+            pos += 2048;
+        }
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockUpdates
+        assert_eq!(pos, data.len());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）+ 自动化测试工具加固：真实窗口探针与自动诊断（M16）+ Play 阶段 keepalive/ping 与真实客户端自动移动加载区块（M17）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）+ 自动化测试工具加固：真实窗口探针与自动诊断（M16）+ Play 阶段 keepalive/ping 与真实客户端自动移动加载区块（M17）+ 真实客户端区块光数据/流体计数/视距修复与画面证据（M18）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
@@ -9,6 +9,18 @@
 - M12 追加目标：推进 Play 阶段，使玩家可以放置和破坏方块；由 `CoreSdk` 当前区块引擎驱动 26.4.1（779）原生可玩世界，官方映射 codec 逐字节验证，54 协议零回归。
 - M13 追加目标：推进「走遍地图都能正常加载」，实现动态流式加载/卸载；修复真实 26.4.1 PCL 客户端进服 `No value with id 135`（`LevelChunkSection.readBiomes`）崩溃，补齐官方 section 级验证。
 - M14 追加目标：启动真正的 `net.minecraft.client.main.Main` 进程，用 `-javaagent` 注入钩子拦截 GUI、监听全部包事件并捕获报错，端到端复验 M13 修复。
+
+- M18 追加目标：修复真实 26.4.1 客户端进服后的区块光数据、流体计数与默认视距，与旧版/官方 26.4.1 线格式对齐，并用官方 codec 与客户端内探针/完整窗口截图确认地形正常渲染，保持 54 协议零回退。
+
+## M18 真实客户端区块光数据/流体计数/视距修复与画面证据
+
+- 根因与修复（`crates/status/qexed_play_world`）：
+  - `codec.rs` 原 `empty_light_data()`（6 个零字节）导致 26.4.1 `ClientLevel.queueLightUpdate` 不填充天空光；改为 `static_light_data()`，按旧版 `light_for_mode(Static)`（sky=15、block=0）与 26.4.1 `ByteBufCodecs.BIT_SET` 格式编码 24 个 section 全 0xff 天空光（每节 2048B）、空方块光更新，共 49213B。
+  - `LevelChunkSection.fluidCount` 原硬编码 0；`registry.rs` 新增 `fluid_states`/`is_fluid`（水/熔岩/气泡柱/海带/海草及 `waterlogged=true`），`nbt_chunk.rs` 传入 `Registry::get()`，按 section 真实计数（对齐旧版 `has_fluid`）。
+  - `world.rs` 默认视距由 1 改为 3，对齐旧版 `World::default().view_distance = 3`。
+- 官方 codec 验证：`DecodeChunk.java` 用 `joined-26.4.1.jar` 解码 `level_chunk_with_light_payload` 输出 `DECODE_OK x=0 z=0 remaining=0`，24 section 全部对齐 `LEFT=0`，光数据 `skyY={0..23} blockY={} emptySkyY={} emptyBlockY={0..23} skyUpdates=24 blockUpdates=0`。
+- 客户端内探针证据（临时诊断 Agent，工作树外）：`pos=(8.5, 63.0, 8.5) sections=24 sec7Air=false sec7(8,14,8)=Block{minecraft:water}[level=0] sec6(8,15,8)=Block{minecraft:stone} eyePos=(8.5, 64.62000000476837, 8.5) loadedChunks=49`；出生区块 (0,0) 为海洋（`LAND_COLUMNS=0`），故画面为海水+水下地形+天空/云，非区块未解码。按物理 DPI 完整截取窗口可见水面、水下地形、天空与云、快捷栏及手持方块（`C:\Users\12198\AppData\Local\Temp\opencode\pcl_25580_dpiaware\dpiaware_small.jpg`）。此前「只看到天空与云」还有截图受 150% DPI 缩放仅截到窗口上半部分、以及默认视距 1 雾化过近的因素。
+- 验证：`cargo test -p qexed_play_world --lib` 10 passed（新增 `static_light_data_matches_26_4_1_bit_set_and_sky_arrays`、`fluid_state_flags_match_old_servers_has_fluid`）；`cargo test -p qexed_play_world --tests` 2 passed；`cargo test -p qexed_server --test play_break_place` 3 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`（`final_m18.log`）。release 服务重建并监听 `127.0.0.1:25580`（PID 87660）。
 
 ## M17 Play 阶段 keepalive/ping 与真实客户端自动移动加载区块结果与证据
 
