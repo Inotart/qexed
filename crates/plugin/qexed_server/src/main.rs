@@ -98,9 +98,17 @@ impl PlayHooks for ServerHooks {
     }
 
     fn tick_interval(&self) -> Option<std::time::Duration> {
-        self.plugin
+        let plugin = self
+            .plugin
             .play_hooks()
-            .and_then(|hooks| hooks.tick_interval())
+            .and_then(|hooks| hooks.tick_interval());
+        let world = self.play_world.tick_interval();
+        match (plugin, world) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn on_tick(
@@ -109,10 +117,13 @@ impl PlayHooks for ServerHooks {
         tick: u64,
         profile: &GameProfile,
     ) -> Vec<(&'static str, Vec<u8>)> {
-        self.plugin
+        let mut frames = self
+            .plugin
             .play_hooks()
             .map(|hooks| hooks.on_tick(protocol, tick, profile))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        frames.extend(self.play_world.on_tick(protocol, tick, profile));
+        frames
     }
 
     fn on_clientbound(&self, protocol: i32, name: &str, payload: &mut Vec<u8>) -> bool {
@@ -141,6 +152,14 @@ impl PlayHooks for ServerHooks {
         if let Some(hooks) = self.plugin.play_hooks() {
             hooks.on_play_exit(protocol);
         }
+    }
+
+    fn pending_work(&self) -> bool {
+        self.play_world.pending_work()
+            || self
+                .plugin
+                .play_hooks()
+                .is_some_and(|hooks| hooks.pending_work())
     }
 }
 
@@ -217,7 +236,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Mojang 认证器：即使 online_mode=false 也构造（只生成 RSA 密钥，不发网络请求）。
     let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
-    let play_world = Arc::new(PlayWorld::new(manager.core()));
+    let play_world = PlayWorld::new(manager.core());
     let hooks: Arc<dyn ConnectionHooks> = Arc::new(ServerHooks {
         plugin: Arc::new(manager.hooks()),
         play_world: PlayWorldHooks::new(play_world),

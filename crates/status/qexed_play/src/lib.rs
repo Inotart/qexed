@@ -322,6 +322,9 @@ where
         if now >= next_tick {
             tick += 1;
             let frames = hooks.on_tick(protocol, tick, profile);
+            if !frames.is_empty() || hooks.pending_work() {
+                last_activity = tokio::time::Instant::now();
+            }
             send_play_frames(sink, protocol, frames, hooks).await?;
             sink.flush().await?;
             next_tick = tokio::time::Instant::now() + interval;

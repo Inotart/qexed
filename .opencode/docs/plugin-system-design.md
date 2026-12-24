@@ -1070,7 +1070,7 @@ pub trait RedstoneMiddleware: Send + Sync {
 
 - `DumpPlayData.java`（JDK 25 + 官方映射 `joined-26.4.1.jar`）离线导出 `data/779/{block_states,items,heightmap_types,biomes}.tsv` 并合并压缩为 `registry_779.gz`（raw 3,507,789 B → gz 257,852 B）；`Registry::get()` 惰性解压，全局 ID 与官方一致（如 `minecraft:plains` = 42）。
 - `VerifyPlayPacket.java` 用官方 `Clientbound*Packet.STREAM_CODEC` 对 12 类导出帧逐字节解码并校验无尾随字节：`level_chunk_with_light` 19,291 B、`container_set_content` 148 B（36×`64 minecraft:stone`）、`block_update` 9 B、`block_changed_ack` 1 B（sequence=11）、`player_position` 61 B `(8.5,63.0,8.5)`、`set_default_spawn_position`、`player_abilities`、`set_health`、`game_event`、`chunk_batch_start`、`chunk_batch_finished`、`set_held_slot`。
-- 关键 779 线格式：`BlockPos` = `(x&0x3FFFFFF)<<38 | (y&0xFFF) | (z&0x3FFFFFF)<<12`；`Direction`（DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5）；`PalettedContainer$Data.write` = u8 bits + `VarInt palette_len` + 全局 ID 列表 + packed longs（GlobalPalette 省略 palette）；方块 bits 0→0 / 1..=4→4 / 5..=8→bits / >8→16 Global，群系 bits 0→0 / 1..=3→bits / >3→7 Global；空光数据为 6 个零字节。
+- 关键 779 线格式：`BlockPos` = `(x&0x3FFFFFF)<<38 | (y&0xFFF) | (z&0x3FFFFFF)<<12`；`Direction`（DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5）；空光数据为 6 个零字节。`PalettedContainer` 精确策略（含 M13 真机修复）见 §23.3。
 
 ### 22.2 `qexed_play_world` 架构
 
@@ -1100,4 +1100,44 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 仅对协议 779（26.4.1）启用原生 Play 世界；其余 53 个协议沿用原基线行为。
 - 仅实现区块流式下发与方块破坏/放置；实体、物品、物理、红石、完整服务端 tick/持久化尚未实现，放置物品固定为 `minecraft:stone`。
 - 真机集成测试使用独立随机端口；若 127.0.0.1:25565 被 IDE 端口转发占用，需通过 `QEXED_BIND` 指定空闲端口。
+
+## 23. Play 阶段：走遍地图动态流式加载/卸载与真机调色板修复（2026-12-24）
+
+按「推进走遍地图都能正常加载」实现 M13：以玩家所在区块为中心动态下发/卸载区块，并在真实 26.4.1 PCL 客户端进服崩溃反馈（`IllegalArgumentException: No value with id 135` @ `LevelChunkSection.readBiomes` → `LinearPalette.read`）驱动下修复官方 26.4.1 `PalettedContainer` 线格式，补齐 section 级官方验证。
+
+### 23.1 动态流式加载/卸载
+
+- `codec.rs` 新增 `set_chunk_cache_center_payload`（VarInt x + VarInt z）、`set_chunk_cache_radius_payload`（VarInt radius）、`forget_level_chunk_payload`（i64 BE `ChunkPos.pack()`），并识别入站 `move_player_pos`(30) / `move_player_pos_rot`(31)。
+- `world.rs` 以 `center` + `sent` + `view_radius` 维护差量：跨区块时先 `set_chunk_cache_center`，仅下发新进入视距的区块、对离开视距的区块发 `forget_level_chunk`；玩家改动过的 `dirty` 区块保留在缓存中不被卸载驱逐（`MAX_DIRTY_CHUNKS = 512`），回看时直接复用改动。
+- 后台工作线程：`spawn_frames()` 仅同步生成 (0,0) 以保证首帧可用，其余视距区块由 `background_worker`（持 `Weak<PlayWorld>`）异步生成，`PlayWorld::poll_ready()` 在 tick 批量下发；`PlayHooks::pending_work()` 在后台有产出/排队时刷新 `last_activity`，避免生成耗时导致空闲超时断开。
+- 配置：`QEXED_PLAY_VIEW_RADIUS` 优先于 `QEXED_PLAY_SPAWN_RADIUS`，默认 1，范围 0..3；`with_spawn_radius` 保留为兼容别名；构造器返回 `Arc<Self>`。
+
+### 23.2 官方 section 级验证与真机移动
+
+- `VerifyChunkSection.java`：用官方映射 `LevelChunkSection.read` 逐节解码 `level_chunk_with_light` 的全部 24 个 section（block_states / biomes 调色板 + ID 空间），覆盖 `VerifyPlayPacket.java` 原先只校验包级 `STREAM_CODEC` 的盲区；`VerifyPlayPacket` 目录模式跳过未知命名的辅助帧。
+- `HeadlessVanillaClient` 在 `handleLevelChunkWithLight` 中逐节执行官方 `LevelChunkSection.read`，并新增 `play-walk-load` 模式（跨区块移动 → 新区块加载 + 旧区块卸载），Rust 侧 `HeadlessMode::PlayWalkLoad` + `tests/play_break_place.rs` 端到端验证。
+- `build.gradle` 对非 26.4.1 版本排除 `VerifyPlayPacket.java` / `VerifyChunkSection.java` / `DumpPlayData.java`；`headless.rs` 仅对 26.4.1 校验 `VerifyChunkSection.java` 时间戳，避免旧版本无谓重编译。
+
+### 23.3 真实客户端崩溃根因与修复（26.4.1 `Strategy`）
+
+通过 `javap -p -c` 核对官方 `Strategy$1`（block states）、`Strategy$3`（biomes）、`SingleValuePalette` / `LinearPalette` / `HashMapPalette` / `GlobalPalette` / `PalettedContainer$Data.write`：
+
+- `bits=0`（`SingleValuePalette`）线格式为 `u8 0 + VarInt global_id`，**没有**调色板长度前缀与 packed longs；原实现多写长度字节，导致后续 section 位流整体错位。
+- `Strategy$3`（biomes）对 `ceil_log2(distinct)=1..=8` 全部使用带全局 ID 调色板的 Linear/HashMap（1..=4 Linear，5..=8 HashMap），只有 `>8` 才用 Global（存储位数 `ceil_log2(globalMap.size())=7`）；原实现在 `distinct>3` 时错用 Global 7 位且把调色板索引当作全局 ID 写入，客户端将 packed 数据误读为调色板长度，抛出 `No value with id 135`。
+- `Strategy$1`（block states）对 `ceil_log2(distinct)=1..=4` 统一 4 位 Linear，5..=8 为 5..=8 位 HashMap，`>8` 为 Global 16 位；`Global` 模式 packed 条目必须是全局注册表 ID 而非局部索引。
+- 修正 `write_paletted_container` / `block_palette_bits` / `biome_palette_bits` / `level_chunk_with_light_payload`，并更新单元测试。
+
+### 23.4 验证证据
+
+| 检查 | 结果 |
+|---|---|
+| `VerifyPlayPacket` + `VerifyChunkSection`（官方 26.4.1 映射） | `VERIFIED_ALL:57`（包级 codec）、`VERIFIED_ALL_SECTIONS:19`（19 帧 × 24 section 全通过；日志 `verify_codec_after.log`、`verify_sections_after.log`） |
+| `cargo test -p qexed_play_world` | 0（单测 + `chunk_streaming` 2 项 + `play_world` 1 项全通过） |
+| `cargo test -p qexed_server --test play_break_place` | 1 passed（79.87 s；无头原版客户端逐节解码全部区块 + 破坏/放置 + 跨区块流式加载卸载；日志 `e2e_sections_fix.log`） |
+| `cargo check --workspace --all-targets` | 0（`check_m13_final.log`） |
+| `cargo test --workspace` | 0（127 套件全绿，54 协议零回归；`workspace_test_m13_final.log`） |
+| `cargo build -p qexed_server` / `--release` | 0 / 0 |
+| `qexed_bench all --strict` | 8 项全 `STRICT_OK`（`bench_m13_final.log`） |
+
+真机 PCL 客户端验证：release 服务已启动于 `127.0.0.1:25580`（25565 被 IDE 端口转发占用），客户端需连接该端口；上述官方 section 级验证覆盖了真实客户端 `LevelChunkSection.read` 的完整路径。
 

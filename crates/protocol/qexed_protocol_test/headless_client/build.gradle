@@ -57,6 +57,11 @@ sourceSets {
             if (mcVersion != '1.17.1') {
                 exclude 'qexed/headless/HeadlessVanillaClient117.java'
             }
+            if (!(mcVersion in ['26.4', '26.4.1'])) {
+                exclude 'qexed/headless/VerifyPlayPacket.java'
+                exclude 'qexed/headless/VerifyChunkSection.java'
+                exclude 'qexed/headless/DumpPlayData.java'
+            }
         }
     }
 }

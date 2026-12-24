@@ -36,6 +36,11 @@ pub trait PlayHooks: Send + Sync {
         Vec::new()
     }
 
+    /// 是否存在尚未下发的后台产出（如地形生成），用于避免后台工作期间被空闲超时断开。
+    fn pending_work(&self) -> bool {
+        false
+    }
+
     /// 出站 Play 帧发送前调用（779 权威语义，版本转译之前）；返回 `false` 丢弃该帧。
     fn on_clientbound(&self, _protocol: i32, _name: &str, _payload: &mut Vec<u8>) -> bool {
         true

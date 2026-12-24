@@ -1,4 +1,4 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
@@ -7,6 +7,14 @@
 - M10 追加目标：按 §17.4 优先级 2 实现 Core SDK v1（行为槽、批量 ABI、注册表写、引擎服务、命令缓冲、熔炉批处理）与 3 个基准插件 + `qexed_bench`，证明 5 大性能场景中的可落地部分（场景 1/3/4/5；场景 2 Bukkit 转译层需 JVM 桥，如实标注未证明）。
 - M11 追加目标：将 `qexed_world` 作为默认 T0 静态插件接入（`qexed.world.vanilla`），默认原版地形（官方 26.4.1 数据包、`minecraft:normal` / `minecraft:overworld`、seed `12345`），支持其他插件热替换区块引擎与卸载自动回退；`qexed_server` 默认启用。
 - M12 追加目标：推进 Play 阶段，使玩家可以放置和破坏方块；由 `CoreSdk` 当前区块引擎驱动 26.4.1（779）原生可玩世界，官方映射 codec 逐字节验证，54 协议零回归。
+- M13 追加目标：推进「走遍地图都能正常加载」，实现动态流式加载/卸载；修复真实 26.4.1 PCL 客户端进服 `No value with id 135`（`LevelChunkSection.readBiomes`）崩溃，补齐官方 section 级验证。
+
+## M13 动态流式加载/卸载与真实客户端修复结果与证据
+
+- 动态流式：`set_chunk_cache_center`/`set_chunk_cache_radius`/`forget_level_chunk` 差量下发；`dirty` 区块保留玩家改动；`QEXED_PLAY_VIEW_RADIUS`（0..3，默认 1）优先于 `QEXED_PLAY_SPAWN_RADIUS`；后台 `Weak` 工作线程 + `poll_ready()` 批量下发 + `pending_work()` 刷新 `last_activity`。
+- 真实客户端崩溃根因与修复：按官方 `javap` 的 `Strategy$1`/`Strategy$3`/`SingleValuePalette`/`PalettedContainer$Data.write` 修正 `codec.rs`：`bits=0` 仅写 `VarInt global_id`；biomes `ceil_log2(distinct)<=8` 用带全局 ID 调色板的 Linear/HashMap，`>8` 才 Global 7 位；Global 模式 packed 条目写全局 ID 而非局部索引。
+- 验证证据：`VerifyPlayPacket` `VERIFIED_ALL:57`、`VerifyChunkSection` `VERIFIED_ALL_SECTIONS:19`；`cargo test -p qexed_play_world`=0（6 单测 + 2 `chunk_streaming` + 1 `play_world`）；`cargo test -p qexed_server --test play_break_place`=0（79.87 s，无头原版客户端逐节解码 + 破坏/放置 + `play-walk-load`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（127 套件全绿，54 协议零回归，`workspace_test_m13_final.log`）；`cargo build -p qexed_server` / `--release`=0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m13_final.log`）。
+- 真机 PCL 客户端：release 服务已监听 `127.0.0.1:25580`（25565 被 VS Code `Code.exe` 端口转发占用，25567 被 relay 占用），官方 section 级验证覆盖真实客户端 `LevelChunkSection.read` 路径；待真实 PCL 客户端连入 `25580` 复验。
 
 ## M12 Play 阶段原生可玩世界（779 方块放置/破坏）结果与证据
 

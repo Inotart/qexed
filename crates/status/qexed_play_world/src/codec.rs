@@ -18,6 +18,7 @@ pub const PACKET_BLOCK_UPDATE: &str = "minecraft:block_update";
 pub const PACKET_CHUNK_BATCH_FINISHED: &str = "minecraft:chunk_batch_finished";
 pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
 pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
+pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
 pub const PACKET_PLAYER_ABILITIES: &str = "minecraft:player_abilities";
@@ -25,7 +26,14 @@ pub const PACKET_PLAYER_POSITION: &str = "minecraft:player_position";
 pub const PACKET_SET_DEFAULT_SPAWN_POSITION: &str = "minecraft:set_default_spawn_position";
 pub const PACKET_SET_HEALTH: &str = "minecraft:set_health";
 pub const PACKET_SET_HELD_SLOT: &str = "minecraft:set_held_slot";
+pub const PACKET_SET_CHUNK_CACHE_CENTER: &str = "minecraft:set_chunk_cache_center";
+pub const PACKET_SET_CHUNK_CACHE_RADIUS: &str = "minecraft:set_chunk_cache_radius";
 
+pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
+pub const SERVERBOUND_MOVE_PLAYER_POS: i32 = 30;
+pub const SERVERBOUND_MOVE_PLAYER_POS_ROT: i32 = 31;
+pub const SERVERBOUND_MOVE_PLAYER_ROT: i32 = 32;
+pub const SERVERBOUND_MOVE_PLAYER_STATUS_ONLY: i32 = 33;
 pub const SERVERBOUND_PLAYER_ACTION: i32 = 41;
 pub const SERVERBOUND_USE_ITEM_ON: i32 = 66;
 
@@ -100,6 +108,22 @@ pub fn read_f32_be(bytes: &[u8], pos: &mut usize) -> Option<f32> {
     Some(f32::from_bits(u32::from_be_bytes(slice.try_into().ok()?)))
 }
 
+pub fn read_f64_be(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+    let slice = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(f64::from_bits(u64::from_be_bytes(slice.try_into().ok()?)))
+}
+
+/// `ChunkPos.pack(x, z)`：`(x & 0xFFFFFFFF) | ((z & 0xFFFFFFFF) << 32)`。
+pub fn pack_chunk_pos(cx: i32, cz: i32) -> i64 {
+    ((cx as u32 as u64) | ((cz as u32 as u64) << 32)) as i64
+}
+
+pub fn unpack_chunk_pos(packed: i64) -> (i32, i32) {
+    let raw = packed as u64;
+    (raw as u32 as i32, (raw >> 32) as u32 as i32)
+}
+
 pub fn write_packed_longs(out: &mut Vec<u8>, entries: &[u32], bits: u32) {
     if bits == 0 {
         return;
@@ -129,6 +153,11 @@ pub fn write_paletted_container(
     global_ids: &[u32],
 ) {
     out.push(bits);
+    if bits == 0 {
+        // SingleValuePalette：只写一个全局 ID，无调色板长度前缀、无 packed longs。
+        write_varint(out, global_ids.first().copied().unwrap_or(0) as i32);
+        return;
+    }
     if global {
         write_packed_longs(out, global_ids, bits as u32);
         return;
@@ -140,24 +169,29 @@ pub fn write_paletted_container(
     write_packed_longs(out, entries, bits as u32);
 }
 
-/// 方块状态调色板配置（26.4.1 `Strategy$1`）：0→0 位；1..=4→4 位；
-/// 5..=8→5..8 位；>8→Global（16 位，无调色板）。
+/// 方块状态调色板配置（26.4.1 `Strategy$1`）：对 `ceil_log2(distinct)` 映射为
+/// 0→0 位单值；1..=4→4 位 Linear；5..=8→5..8 位 HashMap；>8→Global（16 位，无调色板）。
 pub fn block_palette_bits(distinct: usize) -> (u8, bool) {
     match distinct {
         0..=1 => (0, false),
-        2..=4 => (4, false),
-        5..=8 => (distinct as u8, false),
+        2..=16 => (4, false),
+        17..=32 => (5, false),
+        33..=64 => (6, false),
+        65..=128 => (7, false),
+        129..=256 => (8, false),
         _ => (16, true),
     }
 }
 
-/// 生物群系调色板配置（26.4.1 `Strategy$2`）：0→0 位；1..=3→1..3 位；
-/// >3→Global（7 位，无调色板）。
+/// 生物群系调色板配置（26.4.1 `Strategy$3`）：1..=4 位 Linear，5..=8 位 HashMap，
+/// 均带全局 ID 调色板；仅 `ceil_log2(distinct) > 8` 时才使用 Global（存储位数为
+/// `ceil_log2(globalMap.size())`，26.4.1 为 7）。
 pub fn biome_palette_bits(distinct: usize) -> (u8, bool) {
-    match distinct {
-        0..=1 => (0, false),
-        2..=3 => (distinct as u8, false),
-        _ => (7, true),
+    let bits = ceil_log2(distinct) as u8;
+    if bits > 8 {
+        (7, true)
+    } else {
+        (bits, false)
     }
 }
 
@@ -197,6 +231,26 @@ pub fn chunk_batch_finished_payload(batch_size: i32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     write_varint(&mut out, batch_size);
     out
+}
+
+/// `ClientboundSetChunkCacheCenterPacket`：VarInt chunkX + VarInt chunkZ。
+pub fn set_chunk_cache_center_payload(cx: i32, cz: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    write_varint(&mut out, cx);
+    write_varint(&mut out, cz);
+    out
+}
+
+/// `ClientboundSetChunkCacheRadiusPacket`：VarInt radius。
+pub fn set_chunk_cache_radius_payload(radius: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    write_varint(&mut out, radius);
+    out
+}
+
+/// `ClientboundForgetLevelChunkPacket`：i64 BE `ChunkPos.pack()`。
+pub fn forget_level_chunk_payload(cx: i32, cz: i32) -> Vec<u8> {
+    pack_chunk_pos(cx, cz).to_be_bytes().to_vec()
 }
 
 pub fn player_position_payload(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
@@ -340,10 +394,10 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
             block_idx[i] = idx;
         }
         let (block_bits, block_global) = block_palette_bits(distinct_blocks.len());
-        let block_ids = if block_global {
-            block_slice.to_vec()
+        let block_entries = if block_global {
+            block_slice
         } else {
-            distinct_blocks.clone()
+            &block_idx
         };
 
         let mut distinct_biomes: Vec<u32> = Vec::new();
@@ -360,10 +414,10 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
             biome_idx[i] = idx;
         }
         let (biome_bits, biome_global) = biome_palette_bits(distinct_biomes.len());
-        let biome_ids = if biome_global {
-            biome_slice.to_vec()
+        let biome_entries = if biome_global {
+            biome_slice
         } else {
-            distinct_biomes.clone()
+            &biome_idx
         };
 
         // LevelChunkSection.write
@@ -371,17 +425,17 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
         sections_buf.extend_from_slice(&0_i16.to_be_bytes()); // fluidCount
         write_paletted_container(
             &mut sections_buf,
-            &block_idx,
+            block_entries,
             block_bits,
             block_global,
-            &block_ids,
+            &distinct_blocks,
         );
         write_paletted_container(
             &mut sections_buf,
-            &biome_idx,
+            biome_entries,
             biome_bits,
             biome_global,
-            &biome_ids,
+            &distinct_biomes,
         );
     }
     write_varint(&mut chunk_data, sections_buf.len() as i32);
@@ -425,7 +479,8 @@ mod tests {
     fn paletted_container_zero_bits_has_single_entry_and_no_longs() {
         let mut out = Vec::new();
         write_paletted_container(&mut out, &[0u32; 4096], 0, false, &[1]);
-        assert_eq!(out, vec![0, 1, 1]);
+        // SingleValuePalette：bits=0 后直接写全局 ID，无调色板长度与 packed longs。
+        assert_eq!(out, vec![0, 1]);
     }
 
     #[test]
@@ -441,10 +496,25 @@ mod tests {
     fn palette_bits_follow_26_4_1_strategy() {
         assert_eq!(block_palette_bits(1), (0, false));
         assert_eq!(block_palette_bits(4), (4, false));
-        assert_eq!(block_palette_bits(8), (8, false));
-        assert_eq!(block_palette_bits(9), (16, true));
+        assert_eq!(block_palette_bits(8), (4, false));
+        assert_eq!(block_palette_bits(16), (4, false));
+        assert_eq!(block_palette_bits(17), (5, false));
+        assert_eq!(block_palette_bits(257), (16, true));
         assert_eq!(biome_palette_bits(1), (0, false));
-        assert_eq!(biome_palette_bits(3), (3, false));
-        assert_eq!(biome_palette_bits(4), (7, true));
+        assert_eq!(biome_palette_bits(3), (2, false));
+        assert_eq!(biome_palette_bits(4), (2, false));
+        assert_eq!(biome_palette_bits(68), (7, false));
+        assert_eq!(biome_palette_bits(257), (7, true));
+    }
+
+    #[test]
+    fn chunk_pos_pack_matches_vanilla_and_roundtrips() {
+        assert_eq!(pack_chunk_pos(1, -3), 1 | ((-3i32 as u32 as u64) << 32) as i64);
+        for (cx, cz) in [(0, 0), (1, -3), (-17, 42), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack_chunk_pos(pack_chunk_pos(cx, cz)), (cx, cz));
+        }
+        assert_eq!(set_chunk_cache_center_payload(2, -1), vec![2, 255, 255, 255, 255, 15]);
+        assert_eq!(set_chunk_cache_radius_payload(4), vec![4]);
+        assert_eq!(forget_level_chunk_payload(1, -3), pack_chunk_pos(1, -3).to_be_bytes());
     }
 }

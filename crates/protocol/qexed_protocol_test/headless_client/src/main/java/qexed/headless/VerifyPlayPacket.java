@@ -14,10 +14,13 @@ import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerAbilitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetChunkCacheCenterPacket;
+import net.minecraft.network.protocol.game.ClientboundSetChunkCacheRadiusPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDefaultSpawnPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
 import net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket;
@@ -30,7 +33,8 @@ import java.util.Map;
 
 /**
  * 用 26.4.1 官方映射 codec 逐字节校验 qexed_play_world 生成的 779 基准帧。
- * 用法：VerifyPlayPacket <packet-name> <binary-file>
+ * 用法：VerifyPlayPacket <packet-name> <binary-file> 或 VerifyPlayPacket <dir>
+ * 目录模式扫描 `<packet-name>__<seq>.bin` 文件并逐个校验。
  */
 public final class VerifyPlayPacket {
     private static Map<String, StreamCodec<RegistryFriendlyByteBuf, ?>> codecs() {
@@ -41,9 +45,12 @@ public final class VerifyPlayPacket {
         put(codecs, "chunk_batch_start", ClientboundChunkBatchStartPacket.STREAM_CODEC);
         put(codecs, "chunk_batch_finished", ClientboundChunkBatchFinishedPacket.STREAM_CODEC);
         put(codecs, "container_set_content", ClientboundContainerSetContentPacket.STREAM_CODEC);
+        put(codecs, "forget_level_chunk", ClientboundForgetLevelChunkPacket.STREAM_CODEC);
         put(codecs, "game_event", ClientboundGameEventPacket.STREAM_CODEC);
         put(codecs, "player_abilities", ClientboundPlayerAbilitiesPacket.STREAM_CODEC);
         put(codecs, "player_position", ClientboundPlayerPositionPacket.STREAM_CODEC);
+        put(codecs, "set_chunk_cache_center", ClientboundSetChunkCacheCenterPacket.STREAM_CODEC);
+        put(codecs, "set_chunk_cache_radius", ClientboundSetChunkCacheRadiusPacket.STREAM_CODEC);
         put(codecs, "set_default_spawn_position", ClientboundSetDefaultSpawnPositionPacket.STREAM_CODEC);
         put(codecs, "set_health", ClientboundSetHealthPacket.STREAM_CODEC);
         put(codecs, "set_held_slot", ClientboundSetHeldSlotPacket.STREAM_CODEC);
@@ -57,20 +64,45 @@ public final class VerifyPlayPacket {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 2) {
-            throw new IllegalArgumentException("usage: VerifyPlayPacket <packet-name> <binary-file>");
-        }
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         // 离线无数据包环境下为内嵌物品 Holder 绑定空组件映射，使 ItemStack.OPTIONAL_STREAM_CODEC 可解码。
         for (Holder.Reference<?> ref : BuiltInRegistries.ITEM.holders()) {
             ref.bindComponents(DataComponentMap.EMPTY);
         }
-        StreamCodec<RegistryFriendlyByteBuf, ?> codec = codecs().get(args[0]);
-        if (codec == null) {
-            throw new IllegalArgumentException("unknown packet: " + args[0]);
+        if (args.length == 1) {
+            Path dir = Path.of(args[0]);
+            if (!Files.isDirectory(dir)) {
+                throw new IllegalArgumentException("not a directory: " + dir);
+            }
+            int verified = 0;
+            Map<String, StreamCodec<RegistryFriendlyByteBuf, ?>> codecs = codecs();
+            try (var stream = Files.list(dir)) {
+                for (Path file : stream.filter(p -> p.toString().endsWith(".bin")).sorted().toList()) {
+                    String stem = file.getFileName().toString().replace(".bin", "");
+                    String name = stem.split("__")[0];
+                    if (!codecs.containsKey(name)) {
+                        continue;
+                    }
+                    verifyOne(name, file);
+                    verified++;
+                }
+            }
+            System.out.println("VERIFIED_ALL:" + verified);
+            return;
         }
-        byte[] bytes = Files.readAllBytes(Path.of(args[1]));
+        if (args.length != 2) {
+            throw new IllegalArgumentException("usage: VerifyPlayPacket <packet-name> <binary-file> | <dir>");
+        }
+        verifyOne(args[0], Path.of(args[1]));
+    }
+
+    private static void verifyOne(String name, Path file) throws Exception {
+        StreamCodec<RegistryFriendlyByteBuf, ?> codec = codecs().get(name);
+        if (codec == null) {
+            throw new IllegalArgumentException("unknown packet: " + name);
+        }
+        byte[] bytes = Files.readAllBytes(file);
         ByteBuf raw = Unpooled.wrappedBuffer(bytes);
         RegistryFriendlyByteBuf buf = new RegistryFriendlyByteBuf(
                 raw, RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY));
@@ -78,6 +110,6 @@ public final class VerifyPlayPacket {
         if (buf.readableBytes() != 0) {
             throw new IllegalStateException("trailing bytes: " + buf.readableBytes());
         }
-        System.out.println("VERIFIED:" + args[0] + ":" + bytes.length + "B:" + packet);
+        System.out.println("VERIFIED:" + name + ":" + bytes.length + "B:" + packet);
     }
 }

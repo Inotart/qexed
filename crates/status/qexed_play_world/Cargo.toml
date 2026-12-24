@@ -17,6 +17,7 @@ bytes.workspace = true
 flate2.workspace = true
 
 [dev-dependencies]
+qexed_kernel.workspace = true
 qexed_world_plugin.workspace = true
 qexed_plugin.workspace = true
 qexed_network.workspace = true

@@ -2,7 +2,6 @@
 //! 验证 779 区块载荷、方块破坏/放置状态机与即时回复帧。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use bytes::BytesMut;
 use qexed_plugin::{PluginManager, StaticLoader};
@@ -71,7 +70,7 @@ fn use_item_on_frame(x: i32, y: i32, z: i32, direction: u8, sequence: i32) -> By
 #[test]
 fn vanilla_chunks_support_break_and_place_blocks() {
     let manager = manager_with_vanilla();
-    let world = Arc::new(PlayWorld::with_spawn_radius(manager.core(), 0));
+    let world = PlayWorld::with_spawn_radius(manager.core(), 0);
     let registry = Registry::get();
     assert_eq!(
         qexed_packet_id_table::protocol_id_of_packet(

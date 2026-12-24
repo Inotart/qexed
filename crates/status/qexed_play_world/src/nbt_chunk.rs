@@ -18,6 +18,8 @@ pub struct ChunkData {
     pub biomes: Vec<u32>,
     /// 按 `Heightmap.Types` ordinal 索引（0..=5）；发往客户端的是 1/4/5。
     pub heightmaps: [Vec<i64>; 6],
+    /// 是否发生过玩家方块改动（卸载时保留脏区块，避免丢失改动）。
+    pub dirty: bool,
 }
 
 impl ChunkData {
@@ -163,6 +165,7 @@ impl ChunkData {
             blocks,
             biomes,
             heightmaps,
+            dirty: false,
         })
     }
 
@@ -179,6 +182,7 @@ impl ChunkData {
             return false;
         }
         self.blocks[idx] = state_id;
+        self.dirty = true;
         self.recompute_heightmaps();
         true
     }

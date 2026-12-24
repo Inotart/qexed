@@ -1,5 +1,8 @@
 //! 将 [`PlayWorld`] 接入 [`PlayHooks`]（向后兼容的即时回复钩子）。
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use bytes::BytesMut;
 use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
@@ -17,7 +20,7 @@ impl PlayWorldHooks {
         Self { world }
     }
 
-    pub fn world(&self) -> &std::sync::Arc<PlayWorld> {
+    pub fn world(&self) -> &Arc<PlayWorld> {
         &self.world
     }
 }
@@ -34,6 +37,24 @@ impl PlayHooks for PlayWorldHooks {
         }
     }
 
+    /// 后台地形线程产出就绪后按 tick 批量下发，避免入服与移动被地形生成阻塞。
+    fn tick_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(40))
+    }
+
+    fn on_tick(
+        &self,
+        protocol: i32,
+        _tick: u64,
+        _profile: &GameProfile,
+    ) -> ReplyFrames {
+        if protocol == 779 {
+            self.world.poll_ready()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn on_serverbound_reply(
         &self,
         protocol: i32,
@@ -45,5 +66,9 @@ impl PlayHooks for PlayWorldHooks {
         } else {
             Vec::new()
         }
+    }
+
+    fn pending_work(&self) -> bool {
+        self.world.pending_count() > 0 || self.world.ready_len() > 0
     }
 }

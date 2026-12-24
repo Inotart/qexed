@@ -1,8 +1,13 @@
-# 关键上下文（M1–M12 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
+# 关键上下文（M1–M13 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
 - PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
-- 当前状态：M12（779 原生 Play 世界、方块放置/破坏）已完成并验证；`.opencode/todo.md` M1–M12 全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §22 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- 当前状态：M13（走遍地图动态流式加载/卸载 + 真实 26.4.1 PCL 客户端 `No value with id 135` 崩溃修复）已完成并验证；`.opencode/todo.md` M1–M13 全勾；`.opencode/docs/plugin-system-design.md` §23 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- M13 交付物：
+  - `PlayWorld` 以玩家中心 `center` + `sent` + `view_radius` 差量下发新区块、发 `forget_level_chunk` 卸载离开视距区块，保留 `dirty` 玩家改动（`MAX_DIRTY_CHUNKS=512`）；`QEXED_PLAY_VIEW_RADIUS`（0..3，默认 1）优先于 `QEXED_PLAY_SPAWN_RADIUS`；后台工作线程持 `Weak` 异步生成视距区块，`poll_ready()` 批量下发，`pending_work()` 刷新 `last_activity`。
+  - 真实客户端崩溃根因：`codec.rs` 的 `PalettedContainer` 线格式与官方 26.4.1 `Strategy$1`/`Strategy$3` 不符——`bits=0` 单值调色板多写长度前缀；biomes `distinct>3` 错用 Global 7 位且把调色板索引当全局 ID，导致客户端 `readBiomes` 位流错位并抛 `No value with id 135`。已按 `javap` 官方字节码修正。
+  - `VerifyChunkSection.java` 用官方 `LevelChunkSection.read` 逐节解码 19 帧 × 24 section；`HeadlessVanillaClient` 在 `handleLevelChunkWithLight` 中逐节解码并新增 `play-walk-load` 跨区块移动模式。
+- M13 验证证据：`VerifyPlayPacket` `VERIFIED_ALL:57`、`VerifyChunkSection` `VERIFIED_ALL_SECTIONS:19`；`cargo test -p qexed_play_world`=0；`cargo test -p qexed_server --test play_break_place`=0（79.87 s，含 section 级解码 + 跨区块流式加载卸载）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（127 套件，54 协议零回归，`workspace_test_m13_final.log`）；`cargo build -p qexed_server` / `--release`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m13_final.log`）。release 服务已启动于 `127.0.0.1:25580`（25565/25567 被 IDE 端口转发/relay 占用），供真实 PCL 客户端连接。
 - 未完成/后续（非本节目标）：PR #36 需维护者批准合并；场景 2（Bukkit API 转译层）、T1/T2 原生/WASM 加载器、实体/物品/红石/完整 Play tick 与持久化未实现。
 - M12 交付物：
   - `crates/status/qexed_play_world`（新 workspace 成员）：`data/779/registry_779.gz` 由官方映射 `joined-26.4.1.jar` 离线导出（block_states 37840 / items 1686 / heightmap_types 6 / biomes 68）；`codec.rs` 779 线格式、`nbt_chunk.rs` 26.4.1 命名 NBT（DataVersion 5141）→ dense blocks/biomes/heightmaps 与高度图重算、`world.rs` `PlayWorld` 缓存与放置/破坏状态机、`hooks.rs` `PlayWorldHooks`（仅 779 生效）。

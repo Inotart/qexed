@@ -156,3 +156,16 @@
 - [x] S12.4.1: `HeadlessVanillaClient` 新增 `play-break-place` 模式与 `HeadlessMode::PlayBreakPlace`、`HeadlessClientReport` 破坏/放置字段；`qexed_server/tests/play_break_place.rs` 真机进服并验证 `break_state=minecraft:air`、`place_state=Block{minecraft:stone}`、`block_changed_ack` seq=101/102
 - [x] S12.4.2: `cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（127 测试套件全绿，54 协议零回归，`workspace_test_m12_final.log`）；`cargo build -p qexed_server`=0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m12_final.log`）；同步设计文档 §22 与 todo/context/status
 
+## M13: 走遍地图动态流式加载/卸载与真实客户端修复 | status: completed
+### T13.1: 779 区块流式包与 `PlayWorld` 动态中心 | status: completed
+- [x] S13.1.1: `codec.rs` 新增 `set_chunk_cache_center`/`set_chunk_cache_radius`/`forget_level_chunk` 载荷与 `move_player_pos`/`move_player_pos_rot` 入站 ID
+- [x] S13.1.2: `PlayWorld` 引入视距、玩家中心区块、已发送集合与 dirty 缓存，移动跨区块时增量下发新区块、卸载离开区块，保留玩家方块改动
+- [x] S13.1.3: `spawn_frames()` 仅同步生成 (0,0)，其余视距区块由后台工作线程（持 `Weak`）生成，`poll_ready()` 在 tick 批量下发；`pending_work()` 刷新 `last_activity` 避免空闲超时
+### T13.2: 官方 codec 验证、真机崩溃修复与移动测试 | status: completed
+- [x] S13.2.1: 扩展官方映射 codec 逐字节验证流式包（`VerifyPlayPacket` 57 帧全 `VERIFIED`），新增 `VerifyChunkSection.java` 逐节解码 19 帧 × 24 section 全通过
+- [x] S13.2.2: 依据官方 `Strategy$1`/`Strategy$3`/`SingleValuePalette` 修复真实 26.4.1 PCL 客户端 `No value with id 135` 崩溃（`level_chunk_with_light` 调色板位流与 ID 空间）
+- [x] S13.2.3: `HeadlessVanillaClient` 逐节解码区块并新增 `play-walk-load` 移动跨区块模式；`chunk_streaming.rs` 2 项集成测试与 `play_break_place.rs` 端到端通过
+### T13.3: 全量验证与文档提交 | status: completed
+- [x] S13.3.1: `cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（127 套件）、`cargo build -p qexed_server`/`--release`=0、`qexed_bench all --strict` 8 项 `STRICT_OK`
+- [x] S13.3.2: 同步设计文档 §23 与 todo/context/status，提交并推送 `origin/r1`
+
