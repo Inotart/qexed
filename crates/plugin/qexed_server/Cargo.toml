@@ -10,9 +10,19 @@ edition.workspace = true
 
 [dependencies]
 qexed_auth.workspace = true
+qexed_configuration.workspace = true
 qexed_door.workspace = true
+qexed_login.workspace = true
+qexed_network.workspace = true
+qexed_packet.workspace = true
+qexed_play.workspace = true
+qexed_play_world.workspace = true
 qexed_plugin.workspace = true
 qexed_plugin_example.workspace = true
 qexed_status.workspace = true
 qexed_world_plugin.workspace = true
+bytes.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+qexed_protocol_test.workspace = true

@@ -141,3 +141,18 @@
 - [x] S11.4.1: `qexed_world_plugin` 集成测试（经 `PluginManager` 默认原版地形、引擎替换/回退、`ChunkGenerationHook`、NBT 与 `qexed_world` 直接生成一致）
 - [x] S11.4.2: `cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo build -p qexed_server`、运行 `qexed_bench all --strict` 无回退
 
+## M12: Play 阶段原生可玩世界（779 方块放置/破坏，官方 codec 验证） | status: completed
+### T12.1: 官方 779 注册表与线格式证据 | status: completed
+- [x] S12.1.1: `DumpPlayData.java` 从官方映射 `joined-26.4.1.jar` 离线导出 `block_states.tsv`(37840)/`items.tsv`(1686)/`heightmap_types.tsv`(6)/`biomes.tsv`(68) 并合并 `registry_779.gz`（3507789 B → 257852 B），`Registry::get()` 惰性解压且全局 ID 与官方一致（`minecraft:plains`=42）
+- [x] S12.1.2: `VerifyPlayPacket.java` 用官方 `Clientbound*Packet.STREAM_CODEC` 逐字节验证 12 类导出帧均 `VERIFIED` 且无尾随字节
+### T12.2: `qexed_play_world` crate | status: completed
+- [x] S12.2.1: `codec.rs` 779 线格式（PalettedContainer / BlockPos / Direction / `level_chunk_with_light_payload`）与 `nbt_chunk.rs`（26.4.1 命名 NBT DataVersion 5141 → dense blocks/biomes/heightmaps，`set_block` 重算高度图）
+- [x] S12.2.2: `world.rs` `PlayWorld` 缓存、`spawn_frames()` 与 `handle_inbound()` 放置/破坏状态机（写回状态并发送 `block_update` + `block_changed_ack`）；`hooks.rs` `PlayWorldHooks` 仅对 779 生效
+- [x] S12.2.3: 单测 5 passed；`tests/play_world.rs` 真实原版区块 + 真实 TCP 双工放置/破坏端到端通过
+### T12.3: 入站即时回复钩子与服务端接线 | status: completed
+- [x] S12.3.1: `PlayHooks::on_serverbound_reply`（默认空、同步签名）在 `play_loop` 两条分支入站帧后立即发送并 flush；`HookRegistry` 转发；`qexed_play/tests/play_hooks.rs` 即时回复与旧协议零回归断言通过
+- [x] S12.3.2: `ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks`，不改 `handle_play` 基线；`Cargo.toml` 补丁段添加 `qexed_play_world.path`
+### T12.4: 无头原版客户端真机实测与全量验证 | status: completed
+- [x] S12.4.1: `HeadlessVanillaClient` 新增 `play-break-place` 模式与 `HeadlessMode::PlayBreakPlace`、`HeadlessClientReport` 破坏/放置字段；`qexed_server/tests/play_break_place.rs` 真机进服并验证 `break_state=minecraft:air`、`place_state=Block{minecraft:stone}`、`block_changed_ack` seq=101/102
+- [x] S12.4.2: `cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（127 测试套件全绿，54 协议零回归，`workspace_test_m12_final.log`）；`cargo build -p qexed_server`=0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m12_final.log`）；同步设计文档 §22 与 todo/context/status
+

@@ -22,6 +22,8 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.IvParameterSpec;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.multiplayer.RegistryDataCollector;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
@@ -50,8 +52,13 @@ import net.minecraft.network.protocol.configuration.ServerboundFinishConfigurati
 import net.minecraft.network.protocol.configuration.ServerboundSelectKnownPacks;
 import net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundBlockChangedAckPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.login.ClientLoginPacketListener;
 import net.minecraft.network.protocol.login.ClientboundApplyOptionsPacket;
@@ -81,6 +88,9 @@ import net.minecraft.util.crypto.SessionKeyExchange;
 import net.minecraft.util.crypto.SessionKeys;
 import net.minecraft.util.crypto.StreamCryptoUtils;
 import net.minecraft.util.crypto.StreamCryptoUtils.IVPair;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * 无头（headless）的<strong>原版 Minecraft 客户端</strong>网络栈测试驱动。
@@ -92,6 +102,11 @@ import net.minecraft.util.crypto.StreamCryptoUtils.IVPair;
  */
 public final class HeadlessVanillaClient {
     private static final Gson GSON = new Gson();
+    private static final String PLAY_BREAK_PLACE = "play-break-place";
+    private static final BlockPos BREAK_TARGET = new BlockPos(8, 62, 8);
+    private static final BlockPos PLACE_TARGET = new BlockPos(8, 61, 8);
+    private static final int BREAK_SEQ = 101;
+    private static final int PLACE_SEQ = 102;
 
     private final String host;
     private final int port;
@@ -117,6 +132,12 @@ public final class HeadlessVanillaClient {
     private String disconnectReason;
     private boolean finished;
     private long ping = -1;
+    private boolean breakActionSent;
+    private boolean breakUpdateSeen;
+    private boolean placeActionSent;
+    private boolean placeUpdateSeen;
+    private boolean breakAckSeen;
+    private boolean placeAckSeen;
 
     private HeadlessVanillaClient(String host, int port, String username, String mode, long timeoutMs) {
         this.host = host;
@@ -228,7 +249,7 @@ public final class HeadlessVanillaClient {
                 connection.initiateServerboundStatusConnection(details,
                         listener(ClientStatusPacketListener.class, ConnectionProtocol.STATUS, this::handleStatus));
                 connection.send(ServerboundStatusRequestPacket.INSTANCE);
-            } else if ("login".equals(mode)) {
+            } else if ("login".equals(mode) || PLAY_BREAK_PLACE.equals(mode)) {
                 connection.initiateServerboundPlayConnection(details,
                         listener(ClientLoginPacketListener.class, ConnectionProtocol.LOGIN, this::handleLogin));
                 connection.send(new ServerboundHelloPacket(username, UUID.randomUUID()));
@@ -275,6 +296,10 @@ public final class HeadlessVanillaClient {
         JsonArray playJson = new JsonArray();
         playPackets.forEach(playJson::add);
         report.add("play_packets", playJson);
+        if (PLAY_BREAK_PLACE.equals(mode)) {
+            report.addProperty("break_verified", breakUpdateSeen && breakAckSeen);
+            report.addProperty("place_verified", placeUpdateSeen && placeAckSeen);
+        }
         System.out.println("QEXED_HEADLESS_REPORT:" + GSON.toJson(report));
         System.out.flush();
         // Netty 线程是非 daemon，确保进程及时退出
@@ -524,7 +549,49 @@ public final class HeadlessVanillaClient {
                 report.addProperty("player_id", packet.playerId());
                 report.addProperty("levels", packet.levels().size());
                 step("play_login playerId=" + packet.playerId() + " levels=" + packet.levels().size());
-                complete("Play");
+                if (!PLAY_BREAK_PLACE.equals(mode)) {
+                    complete("Play");
+                }
+            }
+            case "handleLevelChunkWithLight" -> {
+                ClientboundLevelChunkWithLightPacket packet = (ClientboundLevelChunkWithLightPacket) args[0];
+                step("play.level_chunk_with_light x=" + packet.x() + " z=" + packet.z());
+                if (PLAY_BREAK_PLACE.equals(mode) && !breakActionSent) {
+                    breakActionSent = true;
+                    connection.send(new ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            BREAK_TARGET, Direction.UP, BREAK_SEQ));
+                    step("break_action sent seq=" + BREAK_SEQ + " pos=" + BREAK_TARGET);
+                }
+            }
+            case "handleBlockUpdate" -> {
+                ClientboundBlockUpdatePacket packet = (ClientboundBlockUpdatePacket) args[0];
+                step("play.block_update pos=" + packet.getPos()
+                        + " state=" + packet.getBlockState());
+                if (BREAK_TARGET.equals(packet.getPos())) {
+                    if (!breakUpdateSeen && packet.getBlockState().isAir()) {
+                        breakUpdateSeen = true;
+                        report.addProperty("break_state", "minecraft:air");
+                        placeActionSent = true;
+                        connection.send(new ServerboundUseItemOnPacket(
+                                InteractionHand.MAIN_HAND,
+                                new BlockHitResult(new Vec3(0.5, 0.5, 0.5),
+                                        Direction.UP, PLACE_TARGET, false, false),
+                                PLACE_SEQ));
+                        step("place_action sent seq=" + PLACE_SEQ + " against=" + PLACE_TARGET);
+                    } else if (placeActionSent && !placeUpdateSeen && !packet.getBlockState().isAir()) {
+                        placeUpdateSeen = true;
+                        report.addProperty("place_state", packet.getBlockState().toString());
+                    }
+                    finishIfBreakPlaceDone();
+                }
+            }
+            case "handleBlockChangedAck" -> {
+                ClientboundBlockChangedAckPacket packet = (ClientboundBlockChangedAckPacket) args[0];
+                step("play.block_changed_ack seq=" + packet.sequence());
+                if (packet.sequence() == BREAK_SEQ) breakAckSeen = true;
+                if (packet.sequence() == PLACE_SEQ) placeAckSeen = true;
+                finishIfBreakPlaceDone();
             }
             case "handleKeepAlive" -> {
                 ClientboundKeepAlivePacket packet = (ClientboundKeepAlivePacket) args[0];
@@ -538,5 +605,12 @@ public final class HeadlessVanillaClient {
             default -> step("play." + name);
         }
         return null;
+    }
+
+    private void finishIfBreakPlaceDone() {
+        if (breakUpdateSeen && breakAckSeen && placeUpdateSeen && placeAckSeen) {
+            step("break/place verified by vanilla codecs");
+            complete("Play");
+        }
     }
 }

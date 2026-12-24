@@ -27,6 +27,8 @@ fn default_mapping() -> String {
 pub enum HeadlessMode {
     Status,
     Login,
+    /// 26.4.1 原生 Play 交互：发送破坏/放置包并用原版 codec 校验 block_update/block_changed_ack。
+    PlayBreakPlace,
 }
 
 impl HeadlessMode {
@@ -34,6 +36,7 @@ impl HeadlessMode {
         match self {
             Self::Status => "status",
             Self::Login => "login",
+            Self::PlayBreakPlace => "play-break-place",
         }
     }
 }
@@ -114,6 +117,14 @@ pub struct HeadlessClientReport {
     /// 映射来源：`mojang-official`（官方映射）或 `community-yarn`（社区 Yarn 映射）。
     #[serde(default = "default_mapping")]
     pub mapping: String,
+    #[serde(default)]
+    pub break_verified: bool,
+    #[serde(default)]
+    pub place_verified: bool,
+    #[serde(default)]
+    pub break_state: Option<String>,
+    #[serde(default)]
+    pub place_state: Option<String>,
 }
 
 impl HeadlessClientReport {

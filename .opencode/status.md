@@ -1,4 +1,4 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）全部完成
 
 - status: completed
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
@@ -6,6 +6,16 @@
 - M9 追加目标：实现插件系统 v1（T0 静态插件运行时、多插件钩子聚合、统一冷事件、示例插件与 `qexed_server` 入口），保持 54 协议行为与既有测试零回退。
 - M10 追加目标：按 §17.4 优先级 2 实现 Core SDK v1（行为槽、批量 ABI、注册表写、引擎服务、命令缓冲、熔炉批处理）与 3 个基准插件 + `qexed_bench`，证明 5 大性能场景中的可落地部分（场景 1/3/4/5；场景 2 Bukkit 转译层需 JVM 桥，如实标注未证明）。
 - M11 追加目标：将 `qexed_world` 作为默认 T0 静态插件接入（`qexed.world.vanilla`），默认原版地形（官方 26.4.1 数据包、`minecraft:normal` / `minecraft:overworld`、seed `12345`），支持其他插件热替换区块引擎与卸载自动回退；`qexed_server` 默认启用。
+- M12 追加目标：推进 Play 阶段，使玩家可以放置和破坏方块；由 `CoreSdk` 当前区块引擎驱动 26.4.1（779）原生可玩世界，官方映射 codec 逐字节验证，54 协议零回归。
+
+## M12 Play 阶段原生可玩世界（779 方块放置/破坏）结果与证据
+
+- 官方注册表与线格式：`DumpPlayData.java`（JDK 25 + 官方 `joined-26.4.1.jar`）离线导出 `block_states.tsv`(37840)/`items.tsv`(1686)/`heightmap_types.tsv`(6)/`biomes.tsv`(68)，合并 `crates/status/qexed_play_world/data/779/registry_779.gz`（3,507,789 B → 257,852 B）；`VerifyPlayPacket.java` 用官方 `Clientbound*Packet.STREAM_CODEC` 逐字节校验全部 12 类导出帧 `VERIFIED` 且无尾随字节。
+- `crates/status/qexed_play_world`（新 workspace 成员）：`codec.rs`（779 线格式、PalettedContainer、BlockPos、level_chunk_with_light_payload）、`nbt_chunk.rs`（`CoreSdk::generate_chunk` 的 26.4.1 命名 NBT DataVersion 5141 → dense blocks/biomes/heightmaps，`set_block` 重算高度图）、`world.rs`（`PlayWorld` 缓存、`spawn_frames()`、`handle_inbound()` 放置/破坏状态机 + `block_update`/`block_changed_ack`）、`hooks.rs`（`PlayWorldHooks` 仅 779 生效）。环境变量 `QEXED_PLAY_SPAWN_RADIUS` 控制出生区块半径（0..2），`QEXED_PLAY_WORLD_DUMP_DIR` 导出帧。
+- 阶段钩子与接线：`PlayHooks::on_serverbound_reply` 默认空、同步签名，在 `play_loop` 两条分支入站帧后立即 `send_play_frames` + `flush`；`HookRegistry` 转发；`qexed_server::ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks`，不改 `handle_play` 基线。
+- 真机验证：`HeadlessVanillaClient` 新增 `play-break-place` 模式（`HeadlessMode::PlayBreakPlace`），`qexed_server/tests/play_break_place.rs` 以随机空闲端口启动服务端并用官方映射无头原版 26.4.1 客户端进服：`break_state=minecraft:air`、`place_state=Block{minecraft:stone}`、`block_changed_ack` seq=101/102，官方 codec 全部解码通过。
+- 全量验证：`cargo test -p qexed_play_world` 5 单测 + `tests/play_world.rs` 真实原版区块/TCP 双工端到端通过；`cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（127 测试套件全绿，54 协议零回归，`C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m12_final.log`）；`cargo build -p qexed_server` = 0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m12_final.log`）。
+- 文档同步：`.opencode/docs/plugin-system-design.md` §22、`.opencode/todo.md`、`.opencode/context.md`。
 
 ## M11 `qexed_world` 默认插件结果与证据
 

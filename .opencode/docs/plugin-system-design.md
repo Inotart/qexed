@@ -1062,3 +1062,42 @@ pub trait RedstoneMiddleware: Send + Sync {
 - `cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（123 个测试套件全绿，54 协议无回退）；`cargo build -p qexed_server` = 0；`qexed_bench all --strict` 全 `STRICT_OK`（10k 僵尸 p99 0.3501 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 0.8302 ms/tick；RawId 查表 3.26 ns；空 tick ~0.3 µs）。
 - 限制：`ChunkSource` 输出为命名 NBT 字节而非协议编码的区块包；`qexed_world` 的 `generate_chunk`（地形）与 `generate_chunks`（含装饰）语义差异沿袭原 crate；仓库尚无 Play tick/世界循环，区块引擎经 `CoreSdk` 门面与 `PluginManager` 验证。
 
+## 22. Play 阶段：779 原生可玩世界与方块放置/破坏（2026-12-24）
+
+按「推进 Play 阶段，玩家可以放置和破坏方块」实现 M12：新增 `crates/status/qexed_play_world`，由 `CoreSdk` 当前区块引擎（`qexed_world_plugin` 默认原版地形）驱动 26.4.1（协议 779）原生可玩世界；经官方映射 `joined-26.4.1.jar` 的 codec 逐字节核验所有出站帧，并用无头原版 26.4.1 客户端真机实测破坏/放置。
+
+### 22.1 官方注册表与线格式依据
+
+- `DumpPlayData.java`（JDK 25 + 官方映射 `joined-26.4.1.jar`）离线导出 `data/779/{block_states,items,heightmap_types,biomes}.tsv` 并合并压缩为 `registry_779.gz`（raw 3,507,789 B → gz 257,852 B）；`Registry::get()` 惰性解压，全局 ID 与官方一致（如 `minecraft:plains` = 42）。
+- `VerifyPlayPacket.java` 用官方 `Clientbound*Packet.STREAM_CODEC` 对 12 类导出帧逐字节解码并校验无尾随字节：`level_chunk_with_light` 19,291 B、`container_set_content` 148 B（36×`64 minecraft:stone`）、`block_update` 9 B、`block_changed_ack` 1 B（sequence=11）、`player_position` 61 B `(8.5,63.0,8.5)`、`set_default_spawn_position`、`player_abilities`、`set_health`、`game_event`、`chunk_batch_start`、`chunk_batch_finished`、`set_held_slot`。
+- 关键 779 线格式：`BlockPos` = `(x&0x3FFFFFF)<<38 | (y&0xFFF) | (z&0x3FFFFFF)<<12`；`Direction`（DOWN=0, UP=1, NORTH=2, SOUTH=3, WEST=4, EAST=5）；`PalettedContainer$Data.write` = u8 bits + `VarInt palette_len` + 全局 ID 列表 + packed longs（GlobalPalette 省略 palette）；方块 bits 0→0 / 1..=4→4 / 5..=8→bits / >8→16 Global，群系 bits 0→0 / 1..=3→bits / >3→7 Global；空光数据为 6 个零字节。
+
+### 22.2 `qexed_play_world` 架构
+
+- `codec.rs`：779 线格式编解码、PalettedContainer、`BlockPos` 打包、`level_chunk_with_light_payload`。
+- `nbt_chunk.rs`：解析 `CoreSdk::generate_chunk(x,z)` 返回的 26.4.1 命名 NBT（DataVersion 5141），解码缓存 dense `block_states` / `biomes` / heightmaps；`set_block` 后原地更新并重算高度图。
+- `world.rs`：`PlayWorld` 区块缓存、`spawn_frames()` 与 `handle_inbound()` 放置/破坏状态机；处理 `player_action`（START_DESTROY=0 / ABORT=2 / STOP_DESTROY=3）与 `use_item_on`（hand + pos + dir + hit + sequence），写回状态后发送 `block_update` + `block_changed_ack`；`QEXED_PLAY_SPAWN_RADIUS` 控制出生区块半径（默认 0，范围 0..2），`QEXED_PLAY_WORLD_DUMP_DIR` 可导出帧供离线 codec 验证。
+- `hooks.rs`：`PlayWorldHooks` 仅对 `protocol == 779` 生效，不触碰 54 协议热路径。
+
+### 22.3 阶段钩子与服务端接线
+
+- `qexed_play::PlayHooks::on_serverbound_reply` 为向后兼容的入站即时回复钩子（默认空），在 `play_loop` 两条分支中于入站帧处理后立即 `send_play_frames` + `flush`；保持同步签名以维持 54 协议时序与确定性，异步工作按 §15.1 模型 A 由宿主在线程池执行。`qexed_plugin::HookRegistry` 转发该钩子；`qexed_play/tests/play_hooks.rs` 增加旧协议零回归断言。
+- `qexed_server::ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks` 后交给 `Door::bind_with_hooks`，未改 `handle_play` 基线。
+
+### 22.4 验证证据
+
+| 检查 | 结果 |
+|---|---|
+| `cargo test -p qexed_play_world` | 5 单测 + `tests/play_world.rs::vanilla_chunks_support_break_and_place_blocks` 通过（真实原版区块 + 真实 TCP 双工，放置→`block_update(stone)` + `ack(21)`，破坏→`block_update(air)` + `ack(22)`） |
+| `cargo test -p qexed_server --test play_break_place` | 1 passed，无头原版 26.4.1 客户端 `play-break-place` 真机进服：`break_state=minecraft:air`、`place_state=Block{minecraft:stone}`、`block_changed_ack` seq=101/102，官方 codec 解码全部通过 |
+| `cargo check --workspace --all-targets` | 0 |
+| `cargo test --workspace` | 0（127 个测试套件全绿，54 协议零回归；日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m12_final.log`） |
+| `cargo build -p qexed_server` | 0 |
+| `qexed_bench all --strict` | 8 项全 `STRICT_OK`（日志 `C:\Users\12198\AppData\Local\Temp\opencode\bench_m12_final.log`） |
+
+### 22.5 限制与后续
+
+- 仅对协议 779（26.4.1）启用原生 Play 世界；其余 53 个协议沿用原基线行为。
+- 仅实现区块流式下发与方块破坏/放置；实体、物品、物理、红石、完整服务端 tick/持久化尚未实现，放置物品固定为 `minecraft:stone`。
+- 真机集成测试使用独立随机端口；若 127.0.0.1:25565 被 IDE 端口转发占用，需通过 `QEXED_BIND` 指定空闲端口。
+

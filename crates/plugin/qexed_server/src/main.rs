@@ -7,7 +7,8 @@
 //!    `<plugins_dir>/<dir>/plugin.toml` 发现的静态插件，需代码内注册对应工厂）；
 //! 2. [`PluginManager::load_all`] 发现 → 加载 → 按依赖拓扑启用 → 钩子注册；
 //!    加载失败仅记录日志，不中断服务；
-//! 3. 将 [`PluginManager::hooks`] 交给 `Door::bind_with_hooks`；
+//! 4. 将 [`PluginManager::hooks`] 与 `PlayWorldHooks`（779 原生方块放置/破坏）
+//!    叠加后交给 `Door::bind_with_hooks`；
 //! 4. 服务退出时 [`PluginManager::shutdown`] 逆序禁用/卸载插件并清理钩子。
 //!
 //! 环境变量：
@@ -24,18 +25,124 @@
 //! - `QEXED_WORLD_PRESET`（默认 `minecraft:normal`；世界预设）
 //! - `QEXED_WORLD_DIMENSION`（默认 `minecraft:overworld`；维度）
 //! - `QEXED_WORLD_DATA`（可选；覆盖内嵌的官方 26.4.1 数据包根目录）
+//! - `QEXED_PLAY_SPAWN_RADIUS`（默认 `0`；出生点周围额外加载区块半径，0 表示仅出生区块）
 
 use std::error::Error;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bytes::BytesMut;
 use qexed_auth::{AuthConfig, Authenticator};
 use qexed_door::{ConnectionHooks, Door};
+use qexed_packet::net_types::GameProfile;
+use qexed_play::PlayHooks;
+use qexed_play_world::{PlayWorld, PlayWorldHooks};
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_plugin_example::ExamplePlugin;
 use qexed_status::ServerSettings;
 use qexed_world_plugin::VanillaWorldPlugin;
 use tokio::sync::watch;
+
+/// 叠加插件连接钩子与 779 原生 Play 世界钩子的连接入口。
+struct ServerHooks {
+    plugin: Arc<dyn ConnectionHooks>,
+    play_world: PlayWorldHooks,
+}
+
+impl ConnectionHooks for ServerHooks {
+    fn on_connection_open(&self, peer: SocketAddr) {
+        self.plugin.on_connection_open(peer);
+    }
+
+    fn on_handshake(&self, peer: SocketAddr, protocol: i32, next_state: i32) {
+        self.plugin.on_handshake(peer, protocol, next_state);
+    }
+
+    fn on_connection_close(&self, peer: SocketAddr) {
+        self.plugin.on_connection_close(peer);
+    }
+
+    fn packet_hook(&self) -> Option<Arc<dyn qexed_network::PacketHook>> {
+        self.plugin.packet_hook()
+    }
+
+    fn status_hooks(&self) -> Option<&dyn qexed_status::StatusHooks> {
+        self.plugin.status_hooks()
+    }
+
+    fn login_hooks(&self) -> Option<&dyn qexed_login::LoginHooks> {
+        self.plugin.login_hooks()
+    }
+
+    fn configuration_hooks(&self) -> Option<&dyn qexed_configuration::ConfigurationHooks> {
+        self.plugin.configuration_hooks()
+    }
+
+    fn play_hooks(&self) -> Option<&dyn PlayHooks> {
+        Some(self)
+    }
+}
+
+impl PlayHooks for ServerHooks {
+    fn on_play_enter(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        baseline: &mut Vec<(&'static str, Vec<u8>)>,
+    ) {
+        if let Some(hooks) = self.plugin.play_hooks() {
+            hooks.on_play_enter(protocol, profile, baseline);
+        }
+        self.play_world.on_play_enter(protocol, profile, baseline);
+    }
+
+    fn tick_interval(&self) -> Option<std::time::Duration> {
+        self.plugin
+            .play_hooks()
+            .and_then(|hooks| hooks.tick_interval())
+    }
+
+    fn on_tick(
+        &self,
+        protocol: i32,
+        tick: u64,
+        profile: &GameProfile,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        self.plugin
+            .play_hooks()
+            .map(|hooks| hooks.on_tick(protocol, tick, profile))
+            .unwrap_or_default()
+    }
+
+    fn on_clientbound(&self, protocol: i32, name: &str, payload: &mut Vec<u8>) -> bool {
+        self.plugin
+            .play_hooks()
+            .is_none_or(|hooks| hooks.on_clientbound(protocol, name, payload))
+    }
+
+    fn on_serverbound(&self, protocol: i32, frame: &mut BytesMut) -> bool {
+        self.plugin
+            .play_hooks()
+            .is_none_or(|hooks| hooks.on_serverbound(protocol, frame))
+    }
+
+    fn on_serverbound_reply(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        frame: &mut BytesMut,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        self.play_world
+            .on_serverbound_reply(protocol, profile, frame)
+    }
+
+    fn on_play_exit(&self, protocol: i32) {
+        if let Some(hooks) = self.plugin.play_hooks() {
+            hooks.on_play_exit(protocol);
+        }
+    }
+}
 
 fn env_string(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
@@ -110,7 +217,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Mojang 认证器：即使 online_mode=false 也构造（只生成 RSA 密钥，不发网络请求）。
     let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
-    let hooks: Arc<dyn ConnectionHooks> = Arc::new(manager.hooks());
+    let play_world = Arc::new(PlayWorld::new(manager.core()));
+    let hooks: Arc<dyn ConnectionHooks> = Arc::new(ServerHooks {
+        plugin: Arc::new(manager.hooks()),
+        play_world: PlayWorldHooks::new(play_world),
+    });
     let door = Door::bind_with_hooks(&bind, settings, authenticator, hooks).await?;
     let local_addr = door.local_addr()?;
     println!("qexed_server listening on {local_addr}");

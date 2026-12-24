@@ -46,6 +46,20 @@ pub trait PlayHooks: Send + Sync {
         true
     }
 
+    /// 收到入站 Play 帧后返回需要**立即**发出的 779 权威出站帧（默认空，零行为变化）。
+    ///
+    /// 与 [`Self::on_tick`] 不同，此钩子在入站帧处理完成的同一 poll 内由 `qexed_play`
+    /// 立即发送并 flush，用于低延迟交互（如方块破坏/放置确认）；仍保持同步签名以维持
+    /// 54 协议热路径的时序与确定性。
+    fn on_serverbound_reply(
+        &self,
+        _protocol: i32,
+        _profile: &GameProfile,
+        _frame: &mut BytesMut,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        Vec::new()
+    }
+
     /// 离开 Play（连接结束/超时/错误）时调用一次。
     fn on_play_exit(&self, _protocol: i32) {}
 }

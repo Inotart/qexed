@@ -1,8 +1,14 @@
-# 关键上下文（M1–M11 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
+# 关键上下文（M1–M12 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
 - PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
-- 当前状态：M11（`qexed_world` 作为默认 T0 插件接入）已完成并验证；`.opencode/todo.md` M1–M11 全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §21 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在；无外部阻塞。M11 改动待提交/推送。
+- 当前状态：M12（779 原生 Play 世界、方块放置/破坏）已完成并验证；`.opencode/todo.md` M1–M12 全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §22 已追加；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在。
+- 未完成/后续（非本节目标）：PR #36 需维护者批准合并；场景 2（Bukkit API 转译层）、T1/T2 原生/WASM 加载器、实体/物品/红石/完整 Play tick 与持久化未实现。
+- M12 交付物：
+  - `crates/status/qexed_play_world`（新 workspace 成员）：`data/779/registry_779.gz` 由官方映射 `joined-26.4.1.jar` 离线导出（block_states 37840 / items 1686 / heightmap_types 6 / biomes 68）；`codec.rs` 779 线格式、`nbt_chunk.rs` 26.4.1 命名 NBT（DataVersion 5141）→ dense blocks/biomes/heightmaps 与高度图重算、`world.rs` `PlayWorld` 缓存与放置/破坏状态机、`hooks.rs` `PlayWorldHooks`（仅 779 生效）。
+  - `PlayHooks::on_serverbound_reply`（默认空、同步签名）在 `play_loop` 两条分支入站帧后立即发送+flush；`qexed_plugin::HookRegistry` 转发；`qexed_server::ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks`，不改 `handle_play` 基线。
+  - `HeadlessVanillaClient` 新增 `play-break-place` 模式；`qexed_server/tests/play_break_place.rs` 真机原版 26.4.1 无头客户端端到端验证；`VerifyPlayPacket.java` 逐字节校验 12 类导出帧。
+- M12 验证证据：`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（127 测试套件全绿，54 协议零回归，`C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m12_final.log`）；`cargo build -p qexed_server`=0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m12_final.log`）；真机 `break_state=minecraft:air`、`place_state=Block{minecraft:stone}`、`block_changed_ack` seq=101/102；注意 127.0.0.1:25565 可能被 IDE 端口转发占用，测试使用随机空闲端口。
 - M11 交付物：
   - `crates/plugin/qexed_world_plugin`（新 workspace 成员，内嵌清单 `qexed.world.vanilla`）：`WorldConfig`（`DEFAULT_SEED=12345`/`minecraft:normal`/`minecraft:overworld`/官方 26.4.1 数据包，`QEXED_WORLD_*` 覆盖）、`VanillaChunkSource`（`OnceLock` 惰性初始化 + `Box::leak` 的 `&'static VanillaData` + `Mutex<World<'static>>` + `ChunkGenerationHook` + 命名 NBT `DataVersion=5141`）、`VanillaWorldPlugin`（`ctx.provide::<dyn ChunkSource>` + `core.install_chunk(..., EngineMode::Compatibility)`，`on_cleanup` 回滚）。
   - `qexed_kernel` `EngineSlot::set_fallback`；`qexed_sdk_core` `EngineHub` 归属回滚与 `CoreSdk` 区块引擎门面；`qexed_nbt::to_vec_canonical` 递归确定性序列化（修复嵌套 compound 的 HashMap 迭代顺序，使插件输出与 `qexed_world` 直接生成逐字节一致）。
