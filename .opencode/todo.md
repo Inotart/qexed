@@ -206,3 +206,11 @@
 - [x] S18.2.1: `world.rs` 默认视距由 1 改为 3（对齐旧版 `World::default().view_distance`）；用官方 `DecodeChunk.java` 验证整包 `remaining=0` 与 24 section `LEFT=0`，用客户端内探针确认 `pos=(8.5,63.0,8.5) loadedChunks=49 sec7=water[level=0] sec6=stone` 并按物理 DPI 截取完整窗口画面（水面/水下地形/天空/云/快捷栏）
 - [x] S18.2.2: `cargo test -p qexed_play_world --lib` 10 passed、`--tests` 2 passed、`cargo test -p qexed_server --test play_break_place` 3 passed、`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0、`qexed_bench all --strict` 8 项 `STRICT_OK`；重建重启 `127.0.0.1:25580`，同步文档并提交推送
 
+## M19: 走图地形消失根因（服务端区块生成性能）与 quart 缓存优化 | status: completed
+### T19.1: 客户端视野链路与服务端吞吐对照实测 | status: completed
+- [x] S19.1.1: 官方 26.4.1 字节码核对 `ClientChunkCache.Storage.inRange` / `LevelExtractor` / `SectionOcclusionGraph` / `SectionUpdateTracker.hasAllNeighbors` / `SkyRenderer` 独立路径；真实客户端走图探针证实修复前 `loadedChunks=1→0`、`visibleSections=0`、`renderedSections=0`
+- [x] S19.1.2: release 分阶段剖析单区块生成 15.4s 中 `compute_biomes` 占 13.9s；新增 `tests/biome_cache.rs` 等价性回归（98,304 方块逐一比对）
+### T19.2: quart 缓存优化、真实客户端走图验证与交付 | status: completed
+- [x] S19.2.1: `BiomeSource::quart_at_block` + `compute_biomes` quart 缓存，单块 15.4s→0.86s（5 个区块 NBT 长度不变）；真实客户端走图 `loadedChunks=49`、`expectedChunks=0`、`visibleSections=58`、`renderedSections=40`，画面恢复
+- [x] S19.2.2: `cargo check --workspace --all-targets`=0、`cargo test --workspace`=0、`qexed_bench all --strict` 8 项 `STRICT_OK`；重建重启 `127.0.0.1:25580`，同步文档并提交推送
+

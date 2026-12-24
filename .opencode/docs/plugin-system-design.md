@@ -1203,4 +1203,19 @@ pub trait RedstoneMiddleware: Send + Sync {
   - 完整窗口截图（`C:\Users\12198\AppData\Local\Temp\opencode\pcl_25580_dpiaware\dpiaware_small.jpg`）可见水面、水下地形、天空与云、快捷栏及手持方块；此前「只看到天空与云」还叠加了 150% DPI 下截图仅覆盖窗口上半部分与默认视距 1 雾化过近，非区块未解码或位置包错位。
 - 验证：`cargo test -p qexed_play_world --lib` 10 passed（新增 `static_light_data_matches_26_4_1_bit_set_and_sky_arrays`、`fluid_state_flags_match_old_servers_has_fluid`）；`cargo test -p qexed_play_world --tests` 2 passed；`cargo test -p qexed_server --test play_break_place` 3 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`（`final_m18.log`）。release 服务重建并监听 `127.0.0.1:25580`。
 
+### 24.8 走图地形消失的真正瓶颈：生物群系 quart 缓存（2026-12-25）
+
+- 现象：M18 修复后静止进服画面正常，但真实客户端「稍微一跑图就不行了」，越过几个区块后地形全部消失、只剩天空与云。用户指出与视野/客户端性能优化或性能有关，按两条链路逐项核对官方 26.4.1 字节码与服务端生成吞吐后确认：**客户端视野优化是放大器，服务端区块生成吞吐不足才是根因**。
+- 客户端视野链路（官方 `joined-26.4.1.jar` 字节码）：`ClientPacketListener.handleSetChunkCacheRadius` → `Options.setServerRenderDistance` / `ClientChunkCache.updateViewRadius`（`Storage.inRange` 硬窗口，`replaceWithPacketData` 越界即 `Ignoring chunk since it's not in the view range`）；`LevelExtractor.extract` 使用 `Options.getEffectiveRenderDistance()=min(客户端渲染距离, serverRenderDistance)` 建 `ViewArea`，`SectionOcclusionGraph` 做圆形视距裁剪与视锥/遮挡传播，且仅当 `sectionMesh == UNCOMPILED && SectionUpdateTracker.hasAllNeighbors`（8 个水平邻 section 全部存在）才提交编译；`SkyRenderer` / `CloudRenderer` 独立提取，因此地形 section 缺失时只剩天空与云。
+- 实测对比（同一客户端探针沿 +X 以 5 格/秒走 75 格、视距 3）：
+  - 修复前：`chunksEntered=2`、`loadedChunks=1→0`、`visibleSections=0`、`renderedSections=0`、`expectedChunks=1`；服务端在 30s 内只发出 1 个新区块，却发了 29 个 `ClientboundSetChunkCacheCenterPacket` 与 13 个 `ClientboundForgetLevelChunkPacket`。中心平移与卸载立即生效，新区块却迟迟不到，`ClientChunkCache` 被掏空，8 邻域门控进一步阻止残留 section 编译。
+  - 修复后：`chunksEntered=150`、`loadedChunks=49`（满 7×7）、`expectedChunks=0`、`visibleSections=58`、`renderedSections=40`，完整窗口截图可见水面与左侧 cliff 地形（`pcl_25580_walk_m19c/walk_m19c.png`）。
+- 性能根因：release 下 `VanillaChunkSource::generate_chunk` 单块约 **15s**（debug 约 18s）；分阶段剖析显示 `Chunk::compute_biomes` 占 **13.9s（92%）**。它对 384×16×16=98,304 个方块逐一调用 `get_biome_at_block_clamped`，每次都重算 Voronoi 缩放并采样 6 项气候密度函数 + 遍历参数列表；而 26.4.1 群系以 quart（4×4×4 方块）为存储粒度，同一区块最多只有约 (4+1)×(sections*4+2)×(4+1) ≈ 2450 个不同 quart 坐标。
+- 修复（`crates/world/qexed_world`）：
+  - `generator/biome.rs` 抽出 `BiomeSource::quart_at_block` 复用 Voronoi 缩放逻辑，`get_biome_at_block_clamped` 行为不变。
+  - `chunk/mod.rs::compute_biomes` 增加按 `(qx,qy,qz)` 的 quart 缓存，命中直接复用调色板 id，未命中才调用 `get_noise_biome_clamped`，输出与原逐方块路径完全等价。
+  - 新增 `tests/biome_cache.rs::cached_quart_biomes_match_per_block_reference`：对区块 (1,0) 全部 98,304 个方块逐一对比原逐方块路径，全部一致。
+- 效果：release 单块生成 **15.4s → 0.86s（约 17×）**，5 个区块 NBT 字节长度与优化前逐一相同；超过 5 格/秒走图所需 0.31 区块/秒，服务端流式加载可稳定跟上。注意首屏填满 49 块仍需后台线程约 40s，属渐进加载而非渲染失败。
+- 验证：`cargo test --release -p qexed_world --test biome_cache` 1 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`；重建重启 `127.0.0.1:25580` release 服务并做真实客户端走图回归。
+
 

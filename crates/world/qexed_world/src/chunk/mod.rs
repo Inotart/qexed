@@ -143,31 +143,44 @@ impl Chunk {
         let sections = self.sections.len() as i32;
         let mut palette: Vec<String> = Vec::new();
         let mut lookup: std::collections::HashMap<String, u16> = std::collections::HashMap::new();
+        // 26.4.1 群系以 quart（4×4×4 方块）为存储粒度；Voronoi 缩放后最多
+        // (4+1)×(sections*4+2)×(4+1) 个不同 quart 坐标，按 quart 缓存避免
+        // 对每个方块重复执行 6 项气候密度函数与参数列表搜索。
+        let mut quart_cache: std::collections::HashMap<(i32, i32, i32), u16> =
+            std::collections::HashMap::with_capacity(
+                (5 * (sections as usize * 4 + 2) * 5).min(self.height as usize * 256),
+            );
         let mut cells = vec![0u16; self.height as usize * 256];
         for y in 0..self.height {
             let block_y = self.min_y + y;
             for z in 0..16 {
                 for x in 0..16 {
                     let idx = ((y as usize * 16 + z) * 16) + x;
-                    let name = generator.biome_source.get_biome_at_block_clamped(
+                    let (qx, qy, qz) = crate::generator::biome::BiomeSource::quart_at_block(
                         min_x + x as i32,
                         block_y,
                         min_z + z as i32,
                         biome_zoom_seed,
-                        min_section_y,
-                        sections,
-                        &generator.climate,
-                        ctx,
                     );
-                    let id = match lookup.get(&name) {
-                        Some(id) => *id,
-                        None => {
+                    let id = *quart_cache.entry((qx, qy, qz)).or_insert_with(|| {
+                        let name = generator.biome_source.get_noise_biome_clamped(
+                            qx,
+                            qy,
+                            qz,
+                            min_section_y,
+                            sections,
+                            &generator.climate,
+                            ctx,
+                        );
+                        if let Some(&id) = lookup.get(&name) {
+                            id
+                        } else {
                             let id = palette.len() as u16;
-                            palette.push(name.clone());
-                            lookup.insert(name, id);
+                            lookup.insert(name.clone(), id);
+                            palette.push(name);
                             id
                         }
-                    };
+                    });
                     cells[idx] = id;
                 }
             }

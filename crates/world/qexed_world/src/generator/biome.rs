@@ -196,20 +196,14 @@ impl BiomeSource {
         self.get_noise_biome(quart_x, min_quart_y + clamped, quart_z, climate, ctx)
     }
 
-    /// Variant of [`Self::get_biome_at_block`] that applies the
-    /// `NoiseBiomeChunk` quart Y clamp using the chunk's section range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_biome_at_block_clamped(
-        &self,
+    /// 26.4.1 `BiomeManager.getNoiseBiomeAtQuart` 的 Voronoi 缩放：
+    /// 返回给定方块坐标对应的 quart 坐标（步长 4 格）。
+    pub fn quart_at_block(
         block_x: i32,
         block_y: i32,
         block_z: i32,
         biome_zoom_seed: i64,
-        chunk_min_section_y: i32,
-        chunk_sections: i32,
-        climate: &ClimateSampler,
-        ctx: &mut SamplerContext,
-    ) -> String {
+    ) -> (i32, i32, i32) {
         let abs_x = block_x - 2;
         let abs_y = block_y - 2;
         let abs_z = block_z - 2;
@@ -239,21 +233,40 @@ impl BiomeSource {
             }
         }
 
-        let qx = if best_i & 4 == 0 {
-            parent_x
-        } else {
-            parent_x + 1
-        };
-        let qy = if best_i & 2 == 0 {
-            parent_y
-        } else {
-            parent_y + 1
-        };
-        let qz = if best_i & 1 == 0 {
-            parent_z
-        } else {
-            parent_z + 1
-        };
+        (
+            if best_i & 4 == 0 {
+                parent_x
+            } else {
+                parent_x + 1
+            },
+            if best_i & 2 == 0 {
+                parent_y
+            } else {
+                parent_y + 1
+            },
+            if best_i & 1 == 0 {
+                parent_z
+            } else {
+                parent_z + 1
+            },
+        )
+    }
+
+    /// Variant of [`Self::get_biome_at_block`] that applies the
+    /// `NoiseBiomeChunk` quart Y clamp using the chunk's section range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_biome_at_block_clamped(
+        &self,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+        biome_zoom_seed: i64,
+        chunk_min_section_y: i32,
+        chunk_sections: i32,
+        climate: &ClimateSampler,
+        ctx: &mut SamplerContext,
+    ) -> String {
+        let (qx, qy, qz) = Self::quart_at_block(block_x, block_y, block_z, biome_zoom_seed);
         self.get_noise_biome_clamped(
             qx,
             qy,
