@@ -16,7 +16,7 @@
 - 基准（`qexed_bench all --strict`，release，全部 `STRICT_OK`）：10k 僵尸 p99 0.5963 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 1.0472 ms/tick（processed 20,100,000 / produced 100,000）；红石 12800 计划刻 p99 1.2640 ms/tick；10k 热事件 p99 0.0484 ms/tick；RawId 查表 3.26 ns/lookup（< 5 ns）；空 tick 约 0.3 µs（< 1 µs）；日志 `C:\Users\12198\AppData\Local\Temp\opencode\bench_m10_release.log`。
 - 全量验证：`cargo check --workspace --all-targets` → 0；`cargo test --workspace` → 0；`cargo build --release -p qexed_bench_plugins --bin qexed_bench` → 0。文档同步：`.opencode/docs/plugin-system-design.md` §20。
 - 限制：仓库尚无 Play tick/ECS/世界模拟循环，Core SDK 通过独立数据切片 + `Scheduler` 验证；场景 2（Bukkit API 转译层）与 T1/T2 加载器未实现。
-- 注：工作区在 M10 期间由外部提交 `5587fe993 推进插件系统` 收录了 M8/M9 与大部分 M10 代码；仅设计文档 §20 为本轮未提交改动。
+- 注：M8/M9/M10 代码由提交 `5587fe993 推进插件系统` 收录；本轮后续提交 `572d45177`（命令缓冲双缓冲复用 + 文档同步）与合并提交 `83267d083`（合并 `upstream/r1` 的 #35，11 个冲突文件与本地 `994877451` 为同一 OpenSSL 移除变更，按 ours 解决）已推送。`qexed/qexed` PR #36（https://github.com/qexed/qexed/pull/36）状态 `MERGEABLE`（`blocked` 因仓库保护策略，无 CI checks）。
 
 ## M9 插件系统 v1（T0）结果与证据
 

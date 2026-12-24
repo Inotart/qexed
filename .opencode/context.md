@@ -1,6 +1,7 @@
 # 关键上下文（M1–M10 全部完成；M8/M9/M10 代码已被外部提交 `5587fe993 推进插件系统` 收录）
 
 - 会话 ID：`ses_d5ddd44d6ffdqs7EFAbRyutnXC`；工作目录：`E:\code\qexed_r1`。
+- PR：`qexed/qexed` #36（https://github.com/qexed/qexed/pull/36），`Inotart:r1` → `qexed:r1`，`mergeable=true`（`blocked` 因仓库保护/审核要求，无 CI checks）。冲突已按 ours 解决（upstream #35 与本地 `994877451` 为同一 OpenSSL 移除变更），合并提交 `83267d083`。
 - 当前状态：M10（Core SDK v1 + 3 个基准插件）已完成并验证；`.opencode/todo.md` M10 待全勾；`.opencode/status.md` 已更新；`.opencode/docs/plugin-system-design.md` §20 已追加（本轮唯一未提交改动）；`.opencode/sync-issues.md` 与 `.opencode/verification-checklist.md` 不存在；无外部阻塞。
 - M10 交付物：
   - `crates/plugin/qexed_sdk_core`：`CoreSdk` 门面、`slot`（replace/wrap/add/disable + 冲突/超深诊断 + `FlatBehaviorTable` 拍平）、`abi`（v1 16B header + 96B/20B 记录）、`command`（FIFO `CommandBuffer`）、`registry`（能力校验 + 只追加 RawId）、`furnace`（活跃位图 + `FurnaceBatch`/`BlockEntityBatch`）、`engine`（`EngineHub` 引擎槽/中间件/切换/回退/差分）、`CoreError: Into<KernelError>`。
