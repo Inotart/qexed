@@ -164,6 +164,10 @@ pub struct RealClientAgentOptions {
     pub agent_jar: Option<PathBuf>,
     /// `none`（默认）：保留真实窗口与渲染，仅跳过新手引导屏；`window`：noop 窗口显示以无头运行；`screen`：禁用 GUI 渲染。
     pub gui_mode: String,
+    /// 进服后自动沿 +X 跨区块移动的步数（0 表示禁用）；经 LocalPlayer 主线程 setPos 触发真实移动包。
+    pub auto_walk_steps: usize,
+    /// 等待 `auto_walk_done` 后再结束（用于移动加载区块回归）。
+    pub stop_after_auto_walk: bool,
     pub timeout_ms: u64,
     /// 达到该收包数即认为已进服并解码完区块，提前结束（0 表示等到超时）。
     pub stop_after_chunks: usize,
@@ -184,6 +188,8 @@ impl Default for RealClientAgentOptions {
             java_home: None,
             agent_jar: None,
             gui_mode: "none".to_string(),
+            auto_walk_steps: 0,
+            stop_after_auto_walk: false,
             timeout_ms: 90_000,
             stop_after_chunks: 0,
         }
@@ -218,6 +224,12 @@ pub struct AgentReport {
     pub window_shown: usize,
     pub window_suppressed: usize,
     pub window_detail: String,
+    pub auto_walk_steps: usize,
+    pub auto_walk_done: bool,
+    pub move_player_outs: usize,
+    pub keep_alives_sent: usize,
+    pub keep_alive_acks: usize,
+    pub player_info_updates: usize,
     pub packet_errors: Vec<String>,
     pub crashes: Vec<String>,
     pub uncaught: Vec<String>,
@@ -230,7 +242,7 @@ pub struct AgentReport {
 impl AgentReport {
     pub fn summary(&self) -> String {
         format!(
-            "outcome={} events={} enter={} out={} chunks={} loaded={} client_loaded={} level_load_started={} game_events={:?} gui_blocks={} attempts={} window={} window_suppressed={} window_detail={:?} errors={} crashes={} uncaught={}",
+            "outcome={} events={} enter={} out={} chunks={} loaded={} client_loaded={} level_load_started={} game_events={:?} gui_blocks={} attempts={} window={} window_suppressed={} window_detail={:?} auto_walk_steps={} auto_walk_done={} move_outs={} keepalives={} keepalive_acks={} player_info_updates={} errors={} crashes={} uncaught={}",
             self.outcome,
             self.events,
             self.packet_enters,
@@ -245,6 +257,12 @@ impl AgentReport {
             self.window_shown,
             self.window_suppressed,
             self.window_detail,
+            self.auto_walk_steps,
+            self.auto_walk_done,
+            self.move_player_outs,
+            self.keep_alives_sent,
+            self.keep_alive_acks,
+            self.player_info_updates,
             self.packet_errors.len(),
             self.crashes.len(),
             self.uncaught.len()
@@ -465,12 +483,15 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
         .collect::<Vec<_>>()
         .join(if cfg!(windows) { ";" } else { ":" });
 
-    let agent_arg = format!(
+    let mut agent_arg = format!(
         "-javaagent:{}=events={},noGui=true,guiMode={}",
         agent_jar.display(),
         events_path.display(),
         opts.gui_mode
     );
+    if opts.auto_walk_steps > 0 {
+        agent_arg.push_str(&format!(",autoWalk={}", opts.auto_walk_steps));
+    }
     let mut command = Command::new(java_bin(&java_home));
     command
         .arg("-Xmx1G")
@@ -530,8 +551,15 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
         // 26.4.1 客户端通过 LevelLoadTracker 后才发 ServerboundPlayerLoadedPacket，
         // 解除「加载地形中」画面；缺少它就会一直卡住直到 30s 超时断开。
         let loaded = events.iter().any(is_player_loaded);
-        if opts.stop_after_chunks > 0 && chunks >= opts.stop_after_chunks && loaded {
+        let walk_done = opts.auto_walk_steps == 0
+            || events.iter().any(|e| e.event_type == "auto_walk_done");
+        if opts.stop_after_chunks > 0 && chunks >= opts.stop_after_chunks && loaded && walk_done {
             outcome = "player_loaded";
+            break;
+        }
+        if opts.stop_after_auto_walk && walk_done && loaded {
+            outcome = "player_loaded";
+            thread::sleep(Duration::from_millis(1_500)); // 等最后一批区块与 keepalive 落盘
             break;
         }
         if fatal {
@@ -551,7 +579,8 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
     let keys: HashSet<&str> = [
         "agent_start", "gui_blocked", "method_enter", "crash", "uncaught_exception",
         "transform_error", "packet_enter", "packet_out", "client_loaded", "packet_error",
-        "window_shown", "window_suppressed",
+        "window_shown", "window_suppressed", "auto_walk_step", "auto_walk_chunk",
+        "auto_walk_timeout", "auto_walk_done", "auto_walk_error",
     ]
     .into_iter()
     .collect();
@@ -607,6 +636,27 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
             .find(|e| e.event_type == "window_shown")
             .map(|e| e.detail.clone())
             .unwrap_or_default(),
+        auto_walk_steps: events
+            .iter()
+            .filter(|e| e.event_type == "auto_walk_step")
+            .count(),
+        auto_walk_done: events.iter().any(|e| e.event_type == "auto_walk_done"),
+        move_player_outs: events
+            .iter()
+            .filter(|e| e.event_type == "packet_out" && e.detail.contains("ServerboundMovePlayerPacket"))
+            .count(),
+        keep_alives_sent: events
+            .iter()
+            .filter(|e| e.event_type == "packet_enter" && e.detail.contains("ClientboundKeepAlivePacket"))
+            .count(),
+        keep_alive_acks: events
+            .iter()
+            .filter(|e| e.event_type == "packet_out" && e.detail.contains("ServerboundKeepAlivePacket"))
+            .count(),
+        player_info_updates: events
+            .iter()
+            .filter(|e| e.event_type == "packet_enter" && e.detail.contains("ClientboundPlayerInfoUpdatePacket"))
+            .count(),
         packet_errors: events
             .iter()
             .filter(|e| e.event_type == "packet_error")

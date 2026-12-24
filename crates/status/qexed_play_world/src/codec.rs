@@ -20,8 +20,10 @@ pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
 pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
 pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
+pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
 pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
 pub const PACKET_PLAYER_ABILITIES: &str = "minecraft:player_abilities";
+pub const PACKET_PLAYER_INFO_UPDATE: &str = "minecraft:player_info_update";
 pub const PACKET_PLAYER_POSITION: &str = "minecraft:player_position";
 pub const PACKET_SET_DEFAULT_SPAWN_POSITION: &str = "minecraft:set_default_spawn_position";
 pub const PACKET_SET_HEALTH: &str = "minecraft:set_health";
@@ -30,6 +32,7 @@ pub const PACKET_SET_CHUNK_CACHE_CENTER: &str = "minecraft:set_chunk_cache_cente
 pub const PACKET_SET_CHUNK_CACHE_RADIUS: &str = "minecraft:set_chunk_cache_radius";
 
 pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
+pub const SERVERBOUND_KEEP_ALIVE: i32 = 28;
 pub const SERVERBOUND_MOVE_PLAYER_POS: i32 = 30;
 pub const SERVERBOUND_MOVE_PLAYER_POS_ROT: i32 = 31;
 pub const SERVERBOUND_MOVE_PLAYER_ROT: i32 = 32;
@@ -68,6 +71,27 @@ pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<i32> {
 pub fn write_string(out: &mut Vec<u8>, text: &str) {
     write_varint(out, text.len() as i32);
     out.extend_from_slice(text.as_bytes());
+}
+
+/// 779 `ClientboundKeepAlivePacket`：8 字节大端 long id。
+pub fn keep_alive_payload(id: i64) -> Vec<u8> {
+    id.to_be_bytes().to_vec()
+}
+
+/// 779 `ClientboundPlayerInfoUpdatePacket`：
+/// `ADD_PLAYER(1) | UPDATE_LISTED(8) | UPDATE_LATENCY(16)`，按官方 `Action` 序号写 1 字节固定位集。
+/// 用于把 keepalive 往返 RTT 回写给客户端，使 F3 / Tab 列表显示真实 ping。
+pub fn player_info_latency_payload(uuid: &[u8; 16], username: &str, latency_ms: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    // FriendlyByteBuf.writeFixedBitSet(Action.values().length=8) 写 1 字节，低位为 ordinal。
+    out.push((1 << 0) | (1 << 3) | (1 << 4));
+    write_varint(&mut out, 1); // entries
+    out.extend_from_slice(uuid);
+    write_string(&mut out, username); // ADD_PLAYER: PLAYER_NAME
+    write_varint(&mut out, 0); // ADD_PLAYER: GAME_PROFILE_PROPERTIES（空）
+    out.push(1); // UPDATE_LISTED: true
+    write_varint(&mut out, latency_ms.max(0)); // UPDATE_LATENCY
+    out
 }
 
 /// `BlockPos.asLong()`：`x << 38 | y << 0 | z << 12`（26+12+26 位打包）。

@@ -35,6 +35,11 @@ public final class ClientAgent {
     private static volatile boolean noGui = true;
     private static volatile String guiMode = "window";
     private static volatile boolean captureErrors = true;
+    private static volatile int autoWalkSteps = 0;
+    private static volatile long autoWalkTimeoutMs = 30_000L;
+    private static final AtomicLong CHUNK_ENTERS = new AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicBoolean WALK_STARTED =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     private static final Set<String> LISTENERS = Set.of(
             "net/minecraft/network/protocol/status/ClientStatusPacketListener",
@@ -68,6 +73,8 @@ public final class ClientAgent {
         String gui = System.getProperty("qexed.agent.no-gui");
         String mode = System.getProperty("qexed.agent.gui-mode");
         String errors = System.getProperty("qexed.agent.capture-errors");
+        String walk = System.getProperty("qexed.agent.auto-walk");
+        String walkTimeout = System.getProperty("qexed.agent.walk-timeout");
         if (args != null && !args.isBlank()) {
             for (String pair : args.split(",")) {
                 String[] kv = pair.split("=", 2);
@@ -78,11 +85,23 @@ public final class ClientAgent {
                 else if (key.equals("nogui")) gui = value;
                 else if (key.equals("guimode")) mode = value;
                 else if (key.equals("captureerrors")) errors = value;
+                else if (key.equals("autowalk")) walk = value;
+                else if (key.equals("walktimeout")) walkTimeout = value;
             }
         }
         noGui = gui == null || !"false".equalsIgnoreCase(gui);
         guiMode = mode == null ? "window" : mode.toLowerCase(Locale.ROOT);
         captureErrors = errors == null || !"false".equalsIgnoreCase(errors);
+        try {
+            autoWalkSteps = walk == null ? 0 : Math.max(0, Integer.parseInt(walk.trim()));
+        } catch (NumberFormatException ignored) {
+            autoWalkSteps = 0;
+        }
+        try {
+            autoWalkTimeoutMs = walkTimeout == null ? 30_000L : Math.max(1_000L, Long.parseLong(walkTimeout.trim()));
+        } catch (NumberFormatException ignored) {
+            autoWalkTimeoutMs = 30_000L;
+        }
         if (events != null && !events.isBlank()) {
             eventsPath = Path.of(events);
             try {
@@ -97,6 +116,7 @@ public final class ClientAgent {
 
     /** 由被注入的字节码调用，避免 ClassFileTransformer 持有 Agent 类引用。 */
     public static void onPacketEnter(String listener, String method, Object packet) {
+        if ("handleLevelChunkWithLight".equals(method)) CHUNK_ENTERS.incrementAndGet();
         emit("packet_enter", "listener=" + simple(listener) + " method=" + method + " packet=" + packetDetail(packet));
     }
 
@@ -111,7 +131,60 @@ public final class ClientAgent {
     }
 
     public static void onOutbound(Object packet) {
-        emit("packet_out", "packet=" + (packet == null ? "null" : safeClass(packet)));
+        String name = packet == null ? "null" : safeClass(packet);
+        emit("packet_out", "packet=" + name);
+        if (autoWalkSteps > 0 && name.endsWith(".ServerboundPlayerLoadedPacket")
+                && WALK_STARTED.compareAndSet(false, true)) {
+            startAutoWalk();
+        }
+    }
+
+    /**
+     * 进服后自动沿 +X 跨区块移动，用于触发真实客户端的区块加载/卸载与服务端流式下发。
+     * 通过 Minecraft.execute 把 setPos 排到主线程，下一 tick LocalPlayer.tick() 会发出
+     * ServerboundMovePlayerPacket.PosRot，与玩家实际按键移动走完全相同的网络路径。
+     */
+    private static void startAutoWalk() {
+        Thread walker = new Thread(() -> {
+            try {
+                Thread.sleep(1_200L);
+                Class<?> mcClass = Class.forName("net.minecraft.client.Minecraft");
+                Object mc = mcClass.getMethod("getInstance").invoke(null);
+                java.lang.reflect.Field playerField = mcClass.getField("player");
+                java.lang.reflect.Method setPos = Class.forName("net.minecraft.world.entity.Entity")
+                        .getMethod("setPos", double.class, double.class, double.class);
+                for (int step = 1; step <= autoWalkSteps; step++) {
+                    final double x = step * 16.0;
+                    final int current = step;
+                    long before = CHUNK_ENTERS.get();
+                    mcClass.getMethod("execute", Runnable.class).invoke(mc, (Runnable) () -> {
+                        try {
+                            Object player = playerField.get(mc);
+                            if (player != null) setPos.invoke(player, x, 64.0, 0.0);
+                        } catch (Throwable t) {
+                            emit("auto_walk_error", "step=" + current + " " + describe(t));
+                        }
+                    });
+                    emit("auto_walk_step", "step=" + current + " x=" + x + " y=64.0 z=0.0");
+                    // 原版地形生成是异步的，等新中心区块实际解码后再走下一步，避免跑过生成队列。
+                    long deadline = System.currentTimeMillis() + autoWalkTimeoutMs;
+                    while (System.currentTimeMillis() < deadline && CHUNK_ENTERS.get() < before + 2) {
+                        Thread.sleep(200L);
+                    }
+                    long waited = autoWalkTimeoutMs - Math.max(0L, deadline - System.currentTimeMillis());
+                    if (CHUNK_ENTERS.get() < before + 2) {
+                        emit("auto_walk_timeout", "step=" + current + " waited_ms=" + waited);
+                    } else {
+                        emit("auto_walk_chunk", "step=" + current + " waited_ms=" + waited);
+                    }
+                }
+                emit("auto_walk_done", "steps=" + autoWalkSteps);
+            } catch (Throwable t) {
+                emit("auto_walk_error", describe(t));
+            }
+        }, "qexed-agent-autowalk");
+        walker.setDaemon(true);
+        walker.start();
     }
 
     public static void onCrash(Throwable error) {

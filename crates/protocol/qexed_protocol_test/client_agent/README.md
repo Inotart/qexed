@@ -18,6 +18,7 @@
 | 拦截全部入站包 | `ClientStatusPacketListener` / `ClientLoginPacketListener` / `ClientConfigurationPacketListener` / `ClientGamePacketListener` / `ClientCommonPacketListener` 及其客户端实现类的 `handle*` | `packet_enter` |
 | 捕获包处理异常 | 上述 `handle*` 原方法外包 try/catch(Throwable)，记录后原样抛出 | `packet_error` |
 | 监听全部出站包 | `net.minecraft.network.Connection.send(Packet)` | `packet_out` |
+| 自动移动加载区块 | `ServerboundPlayerLoadedPacket` 后经 `Minecraft.execute` 在 `LocalPlayer.setPos` 逐块沿 +X 移动，等新区块到达再走下一步 | `auto_walk_step` / `auto_walk_chunk` / `auto_walk_timeout` / `auto_walk_done` / `auto_walk_error` |
 | 捕获崩溃 | `net.minecraft.CrashReport.forThrowable` 与线程未捕获异常 | `crash` / `uncaught_exception` |
 | 诊断 | 类转换结果、生命周期方法进入（含 `LevelLoadTracker.loadingPacketsReceived`、`ClientPacketListener.notifyPlayerLoaded`） | `transform_ok` / `transform_error` / `method_enter` |
 
@@ -33,9 +34,11 @@
 
 `AgentReport::diagnose()` 根据事件流自动给出可定位根因：窗口被 noop/未创建/句柄为 0、卡在启动资源加载（未连服）、`LEVEL_CHUNKS_LOAD_START(13)` 缺失（并返回实际收到的 `game_event` 类型）、`LevelLoadTracker` 未推进、卡在 `WaitingForPlayerChunk`。测试失败直接输出诊断，而不是笼统断言。Windows 下 SDL/Vulkan 建窗偶发的启动阶段卡死会自动重试一次（协议阶段失败不重试）。
 
+自动移动与 ping 验证：`-javaagent:qexed-client-agent.jar=events=...,guiMode=none,autoWalk=2` 会在进服后自动沿 +X 跨 2 个区块移动，经真实 `LocalPlayer.tick` 发出 `ServerboundMovePlayerPacket`，触发服务端 `SetChunkCacheCenter` / `ForgetLevelChunk` / `LevelChunkWithLight` 流式下发；`walkTimeout=<ms>`（默认 30000）限制每步等待新区块到达的时间。报告中的 `auto_walk_steps` / `auto_walk_done` / `move_player_outs` / `keep_alives_sent` / `keep_alive_acks` / `player_info_updates` 分别覆盖移动发包与 Play 阶段 keepalive 往返及延迟回写。
+
 ## 构建
 
 由 `qexed_protocol_test::client_agent::build_client_agent` 调用 `javac`/`jar` 自动构建，并把 `asm-9.9.jar` 打进 agent jar（`-javaagent` 由系统类加载器加载，看不到应用 `-cp`）。
 
 源码：`src/main/java/qexed/agent/ClientAgent.java`。
-端到端回归：`crates/plugin/qexed_server/tests/play_break_place.rs::vanilla_26_4_1_real_main_with_agent_enters_play`（需 `QEXED_REAL_CLIENT_MC_DIR` 指向含 `assets/` 与 `versions/26.4.1/` 的 `.minecraft` 目录）。
+端到端回归：`crates/plugin/qexed_server/tests/play_break_place.rs::vanilla_26_4_1_real_main_with_agent_enters_play`（进服与窗口探针）与 `vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive`（自动移动加载/卸载区块与 keepalive/ping），均需 `QEXED_REAL_CLIENT_MC_DIR` 指向含 `assets/` 与 `versions/26.4.1/` 的 `.minecraft` 目录。

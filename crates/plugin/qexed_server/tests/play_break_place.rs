@@ -186,3 +186,104 @@ fn vanilla_26_4_1_real_main_with_agent_enters_play() {
         "palette regression detected in client log"
     );
 }
+
+/// 真实原版 26.4.1 客户端进服后自动移动：验证跨区块加载/卸载与 Play 阶段 keepalive/ping。
+///
+/// Agent 在 `ServerboundPlayerLoadedPacket` 后通过 `Minecraft.execute` 把 `LocalPlayer.setPos`
+/// 排到主线程，逐块沿 +X 移动；客户端发出真实 `ServerboundMovePlayerPacket`，服务端据此
+/// 下发 `SetChunkCacheCenter` / `ForgetLevelChunk` / `LevelChunkWithLight`，并以 keepalive
+/// 往返延迟回写 `ClientboundPlayerInfoUpdatePacket`。
+#[test]
+fn vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive() {
+    let Ok(mc_dir) = std::env::var("QEXED_REAL_CLIENT_MC_DIR") else {
+        eprintln!("skip real Main + agent walk test: set QEXED_REAL_CLIENT_MC_DIR to a .minecraft directory");
+        return;
+    };
+    let mc_dir = std::path::PathBuf::from(mc_dir);
+    let version_json = mc_dir.join("versions").join("26.4.1").join("26.4.1.json");
+    let version: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&version_json)
+            .unwrap_or_else(|e| panic!("read {}: {e}", version_json.display())),
+    )
+    .expect("parse 26.4.1.json");
+    let asset_index = version["assetIndex"]["id"].as_str().unwrap_or("36").to_string();
+
+    let port = free_port();
+    let _guard = start_server(port);
+    let report = qexed_protocol_test::run_real_client_agent(&qexed_protocol_test::RealClientAgentOptions {
+        host: "127.0.0.1".to_string(),
+        port,
+        mc_dir,
+        asset_index,
+        gui_mode: "none".to_string(),
+        auto_walk_steps: 2,
+        stop_after_auto_walk: true,
+        timeout_ms: 180_000,
+        ..Default::default()
+    })
+    .expect("run real 26.4.1 Main with -javaagent autoWalk");
+
+    eprintln!("real client walk agent: {}", report.summary());
+    if let Some(diagnosis) = report.diagnose() {
+        panic!("real client failed to enter world: {diagnosis}\n{}", report.summary());
+    }
+    assert!(report.ok, "{}", report.summary());
+    assert_eq!(report.window_suppressed, 0, "{}", report.summary());
+    assert!(report.window_shown > 0, "{}", report.summary());
+    assert!(report.transform_errors.is_empty(), "agent transform failed: {:?}", report.transform_errors);
+    assert!(report.crashes.is_empty(), "client crash captured: {:?}", report.crashes);
+    assert!(report.uncaught.is_empty(), "uncaught exception captured: {:?}", report.uncaught);
+    assert!(
+        report.real_packet_errors().is_empty(),
+        "real packet handler errors: {:?}\n{}",
+        report.real_packet_errors(),
+        report.summary()
+    );
+
+    // 自动移动确实走真实 LocalPlayer.tick -> ServerboundMovePlayerPacket 路径。
+    assert!(report.auto_walk_done, "auto walk did not finish: {}", report.summary());
+    assert_eq!(report.auto_walk_steps, 2, "{}", report.summary());
+    assert!(
+        report.move_player_outs >= 2,
+        "client must send move packets while walking: {}",
+        report.summary()
+    );
+    // 移动触发服务端流式加载/卸载：中心变化 >=3 次、新区块进入、旧区块卸载。
+    let entered = report
+        .key_events
+        .iter()
+        .filter(|e| {
+            e.event_type == "packet_enter"
+                && e.detail.contains("handleLevelChunkWithLight")
+        })
+        .count();
+    let center_updates = report
+        .key_events
+        .iter()
+        .filter(|e| {
+            e.event_type == "packet_enter"
+                && e.detail.contains("handleSetChunkCacheCenter")
+        })
+        .count();
+    let unloads = report
+        .key_events
+        .iter()
+        .filter(|e| {
+            e.event_type == "packet_enter"
+                && e.detail.contains("handleForgetLevelChunk")
+        })
+        .count();
+    assert!(
+        entered > 2 && center_updates >= 2 && unloads > 0,
+        "chunk streaming must load new chunks and unload old ones: entered={entered} center_updates={center_updates} unloads={unloads}\n{}",
+        report.summary()
+    );
+
+    // Play 阶段 keepalive/ping：服务端发 ClientboundKeepAlivePacket，客户端回
+    // ServerboundKeepAlivePacket，服务端回写带真实 RTT 的 ClientboundPlayerInfoUpdatePacket。
+    assert!(
+        report.keep_alives_sent > 0 && report.keep_alive_acks > 0 && report.player_info_updates > 0,
+        "keepalive/ping roundtrip missing: {}",
+        report.summary()
+    );
+}

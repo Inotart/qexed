@@ -7,8 +7,8 @@ use bytes::BytesMut;
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_play_world::codec::{
     PACKET_BLOCK_CHANGED_ACK, PACKET_BLOCK_UPDATE, PACKET_LEVEL_CHUNK_WITH_LIGHT,
-    PACKET_PLAYER_POSITION, PACKET_SET_HELD_SLOT, SERVERBOUND_PLAYER_ACTION,
-    SERVERBOUND_USE_ITEM_ON, pack_block_pos, write_varint,
+    PACKET_PLAYER_POSITION, PACKET_SET_HELD_SLOT, SERVERBOUND_MOVE_PLAYER_POS,
+    SERVERBOUND_PLAYER_ACTION, SERVERBOUND_USE_ITEM_ON, pack_block_pos, write_varint,
 };
 use qexed_play_world::{PlayWorld, PlayWorldHooks, Registry};
 use qexed_play::PlayHooks;
@@ -280,6 +280,55 @@ fn vanilla_chunks_support_break_and_place_blocks() {
         drop(read);
         server.await.unwrap().unwrap();
     });
+}
+
+#[test]
+fn moving_center_streams_new_chunks_and_unloads_old_ones() {
+    let manager = manager_with_vanilla();
+    let world = PlayWorld::with_spawn_radius(manager.core(), 0);
+    let hooks = PlayWorldHooks::new(world.clone());
+    let profile = GameProfile {
+        uuid: uuid::Uuid::nil(),
+        username: "tester".into(),
+        properties: Vec::new(),
+    };
+    assert!(world
+        .spawn_frames()
+        .iter()
+        .any(|(name, _)| *name == PACKET_LEVEL_CHUNK_WITH_LIGHT));
+    assert!(hooks
+        .on_tick(779, 1, &profile)
+        .iter()
+        .all(|(name, _)| *name != PACKET_LEVEL_CHUNK_WITH_LIGHT));
+    assert_eq!(world.center(), (0, 0));
+
+    let mut move_frame = Vec::new();
+    write_varint(&mut move_frame, SERVERBOUND_MOVE_PLAYER_POS); // 30
+    for value in [16.5_f64, 64.0, 8.5] {
+        move_frame.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    move_frame.push(1); // onGround
+    let mut frame = BytesMut::new();
+    frame.extend_from_slice(&move_frame);
+    let replies = hooks.on_serverbound_reply(779, &profile, &mut frame);
+    assert_eq!(world.center(), (1, 0));
+    assert!(replies.iter().any(|(name, _)| *name == "minecraft:forget_level_chunk"));
+    assert!(replies.iter().any(|(name, _)| *name == "minecraft:set_chunk_cache_center"));
+
+    // 后台线程异步生成新中心区块；轮询直到 poll_ready 下发。
+    let mut received = false;
+    for _ in 0..400 {
+        if hooks
+            .on_tick(779, 2, &profile)
+            .iter()
+            .any(|(name, _)| *name == PACKET_LEVEL_CHUNK_WITH_LIGHT)
+        {
+            received = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(received, "moving player must stream new chunk (1,0)");
 }
 
 fn encode_packet(out: &mut Vec<u8>, body: &BytesMut) {

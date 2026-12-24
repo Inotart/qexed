@@ -1173,9 +1173,21 @@ pub trait RedstoneMiddleware: Send + Sync {
 
 ### 24.5 测试工具加固：真实窗口探针与自动诊断（2026-12-25）
 
+
 - 问题：M14 的「进服成功」断言只检查区块解码，客户端卡在 `LevelLoadingScreen` 仍报绿；noop `Window.show()` 掩盖了「窗口根本不存在」，且失败时无法区分启动卡死与协议状态机卡死。
 - Agent 增强：`ClientAgent.java` 不再默认 noop `Window.show()`（`guiMode=none` 为默认，保留真实窗口与渲染，仅跳过 `Gui.addInitialScreens`），而是在 `Window.show()` 插桩反射读取 SDL `handle` / `width` / `height` / framebuffer 尺寸发出 `window_shown`；noop 抑制路径发 `window_suppressed`；新增 `client_loaded` 事件（`ClientPacketListener.setClientLoaded(boolean)`）与 `packet_enter` 的 `ClientboundGameEventPacket type=<NAME>` 语义字段。
 - Rust 报告增强：`AgentReport` 增加 `window_shown` / `window_suppressed` / `window_detail` / `attempts`，`ok` 要求真实窗口有效且 `player_loaded > 0`；`diagnose_events()` 按「窗口 → 启动/资源加载 → 连接/收包 → `LEVEL_CHUNKS_LOAD_START(13)` → `loadingPacketsReceived` → `setClientLoaded(true)` → `ServerboundPlayerLoadedPacket`」顺序给出具体根因；仅对 Windows SDL/Vulkan 建窗偶发的启动阶段卡死自动重试一次。5 个纯函数单元测试覆盖各诊断分支。
 - 验证：`cargo test -p qexed_protocol_test --lib client_agent` 5 passed；`cargo test -p qexed_server --test play_break_place` 2 passed，输出 `real client agent: outcome=player_loaded events=224 enter=105 out=40 chunks=2 loaded=2 client_loaded=true level_load_started=1 game_events=["LEVEL_CHUNKS_LOAD_START", "LEVEL_CHUNKS_LOAD_START"] gui_blocks=1 attempts=1 window=1 window_suppressed=0 window_detail="window=com.mojang.blaze3d.platform.Window handle=2149654695696 size=854x480 fb=854x480" errors=49 crashes=0 uncaught=0`（`agent_e2e_window_probe_final.log`）。
+
+### 24.6 Play 阶段 keepalive/ping 与真实客户端自动移动加载区块（2026-12-25）
+
+- 问题：Status 阶段的服务器列表 ping 早已实现，但 Play 阶段服务端此前只在入服基线里发过一次 `minecraft:keep_alive` 全零载荷，既不周期探测存活、也不回写客户端延迟（F3 / Tab 列表无真实 ping）；同时真实客户端进服回归只覆盖「静止进服」，未验证移动时的区块流式加载/卸载。
+- 服务端（`qexed_play_world`）：
+  - `codec.rs` 按官方映射 `joined-26.4.1.jar` 新增 `keep_alive_payload(id: i64)`（8B 大端）与 `player_info_latency_payload(uuid, username, latency_ms)`：`ClientboundPlayerInfoUpdatePacket` 的 `writeFixedBitSet(8)` 为 **1 字节** `ADD_PLAYER(1)|UPDATE_LISTED(8)|UPDATE_LATENCY(16)=25`，后接 entries 数量、UUID、玩家名、空属性、listed=true 与 VarInt RTT。
+  - `hooks.rs` 新增 `KeepAliveState`：40ms/tick 下进服 5s（tick 125）首次、之后每 15s 发一次 `ClientboundKeepAlivePacket`；收到 `ServerboundKeepAlivePacket(id=28)` 后按发送时刻算出真实 RTT，经 `ClientboundPlayerInfoUpdatePacket(id=72)` 回写客户端。仅对协议 779 生效，旧协议零回归。
+- 测试工具（`ClientAgent.java` + `client_agent.rs`）：新增 `autoWalk=<步数>` 选项，在 `ServerboundPlayerLoadedPacket` 后经 `Minecraft.execute` 把 `LocalPlayer.setPos(16*step, 64, 0)` 排到主线程，走与真实按键移动完全相同的 `LocalPlayer.tick -> ServerboundMovePlayerPacket` 路径；每步等待新中心区块实际进入 `handleLevelChunkWithLight`（有界 `walkTimeout`）再继续，避免跑过后台地形生成队列。新增 `auto_walk_step` / `auto_walk_chunk` / `auto_walk_done` / `auto_walk_error` 事件与 `AgentReport` 的 `auto_walk_steps` / `auto_walk_done` / `move_player_outs` / `keep_alives_sent` / `keep_alive_acks` / `player_info_updates` 字段。
+- 端到端回归：`play_break_place.rs::vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive` 断言真实窗口、自动移动发包、`SetChunkCacheCenter` / `ForgetLevelChunk` / `LevelChunkWithLight` 流式加载卸载，以及 keepalive 往返与延迟回写；`qexed_play_world/tests/play_world.rs::moving_center_streams_new_chunks_and_unloads_old_ones` 覆盖服务端移动中心异步生成链路。
+- 性能观察：默认原版地形单个区块（384 高 + 生物群系）生成约 9–10s（debug/release 相近），因此自动移动按「等新区块到达」推进而非固定短间隔。
+- 验证：`cargo test -p qexed_play_world --lib` 8 passed；`cargo test -p qexed_server --test play_break_place` 3 passed（`real client walk agent: outcome=player_loaded events=787 enter=127 out=568 chunks=6 loaded=2 ... auto_walk_steps=2 auto_walk_done=true move_outs=27 keepalives=2 keepalive_acks=2 player_info_updates=4 errors=57 crashes=0 uncaught=0`，`agent_e2e_walk_keepalive_final.log`，`errors` 均为原版 `RunningOnDifferentThreadException`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`。
 
 

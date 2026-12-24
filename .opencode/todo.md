@@ -184,9 +184,17 @@
 ### T15.2: 回归验证与交付 | status: completed
 - [x] S15.2.1: `play_break_place.rs` 断言 `player_loaded > 0` 并端到端通过；重建重启 `127.0.0.1:25580` release 服务；全量验证并同步文档提交推送
 
-## M16: 自动化测试工具加固（真实窗口探针 + 自动诊断） | status: in_progress
-### T16.1: 捕获「窗口不存在」与精确失败诊断 | status: in_progress
+## M16: 自动化测试工具加固（真实窗口探针 + 自动诊断） | status: completed
+### T16.1: 捕获「窗口不存在」与精确失败诊断 | status: completed
 - [x] S16.1.1: Agent `Window.show()` 探针（`window_shown`/`window_suppressed`）、`client_loaded`、`game_event type`，默认 `guiMode=none`
 - [x] S16.1.2: `AgentReport` 窗口字段与 `diagnose_events()` 分阶段根因诊断、5 个单元测试、启动卡死有界重试
 - [x] S16.1.3: 全量验证（`cargo check`/`cargo test --workspace`/`qexed_bench --strict`），同步文档并提交推送
+
+## M17: Play 阶段 keepalive/ping 与真实客户端自动移动加载区块 | status: completed
+### T17.1: 服务端 keepalive 往返与真实 RTT 回写 | status: completed
+- [x] S17.1.1: `codec.rs` 按官方映射实现 `keep_alive_payload` 与 `player_info_latency_payload`（1 字节固定位集 25 + RTT）
+- [x] S17.1.2: `PlayWorldHooks::KeepAliveState` 进服 5s 首次、之后每 15s 发送 keepalive，收到回包后回写 `ClientboundPlayerInfoUpdatePacket`；2 个单元测试
+### T17.2: 真实客户端移动加载区块与全量验证 | status: completed
+- [x] S17.2.1: Agent `autoWalk=<步数>` 经 `Minecraft.execute` 在 `LocalPlayer.setPos` 逐块移动、等新区块到达再推进；`AgentReport` 增移动/keepalive 字段
+- [x] S17.2.2: 新增 `moving_center_streams_new_chunks_and_unloads_old_ones` 与 `vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive` 回归，全量验证并同步文档提交推送
 
