@@ -268,3 +268,13 @@
 - [x] S24.2.1: `EngineHub::create_world` 校验并支持临时世界宿主内存存储；`CoreSdk` 新增 `create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；`supports_dimension` 覆盖临时世界；`facade_temporary_world_lifecycle_and_host_memory_storage` 通过
 ### T24.3: 测试、文档与验证 | status: completed
 - [x] S24.3.1: `cargo test -p qexed_kernel` 21 passed、`cargo test -p qexed_sdk_core` 11+5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）132 套件 0 failed；`qexed_bench all --strict` 8 项 STRICT_OK；同步设计文档 §28 与 `.opencode/` 状态并推送
+
+## M25: 进程插件通用调用协议与插件调用性能门禁 | status: completed
+### T25.1: CoreSdk 远程服务互调与清理 | status: completed
+- [x] S25.1.1: 新增 `qexed_sdk_core::remote`（`RemoteService`、`RemoteHub`）；`CoreSdk` 提供 `register_remote_service`/`unregister_remote_service`/`registered_remote_services`/`remote_service`/`remote_methods`/`call_remote`/`notify_remote`；`remove_plugin`/`clear_runtime` 清理；`facade_remote_service_routing_and_cleanup` 通过
+### T25.2: 进程协议扩展 Describe/Call/Notify 与夹具测试 | status: completed
+- [x] S25.2.1: `qexed_plugin::process` 新增 `OP_DESCRIBE=4`/`OP_CALL=5`/`OP_NOTIFY=6`、编码/解码与 `ProcessChunkSource::describe/call/notify`、`RemoteService` 实现；`ProcessChunkPlugin` 以插件 id 注册远程服务；旧 v1 外部进程二进制零改动通过（`qexed_world_plugin` 5 passed）
+- [x] S25.2.2: 新增 fixture 进程 bin `qexed-test-process-plugin` 与 `tests/process_call.rs`（真实子进程 describe/call/notify/生成、经 PluginManager 与 CoreSdk 调用、清理）；`cargo test -p qexed_plugin` 全绿
+### T25.3: 调用路由优化、基准与文档验证 | status: completed
+- [x] S25.3.1: `generate_chunk_in(s)` 单次读锁内取 world 与当前引擎；`qexed_bench` 新增 `plugin-call`/`plugin-call-sdk`/`plugin-call-require`（约 3.1 / 40.8 / 52.7 ns/call，p99 ≤ 1µs STRICT_OK）
+- [x] S25.3.2: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 133 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK；设计文档 §29 与 `.opencode/` 状态同步并推送

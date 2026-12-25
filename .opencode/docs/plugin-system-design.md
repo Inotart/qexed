@@ -1429,3 +1429,45 @@ core.delete_world("acme:arena");                                 // 注销并丢
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）132 套件 0 failed（日志 `%TEMP%\opencode\qexed_test_workspace_m24.log`）。
 - `qexed_bench all --strict`（release）8 项全 `STRICT_OK`（日志 `%TEMP%\opencode\bench_m24.log`）。
 - 代码提交 `7c95c2001` 已推送 `origin/r1`。
+
+## 29. 插件调用：进程协议扩展与远程服务互调（M25，2026-12-25）
+
+围绕「一切皆插件」下的性能与插件调用问题，先补齐进程插件通用调用协议与调用路径基准，并给远程服务划定冷路径边界。
+
+### 29.1 远程服务互调（`qexed_sdk_core::remote`）
+
+- `RemoteService: Send + Sync`：`call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String>`、`notify(&self, event, payload)`（默认返回不支持）、`methods() -> Vec<String>`（默认空）。
+- `CoreSdk` 新增（Cold path，按名称/方法字符串路由；禁止用于逐实体/逐方块热路径）：
+  - `register_remote_service(plugin, name, Arc<dyn RemoteService>) -> Result<(), CoreError>`：拒绝空名/重复名（`CoreError::InvalidRemoteService`），记录归属插件；
+  - `unregister_remote_service(name) -> bool`、`registered_remote_services()`、`remote_service(name)`、`remote_methods(name)`；
+  - `call_remote(name, method, payload)`、`notify_remote(name, event, payload)`；
+  - `remove_plugin` 移除归属远程服务并计入数量；`clear_runtime` 清空。
+- 边界纪律：热路径（逐实体/方块/tick）只用 T0/T1 进程内批量 ABI 与 `RawId` 稠密表；远程服务只承载进程插件、存档/查询、批处理粗粒度请求。
+
+### 29.2 进程协议扩展（`qexed_plugin::process`，向后兼容）
+
+- 帧格式与 `version = 1` 不变，新增可选 op：
+  - `4 Describe`：空负载；成功负载 `u16 count + (u16 len + UTF-8 method)*`，`decode_method_list` 校验；
+  - `5 Call`：`u16 method_len + UTF-8 method + payload`；成功响应负载为原始字节，失败为 UTF-8 错误；
+  - `6 Notify`：`u16 event_len + UTF-8 event + payload`；成功响应负载为空。
+- 旧 v1 进程插件（如 `qexed-pumpkin-worldgen`）对未知 op 返回 `status = 1`，宿主将其视为不支持扩展，Ping/GenerateChunk/Shutdown 行为不变、无需重建二进制。
+- 新增编码器 `encode_describe_request` / `encode_call_request` / `encode_notify_request` / `encode_process_response`。
+- `ProcessChunkSource`：新增 `describe()`（方法列表缓存，进程重启后失效）、`call(method, payload)`、`notify(event, payload)`；实现 `RemoteService`。`ProcessChunkPlugin::on_register` 以插件 id 为名称注册远程服务，cleanup 经 `remove_plugin` 注销并关闭子进程。
+- 限制：协议仍为单连接串行请求/响应，未实现超时/取消、并发流水线与插件主动推送（plugin→host 帧）；这些与 Play 实时会话接入留待后续。
+
+### 29.3 调用路由与性能门禁
+
+- 优化 `CoreSdk::generate_chunk_in` / `generate_chunks_in`：单次 `EngineHub` 读锁内完成世界查找与当前引擎句柄克隆，减少一次锁获取。
+- `qexed_bench` 新增 `plugin-call` 场景（`--strict`，600 样本 × 1000 次调用）：
+  - `plugin-call`（缓存 `Arc<dyn ChunkSource>` 直接调用）：约 3.1 ns/call；
+  - `plugin-call-sdk`（经 `CoreSdk::generate_chunk_in` 路由）：约 40.8 ns/call；
+  - `plugin-call-require`（每次 `ServiceRegistry::require::<dyn ChunkSource>` 后调用）：约 52.7 ns/call；
+  - 门禁：每项 p99 ≤ 1 µs/call（`STRICT_OK`）。结论：启用期缓存 `Arc` 后插件调用开销在纳秒级；禁止在 tick 内反复 `require`（仍有约 50 ns + 哈希/锁开销）。
+
+### 29.4 验证
+
+- `cargo test -p qexed_plugin`：unit 3 + `process_call` 4（fixture 真实子进程：describe 缓存/echo/upper/fail/notify_count、generate_chunk_in 带维度、经 `PluginManager` 注册 `acme.process` 并经 `CoreSdk::call_remote`/`notify_remote`、shutdown 清理、未知方法后连接仍可用）全部通过；另有既有 hooks/manager/process_plugin 套件全绿。
+- `cargo test -p qexed_sdk_core`：11 单测 + `core_sdk` 6 passed（`facade_remote_service_routing_and_cleanup`：注册/路由/notify/空名重复拒绝/按插件清理/clear_runtime）。
+- `cargo test -p qexed_world_plugin`（带 `QEXED_TEST_PROCESS_CHUNK_BIN` 真实 v1 外部进程）：5 passed，确认旧插件无需修改。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）133 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m25.log`）；`qexed_bench all --strict` 11 项全 `STRICT_OK`（`%TEMP%\opencode\bench_m25.log`）。
+- 代码提交 `b1478dbc1` 已推送 `origin/r1`。

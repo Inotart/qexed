@@ -186,3 +186,11 @@
 - SDK：`EngineHub::create_world` + `CoreSdk::create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；临时世界可无 `WorldSource`，生成走区块引擎（`generator_dimension`，缺省世界维度），区块保存仅驻留宿主内存，删除/卸载/插件清理时丢弃；持久世界缺源、异步模式、重复维度、非临时描述符等返回 `CoreError::InvalidWorld`；`supports_dimension` 覆盖临时世界。
 - 验证：kernel 21 passed、sdk_core 11+5 passed、workspace 132 套件 0 failed、bench 8 项 `STRICT_OK`。代码 `7c95c2001` 已推送 `origin/r1`。
 - 状态：全部完成，无未完成 TODO、无阻塞；下一步候选 M25 Play 层多世界或下界表面特征对齐。
+
+## M25（进程插件通用调用协议 + 插件调用性能门禁，2026-12-25）
+
+- 远程服务：`qexed_sdk_core::remote::RemoteService`（call/notify/methods）+ `CoreSdk::register_remote_service`/`unregister_remote_service`/`registered_remote_services`/`remote_service`/`remote_methods`/`call_remote`/`notify_remote`；`remove_plugin`/`clear_runtime` 清理；拒绝空名/重复名（`CoreError::InvalidRemoteService`）；仅冷路径，禁止逐实体/方块热路径。
+- 进程协议扩展（version 仍为 1，向后兼容）：`OP_DESCRIBE=4`（方法列表 `u16 count + (u16 len + method)*`）、`OP_CALL=5`（`u16 method_len + method + payload`）、`OP_NOTIFY=6`（`u16 event_len + event + payload`）；旧 v1 插件未知 op 返回错误即视为不支持。`ProcessChunkSource::describe/call/notify` + 实现 `RemoteService`；`ProcessChunkPlugin` 以插件 id 注册远程服务。
+- 测试：`tests/process_call.rs`（fixture bin `qexed-test-process-plugin`，真实子进程）；`core_sdk` 新增 `facade_remote_service_routing_and_cleanup`；真实 v1 外部进程兼容（`qexed_world_plugin` 5 passed）。
+- 性能：`CoreSdk::generate_chunk_in(s)` 单次读锁路由；`qexed_bench` 新增 `plugin-call`/`plugin-call-sdk`/`plugin-call-require` ≈ 3.1 / 40.8 / 52.7 ns/call（p99 ≤ 1µs STRICT_OK）；全量 133 套件 0 failed、11 项 STRICT_OK。
+- 提交：代码 `b1478dbc1` + 文档提交，推送 `origin/r1`。限制：进程协议串行、无超时/取消/并发流水线、无 plugin→host 主动推送；下一步候选 M26 接入实时 Play tick 或 Play 层多世界。

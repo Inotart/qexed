@@ -117,3 +117,15 @@
 - `CoreSdk`：`create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；`generate_*_in` 对无源临时世界委托区块引擎按 `generator_dimension` 生成；`load_chunk` 先内存后源；`save_chunk` 临时世界只写内存；`unload_chunk` 清内存并通知源；`supports_dimension` 覆盖临时世界。
 - 验证：`cargo test -p qexed_kernel` 21 passed；`cargo test -p qexed_sdk_core` 11+5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed；`qexed_bench all --strict` 8 项 `STRICT_OK`。代码提交 `7c95c2001`，文档随后提交，均推送 `origin/r1`。
 - 限制不变：临时/自定义世界仅插件/内核层可用，Play 层仍单主世界。
+
+## M25（进行中：进程插件通用调用协议 + 插件调用性能门禁，2026-12-25）
+
+- 用户确认「一切皆插件」方向，按建议顺序：先做进程插件通用调用协议（M25），再做插件调用基准/路由优化，最后把 Scheduler/行为槽/热事件接入实时 Play tick（M26+）。
+- M25 设计：
+  1. `qexed_sdk_core` 新增 `remote` 模块：`RemoteService` trait（`call(method,payload)->Result<Vec<u8>,String>`、`notify(event,payload)` 默认报不支持、`methods()` 默认空）；`CoreSdk` 增加 `register_remote_service(plugin,name,Arc<dyn RemoteService>)`（校验空名/重复）、`unregister_remote_service(name)`、`registered_remote_services()`、`remote_methods(name)`、`call_remote(name,method,payload)`、`notify_remote(name,event,payload)`；`remove_plugin`/`clear_runtime` 清理归属服务并按数量计入。
+  2. `qexed_plugin::process` 帧版本仍为 1（向后兼容，旧插件对未知 op 返回 status=1）：新增 `OP_DESCRIBE=4`（响应负载 `u16 count + (u16 len + UTF-8 method)*`）、`OP_CALL=5`（请求 `u16 method_len + method + payload`；响应负载为原始字节）、`OP_NOTIFY=6`（请求 `u16 event_len + event + payload`；响应空）；新增编码/解码辅助与 `encode_process_response(seq,status,body)`；`ProcessChunkSource` 增加 `describe`/`call`/`notify` 并实现 `RemoteService`（`methods()` 缓存 describe 结果）；`ProcessChunkPlugin::on_register` 将该源注册为远程服务（名称 = 插件 id），cleanup 走 `remove_plugin`。
+  3. 测试：`qexed_plugin` 新增 fixture 进程 bin（`tests/fixture_process_plugin.rs`，Cargo `[[bin]] name = "qexed-test-process-plugin" test=false`）实现 Ping/Generate/Shutdown/Describe/Call/Notify 与测试 `tests/process_call.rs`（直接 `ProcessChunkSource` 断言 echo/fail/notify stats；经 `PluginManager` 与 `CoreSdk::call_remote/notify_remote` 断言；cleanup 清理）；`qexed_sdk_core` 新增 `facade_remote_service_routing_and_cleanup` 测试。
+  4. 性能：`qexed_bench` 新增 `plugin-call` 场景（cached `Arc<dyn ChunkSource>::generate_chunk_in`、每次 `ServiceRegistry::require`、`CoreSdk::generate_chunk_in` 路由的 ns/次），`--strict` 阈值保守（cached < 0.5µs、require < 2µs、sdk 路由 < 2µs）；顺带优化 `CoreSdk::generate_chunk_in(s)` 为单次读锁内取 world entry 与 current engine。
+  5. 文档：设计文档 §29、todo M25、context/status；代码与文档分别提交并推送 `origin/r1`。
+- 已知后续（M26 候选）：插件调用接入实时 Play tick（Scheduler/行为槽/热事件/红石引擎驱动真实世界）、进程插件事件推送（plugin→host 帧）、Play 层多世界。
+- 完成结果（2026-12-25）：代码 `b1478dbc1` 已提交，文档同步后推 `origin/r1`；`qexed_sdk_core` 11+6 passed、`qexed_plugin` 全绿（含 `process_call` 4 passed：fixture 子进程 describe/call/notify + PluginManager/CoreSdk 路由）、`qexed_world_plugin` 5 passed（真实 v1 外部进程兼容）、`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 133 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK（plugin-call 3.1 / 40.8 / 52.7 ns/call）。限制：协议串行无超时/取消/并发流水线与 plugin→host 推送；远程服务仅冷路径。无未完成 TODO、无阻塞。
