@@ -176,5 +176,6 @@
 - Core SDK：`register_world`/`unregister_world`/`registered_worlds`/`world_source`/`worlds`/`world`/`supports_dimension`/`generate_chunk_in`/`generate_chunks_in`/`load_chunk`/`save_chunk`/`unload_chunk`；自定义同步世界优先于区块引擎，归属插件在 `remove_plugin`/`clear_runtime` 清理；`CoreError::InvalidWorld` 拒绝空维度、重复维度与 `Asynchronous` 描述符。
 - 原版：`VanillaChunkSource` 按维度惰性缓存 `World<'static>`（共享数据包与密度函数），声明 overworld/the_nether/the_end 描述；`ProcessChunkSource::generate_chunk_in` 按请求维度发送 `GenerateChunk` 帧（协议 v1 不变）。
 - 验证：`cargo test -p qexed_kernel` 20 passed；`cargo test -p qexed_sdk_core` 11+4 passed；`cargo test -p qexed_world_plugin`（真实进程插件二进制）5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed；`qexed_bench all --strict` 8 项 `STRICT_OK`。
-- 提交/推送：代码 `e7b4eee97` 已推送 `origin/r1`；文档/状态提交随后推送。
+- 提交/推送：代码 `e7b4eee97` + 文档 `8b9b5c4f9` 均已推送 `origin/r1`，工作树干净。
 - 限制：Play 层多世界（登录维度、`respawn` 参数化、维度区块键/存档布局/玩家 Dimension、传送门/切维度命令）尚未实现；下界地形约 0.92% 方块差异待对齐；自定义世界尚未接入 Play 会话。
+- 当前状态（2026-12-25）：M23 全部完成并验证，无未完成 TODO、无阻塞；下一步候选 M24 Play 层多世界。

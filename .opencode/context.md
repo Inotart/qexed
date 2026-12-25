@@ -105,5 +105,6 @@
 - `VanillaChunkSource`：`VanillaState` 共享 `VanillaData` + `ParsedDensityFunctions` + `Mutex<HashMap<String, World<'static>>>`；按请求维度惰性创建/缓存 World（短名补 `minecraft:`）；`generate_chunk`/`generate_chunks` 保持配置默认维度；`worlds()` 三主维度（overworld -64/384/63、the_nether 0/256/32、the_end 0/256/0）。
 - `ProcessChunkSource`：`generate_chunk_in` 按请求维度编码 `GenerateChunk`（协议 v1 不变），旧 `generate_chunk` 用 `QEXED_WORLD_DIMENSION`；`ProcessChunkSource::worlds()` 为空时 `CoreSdk::worlds()` 回退原版三维度声明。
 - 验证证据：`cargo test -p qexed_kernel` 20 passed；`cargo test -p qexed_sdk_core` 11 单测 + `core_sdk` 4 passed；`cargo test -p qexed_world_plugin`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）5 passed（下界/末地与直接 World 逐字节一致；进程插件下界请求返回非空气下界区块）；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m23.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m23.log`）。
-- 提交/推送：代码 `e7b4eee97` 已推送 `origin/r1`；文档/状态提交随后推送。
+- 提交/推送：代码 `e7b4eee97` + 文档 `8b9b5c4f9` 均已推送 `origin/r1`，工作树干净。
 - 已知限制：Play 层仍单主世界（登录维度、`respawn`、set_time clock、`PlayWorld` 区块键无维度、`<save>/region`、玩家 NBT 无 Dimension）；下界生成仍有约 0.92% 方块差异；自定义世界仅插件/内核层可用，未接入 Play 会话与网络切维度。
+- 下一步候选（未开始）：M24 Play 层多世界（PlayWorld 维度键/存档维度化/登录与 respawn 参数化/切维度命令）或下界表面特征对齐。当前无未完成 TODO、无阻塞。
