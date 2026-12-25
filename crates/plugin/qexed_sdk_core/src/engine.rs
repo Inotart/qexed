@@ -54,10 +54,6 @@ pub(crate) struct RegisteredWorld {
 }
 
 impl RegisteredWorld {
-    pub(crate) fn descriptor(&self) -> &WorldDescriptor {
-        &self.descriptor
-    }
-
     pub(crate) fn generate_chunk(
         &self,
         engine: &dyn ChunkSource,

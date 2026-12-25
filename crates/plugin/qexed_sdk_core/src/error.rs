@@ -23,6 +23,9 @@ pub enum CoreError {
     /// 自定义世界注册非法（空维度、重复维度或非同步区块模式）。
     #[error("invalid world registration: {0}")]
     InvalidWorld(String),
+    /// 远程服务注册非法（空名称或重复名称）。
+    #[error("invalid remote service registration: {0}")]
+    InvalidRemoteService(String),
 }
 
 impl From<CoreError> for KernelError {

@@ -2,7 +2,7 @@
 //!
 //! 用法：
 //! ```text
-//! qexed_bench [all|zombies|furnaces|redstone|hot-events|registry|tick|empty-tick] [选项]
+//! qexed_bench [all|zombies|furnaces|redstone|hot-events|registry|tick|empty-tick|plugin-call] [选项]
 //!   选项：--count N  僵尸/热事件实体数（默认 10000）
 //!         --ticks N  模拟 tick 数（默认 600）
 //!         --active N 活跃熔炉数（默认 100000）
@@ -27,8 +27,8 @@ use qexed_bench_plugins::{
     zombie_manifest,
 };
 use qexed_kernel::{
-    Capabilities, EntityState, HotEventTable, Phase, RawId, RegistrySnapshot, Scheduler,
-    SystemContext, SystemDescriptor,
+    Capabilities, ChunkSource, EngineMode, EntityState, HotEventTable, Phase, PluginId, RawId,
+    RegistrySnapshot, Scheduler, ServiceRegistry, SystemContext, SystemDescriptor,
 };
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_sdk_core::{
@@ -431,6 +431,74 @@ fn bench_empty_tick(core: &CoreSdk, options: &Options) -> ScenarioResult {
     )
 }
 
+fn bench_plugin_call(core: &CoreSdk, options: &Options) -> Vec<ScenarioResult> {
+    struct BenchChunkSource;
+    impl ChunkSource for BenchChunkSource {
+        fn generate_chunk(&self, _x: i32, _z: i32) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        fn generate_chunk_in(&self, _dimension: &str, _x: i32, _z: i32) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let cached: Arc<dyn ChunkSource> = Arc::new(BenchChunkSource);
+    let services = ServiceRegistry::new();
+    services
+        .provide::<dyn ChunkSource>(cached.clone())
+        .expect("provide chunk source");
+    let bench_plugin = PluginId::new("bench.chunk");
+    core.install_chunk(&bench_plugin, cached.clone(), EngineMode::Optimized);
+
+    // 调用路径基准：每个样本批量调用以摊薄计时开销，报告按单次调用折算的 ns/call。
+    let samples = options.ticks.clamp(10, 2000) as usize;
+    let calls_per_sample = 1000usize;
+    let run_path = |mut invoke: Box<dyn FnMut()>| -> ScenarioResult {
+        let mut timings = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let started = Instant::now();
+            for _ in 0..calls_per_sample {
+                invoke();
+            }
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            timings.push(elapsed_ms / calls_per_sample as f64);
+        }
+        let total_calls = samples * calls_per_sample;
+        let total_ms: f64 = timings.iter().sum();
+        let avg_ns = total_ms * 1e6 / samples as f64;
+        ScenarioResult::from_timings(
+            "plugin-call",
+            total_calls,
+            &timings,
+            format!("{avg_ns:.1}ns/call"),
+            Some(0.001),
+        )
+    };
+
+    let cached_clone = cached.clone();
+    let direct = run_path(Box::new(move || {
+        let _ = cached_clone.generate_chunk_in("minecraft:overworld", 0, 0);
+    }));
+
+    let core_clone = core.clone();
+    let mut routed = run_path(Box::new(move || {
+        let _ = core_clone.generate_chunk_in("minecraft:overworld", 0, 0);
+    }));
+    routed.name = "plugin-call-sdk";
+
+    let services_inner = services.clone();
+    let mut resolved = run_path(Box::new(move || {
+        if let Ok(source) = services_inner.require::<dyn ChunkSource>() {
+            let _ = source.generate_chunk_in("minecraft:overworld", 0, 0);
+        }
+    }));
+    resolved.name = "plugin-call-require";
+
+    core.remove_plugin(&bench_plugin);
+    vec![direct, routed, resolved]
+}
+
 fn main() {
     let options = Options::parse();
     let mut manager = setup_manager();
@@ -461,6 +529,9 @@ fn main() {
     }
     if run("empty-tick") {
         results.push(bench_empty_tick(&core, &options));
+    }
+    if run("plugin-call") {
+        results.extend(bench_plugin_call(&core, &options));
     }
     if results.is_empty() {
         eprintln!("unknown scenario: {}", options.scenario);

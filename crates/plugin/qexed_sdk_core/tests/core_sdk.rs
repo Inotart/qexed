@@ -625,3 +625,100 @@ fn facade_temporary_world_lifecycle_and_host_memory_storage() {
     assert!(sdk.world("acme:temp").is_none());
     assert!(sdk.load_chunk("acme:temp", 2, 3).is_err());
 }
+
+#[test]
+fn facade_remote_service_routing_and_cleanup() {
+    use qexed_sdk_core::RemoteService;
+
+    struct EchoService {
+        calls: AtomicUsize,
+        events: Mutex<Vec<String>>,
+    }
+
+    impl RemoteService for EchoService {
+        fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match method {
+                "echo" => Ok(payload.to_vec()),
+                "hello" => {
+                    let mut out = b"hello:".to_vec();
+                    out.extend_from_slice(payload);
+                    Ok(out)
+                }
+                "fail" => Err("boom".to_string()),
+                other => Err(format!("unknown method `{other}`")),
+            }
+        }
+
+        fn notify(&self, event: &str, payload: &[u8]) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{event}:{}", String::from_utf8_lossy(payload)));
+            Ok(())
+        }
+
+        fn methods(&self) -> Vec<String> {
+            vec!["echo".to_string(), "hello".to_string(), "fail".to_string()]
+        }
+    }
+
+    let sdk = CoreSdk::new();
+    let provider = PluginId::new("acme.remote");
+    let other = PluginId::new("acme.other");
+    let service = Arc::new(EchoService {
+        calls: AtomicUsize::new(0),
+        events: Mutex::new(Vec::new()),
+    });
+
+    sdk.register_remote_service(&provider, "acme.remote", service.clone())
+        .unwrap();
+    assert_eq!(sdk.registered_remote_services(), vec!["acme.remote".to_string()]);
+    assert_eq!(
+        sdk.remote_methods("acme.remote").unwrap(),
+        vec!["echo".to_string(), "hello".to_string(), "fail".to_string()]
+    );
+    assert_eq!(sdk.call_remote("acme.remote", "echo", b"ping").unwrap(), b"ping");
+    assert_eq!(
+        sdk.call_remote("acme.remote", "hello", b"world").unwrap(),
+        b"hello:world"
+    );
+    assert_eq!(sdk.call_remote("acme.remote", "fail", b"").unwrap_err(), "boom");
+    assert!(sdk.call_remote("acme.remote", "missing", b"").is_err());
+    assert!(sdk.call_remote("acme.missing", "echo", b"").is_err());
+    sdk.notify_remote("acme.remote", "tick", b"1").unwrap();
+    assert_eq!(*service.events.lock().unwrap(), vec!["tick:1".to_string()]);
+    assert_eq!(service.calls.load(Ordering::SeqCst), 4);
+
+    // 校验：空名称、重复名称。
+    assert!(matches!(
+        sdk.register_remote_service(&other, "  ", service.clone()),
+        Err(CoreError::InvalidRemoteService(_))
+    ));
+    assert!(matches!(
+        sdk.register_remote_service(&other, "acme.remote", service.clone()),
+        Err(CoreError::InvalidRemoteService(_))
+    ));
+    let second = Arc::new(EchoService {
+        calls: AtomicUsize::new(0),
+        events: Mutex::new(Vec::new()),
+    });
+    sdk.register_remote_service(&other, "acme.second", second).unwrap();
+    assert_eq!(sdk.registered_remote_services().len(), 2);
+
+    // 插件清理只注销归属服务；名称释放后可重新注册。
+    sdk.unregister_remote_service("acme.nothing");
+    assert!(sdk.unregister_remote_service("acme.second"));
+    assert!(sdk.remote_service("acme.second").is_err());
+    assert_eq!(sdk.registered_remote_services(), vec!["acme.remote".to_string()]);
+    sdk.register_remote_service(&other, "acme.second", service.clone())
+        .unwrap();
+    assert_eq!(sdk.remove_plugin(&other), 1);
+    assert_eq!(sdk.registered_remote_services(), vec!["acme.remote".to_string()]);
+    assert!(sdk.call_remote("acme.second", "echo", b"").is_err());
+
+    // 退出清理兜底清空远程服务。
+    sdk.clear_runtime();
+    assert!(sdk.registered_remote_services().is_empty());
+    assert!(sdk.call_remote("acme.remote", "echo", b"x").is_err());
+}

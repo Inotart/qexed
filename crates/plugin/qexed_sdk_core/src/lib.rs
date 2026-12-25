@@ -19,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod furnace;
 pub mod registry;
+pub mod remote;
 pub mod sdk;
 pub mod slot;
 
@@ -39,6 +40,7 @@ pub use furnace::{
     FurnaceState, FurnaceTickStats,
 };
 pub use registry::{RegistryEntry, RegistryHub, RegistryKind};
+pub use remote::RemoteService;
 pub use sdk::CoreSdk;
 pub use slot::{
     Behavior, BehaviorCtx, BehaviorOp, BehaviorRegistry, BehaviorResolution, BlockState,

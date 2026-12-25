@@ -21,6 +21,7 @@ use crate::engine::EngineHub;
 use crate::error::CoreError;
 use crate::furnace::{BlockEntityBatch, FurnaceBatch, FurnaceState, FurnaceTickStats};
 use crate::registry::{RegistryEntry, RegistryHub, RegistryKind};
+use crate::remote::{RemoteHub, RemoteService};
 use crate::slot::{
     Behavior, BehaviorCtx, BehaviorOp, BehaviorRegistry, BehaviorResolution, FlatBehaviorTable,
     SlotDiagnostic, SlotKind,
@@ -33,6 +34,7 @@ struct CoreSdkInner {
     registries: RwLock<RegistryHub>,
     engines: RwLock<EngineHub>,
     furnace: RwLock<(Option<PluginId>, Arc<dyn BlockEntityBatch>)>,
+    remote: RwLock<RemoteHub>,
 }
 
 /// Core SDK 门面（`Clone` 共享同一份内部状态）。
@@ -58,6 +60,7 @@ impl CoreSdk {
                 registries: RwLock::new(RegistryHub::new()),
                 engines: RwLock::new(EngineHub::with_defaults()),
                 furnace: RwLock::new((None, Arc::new(FurnaceBatch::new()))),
+                remote: RwLock::new(RemoteHub::default()),
             }),
         }
     }
@@ -345,15 +348,15 @@ impl CoreSdk {
         x: i32,
         z: i32,
     ) -> Result<Vec<u8>, String> {
-        let world = {
-            let engines = self.read_engines();
-            engines.world_entry(dimension)
-        };
-        if let Some(world) = world {
-            let engine = self.chunk_source();
+        let engines = self.read_engines();
+        if let Some(world) = engines.world_entry(dimension) {
+            let engine = engines.chunk().active();
+            drop(engines);
             return world.generate_chunk(engine.as_ref(), x, z);
         }
-        self.chunk_source().generate_chunk_in(dimension, x, z)
+        let engine = engines.chunk().active();
+        drop(engines);
+        engine.generate_chunk_in(dimension, x, z)
     }
 
     /// 批量生成指定维度区块：自定义/临时世界优先，否则走当前区块引擎。
@@ -362,15 +365,15 @@ impl CoreSdk {
         dimension: &str,
         targets: &[(i32, i32)],
     ) -> Result<Vec<Vec<u8>>, String> {
-        let world = {
-            let engines = self.read_engines();
-            engines.world_entry(dimension)
-        };
-        if let Some(world) = world {
-            let engine = self.chunk_source();
+        let engines = self.read_engines();
+        if let Some(world) = engines.world_entry(dimension) {
+            let engine = engines.chunk().active();
+            drop(engines);
             return world.generate_chunks(engine.as_ref(), targets);
         }
-        self.chunk_source().generate_chunks_in(dimension, targets)
+        let engine = engines.chunk().active();
+        drop(engines);
+        engine.generate_chunks_in(dimension, targets)
     }
 
     fn world_entry(&self, dimension: &str) -> Result<crate::engine::RegisteredWorld, String> {
@@ -406,6 +409,68 @@ impl CoreSdk {
     /// 同步卸载自定义/临时世界中的区块状态（临时世界丢弃宿主内存副本）。
     pub fn unload_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<(), String> {
         self.world_entry(dimension)?.unload_chunk(x, z)
+    }
+
+    // ── 远程服务互调（进程/外部插件，冷路径） ──
+
+    /// 注册一个远程服务（按名称路由）；校验名称非空且未重复登记。
+    /// 归属插件在 `remove_plugin` / `clear_runtime` 时自动注销。
+    ///
+    /// 注意：远程服务按名称/方法字符串路由，仅用于冷路径或粗粒度能力
+    /// （外部进程、存档、查询、批处理请求）；不得用于逐实体/逐方块热路径。
+    pub fn register_remote_service(
+        &self,
+        plugin: &PluginId,
+        name: impl Into<String>,
+        service: Arc<dyn RemoteService>,
+    ) -> Result<(), CoreError> {
+        let name = name.into();
+        self.write_remote()
+            .register(plugin.clone(), &name, service)
+            .map_err(CoreError::InvalidRemoteService)
+    }
+
+    /// 注销指定名称的远程服务；返回是否存在并已移除。
+    pub fn unregister_remote_service(&self, name: &str) -> bool {
+        self.write_remote().unregister(name)
+    }
+
+    /// 已注册远程服务名称（按注册顺序）。
+    pub fn registered_remote_services(&self) -> Vec<String> {
+        self.read_remote().names()
+    }
+
+    /// 查询远程服务提供的方法列表（冷路径；可能触发一次远程协商）。
+    pub fn remote_methods(&self, name: &str) -> Result<Vec<String>, String> {
+        let service = self.remote_service(name)?;
+        Ok(service.methods())
+    }
+
+    /// 调用远程服务的命名方法（冷路径）。
+    pub fn call_remote(
+        &self,
+        name: &str,
+        method: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.remote_service(name)?.call(method, payload)
+    }
+
+    /// 向远程服务推送命名通知（冷路径）。
+    pub fn notify_remote(
+        &self,
+        name: &str,
+        event: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        self.remote_service(name)?.notify(event, payload)
+    }
+
+    /// 查询指定名称的远程服务句柄（克隆后可在锁外调用）。
+    pub fn remote_service(&self, name: &str) -> Result<Arc<dyn RemoteService>, String> {
+        self.read_remote()
+            .find(name)
+            .ok_or_else(|| format!("remote service `{name}` is not registered"))
     }
 
     /// 安装红石中间件（归属插件，`remove_plugin` 时自动移除）。
@@ -513,10 +578,12 @@ impl CoreSdk {
         }
         drop(furnace);
 
+        removed += self.write_remote().remove_plugin(plugin);
+
         removed
     }
 
-    /// 清空行为槽、红石中间件与自定义世界（退出清理兜底）。
+    /// 清空行为槽、红石中间件、自定义世界与远程服务（退出清理兜底）。
     pub fn clear_runtime(&self) {
         {
             let mut registry = self.lock_behaviors();
@@ -527,6 +594,7 @@ impl CoreSdk {
         }
         self.write_engines().clear_runtime();
         *self.write_furnace() = (None, Arc::new(FurnaceBatch::new()));
+        self.write_remote().clear();
     }
 
     // ── 锁辅助 ──
@@ -598,6 +666,20 @@ impl CoreSdk {
     fn write_furnace(&self) -> RwLockWriteGuard<'_, (Option<PluginId>, Arc<dyn BlockEntityBatch>)> {
         self.inner
             .furnace
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn read_remote(&self) -> RwLockReadGuard<'_, RemoteHub> {
+        self.inner
+            .remote
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_remote(&self) -> RwLockWriteGuard<'_, RemoteHub> {
+        self.inner
+            .remote
             .write()
             .unwrap_or_else(|err| err.into_inner())
     }

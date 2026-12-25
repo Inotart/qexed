@@ -27,6 +27,10 @@
 //! - op：`1` Ping（空负载），`2` GenerateChunk（`i64 seed` + `u16 dim_len` +
 //!   UTF-8 维度 + `i32 chunk_x` + `i32 chunk_z`，成功负载为 26.4.1 命名 NBT 字节），
 //!   `3` Shutdown（空负载）
+//! - 可选扩展 op（协议版本仍为 `1`，旧插件对未知 op 返回 `status = 1` 即视为不支持）：
+//!   `4` Describe（空负载；成功负载 `u16 count + (u16 len + UTF-8 method)*`）、
+//!   `5` Call（`u16 method_len + UTF-8 method + payload`；成功负载为原始响应字节）、
+//!   `6` Notify（`u16 event_len + UTF-8 event + payload`；成功负载为空）
 //! - status：`0` 成功，`1` 失败（负载为 UTF-8 错误信息）
 //! - stdin/stdout 只承载协议帧，日志/错误写 stderr；单连接串行处理并回显 `seq`
 //!
@@ -43,7 +47,7 @@ use std::time::{Duration, Instant};
 use qexed_kernel::{
     ChunkSource, EngineMode, KernelError, Plugin, PluginContext, PluginManifest, PluginRuntime,
 };
-use qexed_sdk_core::CoreSdk;
+use qexed_sdk_core::{CoreSdk, RemoteService};
 
 use crate::loader::{Discovery, LoadFailure, PluginCandidate, PluginLoader};
 
@@ -58,6 +62,12 @@ pub const OP_PING: u8 = 1;
 pub const OP_GENERATE: u8 = 2;
 /// Shutdown 操作码。
 pub const OP_SHUTDOWN: u8 = 3;
+/// 可选扩展：能力/方法列表协商操作码。
+pub const OP_DESCRIBE: u8 = 4;
+/// 可选扩展：通用方法调用操作码。
+pub const OP_CALL: u8 = 5;
+/// 可选扩展：宿主 → 插件通知操作码。
+pub const OP_NOTIFY: u8 = 6;
 
 /// 成功状态码。
 pub const STATUS_OK: u8 = 0;
@@ -183,6 +193,88 @@ pub fn encode_shutdown_request(seq: u32) -> Vec<u8> {
     out
 }
 
+/// 编码 Describe 请求 body（不含帧长度前缀）。
+#[must_use]
+pub fn encode_describe_request(seq: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6);
+    out.push(PROTOCOL_VERSION);
+    push_u32(&mut out, seq);
+    out.push(OP_DESCRIBE);
+    out
+}
+
+fn push_named_bytes(out: &mut Vec<u8>, name: &str, payload: &[u8]) {
+    let bytes = name.as_bytes();
+    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    push_u16(out, len);
+    out.extend_from_slice(&bytes[..usize::from(len)]);
+    out.extend_from_slice(payload);
+}
+
+/// 编码 Call 请求 body（不含帧长度前缀）：`method` 为 UTF-8 方法名 + 原始负载。
+#[must_use]
+pub fn encode_call_request(seq: u32, method: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + 2 + method.len() + payload.len());
+    out.push(PROTOCOL_VERSION);
+    push_u32(&mut out, seq);
+    out.push(OP_CALL);
+    push_named_bytes(&mut out, method, payload);
+    out
+}
+
+/// 编码 Notify 请求 body（不含帧长度前缀）：`event` 为 UTF-8 通知名 + 原始负载。
+#[must_use]
+pub fn encode_notify_request(seq: u32, event: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + 2 + event.len() + payload.len());
+    out.push(PROTOCOL_VERSION);
+    push_u32(&mut out, seq);
+    out.push(OP_NOTIFY);
+    push_named_bytes(&mut out, event, payload);
+    out
+}
+
+/// 编码响应 body（不含帧长度前缀），供外部进程插件/测试使用。
+#[must_use]
+pub fn encode_process_response(seq: u32, status: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + body.len());
+    out.push(PROTOCOL_VERSION);
+    push_u32(&mut out, seq);
+    out.push(status);
+    out.extend_from_slice(body);
+    out
+}
+
+/// 解码 Describe 响应负载为方法名列表。
+pub fn decode_method_list(payload: &[u8]) -> Result<Vec<String>, String> {
+    if payload.len() < 2 {
+        return Err("describe payload too short".to_string());
+    }
+    let count = usize::from(u16::from_le_bytes([payload[0], payload[1]]));
+    let mut cursor = 2;
+    let mut methods = Vec::with_capacity(count);
+    for _ in 0..count {
+        if payload.len() < cursor + 2 {
+            return Err("describe method length truncated".to_string());
+        }
+        let len = usize::from(u16::from_le_bytes([
+            payload[cursor],
+            payload[cursor + 1],
+        ]));
+        cursor += 2;
+        if payload.len() < cursor + len {
+            return Err("describe method name truncated".to_string());
+        }
+        let name = std::str::from_utf8(&payload[cursor..cursor + len])
+            .map_err(|err| format!("describe method is not utf-8: {err}"))?;
+        methods.push(name.to_string());
+        cursor += len;
+    }
+    if cursor != payload.len() {
+        return Err("describe payload has trailing bytes".to_string());
+    }
+    Ok(methods)
+}
+
 /// 解码响应 body（不含帧长度前缀）。
 pub fn decode_process_response(payload: &[u8]) -> Result<ProcessResponse, String> {
     if payload.len() < 6 {
@@ -291,6 +383,7 @@ impl Drop for ProcessHandle {
 struct ClientState {
     process: Option<ProcessHandle>,
     next_seq: u32,
+    methods: Option<Vec<String>>,
 }
 
 impl ClientState {
@@ -345,6 +438,7 @@ impl ProcessChunkSource {
                 Ok(response) => return Ok(response),
                 Err(err) => {
                     state.process = None;
+                    state.methods = None;
                     if spawned_now || retried {
                         return Err(err);
                     }
@@ -393,16 +487,66 @@ impl ProcessChunkSource {
         let response = self.send(|seq| {
             encode_generate_request(seq, self.config.seed, dimension, x, z)
         })?;
+        Self::resolve_body(response, &format!("chunk ({x}, {z})"))
+    }
+
+    fn resolve_body(response: ProcessResponse, context: &str) -> Result<Vec<u8>, String> {
         if response.is_ok() {
             Ok(response.body)
         } else {
             let message = String::from_utf8_lossy(&response.body).into_owned();
             Err(if message.is_empty() {
-                format!("process plugin failed for chunk ({x}, {z})")
+                format!("process plugin failed for {context}")
             } else {
                 message
             })
         }
+    }
+
+    /// 协商远程服务提供的方法列表（扩展 op `Describe`；结果缓存，进程重启后失效）。
+    ///
+    /// 旧版（仅 v1 基础 op）进程对未知 op 返回 `status = 1`，此时返回错误表示不支持。
+    pub fn describe(&self) -> Result<Vec<String>, String> {
+        {
+            let state = self.lock_state();
+            if let Some(methods) = &state.methods {
+                return Ok(methods.clone());
+            }
+        }
+        let response = self.send(encode_describe_request)?;
+        let body = Self::resolve_body(response, "describe")?;
+        let methods = decode_method_list(&body)?;
+        self.lock_state().methods = Some(methods.clone());
+        Ok(methods)
+    }
+
+    /// 调用扩展方法（op `Call`）：`method` 为 UTF-8 名称，`payload` 由双方约定；
+    /// 成功返回原始响应字节，失败返回进程给出的错误文本或状态错误。
+    ///
+    /// 冷路径接口（一次往返），不得用于逐实体/逐方块热路径。
+    pub fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let response = self.send(|seq| encode_call_request(seq, method, payload))?;
+        Self::resolve_body(response, &format!("call `{method}`"))
+    }
+
+    /// 向进程推送一条命名通知（op `Notify`，一次往返确认）。
+    pub fn notify(&self, event: &str, payload: &[u8]) -> Result<(), String> {
+        let response = self.send(|seq| encode_notify_request(seq, event, payload))?;
+        Self::resolve_body(response, &format!("notify `{event}`")).map(|_| ())
+    }
+}
+
+impl RemoteService for ProcessChunkSource {
+    fn call(&self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        ProcessChunkSource::call(self, method, payload)
+    }
+
+    fn notify(&self, event: &str, payload: &[u8]) -> Result<(), String> {
+        ProcessChunkSource::notify(self, event, payload)
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.describe().unwrap_or_default()
     }
 }
 
@@ -449,6 +593,9 @@ impl Plugin for ProcessChunkPlugin {
         })?;
 
         let source: Arc<dyn ChunkSource> = self.source.clone();
+        // 以插件 id 为名称登记远程服务，供其他插件经 `CoreSdk::call_remote` 调用扩展方法。
+        let remote: Arc<dyn RemoteService> = self.source.clone();
+        core.register_remote_service(&id, id.to_string(), remote)?;
         // 仅切换主引擎；原版等插件提供的回退引擎保持不变，禁用时自动回退。
         core.switch_chunk(&id, source, EngineMode::Optimized);
 
