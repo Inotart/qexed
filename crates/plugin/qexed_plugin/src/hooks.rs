@@ -440,6 +440,25 @@ impl PlayHooks for HookRegistry {
         keep
     }
 
+    fn on_serverbound_reply(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        frame: &mut BytesMut,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let mut frames = Vec::new();
+        for hook in self.play_snapshot() {
+            frames.extend(hook.on_serverbound_reply(protocol, profile, frame));
+        }
+        frames
+    }
+
+    fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
+        for hook in self.play_snapshot() {
+            hook.on_play_exit_profile(protocol, profile);
+        }
+    }
+
     fn on_play_exit(&self, protocol: i32) {
         for hook in self.play_snapshot() {
             hook.on_play_exit(protocol);

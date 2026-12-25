@@ -27,6 +27,10 @@ fn default_mapping() -> String {
 pub enum HeadlessMode {
     Status,
     Login,
+    /// 26.4.1 原生 Play 交互：发送破坏/放置包并用原版 codec 校验 block_update/block_changed_ack。
+    PlayBreakPlace,
+    /// 26.4.1 原生 Play 流式地图：跨区块移动并用原版 codec 校验加载/卸载。
+    PlayWalkLoad,
 }
 
 impl HeadlessMode {
@@ -34,6 +38,8 @@ impl HeadlessMode {
         match self {
             Self::Status => "status",
             Self::Login => "login",
+            Self::PlayBreakPlace => "play-break-place",
+            Self::PlayWalkLoad => "play-walk-load",
         }
     }
 }
@@ -114,6 +120,20 @@ pub struct HeadlessClientReport {
     /// 映射来源：`mojang-official`（官方映射）或 `community-yarn`（社区 Yarn 映射）。
     #[serde(default = "default_mapping")]
     pub mapping: String,
+    #[serde(default)]
+    pub break_verified: bool,
+    #[serde(default)]
+    pub place_verified: bool,
+    #[serde(default)]
+    pub break_state: Option<String>,
+    #[serde(default)]
+    pub place_state: Option<String>,
+    #[serde(default)]
+    pub walk_verified: bool,
+    #[serde(default)]
+    pub loaded_chunks: Vec<String>,
+    #[serde(default)]
+    pub unloaded_chunks: Vec<String>,
 }
 
 impl HeadlessClientReport {
@@ -249,11 +269,23 @@ pub fn ensure_headless_client_built_for(version: &str) -> Result<PathBuf, ProbeE
         .join("qexed")
         .join("headless")
         .join("HeadlessVanillaClientAny.java");
+    let verify_source = if version == "26.4.1" {
+        Some(dir
+            .join("src")
+            .join("main")
+            .join("java")
+            .join("qexed")
+            .join("headless")
+            .join("VerifyChunkSection.java"))
+    } else {
+        None
+    };
     let jar_mtime = client_jar.metadata().and_then(|m| m.modified()).ok();
     let up_to_date = client_jar.is_file()
         && minecraft_jar.is_file()
         && (!source.is_file() || source.metadata().and_then(|m| m.modified()).ok() <= jar_mtime)
-        && (!common_source.is_file() || common_source.metadata().and_then(|m| m.modified()).ok() <= jar_mtime);
+        && (!common_source.is_file() || common_source.metadata().and_then(|m| m.modified()).ok() <= jar_mtime)
+        && verify_source.as_ref().is_none_or(|p| !p.is_file() || p.metadata().and_then(|m| m.modified()).ok() <= jar_mtime);
     if up_to_date {
         return Ok(libs);
     }

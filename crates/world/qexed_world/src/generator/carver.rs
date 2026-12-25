@@ -390,6 +390,21 @@ impl CarvingMask {
         self.mask.get(idx).copied().unwrap_or(false)
     }
 
+    /// Precomputed per-column base index for repeated `is_carved_at` probes.
+    #[inline]
+    pub fn column_base(&self, x: usize, z: usize) -> usize {
+        (z + (x << 4)) * self.height as usize
+    }
+
+    #[inline]
+    pub fn is_carved_at(&self, base: usize, y: i32) -> bool {
+        let iy = y - self.min_y;
+        if iy < 0 || iy >= self.height {
+            return false;
+        }
+        self.mask.get(base + iy as usize).copied().unwrap_or(false)
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.mask.iter().any(|b| *b)
     }
@@ -891,12 +906,19 @@ pub fn generate_carving_mask(
     let max_y = anchor_ctx.max_y().min(accessor_min_y + accessor_height - 1) - 7;
     let mut mask = CarvingMask::new(min_y, max_y);
     let mut r = LegacyRandomSource::new(0);
+    let mut configs = std::collections::HashMap::new();
     for dx in -8..=8 {
         for dz in -8..=8 {
             let sx = chunk_x + dx;
             let sz = chunk_z + dz;
             let biome_id = biome_id_for_source(sx, sz);
-            let carvers = biome_carvers(data, &biome_id)?;
+            let carvers = match configs.entry(biome_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let carvers = biome_carvers(data, e.key())?;
+                    e.insert(carvers)
+                }
+            };
             for (index, carver) in carvers.iter().enumerate() {
                 set_large_feature_seed(&mut r, seed.wrapping_add(index as i64), sx, sz);
                 let mut rs = RandomSource::Legacy(r.clone());

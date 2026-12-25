@@ -24,3 +24,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+
+[[bin]]
+name = "qexed-test-process-plugin"
+path = "src/bin/process_fixture.rs"
+test = false

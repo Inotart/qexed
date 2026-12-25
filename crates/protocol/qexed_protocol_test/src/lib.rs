@@ -9,7 +9,9 @@
 //!    管线、协议注册表/codec、X25519 会话密钥与注册表/维度 NBT 解码器），1.14.4..26.4.1 使用
 //!    VanillaGradle 官方映射，1.7.2..1.14.3 使用 Legacy Fabric Yarn / Fabric Yarn 扁平化社区映射，
 //!    提供真正来自原版客户端的进服验证（报告区分 `mojang-official` 与 `community-yarn`）；
-//! 4. `src/matrix.rs`：一次性并行全版本矩阵测试（真实客户端 + 原版 codec 诊断 + 全 54 协议映射版无头客户端）；
+//! 4. [`client_agent`]：以 `-javaagent` 注入**真实原版 `net.minecraft.client.main.Main` 进程**，
+//!    拦截 GUI 显示、监听全部包事件并捕获报错，覆盖原版登录与 tick 主循环；
+//! 5. `src/matrix.rs`：一次性并行全版本矩阵测试（真实客户端 + 原版 codec 诊断 + 全 54 协议映射版无头客户端）；
 //! 5. `src/main.rs`：CLI，可连接任意服务器探测，支持单版本、全版本、并行矩阵与 `--self-test`。
 //!
 //! 除本 crate 的官方 779 oracle 静态测试（`tests/official_779_oracle.rs`）外，
@@ -17,6 +19,7 @@
 //! `tests/headless_vanilla_client.rs` 以真正的原版无头客户端覆盖官方映射与社区映射版本与并行矩阵。
 
 pub mod client;
+pub mod client_agent;
 pub mod harness;
 pub mod headless;
 pub mod matrix;
@@ -27,6 +30,9 @@ pub mod wire;
 use serde::Serialize;
 
 pub use client::{ClientOptions, RealClient};
+pub use client_agent::{
+    AgentEvent, AgentReport, RealClientAgentOptions, build_client_agent, run_real_client_agent,
+};
 pub use harness::{MockVerifier, RunningServer, spawn_local_server};
 pub use headless::{
     HeadlessClientOptions, HeadlessClientReport, HeadlessMode, community_mapped_versions,

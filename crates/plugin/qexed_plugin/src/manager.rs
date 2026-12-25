@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use qexed_kernel::{KernelError, KernelShared, PluginHost, PluginId, PluginState};
+use qexed_kernel::{KernelError, KernelShared, PluginHost, PluginId, PluginState, TickReport};
 use qexed_sdk_core::CoreSdk;
 
 use crate::hooks::HookRegistry;
@@ -63,7 +63,9 @@ impl PluginManager {
             host,
             hooks,
             core,
-            loaders: Vec::new(),
+            // 默认启用外部进程插件加载器：放入 `plugins/<dir>/plugin.toml`
+            // （`runtime = "process"`）即可插拔区块源，无需修改服务端代码。
+            loaders: vec![Box::new(crate::process::ProcessLoader::new())],
             report: LoadReport::default(),
         }
     }
@@ -86,6 +88,22 @@ impl PluginManager {
     /// 共享内核组件（服务注册表 / 事件总线 / 调度器）。
     pub fn shared(&self) -> Arc<KernelShared> {
         self.host.shared()
+    }
+
+    /// 驱动一次实时服务器 tick：运行全部阶段系统（按阶段顺序、批处理契约），
+    /// 随后发布冷事件 [`qexed_kernel::TickEvent`]（`tick` 与系统 `ctx.tick` 一致）。
+    ///
+    /// 服务端实时循环（默认 20 TPS）调用；也可由测试或自定义 tick 循环驱动。
+    /// 插件在 `on_register` 中经 `ctx.register_system` / `ctx.register_system_fn`
+    /// 注册阶段系统，或 `ctx.subscribe_cold::<TickEvent, _>` 订阅每 tick 观测事件；
+    /// 插件禁用/卸载时系统与订阅自动回滚。
+    pub fn run_tick(&self) -> TickReport {
+        self.shared().run_live_tick()
+    }
+
+    /// 已完成的 tick 数量。
+    pub fn tick(&self) -> u64 {
+        self.shared().scheduler_tick()
     }
 
     /// 插件宿主只读视图。

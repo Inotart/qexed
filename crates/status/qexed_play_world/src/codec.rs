@@ -1,0 +1,858 @@
+//! 26.4.1（协议 779）Play 线格式编解码辅助。
+//!
+//! 所有布局均依据官方映射 `joined-26.4.1.jar` 的 `STREAM_CODEC` 反编译结果，
+//! 仅用于构造权威 779 基准帧；经 `qexed_translate` 自动投影到旧协议客户端。
+
+use bytes::BytesMut;
+
+use crate::registry::{AIR_STATE_ID, Registry};
+
+pub const MIN_Y: i32 = -64;
+pub const CHUNK_HEIGHT: i32 = 384;
+pub const SECTION_COUNT: usize = (CHUNK_HEIGHT / 16) as usize;
+pub const SECTION_VOLUME: usize = 4096;
+pub const CHUNK_VOLUME: usize = (CHUNK_HEIGHT * 16 * 16) as usize;
+
+pub const PACKET_BLOCK_CHANGED_ACK: &str = "minecraft:block_changed_ack";
+pub const PACKET_BLOCK_UPDATE: &str = "minecraft:block_update";
+pub const PACKET_CHUNK_BATCH_FINISHED: &str = "minecraft:chunk_batch_finished";
+pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
+pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
+pub const PACKET_CONTAINER_SET_SLOT: &str = "minecraft:container_set_slot";
+pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
+pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
+pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
+pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
+pub const PACKET_PLAYER_ABILITIES: &str = "minecraft:player_abilities";
+pub const PACKET_PLAYER_COMBAT_KILL: &str = "minecraft:player_combat_kill";
+pub const PACKET_PLAYER_INFO_UPDATE: &str = "minecraft:player_info_update";
+pub const PACKET_PLAYER_POSITION: &str = "minecraft:player_position";
+pub const PACKET_RESPAWN: &str = "minecraft:respawn";
+pub const PACKET_SET_CURSOR_ITEM: &str = "minecraft:set_cursor_item";
+pub const PACKET_SET_DEFAULT_SPAWN_POSITION: &str = "minecraft:set_default_spawn_position";
+pub const PACKET_SET_EXPERIENCE: &str = "minecraft:set_experience";
+pub const PACKET_SET_HEALTH: &str = "minecraft:set_health";
+pub const PACKET_SET_HELD_SLOT: &str = "minecraft:set_held_slot";
+pub const PACKET_SET_TIME: &str = "minecraft:set_time";
+pub const PACKET_SET_CHUNK_CACHE_CENTER: &str = "minecraft:set_chunk_cache_center";
+pub const PACKET_SET_CHUNK_CACHE_RADIUS: &str = "minecraft:set_chunk_cache_radius";
+pub const PACKET_SYSTEM_CHAT: &str = "minecraft:system_chat";
+
+pub const SERVERBOUND_CHANGE_GAME_MODE: i32 = 5;
+pub const SERVERBOUND_CHAT_COMMAND: i32 = 7;
+pub const SERVERBOUND_CHAT_COMMAND_SIGNED: i32 = 8;
+pub const SERVERBOUND_CHAT: i32 = 9;
+pub const SERVERBOUND_CHAT_ACK: i32 = 6;
+pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
+pub const SERVERBOUND_CLIENT_COMMAND: i32 = 12;
+pub const SERVERBOUND_CONTAINER_CLICK: i32 = 18;
+pub const SERVERBOUND_KEEP_ALIVE: i32 = 28;
+pub const SERVERBOUND_MOVE_PLAYER_POS: i32 = 30;
+pub const SERVERBOUND_MOVE_PLAYER_POS_ROT: i32 = 31;
+pub const SERVERBOUND_MOVE_PLAYER_ROT: i32 = 32;
+pub const SERVERBOUND_MOVE_PLAYER_STATUS_ONLY: i32 = 33;
+pub const SERVERBOUND_PLAYER_ACTION: i32 = 41;
+pub const SERVERBOUND_SET_CARRIED_ITEM: i32 = 54;
+pub const SERVERBOUND_SET_CREATIVE_MODE_SLOT: i32 = 57;
+pub const SERVERBOUND_USE_ITEM_ON: i32 = 66;
+pub const SERVERBOUND_USE_ITEM: i32 = 67;
+
+pub fn write_varint(out: &mut Vec<u8>, value: i32) {
+    let mut value = value as u32;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<i32> {
+    let mut value: u32 = 0;
+    for i in 0..5 {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        value |= ((b & 0x7f) as u32) << (i * 7);
+        if b & 0x80 == 0 {
+            return Some(value as i32);
+        }
+    }
+    None
+}
+
+/// VarLong（64 位 LEB128，最多 10 字节）。
+pub fn write_varlong(out: &mut Vec<u8>, value: i64) {
+    let mut value = value as u64;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+pub fn write_string(out: &mut Vec<u8>, text: &str) {
+    write_varint(out, text.len() as i32);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// 779 `ClientboundKeepAlivePacket`：8 字节大端 long id。
+pub fn keep_alive_payload(id: i64) -> Vec<u8> {
+    id.to_be_bytes().to_vec()
+}
+
+/// 779 `ClientboundPlayerInfoUpdatePacket`：
+/// `ADD_PLAYER(1) | UPDATE_LISTED(8) | UPDATE_LATENCY(16)`，按官方 `Action` 序号写 1 字节固定位集。
+/// 用于把 keepalive 往返 RTT 回写给客户端，使 F3 / Tab 列表显示真实 ping。
+pub fn player_info_latency_payload(uuid: &[u8; 16], username: &str, latency_ms: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    // FriendlyByteBuf.writeFixedBitSet(Action.values().length=8) 写 1 字节，低位为 ordinal。
+    out.push((1 << 0) | (1 << 3) | (1 << 4));
+    write_varint(&mut out, 1); // entries
+    out.extend_from_slice(uuid);
+    write_string(&mut out, username); // ADD_PLAYER: PLAYER_NAME
+    write_varint(&mut out, 0); // ADD_PLAYER: GAME_PROFILE_PROPERTIES（空）
+    out.push(1); // UPDATE_LISTED: true
+    write_varint(&mut out, latency_ms.max(0)); // UPDATE_LATENCY
+    out
+}
+
+/// `BlockPos.asLong()`：`x << 38 | y << 0 | z << 12`（26+12+26 位打包）。
+pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
+    let px = (x as u64) & ((1u64 << 26) - 1);
+    let py = (y as u64) & ((1u64 << 12) - 1);
+    let pz = (z as u64) & ((1u64 << 26) - 1);
+    ((px << 38) | (pz << 12) | py) as i64
+}
+
+pub fn unpack_block_pos(packed: i64) -> (i32, i32, i32) {
+    let raw = packed as u64;
+    let x = ((raw >> 38) & ((1u64 << 26) - 1)) as i64;
+    let y = (raw & ((1u64 << 12) - 1)) as i64;
+    let z = ((raw >> 12) & ((1u64 << 26) - 1)) as i64;
+    let sign_extend = |v: i64, bits: u32| -> i32 {
+        let shift = 64 - bits;
+        ((v << shift) >> shift) as i32
+    };
+    (sign_extend(x, 26), sign_extend(y, 12), sign_extend(z, 26))
+}
+
+pub fn read_i64_be(bytes: &[u8], pos: &mut usize) -> Option<i64> {
+    let slice = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(i64::from_be_bytes(slice.try_into().ok()?))
+}
+
+pub fn read_u8(bytes: &[u8], pos: &mut usize) -> Option<u8> {
+    let b = *bytes.get(*pos)?;
+    *pos += 1;
+    Some(b)
+}
+
+pub fn read_i16_be(bytes: &[u8], pos: &mut usize) -> Option<i16> {
+    let slice = bytes.get(*pos..*pos + 2)?;
+    *pos += 2;
+    Some(i16::from_be_bytes(slice.try_into().ok()?))
+}
+
+pub fn read_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_varint(bytes, pos)?;
+    if len < 0 || len > 32767 * 4 {
+        return None;
+    }
+    let end = pos.checked_add(len as usize)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+pub fn read_f32_be(bytes: &[u8], pos: &mut usize) -> Option<f32> {
+    let slice = bytes.get(*pos..*pos + 4)?;
+    *pos += 4;
+    Some(f32::from_bits(u32::from_be_bytes(slice.try_into().ok()?)))
+}
+
+pub fn read_f64_be(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+    let slice = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(f64::from_bits(u64::from_be_bytes(slice.try_into().ok()?)))
+}
+
+/// `ChunkPos.pack(x, z)`：`(x & 0xFFFFFFFF) | ((z & 0xFFFFFFFF) << 32)`。
+pub fn pack_chunk_pos(cx: i32, cz: i32) -> i64 {
+    ((cx as u32 as u64) | ((cz as u32 as u64) << 32)) as i64
+}
+
+pub fn unpack_chunk_pos(packed: i64) -> (i32, i32) {
+    let raw = packed as u64;
+    (raw as u32 as i32, (raw >> 32) as u32 as i32)
+}
+
+pub fn write_packed_longs(out: &mut Vec<u8>, entries: &[u32], bits: u32) {
+    if bits == 0 {
+        return;
+    }
+    let per_long = (64 / bits) as usize;
+    let mask = (1u64 << bits) - 1;
+    for start in (0..entries.len()).step_by(per_long) {
+        let mut word = 0u64;
+        for k in 0..per_long {
+            if let Some(&value) = entries.get(start + k) {
+                word |= ((value as u64) & mask) << (k * bits as usize);
+            }
+        }
+        out.extend_from_slice(&(word as i64).to_be_bytes());
+    }
+}
+
+/// 写入 `PalettedContainer`（`PalettedContainer$Data.write` 布局）。
+///
+/// `bits` 为线格式每条目位数；`global` 为 true 时省略调色板列表（GlobalPalette），
+/// 否则写 `VarInt palette_len` + 全局 ID 列表 + 调色板索引 packed longs。
+pub fn write_paletted_container(
+    out: &mut Vec<u8>,
+    entries: &[u32],
+    bits: u8,
+    global: bool,
+    global_ids: &[u32],
+) {
+    out.push(bits);
+    if bits == 0 {
+        // SingleValuePalette：只写一个全局 ID，无调色板长度前缀、无 packed longs。
+        write_varint(out, global_ids.first().copied().unwrap_or(0) as i32);
+        return;
+    }
+    if global {
+        write_packed_longs(out, global_ids, bits as u32);
+        return;
+    }
+    write_varint(out, global_ids.len() as i32);
+    for &id in global_ids {
+        write_varint(out, id as i32);
+    }
+    write_packed_longs(out, entries, bits as u32);
+}
+
+/// 方块状态调色板配置（26.4.1 `Strategy$1`）：对 `ceil_log2(distinct)` 映射为
+/// 0→0 位单值；1..=4→4 位 Linear；5..=8→5..8 位 HashMap；>8→Global（16 位，无调色板）。
+pub fn block_palette_bits(distinct: usize) -> (u8, bool) {
+    match distinct {
+        0..=1 => (0, false),
+        2..=16 => (4, false),
+        17..=32 => (5, false),
+        33..=64 => (6, false),
+        65..=128 => (7, false),
+        129..=256 => (8, false),
+        _ => (16, true),
+    }
+}
+
+/// 生物群系调色板配置（26.4.1 `Strategy$3`）：1..=4 位 Linear，5..=8 位 HashMap，
+/// 均带全局 ID 调色板；仅 `ceil_log2(distinct) > 8` 时才使用 Global（存储位数为
+/// `ceil_log2(globalMap.size())`，26.4.1 为 7）。
+pub fn biome_palette_bits(distinct: usize) -> (u8, bool) {
+    let bits = ceil_log2(distinct) as u8;
+    if bits > 8 {
+        (7, true)
+    } else {
+        (bits, false)
+    }
+}
+
+pub fn ceil_log2(value: usize) -> u32 {
+    if value <= 1 {
+        0
+    } else {
+        usize::BITS - (value - 1).leading_zeros()
+    }
+}
+
+pub fn chunk_index(x: i32, y: i32, z: i32) -> Option<usize> {
+    if !(0..16).contains(&x) || !(0..16).contains(&z) || !(MIN_Y..MIN_Y + CHUNK_HEIGHT).contains(&y) {
+        return None;
+    }
+    Some(((y - MIN_Y) as usize * 256) + (z as usize * 16) + x as usize)
+}
+
+pub fn block_update_payload(pos: (i32, i32, i32), state_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(13);
+    out.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+    write_varint(&mut out, state_id as i32);
+    out
+}
+
+pub fn block_changed_ack_payload(sequence: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    write_varint(&mut out, sequence);
+    out
+}
+
+pub fn chunk_batch_start_payload() -> Vec<u8> {
+    Vec::new()
+}
+
+pub fn chunk_batch_finished_payload(batch_size: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    write_varint(&mut out, batch_size);
+    out
+}
+
+/// `ClientboundSetChunkCacheCenterPacket`：VarInt chunkX + VarInt chunkZ。
+pub fn set_chunk_cache_center_payload(cx: i32, cz: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    write_varint(&mut out, cx);
+    write_varint(&mut out, cz);
+    out
+}
+
+/// `ClientboundSetChunkCacheRadiusPacket`：VarInt radius。
+pub fn set_chunk_cache_radius_payload(radius: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    write_varint(&mut out, radius);
+    out
+}
+
+/// `ClientboundForgetLevelChunkPacket`：i64 BE `ChunkPos.pack()`。
+pub fn forget_level_chunk_payload(cx: i32, cz: i32) -> Vec<u8> {
+    pack_chunk_pos(cx, cz).to_be_bytes().to_vec()
+}
+
+pub fn player_position_payload(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(61);
+    write_varint(&mut out, 1); // teleportId
+    for value in [x, y, z, 0.0, 0.0, 0.0] {
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    for value in [yaw, pitch] {
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    out.extend_from_slice(&0_u32.to_be_bytes()); // flags = absolute
+    out
+}
+
+pub fn set_default_spawn_position_payload(x: i32, y: i32, z: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    write_string(&mut out, "minecraft:overworld");
+    let packed = pack_block_pos(x, y, z);
+    out.extend_from_slice(&packed.to_be_bytes());
+    out.extend_from_slice(&0_u32.to_be_bytes()); // yaw
+    out.extend_from_slice(&0_u32.to_be_bytes()); // pitch
+    out
+}
+
+/// flags = 0x0F：invulnerable | isFlying | canFly | instabuild（创造模式）。
+pub fn player_abilities_payload() -> Vec<u8> {
+    player_abilities_payload_for(1)
+}
+
+/// 按 26.4.1 `GameType` 序号（0 survival / 1 creative / 2 adventure / 3 spectator）构造 abilities。
+pub fn player_abilities_payload_for(game_mode: u8) -> Vec<u8> {
+    let flags: u8 = match game_mode {
+        // survival / adventure：无能力标志。
+        0 | 2 => 0x00,
+        // creative：invulnerable | isFlying | allowFlying | instabuild。
+        1 => 0x0F,
+        // spectator：invulnerable | isFlying | allowFlying。
+        3 => 0x07,
+        _ => 0x0F,
+    };
+    let mut out = Vec::with_capacity(9);
+    out.push(flags);
+    out.extend_from_slice(&0.05_f32.to_bits().to_be_bytes());
+    out.extend_from_slice(&0.1_f32.to_bits().to_be_bytes());
+    out
+}
+
+pub fn set_health_payload() -> Vec<u8> {
+    set_health_payload_values(20.0, 20, 5.0)
+}
+
+/// `ClientboundSetHealthPacket`：f32 health + VarInt food + f32 saturation。
+pub fn set_health_payload_values(health: f32, food: i32, saturation: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.extend_from_slice(&health.to_bits().to_be_bytes());
+    write_varint(&mut out, food);
+    out.extend_from_slice(&saturation.to_bits().to_be_bytes());
+    out
+}
+
+/// 26.4.1 网络组件 NBT：`Component.literal(text)` 编码为无根名 TAG_String
+/// （`08 + u16 BE 字节长度 + UTF-8`），与官方 `ComponentSerialization.TRUSTED_STREAM_CODEC` 一致。
+pub fn component_literal(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(3 + len);
+    out.push(0x08); // TAG_String
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(&bytes[..len]);
+    out
+}
+
+/// `ClientboundSystemChatPacket`：Component NBT + overlay bool。
+pub fn system_chat_payload(text: &str, overlay: bool) -> Vec<u8> {
+    let mut out = component_literal(text);
+    out.push(overlay as u8);
+    out
+}
+
+/// `ClientboundSetExperiencePacket`：f32 progress + VarInt level + VarInt totalExperience。
+pub fn set_experience_payload(progress: f32, level: i32, total: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(&progress.to_bits().to_be_bytes());
+    write_varint(&mut out, level);
+    write_varint(&mut out, total);
+    out
+}
+
+/// `ClientboundSetTimePacket`：i64 gameTime + VarInt clockUpdates。
+///
+/// 每条 clock 更新为 `WorldClock holder VarInt + ClockNetworkState(long totalTicks,
+/// float partialTick, float rate)`；overworld clock 的注册表 ID 为 0。
+pub fn set_time_payload(game_time: i64, clock: Option<(i32, i64, f32, f32)>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&game_time.to_be_bytes());
+    match clock {
+        Some((clock_id, total_ticks, partial_tick, rate)) => {
+            write_varint(&mut out, 1);
+            write_varint(&mut out, clock_id);
+            write_varlong(&mut out, total_ticks);
+            out.extend_from_slice(&partial_tick.to_bits().to_be_bytes());
+            out.extend_from_slice(&rate.to_bits().to_be_bytes());
+        }
+        None => write_varint(&mut out, 0),
+    }
+    out
+}
+
+/// `ClientboundRespawnPacket`：CommonPlayerSpawnInfo（overworld, seaLevel 63）+ dataToKeep byte。
+///
+/// `dataToKeep`：`KEEP_ATTRIBUTE_MODIFIERS=1`、`KEEP_ENTITY_DATA=2`、`KEEP_ALL_DATA=3`。
+pub fn respawn_payload(game_type: u8, data_to_keep: u8) -> Vec<u8> {
+    respawn_payload_in(crate::dimension::OVERWORLD, game_type, data_to_keep)
+}
+
+/// 指定维度的 `ClientboundRespawnPacket`：维度类型注册表 ID 由 [`crate::dimension::type_id`]
+/// 映射（overworld=0、the_nether=1、the_end=2），随后写入维度键与其余 CommonPlayerSpawnInfo 字段。
+pub fn respawn_payload_in(dimension: &str, game_type: u8, data_to_keep: u8) -> Vec<u8> {
+    let canonical = crate::dimension::normalize(dimension)
+        .unwrap_or_else(|| dimension.trim().to_string());
+    let mut out = Vec::with_capacity(24 + canonical.len());
+    write_varint(&mut out, crate::dimension::type_id(&canonical));
+    write_string(&mut out, &canonical);
+    write_varint(&mut out, game_type as i32); // gameType
+    out.push(0); // previousGameType = empty
+    out.push(0); // isFlat
+    out.push(0); // lastDeathLocation = empty
+    write_varint(&mut out, 0); // portalCooldown
+    write_varint(&mut out, 63); // seaLevel
+    out.push(data_to_keep);
+    out
+}
+
+/// `ClientboundPlayerCombatKillPacket`：playerId VarInt + Component NBT。
+pub fn player_combat_kill_payload(player_id: i32, message: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    write_varint(&mut out, player_id);
+    out.extend_from_slice(&component_literal(message));
+    out
+}
+
+/// `ClientboundGameEventPacket`：event:u8 + param:f32 BE。
+pub fn game_event_payload(event: u8, param: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.push(event);
+    out.extend_from_slice(&param.to_bits().to_be_bytes());
+    out
+}
+
+pub fn set_held_slot_payload(slot: u8) -> Vec<u8> {
+    vec![slot]
+}
+
+/// `ItemStack.OPTIONAL_STREAM_CODEC`：空栈写 VarInt 0；
+/// 非空栈写 VarInt count + VarInt itemId + VarInt addedComponents(0) + VarInt removedComponents(0)。
+pub fn write_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
+    if item_id == 0 || count <= 0 {
+        write_varint(out, 0);
+        return;
+    }
+    write_varint(out, count);
+    write_varint(out, item_id as i32);
+    write_varint(out, 0);
+    write_varint(out, 0);
+}
+
+/// 读取简单 `ItemStack.OPTIONAL_STREAM_CODEC`（无组件补丁）；组件非空时返回 `None`。
+pub fn read_item_stack(bytes: &[u8], pos: &mut usize) -> Option<(u32, i32)> {
+    let count = read_varint(bytes, pos)?;
+    if count <= 0 {
+        return Some((0, 0));
+    }
+    let item_id = read_varint(bytes, pos)?;
+    let added = read_varint(bytes, pos)?;
+    let removed = read_varint(bytes, pos)?;
+    if added != 0 || removed != 0 || item_id < 0 {
+        return None;
+    }
+    Some((item_id as u32, count))
+}
+
+/// `ClientboundContainerSetContentPacket`：按官方 `InventoryMenu` 46 槽顺序编码
+/// （0 合成结果、1..4 合成格、5..8 护甲、9..35 主背包、36..44 快捷栏、45 副手）。
+/// 入参 `slots` 为 36 格玩家背包（0..8 快捷栏、9..35 主背包）。
+pub fn container_set_content_payload(slots: &[(u32, i32)]) -> Vec<u8> {
+    let mut menu: [(u32, i32); 46] = [(0, 0); 46];
+    for i in 0..27 {
+        menu[9 + i] = slots.get(9 + i).copied().unwrap_or((0, 0));
+    }
+    for i in 0..9 {
+        menu[36 + i] = slots.get(i).copied().unwrap_or((0, 0));
+    }
+    let mut out = Vec::with_capacity(16 + 46 * 4);
+    write_varint(&mut out, 0); // containerId = inventory
+    write_varint(&mut out, 0); // stateId
+    write_varint(&mut out, 46);
+    for &(item_id, count) in &menu {
+        write_item_stack(&mut out, item_id, count);
+    }
+    write_item_stack(&mut out, 0, 0); // carriedItem = empty
+    out
+}
+
+/// `ClientboundContainerSetSlotPacket`：containerId VarInt + stateId VarInt + slot i16 BE + ItemStack。
+pub fn container_set_slot_payload(slot: i16, item_id: u32, count: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    write_varint(&mut out, 0);
+    write_varint(&mut out, 0);
+    out.extend_from_slice(&slot.to_be_bytes());
+    write_item_stack(&mut out, item_id, count);
+    out
+}
+
+/// `ClientboundSetCursorItemPacket`：ItemStack OPTIONAL。
+pub fn set_cursor_item_payload(item_id: u32, count: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    write_item_stack(&mut out, item_id, count);
+    out
+}
+
+/// 26.4.1 `InventoryMenu` 槽位 → 玩家背包索引（0..35）；非玩家背包槽返回 `None`。
+pub fn menu_slot_to_inventory(slot: i16) -> Option<usize> {
+    match slot {
+        9..=35 => Some(slot as usize),
+        36..=44 => Some((slot - 36) as usize),
+        _ => None,
+    }
+}
+
+/// 玩家背包索引（0..35）→ `InventoryMenu` 槽位。
+pub fn inventory_to_menu_slot(index: usize) -> i16 {
+    if index < 9 {
+        36 + index as i16
+    } else {
+        index as i16
+    }
+}
+
+/// 默认背包填充：全部 36 格提供 `minecraft:stone`（26.4.1 物品 ID 1），
+/// 使玩家无需额外同步快捷栏切换即可放置方块。
+pub fn default_inventory(registry: &Registry) -> Vec<(u32, i32)> {
+    let stone = registry.item_id("minecraft:stone").unwrap_or(1);
+    vec![(stone, 64); 36]
+}
+
+/// 26.4.1 `ClientboundLightUpdatePacketData`：静态日光（sky=15, block=0）。
+///
+/// 参考旧版 `qexed::world::light::light_for_mode(WorldLightMode::Static)`：
+/// 24 个 section（384/16）的天空光全部 15、方块光全部 0；若发送全空光数据，
+/// 客户端 `ClientLevel.queueLightUpdate` 不会填充天空光，地形在画面中呈暗蓝色/全黑。
+/// 26.4.1 的 `ByteBufCodecs.BIT_SET` 使用 `BitSet.toByteArray()` + `writeByteArray`
+/// （小端字节数组），与旧版 `Vec<u64>` 的 `writeLongArray` 不同，需按 779 线格式编码。
+fn static_light_data() -> Vec<u8> {
+    const LIGHT_ARRAY_BYTES: usize = 2048;
+    // BitSet(0..24).toByteArray() = [0xFF, 0xFF, 0xFF]
+    let full_mask = [0xff_u8; (SECTION_COUNT + 7) / 8];
+    let mut out = Vec::with_capacity(8 + SECTION_COUNT * (1 + LIGHT_ARRAY_BYTES));
+    write_varint(&mut out, full_mask.len() as i32); // skyYMask
+    out.extend_from_slice(&full_mask);
+    write_varint(&mut out, 0); // blockYMask
+    write_varint(&mut out, 0); // emptySkyYMask
+    write_varint(&mut out, full_mask.len() as i32); // emptyBlockYMask
+    out.extend_from_slice(&full_mask);
+    write_varint(&mut out, SECTION_COUNT as i32); // skyUpdates
+    for _ in 0..SECTION_COUNT {
+        write_varint(&mut out, LIGHT_ARRAY_BYTES as i32);
+        out.extend_from_slice(&[0xff_u8; LIGHT_ARRAY_BYTES]);
+    }
+    write_varint(&mut out, 0); // blockUpdates
+    out
+}
+
+/// `ClientboundLevelChunkWithLightPacket` 有效负载。
+pub struct ChunkPacketInput<'a> {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    /// 长度 `CHUNK_VOLUME`，索引 `(y - MIN_Y) * 256 + z * 16 + x`。
+    pub blocks: &'a [u32],
+    /// 长度 `CHUNK_VOLUME`，值为 26.4.1 官方生物群系注册表 ID。
+    pub biomes: &'a [u32],
+    /// 4 个发往客户端的高度图（WORLD_SURFACE / MOTION_BLOCKING /
+    /// MOTION_BLOCKING_NO_LEAVES 的顺序任意），每项 36 个 i64（9 bits × 256）。
+    pub heightmaps: &'a [(usize, &'a [i64])],
+    /// 用于统计每 section 的 `fluidCount`（旧版由 `has_fluid` 计算，不能恒为 0）。
+    pub registry: &'a Registry,
+}
+
+pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
+    let mut chunk_data = Vec::new();
+
+    // heightmaps: map<Heightmap.Types, long[]>（VarInt count + VarInt ordinal + long[]）
+    write_varint(&mut chunk_data, input.heightmaps.len() as i32);
+    for &(ordinal, longs) in input.heightmaps {
+        write_varint(&mut chunk_data, ordinal as i32);
+        write_varint(&mut chunk_data, longs.len() as i32);
+        for &word in longs {
+            chunk_data.extend_from_slice(&word.to_be_bytes());
+        }
+    }
+
+    // sections buffer
+    let mut sections_buf = Vec::new();
+    for sy in 0..SECTION_COUNT {
+        let base = sy * SECTION_VOLUME;
+        let block_slice = &input.blocks[base..base + SECTION_VOLUME];
+        let biome_slice = &input.biomes[base..base + SECTION_VOLUME];
+
+        let mut distinct_blocks: Vec<u32> = Vec::new();
+        let mut block_idx = vec![0u32; SECTION_VOLUME];
+        let mut non_air = 0u16;
+        let mut fluid_count = 0u16;
+        for (i, &state) in block_slice.iter().enumerate() {
+            if state != AIR_STATE_ID as u32 {
+                non_air += 1;
+            }
+            if input.registry.is_fluid(state) {
+                fluid_count += 1;
+            }
+            let idx = match distinct_blocks.iter().position(|&v| v == state) {
+                Some(idx) => idx as u32,
+                None => {
+                    let idx = distinct_blocks.len() as u32;
+                    distinct_blocks.push(state);
+                    idx
+                }
+            };
+            block_idx[i] = idx;
+        }
+        let (block_bits, block_global) = block_palette_bits(distinct_blocks.len());
+        let block_entries = if block_global {
+            block_slice
+        } else {
+            &block_idx
+        };
+
+        let mut distinct_biomes: Vec<u32> = Vec::new();
+        let mut biome_idx = vec![0u32; SECTION_VOLUME];
+        for (i, &biome) in biome_slice.iter().enumerate() {
+            let idx = match distinct_biomes.iter().position(|&v| v == biome) {
+                Some(idx) => idx as u32,
+                None => {
+                    let idx = distinct_biomes.len() as u32;
+                    distinct_biomes.push(biome);
+                    idx
+                }
+            };
+            biome_idx[i] = idx;
+        }
+        let (biome_bits, biome_global) = biome_palette_bits(distinct_biomes.len());
+        let biome_entries = if biome_global {
+            biome_slice
+        } else {
+            &biome_idx
+        };
+
+        // LevelChunkSection.write
+        sections_buf.extend_from_slice(&non_air.to_be_bytes()); // nonEmptyBlockCount
+        sections_buf.extend_from_slice(&fluid_count.to_be_bytes()); // fluidCount
+        write_paletted_container(
+            &mut sections_buf,
+            block_entries,
+            block_bits,
+            block_global,
+            &distinct_blocks,
+        );
+        write_paletted_container(
+            &mut sections_buf,
+            biome_entries,
+            biome_bits,
+            biome_global,
+            &distinct_biomes,
+        );
+    }
+    write_varint(&mut chunk_data, sections_buf.len() as i32);
+    chunk_data.extend_from_slice(&sections_buf);
+    write_varint(&mut chunk_data, 0); // blockEntitiesData count
+
+    let mut out = Vec::with_capacity(8 + chunk_data.len() + 6);
+    out.extend_from_slice(&input.chunk_x.to_be_bytes());
+    out.extend_from_slice(&input.chunk_z.to_be_bytes());
+    out.extend_from_slice(&chunk_data);
+    out.extend_from_slice(&static_light_data());
+    out
+}
+
+/// 读取 779 入站帧的 `VarInt(id)` 与剩余载荷。
+pub fn split_inbound(frame: &BytesMut) -> Option<(i32, &[u8])> {
+    let mut pos = 0;
+    let id = read_varint(frame, &mut pos)?;
+    Some((id, &frame[pos..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_pos_roundtrip_matches_vanilla_packing() {
+        for (x, y, z) in [
+            (0, 0, 0),
+            (1, 64, -3),
+            (-30_000_000, -2048, 29_999_999),
+            (8, 70, 8),
+        ] {
+            assert_eq!(unpack_block_pos(pack_block_pos(x, y, z)), (x, y, z));
+        }
+        // 26.4.1 官方 BlockPos.PACKED_* 常量：(x << 38) | (z << 12) | y
+        assert_eq!(pack_block_pos(1, 2, 3), (1i64 << 38) | (3i64 << 12) | 2);
+    }
+
+    #[test]
+    fn paletted_container_zero_bits_has_single_entry_and_no_longs() {
+        let mut out = Vec::new();
+        write_paletted_container(&mut out, &[0u32; 4096], 0, false, &[1]);
+        // SingleValuePalette：bits=0 后直接写全局 ID，无调色板长度与 packed longs。
+        assert_eq!(out, vec![0, 1]);
+    }
+
+    #[test]
+    fn paletted_container_four_bits_has_256_longs() {
+        let mut out = Vec::new();
+        write_paletted_container(&mut out, &[2u32; 4096], 4, false, &[1, 2, 3]);
+        assert_eq!(out[0], 4);
+        assert_eq!(out[1], 3); // palette size
+        assert_eq!(out.len(), 1 + 1 + 3 * 1 + 256 * 8);
+    }
+
+    #[test]
+    fn palette_bits_follow_26_4_1_strategy() {
+        assert_eq!(block_palette_bits(1), (0, false));
+        assert_eq!(block_palette_bits(4), (4, false));
+        assert_eq!(block_palette_bits(8), (4, false));
+        assert_eq!(block_palette_bits(16), (4, false));
+        assert_eq!(block_palette_bits(17), (5, false));
+        assert_eq!(block_palette_bits(257), (16, true));
+        assert_eq!(biome_palette_bits(1), (0, false));
+        assert_eq!(biome_palette_bits(3), (2, false));
+        assert_eq!(biome_palette_bits(4), (2, false));
+        assert_eq!(biome_palette_bits(68), (7, false));
+        assert_eq!(biome_palette_bits(257), (7, true));
+    }
+
+    #[test]
+    fn static_light_data_matches_26_4_1_bit_set_and_sky_arrays() {
+        let data = static_light_data();
+        let mut pos = 0;
+        // 4 个 BitSet 使用 BitSet.toByteArray() + writeByteArray（24 位 = 3 字节）。
+        assert_eq!(read_varint(&data, &mut pos), Some(3));
+        assert_eq!(&data[pos..pos + 3], &[0xff, 0xff, 0xff]);
+        pos += 3;
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockYMask
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // emptySkyYMask
+        assert_eq!(read_varint(&data, &mut pos), Some(3)); // emptyBlockYMask
+        assert_eq!(&data[pos..pos + 3], &[0xff, 0xff, 0xff]);
+        pos += 3;
+        assert_eq!(read_varint(&data, &mut pos), Some(SECTION_COUNT as i32));
+        for _ in 0..SECTION_COUNT {
+            assert_eq!(read_varint(&data, &mut pos), Some(2048));
+            assert!(data[pos..pos + 2048].iter().all(|&b| b == 0xff));
+            pos += 2048;
+        }
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockUpdates
+        assert_eq!(pos, data.len());
+    }
+
+    #[test]
+    fn new_779_payloads_match_official_codec_samples() {
+        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        assert_eq!(hex(&system_chat_payload("hi", false)), "080002686900");
+        assert_eq!(
+            hex(&set_time_payload(1000, Some((0, 1000, 0.25, 1.0)))),
+            "00000000000003e80100e8073e8000003f800000"
+        );
+        assert_eq!(hex(&set_experience_payload(0.5, 3, 100)), "3f0000000364");
+        assert_eq!(
+            hex(&container_set_slot_payload(36, 1, 5)),
+            "0000002405010000"
+        );
+        assert_eq!(hex(&set_cursor_item_payload(1, 5)), "05010000");
+        assert_eq!(
+            hex(&player_combat_kill_payload(1, "died")),
+            "0108000464696564"
+        );
+        assert_eq!(
+            hex(&respawn_payload(0, 3)),
+            "00136d696e6563726166743a6f766572776f726c6400000000003f03"
+        );
+    }
+
+    #[test]
+    fn container_content_maps_36_inventory_slots_to_46_menu_slots() {
+        let mut inv = vec![(0u32, 0i32); 36];
+        inv[0] = (1, 64); // hotbar 0 -> menu slot 36
+        inv[9] = (2, 7); // main 0 -> menu slot 9
+        let payload = container_set_content_payload(&inv);
+        let mut pos = 0;
+        assert_eq!(read_varint(&payload, &mut pos), Some(0));
+        assert_eq!(read_varint(&payload, &mut pos), Some(0));
+        assert_eq!(read_varint(&payload, &mut pos), Some(46));
+        let mut stacks = Vec::new();
+        for _ in 0..46 {
+            stacks.push(read_item_stack(&payload, &mut pos).unwrap());
+        }
+        assert_eq!(stacks[0], (0, 0));
+        assert_eq!(stacks[9], (2, 7));
+        assert_eq!(stacks[36], (1, 64));
+        assert_eq!(stacks[45], (0, 0));
+        assert_eq!(read_item_stack(&payload, &mut pos).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn menu_slot_mapping_roundtrips() {
+        for i in 0..36 {
+            assert_eq!(menu_slot_to_inventory(inventory_to_menu_slot(i)), Some(i));
+        }
+        assert_eq!(menu_slot_to_inventory(0), None);
+        assert_eq!(menu_slot_to_inventory(45), None);
+    }
+
+    #[test]
+    fn chunk_pos_pack_matches_vanilla_and_roundtrips() {
+        assert_eq!(pack_chunk_pos(1, -3), 1 | ((-3i32 as u32 as u64) << 32) as i64);
+        for (cx, cz) in [(0, 0), (1, -3), (-17, 42), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack_chunk_pos(pack_chunk_pos(cx, cz)), (cx, cz));
+        }
+        assert_eq!(set_chunk_cache_center_payload(2, -1), vec![2, 255, 255, 255, 255, 15]);
+        assert_eq!(set_chunk_cache_radius_payload(4), vec![4]);
+        assert_eq!(forget_level_chunk_payload(1, -3), pack_chunk_pos(1, -3).to_be_bytes());
+    }
+}

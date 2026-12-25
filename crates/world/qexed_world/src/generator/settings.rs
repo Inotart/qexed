@@ -29,11 +29,43 @@ pub struct FluidStatus {
 
 impl FluidStatus {
     /// `FluidStatus.at(blockY)` -> `Some(fluid_type)` if `blockY < fluid_level`, else `None`.
+    #[inline]
     pub fn at(&self, block_y: i32) -> Option<u32> {
         if block_y < self.fluid_level && self.fluid_type != 0 {
             Some(self.fluid_type)
         } else {
             None
+        }
+    }
+}
+
+/// Inline representation of the default overworld fluid picker:
+/// `y < threshold` selects lava, otherwise sea fluid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalFluidPicker {
+    pub lava: FluidStatus,
+    pub sea: FluidStatus,
+    pub threshold: i32,
+    pub max_fluid_level: i32,
+}
+
+impl GlobalFluidPicker {
+    #[inline]
+    pub fn new(lava: FluidStatus, sea: FluidStatus) -> Self {
+        Self {
+            lava,
+            sea,
+            threshold: lava.fluid_level.min(sea.fluid_level),
+            max_fluid_level: lava.fluid_level.max(sea.fluid_level),
+        }
+    }
+
+    #[inline]
+    pub fn pick(&self, y: i32) -> FluidStatus {
+        if y < self.threshold {
+            self.lava
+        } else {
+            self.sea
         }
     }
 }
@@ -73,18 +105,23 @@ pub struct NoiseGeneratorSettings {
 }
 
 impl NoiseGeneratorSettings {
+    pub fn global_fluid_picker(&self) -> GlobalFluidPicker {
+        GlobalFluidPicker::new(
+            FluidStatus {
+                fluid_level: -54,
+                fluid_type: self.lava_state,
+            },
+            FluidStatus {
+                fluid_level: self.sea_level,
+                fluid_type: self.default_fluid,
+            },
+        )
+    }
+
     /// Returns the vanilla global fluid picker (`NoiseBasedChunkGenerator.createFluidPicker`).
     pub fn fluid_picker(&self) -> Box<dyn Fn(i32, i32, i32) -> FluidStatus> {
-        let lava = FluidStatus {
-            fluid_level: -54,
-            fluid_type: self.lava_state,
-        };
-        let sea = FluidStatus {
-            fluid_level: self.sea_level,
-            fluid_type: self.default_fluid,
-        };
-        let threshold = (-54).min(self.sea_level);
-        Box::new(move |_x, y, _z| if y < threshold { lava } else { sea })
+        let picker = self.global_fluid_picker();
+        Box::new(move |_x, y, _z| picker.pick(y))
     }
 }
 

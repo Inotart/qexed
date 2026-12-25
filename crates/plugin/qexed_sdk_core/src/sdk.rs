@@ -12,14 +12,16 @@
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use qexed_kernel::{
-    Capabilities, DifferentialOutcome, EngineMode, PluginId, RawId, RedstoneEngine,
-    RedstoneMiddleware, RedstoneRegion, RegistrySnapshot,
+    Capabilities, ChunkSource, DifferentialOutcome, EngineMode, PluginId, RawId, RedstoneEngine,
+    RedstoneMiddleware, RedstoneRegion, RegistrySnapshot, WorldCreateRequest, WorldDescriptor,
+    WorldSource,
 };
 
 use crate::engine::EngineHub;
 use crate::error::CoreError;
 use crate::furnace::{BlockEntityBatch, FurnaceBatch, FurnaceState, FurnaceTickStats};
 use crate::registry::{RegistryEntry, RegistryHub, RegistryKind};
+use crate::remote::{RemoteHub, RemoteService};
 use crate::slot::{
     Behavior, BehaviorCtx, BehaviorOp, BehaviorRegistry, BehaviorResolution, FlatBehaviorTable,
     SlotDiagnostic, SlotKind,
@@ -32,6 +34,7 @@ struct CoreSdkInner {
     registries: RwLock<RegistryHub>,
     engines: RwLock<EngineHub>,
     furnace: RwLock<(Option<PluginId>, Arc<dyn BlockEntityBatch>)>,
+    remote: RwLock<RemoteHub>,
 }
 
 /// Core SDK 门面（`Clone` 共享同一份内部状态）。
@@ -57,6 +60,7 @@ impl CoreSdk {
                 registries: RwLock::new(RegistryHub::new()),
                 engines: RwLock::new(EngineHub::with_defaults()),
                 furnace: RwLock::new((None, Arc::new(FurnaceBatch::new()))),
+                remote: RwLock::new(RemoteHub::default()),
             }),
         }
     }
@@ -159,6 +163,316 @@ impl CoreSdk {
 
     // ── 引擎服务 ──
 
+    /// 安装默认区块引擎（同时作为主实现与兼容回退实现，归属插件卸载时回退）。
+    pub fn install_chunk(
+        &self,
+        plugin: &PluginId,
+        engine: Arc<dyn ChunkSource>,
+        mode: EngineMode,
+    ) {
+        self.write_engines()
+            .install_chunk(plugin.clone(), engine, mode);
+    }
+
+    /// 热切换区块主引擎并记录归属插件；参考/回退实现保持不变。
+    pub fn switch_chunk(
+        &self,
+        plugin: &PluginId,
+        engine: Arc<dyn ChunkSource>,
+        mode: EngineMode,
+    ) {
+        self.write_engines()
+            .switch_chunk(plugin.clone(), engine, mode);
+    }
+
+    /// 立即回退到区块参考/兼容引擎（通常为默认原版地形）。
+    pub fn fallback_chunk(&self) -> Arc<dyn ChunkSource> {
+        self.write_engines().fallback_chunk()
+    }
+
+    /// 当前区块主引擎。
+    pub fn chunk_source(&self) -> Arc<dyn ChunkSource> {
+        self.read_engines().chunk().active()
+    }
+
+    /// 当前区块参考/回退引擎。
+    pub fn chunk_fallback(&self) -> Arc<dyn ChunkSource> {
+        self.read_engines().chunk().fallback()
+    }
+
+    /// 区块引擎当前模式。
+    pub fn chunk_mode(&self) -> EngineMode {
+        self.read_engines().chunk().mode()
+    }
+
+    /// 区块引擎代际（每次切换递增）。
+    pub fn chunk_generation(&self) -> u64 {
+        self.read_engines().chunk().generation()
+    }
+
+    /// 区块引擎回退激活次数。
+    pub fn chunk_fallback_activations(&self) -> u64 {
+        self.read_engines().chunk().fallback_activations()
+    }
+
+    /// 用当前区块引擎生成一个区块的序列化载荷。
+    pub fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        self.chunk_source().generate_chunk(x, z)
+    }
+
+    /// 用当前区块引擎批量生成区块的序列化载荷。
+    pub fn generate_chunks(&self, targets: &[(i32, i32)]) -> Result<Vec<Vec<u8>>, String> {
+        self.chunk_source().generate_chunks(targets)
+    }
+
+    // ── 多世界与自定义世界 ──
+
+    /// 注册插件自定义世界（同步区块操作契约）。
+    ///
+    /// 维度必须非空、未被注册，且描述符须为 [`qexed_kernel::WorldChunkMode::Synchronous`]，
+    /// 与 [`WorldSource`] 的同步语义一致；否则返回 [`CoreError::InvalidWorld`]。
+    /// 由该插件清理/卸载时自动注销。
+    pub fn register_world(
+        &self,
+        plugin: &PluginId,
+        descriptor: WorldDescriptor,
+        source: Arc<dyn WorldSource>,
+    ) -> Result<(), CoreError> {
+        self.create_world(plugin, WorldCreateRequest::custom(descriptor, source))
+            .map(|_| ())
+    }
+
+    /// 按请求创建世界（持久自定义世界或临时世界），返回落地的世界描述。
+    ///
+    /// - 持久世界（`WorldPersistence::Persistent`）必须提供 `WorldSource`；
+    /// - 临时世界（`WorldPersistence::Temporary`）可无 `source`：生成走当前区块引擎
+    ///   （维度取 `generator_dimension`，缺省为世界维度），`save_chunk` 写入宿主内存，
+    ///   `delete_world`/`unregister_world`/插件清理时丢弃；
+    /// - 所有操作同步完成，描述符必须为 `WorldChunkMode::Synchronous`。
+    pub fn create_world(
+        &self,
+        plugin: &PluginId,
+        request: WorldCreateRequest,
+    ) -> Result<WorldDescriptor, CoreError> {
+        self.write_engines()
+            .create_world(plugin.clone(), request)
+    }
+
+    /// 创建临时世界（请求 `descriptor` 必须为 `WorldDescriptor::temporary`）。
+    pub fn create_temporary_world(
+        &self,
+        plugin: &PluginId,
+        descriptor: WorldDescriptor,
+    ) -> Result<WorldDescriptor, CoreError> {
+        if !descriptor.is_temporary() {
+            return Err(CoreError::InvalidWorld(format!(
+                "create_temporary_world requires WorldPersistence::Temporary (`{}`)",
+                descriptor.dimension
+            )));
+        }
+        self.create_world(plugin, WorldCreateRequest::temporary(descriptor))
+    }
+
+    /// 注销/删除指定维度的自定义或临时世界；返回是否存在并已移除。
+    /// 临时世界的宿主内存区块随注册一并丢弃。
+    pub fn delete_world(&self, dimension: &str) -> bool {
+        self.write_engines().unregister_world(dimension)
+    }
+
+    /// 注销指定维度的自定义世界；返回是否存在并已移除。
+    pub fn unregister_world(&self, dimension: &str) -> bool {
+        self.write_engines().unregister_world(dimension)
+    }
+
+    /// 清空临时世界已保存的全部内存区块（不注销世界），返回清除数量。
+    /// 非临时世界或未注册维度返回错误。
+    pub fn reset_temporary_world(&self, dimension: &str) -> Result<usize, String> {
+        let world = {
+            let engines = self.read_engines();
+            engines.world_entry(dimension)
+        };
+        let world = world.ok_or_else(|| format!("no world registered for `{dimension}`"))?;
+        world.clear_temporary_chunks()
+    }
+
+    /// 已注册的插件自定义/临时世界描述（按注册顺序）。
+    pub fn registered_worlds(&self) -> Vec<WorldDescriptor> {
+        self.read_engines().registered_worlds()
+    }
+
+    /// 查询指定维度的插件自定义世界源。
+    pub fn world_source(&self, dimension: &str) -> Option<Arc<dyn WorldSource>> {
+        self.read_engines().world_source(dimension)
+    }
+
+    /// 当前可用世界描述：自定义世界优先，其后为区块引擎声明的世界（按维度去重）；
+    /// 当前区块引擎未声明世界时补充回退引擎的声明（如进程插件回退到原版三维度）。
+    pub fn worlds(&self) -> Vec<WorldDescriptor> {
+        let mut worlds = self.registered_worlds();
+        let active = self.chunk_source();
+        let mut engine_worlds = active.worlds();
+        if engine_worlds.is_empty() {
+            let fallback = self.chunk_fallback();
+            if !Arc::ptr_eq(&active, &fallback) {
+                engine_worlds = fallback.worlds();
+            }
+        }
+        for world in engine_worlds {
+            if !worlds
+                .iter()
+                .any(|existing| existing.dimension == world.dimension)
+            {
+                worlds.push(world);
+            }
+        }
+        worlds
+    }
+
+    /// 查询指定维度的世界描述（自定义世界或区块引擎声明）。
+    pub fn world(&self, dimension: &str) -> Option<WorldDescriptor> {
+        self.worlds()
+            .into_iter()
+            .find(|world| world.dimension == dimension)
+    }
+
+    /// 是否支持指定维度：已注册自定义/临时世界，或当前区块引擎支持该维度。
+    pub fn supports_dimension(&self, dimension: &str) -> bool {
+        self.read_engines().world_entry(dimension).is_some()
+            || self.chunk_source().supports_dimension(dimension)
+    }
+
+    /// 生成指定维度单个区块：自定义/临时世界优先，否则走当前区块引擎。
+    pub fn generate_chunk_in(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+    ) -> Result<Vec<u8>, String> {
+        let engines = self.read_engines();
+        if let Some(world) = engines.world_entry(dimension) {
+            let engine = engines.chunk().active();
+            drop(engines);
+            return world.generate_chunk(engine.as_ref(), x, z);
+        }
+        let engine = engines.chunk().active();
+        drop(engines);
+        engine.generate_chunk_in(dimension, x, z)
+    }
+
+    /// 批量生成指定维度区块：自定义/临时世界优先，否则走当前区块引擎。
+    pub fn generate_chunks_in(
+        &self,
+        dimension: &str,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let engines = self.read_engines();
+        if let Some(world) = engines.world_entry(dimension) {
+            let engine = engines.chunk().active();
+            drop(engines);
+            return world.generate_chunks(engine.as_ref(), targets);
+        }
+        let engine = engines.chunk().active();
+        drop(engines);
+        engine.generate_chunks_in(dimension, targets)
+    }
+
+    fn world_entry(&self, dimension: &str) -> Result<crate::engine::RegisteredWorld, String> {
+        let world = {
+            let engines = self.read_engines();
+            engines.world_entry(dimension)
+        };
+        world.ok_or_else(|| format!("no custom world registered for `{dimension}`"))
+    }
+
+    /// 从自定义/临时世界同步读取区块载荷；`Ok(None)` 表示无现成数据（可回退生成）。
+    /// 临时世界优先读取宿主内存，未命中再询问自定义源（若有）。
+    pub fn load_chunk(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.world_entry(dimension)?.load_chunk(x, z)
+    }
+
+    /// 向自定义/临时世界同步保存区块载荷；临时世界仅写入宿主内存。
+    pub fn save_chunk(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        self.world_entry(dimension)?.save_chunk(x, z, data)
+    }
+
+    /// 同步卸载自定义/临时世界中的区块状态（临时世界丢弃宿主内存副本）。
+    pub fn unload_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<(), String> {
+        self.world_entry(dimension)?.unload_chunk(x, z)
+    }
+
+    // ── 远程服务互调（进程/外部插件，冷路径） ──
+
+    /// 注册一个远程服务（按名称路由）；校验名称非空且未重复登记。
+    /// 归属插件在 `remove_plugin` / `clear_runtime` 时自动注销。
+    ///
+    /// 注意：远程服务按名称/方法字符串路由，仅用于冷路径或粗粒度能力
+    /// （外部进程、存档、查询、批处理请求）；不得用于逐实体/逐方块热路径。
+    pub fn register_remote_service(
+        &self,
+        plugin: &PluginId,
+        name: impl Into<String>,
+        service: Arc<dyn RemoteService>,
+    ) -> Result<(), CoreError> {
+        let name = name.into();
+        self.write_remote()
+            .register(plugin.clone(), &name, service)
+            .map_err(CoreError::InvalidRemoteService)
+    }
+
+    /// 注销指定名称的远程服务；返回是否存在并已移除。
+    pub fn unregister_remote_service(&self, name: &str) -> bool {
+        self.write_remote().unregister(name)
+    }
+
+    /// 已注册远程服务名称（按注册顺序）。
+    pub fn registered_remote_services(&self) -> Vec<String> {
+        self.read_remote().names()
+    }
+
+    /// 查询远程服务提供的方法列表（冷路径；可能触发一次远程协商）。
+    pub fn remote_methods(&self, name: &str) -> Result<Vec<String>, String> {
+        let service = self.remote_service(name)?;
+        Ok(service.methods())
+    }
+
+    /// 调用远程服务的命名方法（冷路径）。
+    pub fn call_remote(
+        &self,
+        name: &str,
+        method: &str,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        self.remote_service(name)?.call(method, payload)
+    }
+
+    /// 向远程服务推送命名通知（冷路径）。
+    pub fn notify_remote(
+        &self,
+        name: &str,
+        event: &str,
+        payload: &[u8],
+    ) -> Result<(), String> {
+        self.remote_service(name)?.notify(event, payload)
+    }
+
+    /// 查询指定名称的远程服务句柄（克隆后可在锁外调用）。
+    pub fn remote_service(&self, name: &str) -> Result<Arc<dyn RemoteService>, String> {
+        self.read_remote()
+            .find(name)
+            .ok_or_else(|| format!("remote service `{name}` is not registered"))
+    }
+
     /// 安装红石中间件（归属插件，`remove_plugin` 时自动移除）。
     pub fn add_redstone_middleware(&self, plugin: &PluginId, middleware: Arc<dyn RedstoneMiddleware>) {
         self.write_engines()
@@ -236,7 +550,8 @@ impl CoreSdk {
     // ── 回滚 ──
 
     /// 移除插件在 Core SDK 中的全部注册：行为槽声明（并重新拍平）、红石中间件、
-    /// 由该插件切换的红石引擎（回退参考引擎）与熔炉批处理器（恢复默认）。
+    /// 由该插件切换的红石/区块引擎（回退参考引擎）、熔炉批处理器（恢复默认）
+    /// 与自定义世界。
     ///
     /// 返回移除的注册项数量（注册表条目按只追加语义保留，不计入）。
     pub fn remove_plugin(&self, plugin: &PluginId) -> usize {
@@ -263,10 +578,12 @@ impl CoreSdk {
         }
         drop(furnace);
 
+        removed += self.write_remote().remove_plugin(plugin);
+
         removed
     }
 
-    /// 清空行为槽与红石中间件（退出清理兜底）。
+    /// 清空行为槽、红石中间件、自定义世界与远程服务（退出清理兜底）。
     pub fn clear_runtime(&self) {
         {
             let mut registry = self.lock_behaviors();
@@ -277,6 +594,7 @@ impl CoreSdk {
         }
         self.write_engines().clear_runtime();
         *self.write_furnace() = (None, Arc::new(FurnaceBatch::new()));
+        self.write_remote().clear();
     }
 
     // ── 锁辅助 ──
@@ -348,6 +666,20 @@ impl CoreSdk {
     fn write_furnace(&self) -> RwLockWriteGuard<'_, (Option<PluginId>, Arc<dyn BlockEntityBatch>)> {
         self.inner
             .furnace
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn read_remote(&self) -> RwLockReadGuard<'_, RemoteHub> {
+        self.inner
+            .remote
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_remote(&self) -> RwLockWriteGuard<'_, RemoteHub> {
+        self.inner
+            .remote
             .write()
             .unwrap_or_else(|err| err.into_inner())
     }

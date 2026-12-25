@@ -12,8 +12,10 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -22,12 +24,15 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.IvParameterSpec;
 import net.minecraft.SharedConstants;
 import net.minecraft.client.multiplayer.RegistryDataCollector;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.Connection;
 import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.DisconnectionDetails;
 import net.minecraft.network.ProtocolInfo;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.ServerConnectionDetails;
 import net.minecraft.network.chat.Component;
@@ -50,8 +55,15 @@ import net.minecraft.network.protocol.configuration.ServerboundFinishConfigurati
 import net.minecraft.network.protocol.configuration.ServerboundSelectKnownPacks;
 import net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
+import net.minecraft.network.protocol.game.ClientboundBlockChangedAckPacket;
+import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
+import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
+import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.login.ClientLoginPacketListener;
 import net.minecraft.network.protocol.login.ClientboundApplyOptionsPacket;
@@ -81,6 +93,11 @@ import net.minecraft.util.crypto.SessionKeyExchange;
 import net.minecraft.util.crypto.SessionKeys;
 import net.minecraft.util.crypto.StreamCryptoUtils;
 import net.minecraft.util.crypto.StreamCryptoUtils.IVPair;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * 无头（headless）的<strong>原版 Minecraft 客户端</strong>网络栈测试驱动。
@@ -92,6 +109,13 @@ import net.minecraft.util.crypto.StreamCryptoUtils.IVPair;
  */
 public final class HeadlessVanillaClient {
     private static final Gson GSON = new Gson();
+    private static final String PLAY_BREAK_PLACE = "play-break-place";
+    private static final String PLAY_WALK_LOAD = "play-walk-load";
+    private static final double WALK_Y = 64.0;
+    private static final BlockPos BREAK_TARGET = new BlockPos(8, 62, 8);
+    private static final BlockPos PLACE_TARGET = new BlockPos(8, 61, 8);
+    private static final int BREAK_SEQ = 101;
+    private static final int PLACE_SEQ = 102;
 
     private final String host;
     private final int port;
@@ -117,6 +141,15 @@ public final class HeadlessVanillaClient {
     private String disconnectReason;
     private boolean finished;
     private long ping = -1;
+    private boolean breakActionSent;
+    private boolean breakUpdateSeen;
+    private boolean placeActionSent;
+    private boolean placeUpdateSeen;
+    private boolean breakAckSeen;
+    private boolean placeAckSeen;
+    private final Set<String> loadedChunks = new HashSet<>();
+    private final Set<String> unloadedChunks = new HashSet<>();
+    private int walkStage;
 
     private HeadlessVanillaClient(String host, int port, String username, String mode, long timeoutMs) {
         this.host = host;
@@ -228,7 +261,7 @@ public final class HeadlessVanillaClient {
                 connection.initiateServerboundStatusConnection(details,
                         listener(ClientStatusPacketListener.class, ConnectionProtocol.STATUS, this::handleStatus));
                 connection.send(ServerboundStatusRequestPacket.INSTANCE);
-            } else if ("login".equals(mode)) {
+            } else if ("login".equals(mode) || PLAY_BREAK_PLACE.equals(mode) || PLAY_WALK_LOAD.equals(mode)) {
                 connection.initiateServerboundPlayConnection(details,
                         listener(ClientLoginPacketListener.class, ConnectionProtocol.LOGIN, this::handleLogin));
                 connection.send(new ServerboundHelloPacket(username, UUID.randomUUID()));
@@ -275,6 +308,19 @@ public final class HeadlessVanillaClient {
         JsonArray playJson = new JsonArray();
         playPackets.forEach(playJson::add);
         report.add("play_packets", playJson);
+        if (PLAY_BREAK_PLACE.equals(mode)) {
+            report.addProperty("break_verified", breakUpdateSeen && breakAckSeen);
+            report.addProperty("place_verified", placeUpdateSeen && placeAckSeen);
+        }
+        if (PLAY_WALK_LOAD.equals(mode)) {
+            report.addProperty("walk_verified", walkVerified());
+            JsonArray loaded = new JsonArray();
+            loadedChunks.stream().sorted().forEach(loaded::add);
+            report.add("loaded_chunks", loaded);
+            JsonArray unloaded = new JsonArray();
+            unloadedChunks.stream().sorted().forEach(unloaded::add);
+            report.add("unloaded_chunks", unloaded);
+        }
         System.out.println("QEXED_HEADLESS_REPORT:" + GSON.toJson(report));
         System.out.flush();
         // Netty 线程是非 daemon，确保进程及时退出
@@ -524,7 +570,83 @@ public final class HeadlessVanillaClient {
                 report.addProperty("player_id", packet.playerId());
                 report.addProperty("levels", packet.levels().size());
                 step("play_login playerId=" + packet.playerId() + " levels=" + packet.levels().size());
-                complete("Play");
+                if (!PLAY_BREAK_PLACE.equals(mode) && !PLAY_WALK_LOAD.equals(mode)) {
+                    complete("Play");
+                }
+            }
+            case "handleLevelChunkWithLight" -> {
+                ClientboundLevelChunkWithLightPacket packet = (ClientboundLevelChunkWithLightPacket) args[0];
+                // 与真实客户端一致：逐节解码 block_states / biomes 调色板，捕获 ID 空间与位流错误。
+                FriendlyByteBuf sectionBuf = packet.chunkData().getReadBuffer();
+                int sectionCount = 0;
+                while (sectionBuf.isReadable()) {
+                    new LevelChunkSection(VerifyChunkSection.factory()).read(sectionBuf);
+                    sectionCount++;
+                }
+                String key = packet.x() + "," + packet.z();
+                loadedChunks.add(key);
+                step("play.level_chunk_with_light x=" + packet.x() + " z=" + packet.z()
+                        + " sections=" + sectionCount);
+                if (PLAY_BREAK_PLACE.equals(mode) && !breakActionSent) {
+                    breakActionSent = true;
+                    connection.send(new ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            BREAK_TARGET, Direction.UP, BREAK_SEQ));
+                    step("break_action sent seq=" + BREAK_SEQ + " pos=" + BREAK_TARGET);
+                }
+                if (PLAY_WALK_LOAD.equals(mode)) {
+                    switch (walkStage) {
+                        case 0 -> sendWalkMove(24.5, 8.5, "center=(1,0)");
+                        case 1 -> {
+                            if ("1,0".equals(key)) sendWalkMove(40.5, 8.5, "center=(2,0)");
+                        }
+                        case 2 -> {
+                            if ("2,0".equals(key)) sendWalkMove(8.5, 8.5, "center=(0,0)");
+                        }
+                        case 3 -> {
+                            if ("0,0".equals(key) && walkVerified()) {
+                                step("chunk streaming verified by vanilla codecs");
+                                complete("Play");
+                            }
+                        }
+                        default -> { }
+                    }
+                }
+            }
+            case "handleForgetLevelChunk" -> {
+                ClientboundForgetLevelChunkPacket packet = (ClientboundForgetLevelChunkPacket) args[0];
+                String key = packet.pos().x() + "," + packet.pos().z();
+                unloadedChunks.add(key);
+                step("play.forget_level_chunk " + key);
+            }
+            case "handleBlockUpdate" -> {
+                ClientboundBlockUpdatePacket packet = (ClientboundBlockUpdatePacket) args[0];
+                step("play.block_update pos=" + packet.getPos()
+                        + " state=" + packet.getBlockState());
+                if (BREAK_TARGET.equals(packet.getPos())) {
+                    if (!breakUpdateSeen && packet.getBlockState().isAir()) {
+                        breakUpdateSeen = true;
+                        report.addProperty("break_state", "minecraft:air");
+                        placeActionSent = true;
+                        connection.send(new ServerboundUseItemOnPacket(
+                                InteractionHand.MAIN_HAND,
+                                new BlockHitResult(new Vec3(0.5, 0.5, 0.5),
+                                        Direction.UP, PLACE_TARGET, false, false),
+                                PLACE_SEQ));
+                        step("place_action sent seq=" + PLACE_SEQ + " against=" + PLACE_TARGET);
+                    } else if (placeActionSent && !placeUpdateSeen && !packet.getBlockState().isAir()) {
+                        placeUpdateSeen = true;
+                        report.addProperty("place_state", packet.getBlockState().toString());
+                    }
+                    finishIfBreakPlaceDone();
+                }
+            }
+            case "handleBlockChangedAck" -> {
+                ClientboundBlockChangedAckPacket packet = (ClientboundBlockChangedAckPacket) args[0];
+                step("play.block_changed_ack seq=" + packet.sequence());
+                if (packet.sequence() == BREAK_SEQ) breakAckSeen = true;
+                if (packet.sequence() == PLACE_SEQ) placeAckSeen = true;
+                finishIfBreakPlaceDone();
             }
             case "handleKeepAlive" -> {
                 ClientboundKeepAlivePacket packet = (ClientboundKeepAlivePacket) args[0];
@@ -538,5 +660,24 @@ public final class HeadlessVanillaClient {
             default -> step("play." + name);
         }
         return null;
+    }
+
+    private void finishIfBreakPlaceDone() {
+        if (breakUpdateSeen && breakAckSeen && placeUpdateSeen && placeAckSeen) {
+            step("break/place verified by vanilla codecs");
+            complete("Play");
+        }
+    }
+
+    private void sendWalkMove(double x, double z, String label) {
+        walkStage++;
+        connection.send(new ServerboundMovePlayerPacket.PosRot(x, WALK_Y, z, 0.0f, 0.0f, true, false));
+        step("walk_move sent " + label + " pos=(" + x + "," + WALK_Y + "," + z + ")");
+    }
+
+    private boolean walkVerified() {
+        return loadedChunks.containsAll(Set.of("0,0", "1,0", "2,0"))
+                && unloadedChunks.contains("0,0")
+                && unloadedChunks.contains("2,0");
     }
 }

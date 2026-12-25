@@ -97,14 +97,59 @@ pub fn inverse_lerp_f(value: f32, min: f32, max: f32) -> f32 {
 }
 
 /// Java `(int) Math.floor(v)`.
+///
+/// Implemented without `f64::floor` so it inlines into integer truncation +
+/// compare (the baseline x86-64 target otherwise emits a libm `floor` call).
+/// Matches Rust's saturating `floor(v) as i32` for all inputs, including
+/// out-of-range values and NaN.
 #[inline]
 pub fn floor_i(v: f64) -> i32 {
-    v.floor() as i32
+    let t = v as i32;
+    if (t as f64) > v {
+        t.saturating_sub(1)
+    } else {
+        t
+    }
 }
 
 #[inline]
 pub fn floor_f(v: f32) -> i32 {
-    v.floor() as i32
+    let t = v as i32;
+    if (t as f32) > v {
+        t.saturating_sub(1)
+    } else {
+        t
+    }
+}
+
+/// `Math.floor(double)` returning `f64` (inlined; no libm call).
+#[inline]
+pub fn floor_d(v: f64) -> f64 {
+    if !(v.abs() < 4.503599627370496e15) {
+        return v;
+    }
+    let t = v as i64;
+    let tf = t as f64;
+    if tf > v {
+        tf - 1.0
+    } else {
+        tf
+    }
+}
+
+/// `Math.ceil(double)` returning `f64` (inlined; no libm call).
+#[inline]
+pub fn ceil_d(v: f64) -> f64 {
+    if !(v.abs() < 4.503599627370496e15) {
+        return v;
+    }
+    let t = v as i64;
+    let tf = t as f64;
+    if tf < v {
+        tf + 1.0
+    } else {
+        tf
+    }
 }
 
 /// `Math.floorDiv(a, b)` for positive/negative ints.
@@ -165,13 +210,18 @@ pub fn ease_in_out_sine(x: f32) -> f32 {
 /// `Mth.floor(double)`.
 #[inline]
 pub fn mth_floor(v: f64) -> i32 {
-    v.floor() as i32
+    floor_i(v)
 }
 
 /// `Mth.ceil(double)`.
 #[inline]
 pub fn mth_ceil(v: f64) -> i32 {
-    v.ceil() as i32
+    let t = v as i32;
+    if (t as f64) < v {
+        t.saturating_add(1)
+    } else {
+        t
+    }
 }
 
 /// `Mth.length(double, double, double)`.

@@ -92,6 +92,20 @@ impl PlayHooks for TestHooks {
         true
     }
 
+    fn on_serverbound_reply(
+        &self,
+        protocol: i32,
+        _profile: &GameProfile,
+        frame: &mut BytesMut,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        assert_eq!(protocol, PROTOCOL);
+        if frame.as_ref() == [0x1C, 0, 0, 0, 0, 0, 0, 0, 0] {
+            vec![("minecraft:block_changed_ack", vec![42])]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn on_play_exit(&self, protocol: i32) {
         assert_eq!(protocol, PROTOCOL);
         self.exited.store(true, Ordering::SeqCst);
@@ -185,6 +199,11 @@ async fn hooks_rewrite_baseline_drive_ticks_and_observe_exit() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(hooks.saw_serverbound.load(Ordering::SeqCst));
+
+    // 3b) 入站帧的即时回复在下一个 tick 帧之前送达。
+    let (name, payload) = read_frame(&mut client_packets).await;
+    assert_eq!(name, "minecraft:block_changed_ack");
+    assert_eq!(payload, vec![42]);
 
     // 4) 关闭写侧与读侧，服务端立即退出并回调 on_play_exit。
     drop(client_write);

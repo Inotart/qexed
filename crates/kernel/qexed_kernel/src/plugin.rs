@@ -165,6 +165,28 @@ impl KernelShared {
         self.lock_scheduler().run_tick(ctx)
     }
 
+    /// 已完成的 tick 数量（`run_tick` / `run_live_tick` 累加）。
+    pub fn scheduler_tick(&self) -> u64 {
+        self.lock_scheduler().tick()
+    }
+
+    /// 执行一次实时服务器 tick：运行调度器全部阶段，随后发布冷事件
+    /// [`crate::events::TickEvent`]（携带本次 tick 编号）。
+    ///
+    /// 服务端实时循环（默认 20 TPS）每个 tick 调用一次；发布事件前已释放
+    /// 调度器锁，订阅者不会与系统注册互相阻塞。空调度且无订阅时开销约亚微秒
+    /// （对照 `qexed_bench empty-tick`）。
+    pub fn run_live_tick(&self) -> TickReport {
+        let report = {
+            let mut scheduler = self.lock_scheduler();
+            let mut ctx = SystemContext::new(scheduler.tick());
+            scheduler.run_tick(&mut ctx)
+        };
+        let mut event = crate::events::TickEvent { tick: report.tick };
+        self.events.publish(&mut event);
+        report
+    }
+
     fn lock_scheduler(&self) -> MutexGuard<'_, Scheduler> {
         self.scheduler.lock().unwrap_or_else(|err| err.into_inner())
     }

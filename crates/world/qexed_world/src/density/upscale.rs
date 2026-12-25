@@ -184,6 +184,45 @@ impl UpscalerParameters {
     }
 }
 
+/// Returns the cell-grid volume for the aligned 4/8/4 linear upscale fast path
+/// (`Upscaler::linear_columns`) when `volume` matches its preconditions.
+pub fn linear_484_cell_volume(
+    volume: &DensityVolume,
+    x: UpscaleAxis,
+    y: UpscaleAxis,
+    z: UpscaleAxis,
+) -> Option<DensityVolume> {
+    if [x.mode, y.mode, z.mode] != [UpscaleMode::InterpolateLinear; 3]
+        || (x.cell_size, y.cell_size, z.cell_size) != (4, 8, 4)
+    {
+        return None;
+    }
+    let px = plan_upsample(x, volume.min_block_x, volume.size_x, volume.step_block_x)?;
+    let py = plan_upsample(y, volume.min_block_y, volume.size_y, volume.step_block_y)?;
+    let pz = plan_upsample(z, volume.min_block_z, volume.size_z, volume.step_block_z)?;
+    if px.exactly_aligned
+        || py.exactly_aligned
+        || pz.exactly_aligned
+        || (px.min_cell_output, py.min_cell_output, pz.min_cell_output) != (0, 0, 0)
+        || volume.size_x != (px.cell_sample_count - 1) * 4
+        || volume.size_y != (py.cell_sample_count - 1) * 8
+        || volume.size_z != (pz.cell_sample_count - 1) * 4
+    {
+        return None;
+    }
+    Some(DensityVolume::with_step(
+        px.cell_sample_count,
+        py.cell_sample_count,
+        pz.cell_sample_count,
+        px.cell_sample_min_block,
+        py.cell_sample_min_block,
+        pz.cell_sample_min_block,
+        px.cell_sample_step,
+        py.cell_sample_step,
+        pz.cell_sample_step,
+    ))
+}
+
 #[derive(Debug, Clone)]
 pub struct Upscaler {
     pub params: UpscalerParameters,
@@ -245,6 +284,18 @@ impl Upscaler {
         let sample_count_x = self.sample_count_x as usize;
         let sample_count_y = self.sample_count_y as usize;
         let sample_count_z = self.sample_count_z as usize;
+        // Full, aligned terrain volumes: emit contiguous columns directly,
+        // preserving the generic X/Z weighted sums and Y step rounding.
+        if [x.mode, y.mode, z.mode] == [UpscaleMode::InterpolateLinear; 3]
+            && (x.cell_size, y.cell_size, z.cell_size) == (4, 8, 4)
+            && (x.min_cell_output, y.min_cell_output, z.min_cell_output) == (0, 0, 0)
+            && output_volume.size_x == (cell_volume.size_x-1)*4
+            && output_volume.size_y == (cell_volume.size_y-1)*8
+            && output_volume.size_z == (cell_volume.size_z-1)*4
+        {
+            Self::linear_columns(output, output_volume, cell_buffer, cell_volume);
+            return;
+        }
         let mut samples = vec![0.0f32; sample_count_x * sample_count_y * sample_count_z];
         let mut scratch_x = vec![0.0f32; self.sample_stride_x as usize];
         let mut scratch_z = vec![0.0f32; self.sample_stride_z as usize];
@@ -305,6 +356,33 @@ impl Upscaler {
                         &mut scratch_x,
                         &mut scratch_z,
                     );
+                }
+            }
+        }
+    }
+
+    fn linear_columns(out: &mut [f32], v: &DensityVolume, input: &[f32], grid: &DensityVolume) {
+        let sx = grid.stride_x();
+        let sz = grid.stride_z();
+        for x in 0..v.size_x {
+            let ax = (x & 3) as f32 * 0.25;
+            for z in 0..v.size_z {
+                let az = (z & 3) as f32 * 0.25;
+                let base = grid.index_unchecked(x / 4, 0, z / 4);
+                let at = |i: usize| {
+                    let low = (1.0-ax)*input[i] + ax*input[i+sx];
+                    let high = (1.0-ax)*input[i+sz] + ax*input[i+sx+sz];
+                    (1.0-az)*low + az*high
+                };
+                let start = v.index_unchecked(x,0,z);
+                let mut first = at(base);
+                for (y, group) in out[start..start+v.stride_z()].chunks_exact_mut(8).enumerate() {
+                    let next = at(base + y + 1);
+                    let step = (next-first)*0.125;
+                    for (k, value) in group.iter_mut().enumerate() {
+                        *value = first + step * k as f32;
+                    }
+                    first = next;
                 }
             }
         }

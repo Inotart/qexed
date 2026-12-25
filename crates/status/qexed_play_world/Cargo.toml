@@ -1,0 +1,31 @@
+[package]
+name = "qexed_play_world"
+version.workspace = true
+authors.workspace = true
+description.workspace = true
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_nbt.workspace = true
+qexed_packet.workspace = true
+qexed_play.workspace = true
+qexed_sdk_core.workspace = true
+qexed_world.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+qexed_kernel.workspace = true
+qexed_world_plugin.workspace = true
+qexed_plugin.workspace = true
+qexed_network.workspace = true
+qexed_packet.workspace = true
+qexed_packet_id_table.workspace = true
+qexed_play.workspace = true
+qexed_status.workspace = true
+tokio.workspace = true
+uuid.workspace = true

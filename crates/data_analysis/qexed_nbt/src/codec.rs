@@ -401,6 +401,37 @@ impl<'a> Encoder<'a> {
         self.write_u8(tag_id::END)
     }
 
+    /// 按 key 字典序输出 compound，保证同一 NBT 树序列化为逐字节一致的结果。
+    pub(crate) fn write_compound_content_canonical(
+        &mut self,
+        map: &HashMap<String, Tag>,
+    ) -> Result<(), NbtError> {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        for name in keys {
+            let tag = &map[name];
+            self.write_u8(tag.tag_id())?;
+            self.write_str(name)?;
+            self.write_value_canonical(tag)?;
+        }
+        self.write_u8(tag_id::END)
+    }
+
+    fn write_value_canonical(&mut self, tag: &Tag) -> Result<(), NbtError> {
+        match tag {
+            Tag::Compound(map) => self.write_compound_content_canonical(map),
+            Tag::List(header, items) => {
+                self.write_u8(header.tag_id)?;
+                self.write_i32(items.len() as i32)?;
+                for item in items.iter() {
+                    self.write_value_canonical(item)?;
+                }
+                Ok(())
+            }
+            other => self.write_value(other),
+        }
+    }
+
     pub(crate) fn write_value(&mut self, tag: &Tag) -> Result<(), NbtError> {
         match tag {
             Tag::End => Ok(()),

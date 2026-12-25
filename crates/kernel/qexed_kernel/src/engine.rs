@@ -103,6 +103,11 @@ impl<T: ?Sized> EngineSlot<T> {
         self.active.clone()
     }
 
+    /// 替换参考/回退实现（不改变当前主实现与模式）。
+    pub fn set_fallback(&mut self, fallback: Arc<T>) {
+        self.fallback = fallback;
+    }
+
     /// 差分运行：同一输入分别交给主实现与参考实现并比较结果。
     pub fn differential<In, Out, F, G>(
         &self,
@@ -148,6 +153,11 @@ pub enum DifferentialOutcome<Out> {
 }
 
 /// 区块生成服务契约（可替换世界生成引擎）。
+///
+/// 多世界约定：
+/// - 旧引擎只需实现 `generate_chunk`/`generate_chunks`（默认维度感知方法会自动转发）；
+/// - 多维度引擎覆盖 `generate_chunk_in`/`generate_chunks_in`，并通过 `worlds()` 声明
+///   支持的维度描述；`supports_dimension` 默认按 `worlds()` 判断（未声明时接受任意维度）。
 pub trait ChunkSource: Send + Sync {
     /// 生成单个区块的序列化载荷（具体格式由上层约定）。
     fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String>;
@@ -158,6 +168,34 @@ pub trait ChunkSource: Send + Sync {
             .iter()
             .map(|&(x, z)| self.generate_chunk(x, z))
             .collect()
+    }
+
+    /// 维度感知的单个区块生成；默认忽略维度并转发到 [`Self::generate_chunk`]。
+    fn generate_chunk_in(&self, _dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        self.generate_chunk(x, z)
+    }
+
+    /// 维度感知的批量区块生成；默认逐块调用 [`Self::generate_chunk_in`]。
+    fn generate_chunks_in(
+        &self,
+        dimension: &str,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        targets
+            .iter()
+            .map(|&(x, z)| self.generate_chunk_in(dimension, x, z))
+            .collect()
+    }
+
+    /// 该引擎声明提供的世界（空表示未声明；多维度引擎应返回全部维度描述）。
+    fn worlds(&self) -> Vec<crate::world::WorldDescriptor> {
+        Vec::new()
+    }
+
+    /// 是否支持指定维度；默认按 [`Self::worlds`] 判断（未声明世界时接受任意维度）。
+    fn supports_dimension(&self, dimension: &str) -> bool {
+        let worlds = self.worlds();
+        worlds.is_empty() || worlds.iter().any(|world| world.dimension == dimension)
     }
 }
 
@@ -402,5 +440,63 @@ mod tests {
         assert_eq!(slot.fallback_activations(), 1);
         slot.switch(Arc::new(AddEngine(2)), EngineMode::Differential);
         assert_eq!(slot.generation(), 3);
+    }
+
+    struct DimensionEngine;
+
+    impl ChunkSource for DimensionEngine {
+        fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+            Ok(format!("default:{x},{z}").into_bytes())
+        }
+
+        fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+            Ok(format!("{dimension}:{x},{z}").into_bytes())
+        }
+
+        fn worlds(&self) -> Vec<crate::world::WorldDescriptor> {
+            vec![
+                crate::world::WorldDescriptor::vanilla(
+                    "minecraft:overworld",
+                    "minecraft:normal",
+                    -64,
+                    384,
+                    63,
+                ),
+                crate::world::WorldDescriptor::vanilla(
+                    "minecraft:the_nether",
+                    "minecraft:normal",
+                    0,
+                    256,
+                    32,
+                ),
+            ]
+        }
+    }
+
+    #[test]
+    fn chunk_source_dimension_defaults_and_multi_world_override() {
+        // 旧引擎只实现 generate_chunk：维度感知方法转发，且未声明世界时接受任意维度。
+        let legacy = AddEngine(1);
+        assert_eq!(legacy.generate_chunk_in("minecraft:the_nether", 2, 3).unwrap(), vec![3]);
+        assert_eq!(
+            legacy.generate_chunks_in("minecraft:the_nether", &[(2, 3)]).unwrap(),
+            vec![vec![3]]
+        );
+        assert!(legacy.worlds().is_empty());
+        assert!(legacy.supports_dimension("acme:any"));
+
+        let multi = DimensionEngine;
+        assert_eq!(multi.generate_chunk(1, 2).unwrap(), b"default:1,2");
+        assert_eq!(
+            multi.generate_chunk_in("minecraft:the_nether", 1, 2).unwrap(),
+            b"minecraft:the_nether:1,2"
+        );
+        assert_eq!(
+            multi.generate_chunks_in("minecraft:overworld", &[(0, 0), (1, 1)]).unwrap(),
+            vec![b"minecraft:overworld:0,0".to_vec(), b"minecraft:overworld:1,1".to_vec()]
+        );
+        assert_eq!(multi.worlds().len(), 2);
+        assert!(multi.supports_dimension("minecraft:the_nether"));
+        assert!(!multi.supports_dimension("minecraft:the_end"));
     }
 }

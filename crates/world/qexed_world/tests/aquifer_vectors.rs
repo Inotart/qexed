@@ -8,7 +8,7 @@ fn disabled_aquifer_uses_the_global_fluid_picker() {
     let data = VanillaData::bundled().expect("bundled vanilla data");
     let water = data.blocks.require_default("minecraft:water");
     let lava = data.blocks.require_default("minecraft:lava");
-    let picker = Box::new(move |_x, y, _z| {
+    let picker: Box<dyn Fn(i32, i32, i32) -> FluidStatus> = Box::new(move |_x, y, _z| {
         if y < 32 {
             FluidStatus {
                 fluid_level: 32,

@@ -22,6 +22,9 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
     root.insert("isLightOn".into(), Tag::Byte(0));
 
     let mut sections = Vec::with_capacity(chunk.sections.len());
+    // Reuse dense state-to-palette slots; clear only those touched by this section.
+    let mut state_slots = vec![u16::MAX; data.blocks.max_state_id as usize + 1];
+    let mut indices = Vec::<u16>::with_capacity(SECTION_SIZE);
     for (i, blocks) in chunk.sections.iter().enumerate() {
         let sy = chunk.section_y(i);
         let mut sec = HashMap::new();
@@ -29,13 +32,18 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
 
         // Block states palette + packed data
         let mut palette_ids: Vec<u32> = Vec::new();
-        let mut id_to_idx: HashMap<u32, u32> = HashMap::new();
+        indices.clear();
+        let mut extra = HashMap::new(); // Out-of-registry IDs supplied by hooks.
         for &id in blocks {
-            if !id_to_idx.contains_key(&id) {
-                let idx = palette_ids.len() as u32;
+            let slot = state_slots.get_mut(id as usize).unwrap_or_else(|| extra.entry(id).or_insert(u16::MAX));
+            if *slot == u16::MAX {
+                *slot = palette_ids.len() as u16;
                 palette_ids.push(id);
-                id_to_idx.insert(id, idx);
             }
+            indices.push(*slot);
+        }
+        for &id in &palette_ids {
+            if let Some(slot) = state_slots.get_mut(id as usize) { *slot = u16::MAX; }
         }
         let bs_palette = palette_ids
             .iter()
@@ -55,44 +63,26 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
             }),
         );
         let bits = ceil_log2(palette_ids.len()).max(4);
-        let per_long = 64 / bits;
-        let mut packed: Vec<i64> =
-            Vec::with_capacity(((SECTION_SIZE as u32 + per_long - 1) / per_long) as usize);
-        for chunk_start in (0..SECTION_SIZE as u32).step_by(per_long as usize) {
-            let mut word = 0u64;
-            for k in 0..per_long {
-                let idx = chunk_start + k;
-                if idx < SECTION_SIZE as u32 {
-                    let p = id_to_idx[&blocks[idx as usize]] as u64;
-                    word |= p << (k * bits);
-                }
-            }
-            packed.push(word as i64);
-        }
-        bs.insert("data".into(), Tag::LongArray(Arc::from(packed)));
+        bs.insert("data".into(), pack_indices(&indices, bits));
         sec.insert("block_states".into(), Tag::Compound(Arc::new(bs)));
 
         // 26.4.1 stores the final upscaled biome palette at 16x16x16 blocks per section.
         let mut biome_palette: Vec<String> = Vec::new();
-        let mut biome_to_idx: HashMap<&str, u32> = HashMap::new();
-        let mut biome_indices = Vec::with_capacity(SECTION_SIZE);
-        let section_min_y = sy << 4;
-        for dy in 0..16i32 {
-            for dz in 0..16i32 {
-                for dx in 0..16i32 {
-                    let block_y = section_min_y + dy;
-                    let idx =
-                        (((block_y - chunk.min_y) as usize * 16 + dz as usize) * 16) + dx as usize;
-                    let b = chunk.get_biome_index(idx);
-                    if !biome_to_idx.contains_key(b) {
-                        let i = biome_palette.len() as u32;
-                        biome_palette.push(b.to_string());
-                        biome_to_idx.insert(b, i);
-                    }
-                    biome_indices.push(biome_to_idx[b]);
-                }
+        let mut slots = vec![u16::MAX; chunk.biome_palette.len()+1];
+        indices.clear();
+        for index in i*SECTION_SIZE..(i+1)*SECTION_SIZE {
+            let id = chunk.biome_cells.get(index).copied().unwrap_or(0) as usize;
+            let slot = &mut slots[id.min(chunk.biome_palette.len())];
+            if *slot == u16::MAX {
+                let b = chunk.get_biome_index(index);
+                *slot = biome_palette.iter().position(|name| name == b).unwrap_or_else(|| {
+                    biome_palette.push(b.to_owned());
+                    biome_palette.len()-1
+                }) as u16;
             }
+            indices.push(*slot);
         }
+        let bbits = ceil_log2(biome_palette.len());
         let bpalette = Tag::string_list(biome_palette).unwrap_or_else(|_| {
             Tag::List(
                 ListHeader {
@@ -104,23 +94,8 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
         });
         let mut biomes = HashMap::new();
         biomes.insert("palette".into(), bpalette);
-        let bbits = ceil_log2(biome_to_idx.len());
-        let mut bpacked: Vec<i64> = Vec::new();
         if bbits > 0 {
-            let bper_long = 64 / bbits;
-            for start in (0..SECTION_SIZE as u32).step_by(bper_long as usize) {
-                let mut word = 0u64;
-                for k in 0..bper_long {
-                    let i = start + k;
-                    if i < SECTION_SIZE as u32 {
-                        word |= (biome_indices[i as usize] as u64) << (k * bbits);
-                    }
-                }
-                bpacked.push(word as i64);
-            }
-        }
-        if biome_to_idx.len() > 1 {
-            biomes.insert("data".into(), Tag::LongArray(Arc::from(bpacked)));
+            biomes.insert("data".into(), pack_indices(&indices, bbits));
         }
         sec.insert("biomes".into(), Tag::Compound(Arc::new(biomes)));
         sections.push(Tag::Compound(Arc::new(sec)));
@@ -144,6 +119,13 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
     );
 
     Tag::Compound(Arc::new(root))
+}
+
+fn pack_indices(indices: &[u16], bits: u32) -> Tag {
+    let words: Vec<i64> = indices.chunks(64 / bits as usize).map(|group| {
+        group.iter().rev().fold(0u64, |word, &id| (word << bits) | u64::from(id)) as i64
+    }).collect();
+    Tag::LongArray(Arc::from(words))
 }
 
 fn compute_heightmaps(data: &VanillaData, chunk: &Chunk) -> HashMap<String, Tag> {

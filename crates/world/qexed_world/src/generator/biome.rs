@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use crate::data::VanillaData;
 use crate::density::SamplerContext;
 use crate::error::{WorldError, WorldResult};
-use crate::generator::climate::{ClimateSampler, Parameter, ParameterList, ParameterPoint};
+use crate::generator::climate::{ClimateSampler, Parameter, ParameterList, ParameterPoint, TargetPoint, quantize_coord};
+use crate::volume::DensityVolume;
 
 pub enum BiomeSource {
     MultiNoise { params: ParameterList<String> },
@@ -15,6 +16,40 @@ pub enum BiomeSource {
 }
 
 impl BiomeSource {
+    /// Batch the six climate channels on a quart lattice (Y contiguous). The
+    /// caller supplies one extra sample on each face for Voronoi selection.
+    pub(crate) fn fill_quarts(&self, volume: &DensityVolume, climate: &ClimateSampler,
+        ctx: &mut SamplerContext, mut emit: impl FnMut(&str)) {
+        if let Self::MultiNoise { params } = self {
+            let channels = [&climate.temperature, &climate.humidity, &climate.continentalness,
+                &climate.erosion, &climate.depth, &climate.weirdness].map(|s| {
+                let mut values = vec![0.0; volume.size()];
+                s.sample_volume(ctx, &mut values, volume);
+                values
+            });
+            let height = volume.stride_z();
+            let mut column = Vec::with_capacity(height);
+            for start in (0..volume.size()).step_by(height) {
+                column.clear();
+                for i in start..start+height {
+                    let [temperature, humidity, continentalness, erosion, depth, weirdness] =
+                        channels.each_ref().map(|c| quantize_coord(c[i]));
+                    column.push(TargetPoint {temperature,humidity,continentalness,erosion,depth,weirdness});
+                }
+                params.resolve_column(&column, |name| emit(name));
+            }
+        } else {
+            for x in 0..volume.size_x {
+                for z in 0..volume.size_z {
+                    for y in 0..volume.size_y {
+                        emit(&self.get_noise_biome(volume.block_x(x)>>2, volume.block_y(y)>>2,
+                            volume.block_z(z)>>2, climate, ctx));
+                    }
+                }
+            }
+        }
+    }
+
     /// Loads the biome source for a dimension from a `world_preset` JSON.
     pub fn from_world_preset(
         data: &VanillaData,
@@ -196,20 +231,14 @@ impl BiomeSource {
         self.get_noise_biome(quart_x, min_quart_y + clamped, quart_z, climate, ctx)
     }
 
-    /// Variant of [`Self::get_biome_at_block`] that applies the
-    /// `NoiseBiomeChunk` quart Y clamp using the chunk's section range.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_biome_at_block_clamped(
-        &self,
+    /// 26.4.1 `BiomeManager.getNoiseBiomeAtQuart` 的 Voronoi 缩放：
+    /// 返回给定方块坐标对应的 quart 坐标（步长 4 格）。
+    pub fn quart_at_block(
         block_x: i32,
         block_y: i32,
         block_z: i32,
         biome_zoom_seed: i64,
-        chunk_min_section_y: i32,
-        chunk_sections: i32,
-        climate: &ClimateSampler,
-        ctx: &mut SamplerContext,
-    ) -> String {
+    ) -> (i32, i32, i32) {
         let abs_x = block_x - 2;
         let abs_y = block_y - 2;
         let abs_z = block_z - 2;
@@ -239,21 +268,40 @@ impl BiomeSource {
             }
         }
 
-        let qx = if best_i & 4 == 0 {
-            parent_x
-        } else {
-            parent_x + 1
-        };
-        let qy = if best_i & 2 == 0 {
-            parent_y
-        } else {
-            parent_y + 1
-        };
-        let qz = if best_i & 1 == 0 {
-            parent_z
-        } else {
-            parent_z + 1
-        };
+        (
+            if best_i & 4 == 0 {
+                parent_x
+            } else {
+                parent_x + 1
+            },
+            if best_i & 2 == 0 {
+                parent_y
+            } else {
+                parent_y + 1
+            },
+            if best_i & 1 == 0 {
+                parent_z
+            } else {
+                parent_z + 1
+            },
+        )
+    }
+
+    /// Variant of [`Self::get_biome_at_block`] that applies the
+    /// `NoiseBiomeChunk` quart Y clamp using the chunk's section range.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_biome_at_block_clamped(
+        &self,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+        biome_zoom_seed: i64,
+        chunk_min_section_y: i32,
+        chunk_sections: i32,
+        climate: &ClimateSampler,
+        ctx: &mut SamplerContext,
+    ) -> String {
+        let (qx, qy, qz) = Self::quart_at_block(block_x, block_y, block_z, biome_zoom_seed);
         self.get_noise_biome_clamped(
             qx,
             qy,
@@ -301,6 +349,13 @@ fn biome_fiddled_distance(
     distance_y: f64,
     distance_z: f64,
 ) -> f64 {
+    let [fiddle_x, fiddle_y, fiddle_z] = biome_fiddle(seed, quart_x, quart_y, quart_z);
+    (distance_z + fiddle_z).powi(2)
+        + (distance_y + fiddle_y).powi(2)
+        + (distance_x + fiddle_x).powi(2)
+}
+
+pub(crate) fn biome_fiddle(seed: i64, quart_x: i32, quart_y: i32, quart_z: i32) -> [f64; 3] {
     let mut fiddle_seed = seed;
     for coord in [quart_x, quart_y, quart_z, quart_x, quart_y, quart_z] {
         fiddle_seed = linear_congruential_next(fiddle_seed, coord as i64);
@@ -310,9 +365,7 @@ fn biome_fiddled_distance(
     let fiddle_y = get_fiddle(fiddle_seed);
     fiddle_seed = linear_congruential_next(fiddle_seed, seed);
     let fiddle_z = get_fiddle(fiddle_seed);
-    (distance_z + fiddle_z).powi(2)
-        + (distance_y + fiddle_y).powi(2)
-        + (distance_x + fiddle_x).powi(2)
+    [fiddle_x, fiddle_y, fiddle_z]
 }
 
 #[inline]

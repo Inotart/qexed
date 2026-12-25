@@ -8,7 +8,7 @@ mod codec;
 pub mod named;
 pub mod net;
 
-pub use named::{NbtIo, from_file, from_slice, from_slice_lossy, to_file, to_vec};
+pub use named::{NbtIo, from_file, from_slice, from_slice_lossy, to_file, to_vec, to_vec_canonical};
 pub mod nbt_serde;
 
 #[derive(Error, Debug)]

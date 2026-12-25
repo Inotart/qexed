@@ -1,0 +1,436 @@
+//! 将 `CoreSdk::generate_chunk` 返回的 26.4.1 命名 NBT 转为 779 区块载荷。
+
+use qexed_nbt::Tag;
+
+use crate::codec::{
+    CHUNK_HEIGHT, CHUNK_VOLUME, ChunkPacketInput, MIN_Y, SECTION_VOLUME, ceil_log2,
+    chunk_index, level_chunk_with_light_payload,
+};
+use crate::registry::{AIR_STATE_ID, Registry};
+
+#[derive(Debug)]
+pub struct ChunkData {
+    pub x: i32,
+    pub z: i32,
+    /// 长度 `CHUNK_VOLUME`，全局 26.4.1 方块状态 ID。
+    pub blocks: Vec<u32>,
+    /// 长度 `CHUNK_VOLUME`，全局 26.4.1 生物群系 ID。
+    pub biomes: Vec<u32>,
+    /// 按 `Heightmap.Types` ordinal 索引（0..=5）；发往客户端的是 1/4/5。
+    pub heightmaps: [Vec<i64>; 6],
+    /// 是否发生过玩家方块改动（卸载时保留脏区块，避免丢失改动）。
+    pub dirty: bool,
+}
+
+impl ChunkData {
+    pub fn from_nbt(nbt_bytes: &[u8], registry: &Registry) -> Result<Self, String> {
+        let (_, tag) = qexed_nbt::from_slice(nbt_bytes).map_err(|e| e.to_string())?;
+        let root = match tag {
+            Tag::Compound(m) => m,
+            _ => return Err("chunk NBT root is not a compound".into()),
+        };
+        let x = match root.get("xPos") {
+            Some(Tag::Int(v)) => *v,
+            _ => return Err("chunk NBT missing xPos".into()),
+        };
+        let z = match root.get("zPos") {
+            Some(Tag::Int(v)) => *v,
+            _ => return Err("chunk NBT missing zPos".into()),
+        };
+
+        let mut blocks = vec![AIR_STATE_ID as u32; CHUNK_VOLUME];
+        let mut biomes = vec![0u32; CHUNK_VOLUME];
+        let Tag::List(_, sections) = root
+            .get("sections")
+            .ok_or_else(|| "chunk NBT missing sections".to_string())?
+        else {
+            return Err("chunk NBT sections is not a list".into());
+        };
+        for sec in sections.iter() {
+            let Tag::Compound(sm) = sec else { continue };
+            let sy = match sm.get("Y") {
+                Some(Tag::Byte(v)) => *v as i32,
+                Some(Tag::Int(v)) => *v,
+                _ => continue,
+            };
+            let sec_min_y = sy << 4;
+            if sec_min_y < MIN_Y || sec_min_y >= MIN_Y + CHUNK_HEIGHT {
+                continue;
+            }
+            let sec_base = ((sec_min_y - MIN_Y) as usize) * 256;
+
+            if let Some(Tag::Compound(bs)) = sm.get("block_states") {
+                let palette = match bs.get("palette") {
+                    Some(Tag::List(_, p)) => p,
+                    _ => return Err("missing block_states.palette".into()),
+                };
+                let mut p_ids = Vec::with_capacity(palette.len());
+                for entry in palette.iter() {
+                    let name = palette_string(entry)
+                        .ok_or_else(|| "bad block state palette entry".to_string())?;
+                    let id = registry
+                        .block_state_id(&name)
+                        .ok_or_else(|| format!("unknown 26.4.1 block state {name}"))?;
+                    p_ids.push(id);
+                }
+                let entries = if p_ids.len() <= 1 {
+                    vec![0u32; SECTION_VOLUME]
+                } else {
+                    let bits = ceil_log2(p_ids.len()).max(4);
+                    let per_long = 64 / bits;
+                    let mask = (1u64 << bits) - 1;
+                    let Tag::LongArray(words) = bs
+                        .get("data")
+                        .ok_or_else(|| "missing block_states.data".to_string())?
+                    else {
+                        return Err("block_states.data is not a long array".into());
+                    };
+                    let mut out = Vec::with_capacity(SECTION_VOLUME);
+                    for &word in words.iter() {
+                        let w = word as u64;
+                        for k in 0..per_long as usize {
+                            out.push(((w >> (k as u32 * bits)) & mask) as u32);
+                        }
+                    }
+                    out.truncate(SECTION_VOLUME);
+                    out
+                };
+                for (i, &p) in entries.iter().enumerate() {
+                    if let Some(&global_id) = p_ids.get(p as usize) {
+                        blocks[sec_base + i] = global_id;
+                    }
+                }
+            }
+
+            if let Some(Tag::Compound(biomes_tag)) = sm.get("biomes") {
+                let palette = match biomes_tag.get("palette") {
+                    Some(Tag::List(_, p)) => p,
+                    _ => return Err("missing biomes.palette".into()),
+                };
+                let mut p_ids = Vec::with_capacity(palette.len());
+                for entry in palette.iter() {
+                    let name = palette_string(entry)
+                        .ok_or_else(|| "bad biome palette entry".to_string())?;
+                    let id = registry
+                        .biome_id(&name)
+                        .ok_or_else(|| format!("unknown 26.4.1 biome {name}"))?;
+                    p_ids.push(id);
+                }
+                let entries = if p_ids.len() <= 1 {
+                    vec![0u32; SECTION_VOLUME]
+                } else {
+                    let bits = ceil_log2(p_ids.len());
+                    let per_long = 64 / bits;
+                    let mask = (1u64 << bits) - 1;
+                    let Tag::LongArray(words) = biomes_tag
+                        .get("data")
+                        .ok_or_else(|| "missing biomes.data".to_string())?
+                    else {
+                        return Err("biomes.data is not a long array".into());
+                    };
+                    let mut out = Vec::with_capacity(SECTION_VOLUME);
+                    for &word in words.iter() {
+                        let w = word as u64;
+                        for k in 0..per_long as usize {
+                            out.push(((w >> (k as u32 * bits)) & mask) as u32);
+                        }
+                    }
+                    out.truncate(SECTION_VOLUME);
+                    out
+                };
+                for (i, &p) in entries.iter().enumerate() {
+                    if let Some(&global_id) = p_ids.get(p as usize) {
+                        biomes[sec_base + i] = global_id;
+                    }
+                }
+            }
+        }
+
+        let mut heightmaps: [Vec<i64>; 6] = std::array::from_fn(|_| Vec::new());
+        if let Some(Tag::Compound(hms)) = root.get("Heightmaps") {
+            for (name, ordinal) in [
+                ("WORLD_SURFACE", 1usize),
+                ("MOTION_BLOCKING", 4),
+                ("MOTION_BLOCKING_NO_LEAVES", 5),
+            ] {
+                if let Some(Tag::LongArray(words)) = hms.get(name) {
+                    heightmaps[ordinal] = words.to_vec();
+                }
+            }
+        }
+
+        Ok(Self {
+            x,
+            z,
+            blocks,
+            biomes,
+            heightmaps,
+            dirty: false,
+        })
+    }
+
+    pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        chunk_index(x, y, z).map(|i| self.blocks[i])
+    }
+
+    /// 修改方块并同步重算 3 个发往客户端的高度图。
+    pub fn set_block(&mut self, x: i32, y: i32, z: i32, state_id: u32) -> bool {
+        let Some(idx) = chunk_index(x, y, z) else {
+            return false;
+        };
+        if self.blocks[idx] == state_id {
+            return false;
+        }
+        self.blocks[idx] = state_id;
+        self.dirty = true;
+        self.recompute_heightmaps();
+        true
+    }
+
+    fn recompute_heightmaps(&mut self) {
+        let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
+        let per_long = 64 / bits as usize;
+        let mut values: [Vec<u32>; 3] = std::array::from_fn(|_| vec![0u32; 256]); // WORLD_SURFACE, MOTION_BLOCKING, MOTION_BLOCKING_NO_LEAVES
+        for z in 0..16usize {
+            for x in 0..16usize {
+                let col = z * 16 + x;
+                for y in (MIN_Y..MIN_Y + CHUNK_HEIGHT).rev() {
+                    let state = self.blocks[((y - MIN_Y) as usize * 256) + col];
+                    if state == AIR_STATE_ID as u32 {
+                        continue;
+                    }
+                    let height = (y + 1 - MIN_Y) as u32;
+                    values[0][col] = height;
+                    values[1][col] = height;
+                    values[2][col] = height;
+                    break;
+                }
+            }
+        }
+        for (values, ordinal) in values.iter().zip([1usize, 4, 5]) {
+            let mut packed = Vec::with_capacity((256 + per_long - 1) / per_long);
+            for start in (0..256).step_by(per_long) {
+                let mut word = 0u64;
+                for k in 0..per_long {
+                    if let Some(&v) = values.get(start + k) {
+                        word |= (v as u64) << (k as u32 * bits);
+                    }
+                }
+                packed.push(word as i64);
+            }
+            self.heightmaps[ordinal] = packed;
+        }
+    }
+
+    pub fn level_chunk_with_light_payload(&self) -> Vec<u8> {
+        level_chunk_with_light_payload(&ChunkPacketInput {
+            chunk_x: self.x,
+            chunk_z: self.z,
+            blocks: &self.blocks,
+            biomes: &self.biomes,
+            heightmaps: &[
+                (1, &self.heightmaps[1]),
+                (4, &self.heightmaps[4]),
+                (5, &self.heightmaps[5]),
+            ],
+            registry: Registry::get(),
+        })
+    }
+
+    /// 编码为 26.4.1 命名 NBT 区块（可被 [`Self::from_nbt`] 重新解析，用于 `.mca` 持久化）。
+    pub fn to_nbt(&self, registry: &Registry) -> Tag {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        fn compound(entries: Vec<(&str, Tag)>) -> Tag {
+            let mut map = HashMap::new();
+            for (k, v) in entries {
+                map.insert(k.to_string(), v);
+            }
+            Tag::Compound(Arc::new(map))
+        }
+
+        fn int_list(header: u8, items: Vec<Tag>) -> Tag {
+            Tag::List(
+                qexed_nbt::ListHeader {
+                    tag_id: header,
+                    length: items.len() as i32,
+                },
+                Arc::from(items),
+            )
+        }
+
+        fn block_palette_entry(state_name: &str) -> Tag {
+            let (base, props) = match state_name.split_once('[') {
+                Some((base, rest)) => (base, Some(rest.trim_end_matches(']'))),
+                None => (state_name, None),
+            };
+            let mut entries = vec![("Name", Tag::String(Arc::from(base)))];
+            if let Some(props) = props {
+                let mut map = HashMap::new();
+                for pair in props.split(',') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        map.insert(k.to_string(), Tag::String(Arc::from(v)));
+                    }
+                }
+                if !map.is_empty() {
+                    entries.push(("Properties", Tag::Compound(Arc::new(map))));
+                }
+            }
+            compound(entries)
+        }
+
+        fn pack_indices(indices: &[u32], bits: u32) -> Vec<i64> {
+            let per_long = 64 / bits as usize;
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let mut out = Vec::with_capacity((indices.len() + per_long - 1) / per_long);
+            for chunk in indices.chunks(per_long) {
+                let mut word = 0u64;
+                for (k, &idx) in chunk.iter().enumerate() {
+                    word |= ((idx as u64) & mask) << (k as u32 * bits);
+                }
+                out.push(word as i64);
+            }
+            out
+        }
+
+        let sections_meta: Vec<(i8, usize)> = (0..(CHUNK_HEIGHT / 16))
+            .map(|i| (((MIN_Y >> 4) + i as i32) as i8, i as usize))
+            .collect();
+        let mut sections = Vec::with_capacity(sections_meta.len());
+        for (sy, sec_idx) in sections_meta {
+            let base = sec_idx * SECTION_VOLUME;
+            let block_slice = &self.blocks[base..base + SECTION_VOLUME];
+            let biome_slice = &self.biomes[base..base + SECTION_VOLUME];
+
+            let mut b_palette: Vec<u32> = Vec::new();
+            let mut b_lookup: HashMap<u32, u32> = HashMap::new();
+            let mut b_indices = Vec::with_capacity(SECTION_VOLUME);
+            for &state in block_slice {
+                let idx = *b_lookup.entry(state).or_insert_with(|| {
+                    b_palette.push(state);
+                    (b_palette.len() - 1) as u32
+                });
+                b_indices.push(idx);
+            }
+            let b_names: Vec<Tag> = b_palette
+                .iter()
+                .map(|&id| {
+                    let name = registry
+                        .block_state_name(id)
+                        .unwrap_or("minecraft:air");
+                    block_palette_entry(name)
+                })
+                .collect();
+            let mut bs_entries = vec![("palette", int_list(10, b_names))];
+            if b_palette.len() > 1 {
+                let bits = ceil_log2(b_palette.len()).max(4);
+                let packed = pack_indices(&b_indices, bits);
+                bs_entries.push(("data", Tag::LongArray(Arc::from(packed))));
+            }
+            let block_states = compound(bs_entries);
+
+            let mut biome_palette: Vec<u32> = Vec::new();
+            let mut biome_lookup: HashMap<u32, u32> = HashMap::new();
+            let mut biome_indices = Vec::with_capacity(SECTION_VOLUME);
+            for &biome in biome_slice {
+                let idx = *biome_lookup.entry(biome).or_insert_with(|| {
+                    biome_palette.push(biome);
+                    (biome_palette.len() - 1) as u32
+                });
+                biome_indices.push(idx);
+            }
+            let biome_names: Vec<Tag> = biome_palette
+                .iter()
+                .map(|&id| {
+                    let name = registry.biome_name(id).unwrap_or("minecraft:plains");
+                    Tag::String(Arc::from(name))
+                })
+                .collect();
+            let mut bio_entries = vec![("palette", int_list(8, biome_names))];
+            if biome_palette.len() > 1 {
+                let bits = ceil_log2(biome_palette.len()).max(1);
+                let packed = pack_indices(&biome_indices, bits);
+                bio_entries.push(("data", Tag::LongArray(Arc::from(packed))));
+            }
+            let biomes = compound(bio_entries);
+
+            sections.push(compound(vec![
+                ("Y", Tag::Byte(sy)),
+                ("block_states", block_states),
+                ("biomes", biomes),
+            ]));
+        }
+
+        let mut hm_entries = Vec::new();
+        for (name, ordinal) in [
+            ("WORLD_SURFACE", 1usize),
+            ("MOTION_BLOCKING", 4),
+            ("MOTION_BLOCKING_NO_LEAVES", 5),
+        ] {
+            if !self.heightmaps[ordinal].is_empty() {
+                hm_entries.push((
+                    name,
+                    Tag::LongArray(Arc::from(self.heightmaps[ordinal].clone())),
+                ));
+            }
+        }
+
+        compound(vec![
+            ("DataVersion", Tag::Int(5141)),
+            ("xPos", Tag::Int(self.x)),
+            ("zPos", Tag::Int(self.z)),
+            ("yPos", Tag::Int(MIN_Y)),
+            ("status", Tag::String(Arc::from("minecraft:full"))),
+            ("LastUpdate", Tag::Int(0)),
+            ("sections", int_list(10, sections)),
+            ("Heightmaps", compound(hm_entries)),
+        ])
+    }
+
+    /// 命名 NBT 字节（无 gzip，直接写入 `.mca` 的 zlib 载荷前）。
+    pub fn to_nbt_bytes(&self, registry: &Registry) -> Result<Vec<u8>, String> {
+        qexed_nbt::to_vec("", &self.to_nbt(registry)).map_err(|e| e.to_string())
+    }
+}
+
+fn palette_string(entry: &Tag) -> Option<String> {
+    let mut tag = entry;
+    while let Tag::Compound(m) = tag {
+        if m.len() == 1 {
+            if let Some(inner) = m.get("") {
+                tag = inner;
+                continue;
+            }
+        }
+        break;
+    }
+    match tag {
+        Tag::String(s) => Some(s.to_string()),
+        Tag::Compound(m) => {
+            let name = m.get("id").or_else(|| m.get("Name"))?;
+            let Tag::String(n) = name else { return None };
+            let mut s = n.to_string();
+            if let Some(Tag::Compound(props)) = m.get("properties").or_else(|| m.get("Properties")) {
+                let mut keys: Vec<_> = props.keys().collect();
+                keys.sort();
+                if !keys.is_empty() {
+                    s.push('[');
+                    for (i, k) in keys.iter().enumerate() {
+                        if i > 0 {
+                            s.push(',');
+                        }
+                        if let Some(Tag::String(v)) = props.get(*k) {
+                            s.push_str(k);
+                            s.push('=');
+                            s.push_str(v);
+                        }
+                    }
+                    s.push(']');
+                }
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}

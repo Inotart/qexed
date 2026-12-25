@@ -234,6 +234,7 @@ where
 /// - `on_play_enter` 在基线帧发送前调用，可改写/追加/删除基线帧；
 /// - `tick_interval` 返回 `Some` 时驱动周期 tick（`on_tick` 返回本 tick 要发送的帧）；
 /// - `on_clientbound` / `on_serverbound` 过滤双向 779 权威 Play 帧；
+/// - `on_serverbound_reply` 在入站帧后立即返回要发出的 779 权威出站帧；
 /// - `on_play_exit` 在离开 Play 时调用一次。
 ///
 /// 传入 [`NoopPlayHooks`] 时与 [`handle_play`] 行为完全一致（不驱动 tick、不改写帧）。
@@ -255,6 +256,7 @@ where
     sink.flush().await?;
 
     let result = play_loop(packets, sink, profile, protocol, settings, hooks).await;
+    hooks.on_play_exit_profile(protocol, profile);
     hooks.on_play_exit(protocol);
     result
 }
@@ -297,7 +299,13 @@ where
                 Ok(Err(_)) => return Ok(()),
                 Ok(Ok(Some(mut frame))) => {
                     // 尚未实现 Play 业务包处理；保持连接直至客户端断开或超时。
-                    let _ = hooks.on_serverbound(protocol, &mut frame);
+                    if hooks.on_serverbound(protocol, &mut frame) {
+                        let replies = hooks.on_serverbound_reply(protocol, profile, &mut frame);
+                        if !replies.is_empty() {
+                            send_play_frames(sink, protocol, replies, hooks).await?;
+                            sink.flush().await?;
+                        }
+                    }
                 }
             }
         }
@@ -315,6 +323,9 @@ where
         if now >= next_tick {
             tick += 1;
             let frames = hooks.on_tick(protocol, tick, profile);
+            if !frames.is_empty() || hooks.pending_work() {
+                last_activity = tokio::time::Instant::now();
+            }
             send_play_frames(sink, protocol, frames, hooks).await?;
             sink.flush().await?;
             next_tick = tokio::time::Instant::now() + interval;
@@ -327,7 +338,13 @@ where
             Ok(Err(_)) => return Ok(()),
             Ok(Ok(Some(mut frame))) => {
                 last_activity = tokio::time::Instant::now();
-                let _ = hooks.on_serverbound(protocol, &mut frame);
+                if hooks.on_serverbound(protocol, &mut frame) {
+                    let replies = hooks.on_serverbound_reply(protocol, profile, &mut frame);
+                    if !replies.is_empty() {
+                        send_play_frames(sink, protocol, replies, hooks).await?;
+                        sink.flush().await?;
+                    }
+                }
             }
         }
     }

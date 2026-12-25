@@ -1,0 +1,193 @@
+//! 将 [`PlayWorld`] 接入 [`PlayHooks`]（向后兼容的即时回复钩子）。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+use qexed_packet::net_types::GameProfile;
+use qexed_play::PlayHooks;
+
+use crate::codec::{
+    keep_alive_payload, player_info_latency_payload, read_i64_be, split_inbound,
+    PACKET_KEEP_ALIVE, PACKET_PLAYER_INFO_UPDATE, SERVERBOUND_KEEP_ALIVE,
+};
+use crate::world::{PlayWorld, ReplyFrames};
+
+/// 779 KeepAlive 往返状态：发出 id 时记录时刻，收到客户端回包后计算 RTT 并回写延迟。
+#[derive(Default)]
+struct KeepAliveState {
+    next_id: AtomicI64,
+    pending: Mutex<HashMap<i64, Instant>>,
+    last_rtt_ms: AtomicI64,
+}
+
+impl KeepAliveState {
+    fn begin(&self) -> i64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(id, Instant::now());
+            // 防止客户端断开后 pending 无限增长。
+            if pending.len() > 32 {
+                pending.retain(|_, sent| sent.elapsed() < Duration::from_secs(60));
+            }
+        }
+        id
+    }
+
+    fn ack(&self, id: i64) -> Option<i32> {
+        let sent = self.pending.lock().ok()?.remove(&id)?;
+        let rtt = sent.elapsed().as_millis().min(i32::MAX as u128) as i32;
+        self.last_rtt_ms.store(rtt as i64, Ordering::Relaxed);
+        Some(rtt)
+    }
+
+    pub fn last_rtt_ms(&self) -> i64 {
+        self.last_rtt_ms.load(Ordering::Relaxed)
+    }
+}
+
+/// 779 原生 Play 世界钩子；仅对协议 779 生效，旧协议保持原基线零回归。
+#[derive(Clone)]
+pub struct PlayWorldHooks {
+    world: std::sync::Arc<PlayWorld>,
+    keep_alive: Arc<KeepAliveState>,
+}
+
+impl PlayWorldHooks {
+    pub fn new(world: std::sync::Arc<PlayWorld>) -> Self {
+        Self {
+            world,
+            keep_alive: Arc::new(KeepAliveState::default()),
+        }
+    }
+
+    pub fn world(&self) -> &Arc<PlayWorld> {
+        &self.world
+    }
+
+    /// 最近一次 KeepAlive 往返延迟（毫秒）；未收到回包时为 0。
+    pub fn last_rtt_ms(&self) -> i64 {
+        self.keep_alive.last_rtt_ms()
+    }
+}
+
+impl PlayHooks for PlayWorldHooks {
+    fn on_play_enter(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        baseline: &mut Vec<(&'static str, Vec<u8>)>,
+    ) {
+        if protocol == 779 {
+            baseline.extend(
+                self.world
+                    .spawn_frames_for(&profile.uuid, &profile.username),
+            );
+        }
+    }
+
+    /// 后台地形线程产出就绪后按 tick 批量下发，避免入服与移动被地形生成阻塞。
+    fn tick_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(40))
+    }
+
+    fn on_tick(
+        &self,
+        protocol: i32,
+        tick: u64,
+        profile: &GameProfile,
+    ) -> ReplyFrames {
+        if protocol != 779 {
+            return Vec::new();
+        }
+        let mut out = self.world.on_tick_for(&profile.uuid, tick);
+        // 40ms/tick：进服 5s 后首次 keepalive，之后每 15s 一次，用于存活检测与 ping 测量。
+        if tick == 125 || (tick > 125 && (tick - 125) % 375 == 0) {
+            let id = self.keep_alive.begin();
+            out.push((PACKET_KEEP_ALIVE, keep_alive_payload(id)));
+        }
+        out
+    }
+
+    fn on_serverbound_reply(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        frame: &mut BytesMut,
+    ) -> ReplyFrames {
+        if protocol != 779 {
+            return Vec::new();
+        }
+        let mut out = self.world.handle_inbound_for(&profile.uuid, frame);
+        if let Some((id, payload)) = split_inbound(frame) {
+            if id == SERVERBOUND_KEEP_ALIVE {
+                let mut pos = 0;
+                if let Some(ack_id) = read_i64_be(payload, &mut pos) {
+                    if let Some(rtt) = self.keep_alive.ack(ack_id) {
+                        let mut uuid = [0_u8; 16];
+                        uuid.copy_from_slice(profile.uuid.as_bytes());
+                        out.push((
+                            PACKET_PLAYER_INFO_UPDATE,
+                            player_info_latency_payload(&uuid, &profile.username, rtt),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
+        if protocol == 779 {
+            self.world.on_exit(&profile.uuid);
+        }
+    }
+
+    fn pending_work(&self) -> bool {
+        self.world.pending_count() > 0 || self.world.ready_len() > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::write_varint;
+
+    #[test]
+    fn player_info_latency_payload_matches_official_action_order() {
+        let uuid = [0x11_u8; 16];
+        let payload = player_info_latency_payload(&uuid, "QexedProbe", 42);
+        let mut pos = 0;
+        assert_eq!(payload[pos], 25); // writeFixedBitSet(8) -> 1 byte
+        pos += 1;
+        assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(1));
+        assert_eq!(&payload[pos..pos + 16], &uuid);
+        pos += 16;
+        let name_len = crate::codec::read_varint(&payload, &mut pos).unwrap() as usize;
+        assert_eq!(&payload[pos..pos + name_len], b"QexedProbe");
+        pos += name_len;
+        assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(0));
+        assert_eq!(payload[pos], 1);
+        pos += 1;
+        assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(42));
+    }
+
+    #[test]
+    fn keep_alive_state_tracks_roundtrip() {
+        let state = KeepAliveState::default();
+        let id = state.begin();
+        assert_eq!(state.last_rtt_ms(), 0);
+        assert_eq!(state.ack(id), Some(0));
+        assert_eq!(state.ack(id), None);
+
+        let mut frame = Vec::new();
+        write_varint(&mut frame, SERVERBOUND_KEEP_ALIVE);
+        frame.extend_from_slice(&keep_alive_payload(id));
+        let binding = BytesMut::from(frame.as_slice());
+        let (got_id, payload) = split_inbound(&binding).unwrap();
+        assert_eq!(got_id, SERVERBOUND_KEEP_ALIVE);
+        assert_eq!(read_i64_be(payload, &mut 0), Some(id));
+    }
+}

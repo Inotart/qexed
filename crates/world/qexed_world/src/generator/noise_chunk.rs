@@ -90,7 +90,6 @@ pub struct NoiseChunk {
     pub aquifer: Aquifer,
     density_buffer: Vec<f32>,
     column_max_ys: Vec<i32>,
-    mutable_column: NoiseColumn,
 }
 
 impl NoiseChunk {
@@ -111,13 +110,11 @@ impl NoiseChunk {
                     Self::find_column_max_y(&volume, x, z, &density_buffer, &mut aquifer, ctx);
             }
         }
-        let mutable_column = NoiseColumn::new(volume.min_block_y, volume.size_y as usize);
         Self {
             volume,
             aquifer,
             density_buffer,
             column_max_ys,
-            mutable_column,
         }
     }
 
@@ -135,6 +132,17 @@ impl NoiseChunk {
         for y in (0..volume.size_y).rev() {
             let block_y = volume.block_y(y);
             let density = density_buffer[index];
+            if density > 0.0 {
+                aquifer.should_schedule_fluid_update = false;
+                return y;
+            }
+            if aquifer.is_obviously_air_above(block_y) {
+                aquifer.should_schedule_fluid_update = false;
+                if y > 0 {
+                    index -= 1;
+                }
+                continue;
+            }
             let substance =
                 aquifer.compute_substance(block_x, block_y, block_z, density as f64, ctx);
             if substance != AIR {
@@ -156,14 +164,38 @@ impl NoiseChunk {
     }
 
     pub fn prepare_column(&mut self, x: i32, z: i32, ctx: &mut SamplerContext) -> NoiseColumn {
+        let mut column = NoiseColumn::new(self.volume.min_block_y, self.volume.size_y as usize);
+        self.fill_column(x, z, ctx, &mut column);
+        column
+    }
+
+    pub fn fill_column(
+        &mut self,
+        x: i32,
+        z: i32,
+        ctx: &mut SamplerContext,
+        column: &mut NoiseColumn,
+    ) {
         let max_y = self.get_column_max_y(x, z);
         let grad_x = self.get_column_max_y((x + 1).min(self.volume.size_x - 1), z)
             - self.get_column_max_y((x - 1).max(0), z);
         let grad_z = self.get_column_max_y(x, (z + 1).min(self.volume.size_z - 1))
             - self.get_column_max_y(x, (z - 1).max(0));
-        let column = &mut self.mutable_column;
-        column.blocks.fill(AIR);
-        column.fluid_updates.fill(false);
+        let size_y = self.volume.size_y as usize;
+        if column.blocks.len() != size_y {
+            column.blocks.resize(size_y, AIR);
+        }
+        if column.fluid_updates.len() != size_y {
+            column.fluid_updates.resize(size_y, false);
+        }
+        column.min_block_y = self.volume.min_block_y;
+        let old_top = column.top_index_y.min(size_y as i32 - 1);
+        let clear_top = max_y.max(old_top);
+        if clear_top >= 0 {
+            let end = (clear_top + 1) as usize;
+            column.blocks[..end].fill(AIR);
+            column.fluid_updates[..end].fill(false);
+        }
         column.top_index_y = max_y;
         column.surface_gradient_x = grad_x;
         column.surface_gradient_z = grad_z;
@@ -174,6 +206,11 @@ impl NoiseChunk {
             let block_y = self.volume.block_y(y);
             let density = self.density_buffer[density_index];
             density_index += 1;
+            if density > 0.0 {
+                self.aquifer.should_schedule_fluid_update = false;
+                column.blocks[y as usize] = SOLID;
+                continue;
+            }
             let substance =
                 self.aquifer
                     .compute_substance(block_x, block_y, block_z, density as f64, ctx);
@@ -184,6 +221,5 @@ impl NoiseChunk {
                 }
             }
         }
-        self.mutable_column.clone()
     }
 }

@@ -1,0 +1,15 @@
+# 默认原版世界生成插件清单（内嵌于 `qexed_world_plugin`）。
+id = "qexed.world.vanilla"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_world_plugin::VanillaWorldPlugin"
+
+[provides]
+services = ["qexed:chunk_source"]
+
+[capabilities]
+"fs.read" = ["assets/vanilla/**", "data/**"]
+env = ["QEXED_WORLD_DATA", "QEXED_WORLD_SEED", "QEXED_WORLD_PRESET", "QEXED_WORLD_DIMENSION"]
+net = false
+tick_budget_ms = 50.0

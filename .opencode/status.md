@@ -1,10 +1,77 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）+ 自动化测试工具加固：真实窗口探针与自动诊断（M16）+ Play 阶段 keepalive/ping 与真实客户端自动移动加载区块（M17）+ 真实客户端区块光数据/流体计数/视距修复与画面证据（M18）+ 走图地形消失根因与 quart 缓存优化（M19）+ 区块生成性能对标原版 26.4.1（M20）全部完成
 
-- status: completed
+- status: completed（M20）
+- M20：两轮生成热路径优化后，三轮交替实测 Rust `mean 16.828–17.599 ms`（56.82–59.42 chunks/s）对比同机原版 26.4.1 Java `mean 35.084–38.171 ms`（26.20–28.50 chunks/s），heights 全为 16105；52 块 canonical NBT 指纹与 `4dae2f4e4` 基线零差异；真实客户端隔离冷跑（`127.0.0.1:25581`，`m20_cold2`）满载 49 块约 1.0s、144 采样无崩溃/无真实包错误；`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（130 套件）、`qexed_bench all --strict` 8 项 `STRICT_OK`。详见 `.opencode/docs/plugin-system-design.md` §24.9 与 `.opencode/context.md`。
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
 - M8 追加目标：按 `.opencode/docs/plugin-system-design.md` 在现有代码中预留默认零行为变化的插件 hook（内核基础 crate、网络包钩子、Status/Login/Configuration/Play 阶段钩子、连接入口钩子、世界生成钩子、插件配置/数据路径、转译跳扩展点），为后续「万物皆插件」实现铺路。
 - M9 追加目标：实现插件系统 v1（T0 静态插件运行时、多插件钩子聚合、统一冷事件、示例插件与 `qexed_server` 入口），保持 54 协议行为与既有测试零回退。
 - M10 追加目标：按 §17.4 优先级 2 实现 Core SDK v1（行为槽、批量 ABI、注册表写、引擎服务、命令缓冲、熔炉批处理）与 3 个基准插件 + `qexed_bench`，证明 5 大性能场景中的可落地部分（场景 1/3/4/5；场景 2 Bukkit 转译层需 JVM 桥，如实标注未证明）。
+- M11 追加目标：将 `qexed_world` 作为默认 T0 静态插件接入（`qexed.world.vanilla`），默认原版地形（官方 26.4.1 数据包、`minecraft:normal` / `minecraft:overworld`、seed `12345`），支持其他插件热替换区块引擎与卸载自动回退；`qexed_server` 默认启用。
+- M12 追加目标：推进 Play 阶段，使玩家可以放置和破坏方块；由 `CoreSdk` 当前区块引擎驱动 26.4.1（779）原生可玩世界，官方映射 codec 逐字节验证，54 协议零回归。
+- M13 追加目标：推进「走遍地图都能正常加载」，实现动态流式加载/卸载；修复真实 26.4.1 PCL 客户端进服 `No value with id 135`（`LevelChunkSection.readBiomes`）崩溃，补齐官方 section 级验证。
+- M14 追加目标：启动真正的 `net.minecraft.client.main.Main` 进程，用 `-javaagent` 注入钩子拦截 GUI、监听全部包事件并捕获报错，端到端复验 M13 修复。
+
+- M18 追加目标：修复真实 26.4.1 客户端进服后的区块光数据、流体计数与默认视距，与旧版/官方 26.4.1 线格式对齐，并用官方 codec 与客户端内探针/完整窗口截图确认地形正常渲染，保持 54 协议零回退。
+
+## M18 真实客户端区块光数据/流体计数/视距修复与画面证据
+
+- 根因与修复（`crates/status/qexed_play_world`）：
+  - `codec.rs` 原 `empty_light_data()`（6 个零字节）导致 26.4.1 `ClientLevel.queueLightUpdate` 不填充天空光；改为 `static_light_data()`，按旧版 `light_for_mode(Static)`（sky=15、block=0）与 26.4.1 `ByteBufCodecs.BIT_SET` 格式编码 24 个 section 全 0xff 天空光（每节 2048B）、空方块光更新，共 49213B。
+  - `LevelChunkSection.fluidCount` 原硬编码 0；`registry.rs` 新增 `fluid_states`/`is_fluid`（水/熔岩/气泡柱/海带/海草及 `waterlogged=true`），`nbt_chunk.rs` 传入 `Registry::get()`，按 section 真实计数（对齐旧版 `has_fluid`）。
+  - `world.rs` 默认视距由 1 改为 3，对齐旧版 `World::default().view_distance = 3`。
+- 官方 codec 验证：`DecodeChunk.java` 用 `joined-26.4.1.jar` 解码 `level_chunk_with_light_payload` 输出 `DECODE_OK x=0 z=0 remaining=0`，24 section 全部对齐 `LEFT=0`，光数据 `skyY={0..23} blockY={} emptySkyY={} emptyBlockY={0..23} skyUpdates=24 blockUpdates=0`。
+- 客户端内探针证据（临时诊断 Agent，工作树外）：`pos=(8.5, 63.0, 8.5) sections=24 sec7Air=false sec7(8,14,8)=Block{minecraft:water}[level=0] sec6(8,15,8)=Block{minecraft:stone} eyePos=(8.5, 64.62000000476837, 8.5) loadedChunks=49`；出生区块 (0,0) 为海洋（`LAND_COLUMNS=0`），故画面为海水+水下地形+天空/云，非区块未解码。按物理 DPI 完整截取窗口可见水面、水下地形、天空与云、快捷栏及手持方块（`C:\Users\12198\AppData\Local\Temp\opencode\pcl_25580_dpiaware\dpiaware_small.jpg`）。此前「只看到天空与云」还有截图受 150% DPI 缩放仅截到窗口上半部分、以及默认视距 1 雾化过近的因素。
+- 验证：`cargo test -p qexed_play_world --lib` 10 passed（新增 `static_light_data_matches_26_4_1_bit_set_and_sky_arrays`、`fluid_state_flags_match_old_servers_has_fluid`）；`cargo test -p qexed_play_world --tests` 2 passed；`cargo test -p qexed_server --test play_break_place` 3 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`（`final_m18.log`）。release 服务重建并监听 `127.0.0.1:25580`（PID 87660）。
+
+## M17 Play 阶段 keepalive/ping 与真实客户端自动移动加载区块结果与证据
+
+- 服务端：`qexed_play_world::codec` 按官方映射实现 `keep_alive_payload`（8B 大端）与 `player_info_latency_payload`（固定位集 1 字节 25 + 真实 RTT）；`PlayWorldHooks::KeepAliveState` 进服 5s 首次、每 15s 发 `ClientboundKeepAlivePacket(46)`，收到 `ServerboundKeepAlivePacket(28)` 后回写 `ClientboundPlayerInfoUpdatePacket(72)`，仅协议 779 生效。
+- 测试工具：Agent `autoWalk=<步数>` + `walkTimeout=<ms>` 在 `ServerboundPlayerLoadedPacket` 后经 `Minecraft.execute`/`LocalPlayer.setPos` 逐块移动，走真实 `ServerboundMovePlayerPacket` 路径，等新中心区块到达再推进；`AgentReport` 增 `auto_walk_steps`/`auto_walk_done`/`move_player_outs`/`keep_alives_sent`/`keep_alive_acks`/`player_info_updates`。
+- 验证：`cargo test -p qexed_play_world --lib` 8 passed（含 `moving_center_streams_new_chunks_and_unloads_old_ones`）；`cargo test -p qexed_server --test play_break_place` 3 passed（`real client walk agent: outcome=player_loaded events=787 enter=127 out=568 chunks=6 loaded=2 ... auto_walk_steps=2 auto_walk_done=true move_outs=27 keepalives=2 keepalive_acks=2 player_info_updates=4 errors=57 crashes=0 uncaught=0`，`agent_e2e_walk_keepalive_final.log`）；`cargo check --workspace --all-targets`=0（`check_m17.log`）；`cargo test --workspace`=0（`workspace_test_m17.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m17.log`）。默认原版单区块生成约 9–10s（debug/release 相近）。
+
+## M16 测试工具加固结果与证据
+
+- 窗口探针：Agent 默认 `guiMode=none`（保留真实 SDL 窗口与渲染，仅跳过新手引导屏），`Window.show()` 插桩发 `window_shown`（含 SDL `handle`、`width x height`、`framebuffer` 尺寸），noop 路径发 `window_suppressed`；新增 `client_loaded` 与 `ClientboundGameEventPacket type=<NAME>` 语义字段。
+- 自动诊断：`AgentReport` 增加 `window_shown` / `window_suppressed` / `window_detail` / `attempts`，`ok` 要求真实窗口有效且 `player_loaded > 0`；`diagnose_events()` 按「窗口 → 启动/资源加载 → 连接/收包 → LEVEL_CHUNKS_LOAD_START(13) → loadingPacketsReceived → setClientLoaded(true) → ServerboundPlayerLoadedPacket」给出具体根因；仅对 Windows SDL/Vulkan 启动阶段卡死自动重试一次。5 个纯函数单元测试覆盖各分支。
+- 验证：`cargo test -p qexed_protocol_test --lib client_agent` 5 passed；`cargo test -p qexed_server --test play_break_place` 2 passed（`outcome=player_loaded events=224 enter=105 out=40 chunks=2 loaded=2 client_loaded=true level_load_started=1 game_events=["LEVEL_CHUNKS_LOAD_START", "LEVEL_CHUNKS_LOAD_START"] gui_blocks=1 attempts=1 window=1 window_suppressed=0 window_detail="...handle=2149654695696 size=854x480 fb=854x480" errors=49 crashes=0 uncaught=0`，`agent_e2e_window_probe_final.log`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（99 套件、0 failed，含真实 Agent E2E，`workspace_test_m16_final.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m16_final.log`）。
+
+## M15 修复「卡在加载地形中」结果与证据
+
+- 根因：26.4.1 `ClientboundGameEventPacket$Type.LEVEL_CHUNKS_LOAD_START` = 13（原版 `PlayerList` 发 `13, 0.0F`）；客户端 `ClientPacketListener.handleGameEvent` 仅在收到它时调用 `LevelLoadTracker.loadingPacketsReceived()` 将 `WaitingForServer` 推进到 `WaitingForPlayerChunk`，而 `WaitingForServer` 无 `tick()`，不推进就永远卡在 `LevelLoadingScreen` 直到 30s 超时断开。服务端原先错发 `game_event_payload(3, 1.0)`（`CHANGE_GAME_MODE`）。
+- 修复：`qexed_play_world::world::spawn_frames()` 改为 `game_event_payload(13, 0.0)`；Agent 追踪 `LevelLoadTracker.loadingPacketsReceived` 与 `ClientPacketListener.notifyPlayerLoaded`，`AgentReport.player_loaded` 以出站 `ServerboundPlayerLoadedPacket` 为准，新增 `guiMode=none`；`play_break_place.rs` 断言 `player_loaded > 0`。
+- 验证证据：`cargo test -p qexed_server --test play_break_place` 2 passed（`real client agent: outcome=player_loaded events=227 enter=105 out=45 chunks=2 loaded=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`，`agent_e2e_terrain_fixed.log`）；`cargo build --release -p qexed_server`=0 并重启 `127.0.0.1:25580`；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（99 套件、0 failed，含真实 Agent E2E，`workspace_test_m15_final.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`bench_m15_final.log`）。
+
+## M14 真实原版客户端进程 + Java Agent 钩子结果与证据
+
+- 交付物：`crates/protocol/qexed_protocol_test/client_agent/`（ASM 9.9 注入，`guiMode=window` 拦截 `Window.show`/`Gui.addInitialScreens`，监听 `Client*PacketListener.handle*` 与 `Connection.send`，捕获 `CrashReport.forThrowable`/包处理异常/未捕获异常，JSONL 落盘）；`crates/protocol/qexed_protocol_test/src/client_agent.rs`（自动编译打包 + 启动真实 `Main` + 解析事件）；`play_break_place.rs::vanilla_26_4_1_real_main_with_agent_enters_play` 端到端测试。
+- 关键突破：真实 `Main`+Agent 经 `--quickPlayMultiplayer` 完成 Login → Configuration → Play（绕过 dummy token 微软凭据/引导屏阻塞），主线程成功解码 18 个 `ClientboundLevelChunkWithLightPacket` 中的 9 个，零 `No value with id 135`、零崩溃，闭环验证 M13 调色板修复。
+- 验证证据：`cargo test -p qexed_server --test play_break_place` 2 passed（`real client agent: outcome=chunks_decoded events=209 enter=105 out=30 chunks=2 gui_blocks=2 errors=49 crashes=0 uncaught=0`，`agent_e2e_test3.log`）；`cargo check --workspace --all-targets`=0（`check_m14_final.log`）；`cargo test --workspace`=0（99 测试套件，0 failed，`workspace_test_m14_final.log`）；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m14_final.log`）。
+- 限制：`QEXED_REAL_CLIENT_MC_DIR` 未提供时 Agent 端到端测试跳过（不影响离线全量套件）；`RunningOnDifferentThreadException` 是原版网络线程包排队信号，已在报告中过滤。
+
+## M13 动态流式加载/卸载与真实客户端修复结果与证据
+
+- 动态流式：`set_chunk_cache_center`/`set_chunk_cache_radius`/`forget_level_chunk` 差量下发；`dirty` 区块保留玩家改动；`QEXED_PLAY_VIEW_RADIUS`（0..3，默认 1）优先于 `QEXED_PLAY_SPAWN_RADIUS`；后台 `Weak` 工作线程 + `poll_ready()` 批量下发 + `pending_work()` 刷新 `last_activity`。
+- 真实客户端崩溃根因与修复：按官方 `javap` 的 `Strategy$1`/`Strategy$3`/`SingleValuePalette`/`PalettedContainer$Data.write` 修正 `codec.rs`：`bits=0` 仅写 `VarInt global_id`；biomes `ceil_log2(distinct)<=8` 用带全局 ID 调色板的 Linear/HashMap，`>8` 才 Global 7 位；Global 模式 packed 条目写全局 ID 而非局部索引。
+- 验证证据：`VerifyPlayPacket` `VERIFIED_ALL:57`、`VerifyChunkSection` `VERIFIED_ALL_SECTIONS:19`；`cargo test -p qexed_play_world`=0（6 单测 + 2 `chunk_streaming` + 1 `play_world`）；`cargo test -p qexed_server --test play_break_place`=0（79.87 s，无头原版客户端逐节解码 + 破坏/放置 + `play-walk-load`）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（127 套件全绿，54 协议零回归，`workspace_test_m13_final.log`）；`cargo build -p qexed_server` / `--release`=0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m13_final.log`）。
+- 真机 PCL 客户端：release 服务已监听 `127.0.0.1:25580`（25565 被 VS Code `Code.exe` 端口转发占用，25567 被 relay 占用），官方 section 级验证覆盖真实客户端 `LevelChunkSection.read` 路径；待真实 PCL 客户端连入 `25580` 复验。
+
+## M12 Play 阶段原生可玩世界（779 方块放置/破坏）结果与证据
+
+- 官方注册表与线格式：`DumpPlayData.java`（JDK 25 + 官方 `joined-26.4.1.jar`）离线导出 `block_states.tsv`(37840)/`items.tsv`(1686)/`heightmap_types.tsv`(6)/`biomes.tsv`(68)，合并 `crates/status/qexed_play_world/data/779/registry_779.gz`（3,507,789 B → 257,852 B）；`VerifyPlayPacket.java` 用官方 `Clientbound*Packet.STREAM_CODEC` 逐字节校验全部 12 类导出帧 `VERIFIED` 且无尾随字节。
+- `crates/status/qexed_play_world`（新 workspace 成员）：`codec.rs`（779 线格式、PalettedContainer、BlockPos、level_chunk_with_light_payload）、`nbt_chunk.rs`（`CoreSdk::generate_chunk` 的 26.4.1 命名 NBT DataVersion 5141 → dense blocks/biomes/heightmaps，`set_block` 重算高度图）、`world.rs`（`PlayWorld` 缓存、`spawn_frames()`、`handle_inbound()` 放置/破坏状态机 + `block_update`/`block_changed_ack`）、`hooks.rs`（`PlayWorldHooks` 仅 779 生效）。环境变量 `QEXED_PLAY_SPAWN_RADIUS` 控制出生区块半径（0..2），`QEXED_PLAY_WORLD_DUMP_DIR` 导出帧。
+- 阶段钩子与接线：`PlayHooks::on_serverbound_reply` 默认空、同步签名，在 `play_loop` 两条分支入站帧后立即 `send_play_frames` + `flush`；`HookRegistry` 转发；`qexed_server::ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks`，不改 `handle_play` 基线。
+- 真机验证：`HeadlessVanillaClient` 新增 `play-break-place` 模式（`HeadlessMode::PlayBreakPlace`），`qexed_server/tests/play_break_place.rs` 以随机空闲端口启动服务端并用官方映射无头原版 26.4.1 客户端进服：`break_state=minecraft:air`、`place_state=Block{minecraft:stone}`、`block_changed_ack` seq=101/102，官方 codec 全部解码通过。
+- 全量验证：`cargo test -p qexed_play_world` 5 单测 + `tests/play_world.rs` 真实原版区块/TCP 双工端到端通过；`cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（127 测试套件全绿，54 协议零回归，`C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m12_final.log`）；`cargo build -p qexed_server` = 0；`qexed_bench all --strict` 8 项全 `STRICT_OK`（`bench_m12_final.log`）。
+- 文档同步：`.opencode/docs/plugin-system-design.md` §22、`.opencode/todo.md`、`.opencode/context.md`。
+
+## M11 `qexed_world` 默认插件结果与证据
+
+- `qexed_kernel`：`EngineSlot::set_fallback`；`EngineHub` 新增 `chunk_owner`/`chunk_fallback_owner`、`install_chunk`/`switch_chunk`/`fallback_chunk` 与按归属插件回滚；`qexed_sdk_core`：`CoreSdk` 区块引擎门面 + `facade_chunk_engine_install_switch_and_fallback` 测试。
+- `qexed_nbt`：新增 `to_vec_canonical` / `NbtIo::to_writer_canonical`（所有层级 compound 按 key 字典序递归确定性序列化，原 `to_vec` 不变）+ 单测。
+- `crates/plugin/qexed_world_plugin`（新 workspace 成员）：内嵌清单 `qexed.world.vanilla`、`WorldConfig`（`QEXED_WORLD_*` 环境变量）、`VanillaChunkSource`（`OnceLock` 惰性初始化 + `Box::leak` 的 `&'static VanillaData` + `Mutex<World<'static>>` + `ChunkGenerationHook` + 26.4.1 命名 NBT `DataVersion=5141`）、`VanillaWorldPlugin`（`on_register` 提供 `dyn ChunkSource` 并安装为默认/回退区块引擎，`on_cleanup` 回滚）。
+- `qexed_server`：注册内建 `VanillaWorldPlugin::new()` 并透传 `QEXED_WORLD_*`；启动 smoke `discovered=2 enabled=2 failed=0`（惰性初始化，不阻塞启动）。
+- 测试与全量：`cargo test -p qexed_world_plugin` 3 passed（经 `PluginManager` 默认原版 NBT 与 `qexed_world` 直接生成逐字节一致、替换/回退、`ChunkGenerationHook`）；`cargo check --workspace --all-targets` = 0；`cargo test --workspace` = 0（123 套件全绿，54 协议无回退）；`cargo build -p qexed_server` = 0；`qexed_bench all --strict` 全 `STRICT_OK`（10k 僵尸 p99 0.3501 ms/tick；100k 活跃 + 1M 空闲熔炉 p99 0.8302 ms/tick；RawId 查表 3.26 ns；空 tick ~0.3 µs）。
+- 文档同步：`.opencode/docs/plugin-system-design.md` §21、`.opencode/todo.md`、`.opencode/context.md`。
 
 ## M10 Core SDK v1 与基准插件结果与证据
 
@@ -81,3 +148,66 @@
 - 外部凭据阻塞：无。
 - 1.7.2–1.14.3 无 Mojang 官方映射，已按用户要求使用社区 Yarn 映射无头原版客户端覆盖并明确标注 `community-yarn`；1.9/1.9.1/1.9.2 无精确 Yarn 映射，使用 1.9.4 回退 + 结构发现 + 服务端 G4 边界修正，仍为真实原版混淆客户端解码。
 - 离线测试跳过 Mojang 外网会话校验，在线分支由 `MockVerifier` 覆盖。
+
+## M21（可选世界生成插件：GPL 独立进程 + MIT 通用进程插件加载器）
+
+- 插件仓库 `E:\code\qexed-pumpkin-worldgen` 提交 `05fe291` 已推送 `origin/main`（`git@github.com:qexed/qexed-pumpkin-worldgen.git`）；新增 `plugin/plugin.toml`、`install.ps1` 与 README 更新待提交。
+- qexed 侧删除 `crates/plugin/qexed_world_pumpkin_bridge` 及其在 workspace / `qexed_server` 的依赖与条件注册；`qexed_server` 恢复为与 `e90e570c2` 一致，不再包含任何 Pumpkin 相关代码或环境变量。
+- 新增通用外部进程插件机制：`PluginRuntime::Process`（要求非空 `entry`）、`qexed_plugin::process`（`ProcessLoader` / `ProcessChunkPlugin` / `ProcessChunkSource` 帧协议客户端）、`PluginManager::new` 默认注册 `ProcessLoader`；放入 `plugins/<dir>/plugin.toml`（`runtime = "process"`）与可执行文件即可被自动发现并切换区块源，禁用/清理时回退原版并关闭子进程。
+- 验证：`cargo test -p qexed_kernel -p qexed_plugin -p qexed_world_plugin` 全通过（`process_plugin.rs` 3 passed；`vanilla_world.rs` 4 passed，含真实 release 二进制经插件目录切换引擎、禁用回退原版）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed，`workspace_test_m21_process_final.log`）；进程插件模式下真实 26.4.1 无头客户端 `play_break_place` 1 passed（18.94s，`leftover=0`）；`install.ps1` + `qexed_server` smoke `discovered=3 enabled=3 failed=0`、listening、`leftover=0`。
+- 推送状态：qexed 提交 `07aaf998f` 已创建、插件仓库提交 `5246ff7` 已创建；`git push` 当前因 SSH 连接被重置（`198.18.0.60:443` / `198.18.0.61:22`）受阻，待网络恢复后重试 `origin r1` / `origin main`。
+- 已知限制：Full 阶段 3×3 生成单块开销高于默认原版优化引擎；未做区块缓存/批量流水线/跨进程持久化；当前进程插件协议仅覆盖区块源能力；HTTPS 推送重置，已改用 SSH remote 推送成功。
+
+## M22（对比 v4 补齐 Play 基础玩法：聊天/命令、背包/物品/挖掘、生存/持久化）
+
+- `PlayWorld` 改为按玩家 UUID 的 `PlayerSession`（保留 nil UUID 兼容包装；新增 `spawn_frames_for`/`poll_ready_for`/`handle_inbound_for`/`on_tick_for`/`update_center_for`/`on_exit`/`with_save_dir`）；后台区块队列 `(Uuid, coord)` 按玩家入队/下发；`PlayHooks::on_play_exit_profile` 经 `qexed_play`/`HookRegistry`/`ServerHooks`/`PlayWorldHooks` 逐层转发。
+- 默认创造模式保持 `player_action` 0/3 即时破坏（既有 `play_world.rs`/`chunk_streaming.rs`/真实客户端 `play_break_place` 零回归）；`/gamemode survival` 后进入计时挖掘、掉落与生存；`use_item_on` 按选中槽放置、生存消耗。
+- 新增 `src/player.rs`（`GameMode`/`ItemStack`/`Inventory`/`SurvivalState`/`PendingDig`/硬度与掉落/玩家 NBT）、`src/commands.rs`（`/help /list /version /plugins /seed /spawn /gamemode|/gm /tp|/teleport /give /time /kill /clear /xp|/experience`）；`src/codec.rs` 补齐 779 新包（含 `write_varlong`、`set_time` ClockNetworkState、`set_experience` f32+VarInt+VarInt、`containers_set_*`、`respawn` 等）；`src/nbt_chunk.rs` 实现 `ChunkData::to_nbt`/`to_nbt_bytes`；`src/registry.rs` 新增 `biome_name`。
+- 聊天：`system_chat` 回显 + 其他玩家 tick 广播；死亡 `player_combat_kill`、`client_command(0)` 重生 `respawn`；生存生命/饥饿/饱和/自然回复/摔落(y−3)/虚空伤害经 `set_health` 同步；`/xp` 与经验表；时间每 25 tick 推进 20 tick 并同步 overworld clock。
+- 持久化（仅显式存档目录启用）：`<save>/playerdata/<uuid>.dat`（入服/周期/退出保存）+ `<save>/region/r.x.z.mca`（脏区块写回、`chunk()` 读盘优先）；`qexed_server` 规则 `QEXED_PLAY_SAVE_DIR` → `QEXED_SAVE_DIR` → 显式 `QEXED_ROOT/world`，否则纯内存，避免污染测试/工作目录。
+- 修复 `qexed_world::region::{read_chunk,write_chunk}`：旧实现把位置/扇区数/时间戳表索引写错导致 `.mca` 头损坏，现按 Anvil 2 KiB 头 4B 对齐，并新增 `region_roundtrip_returns_original_nbt_bytes` 单测。
+- 验证：`cargo test -p qexed_play_world`（lib 20 + `chunk_streaming` 2 + `play_world` 2 + `m22_gameplay` 3 全 passed）；`cargo test -p qexed_world --lib region_roundtrip` 1 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 `test result: ok`、0 failed（含 `play_break_place` 3 passed 与进程插件二进制测试，日志 `%TEMP%\opencode\qexed_test_workspace.log`）；`VerifyPlayPacket` 对 M22 导出帧 `VERIFIED_ALL:41`；`qexed_bench all --strict` 8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m22_final.log`）。
+- 已知简化/限制：仅生存模式放置消耗物品；`player_action` 4/5 丢弃未回 `block_changed_ack`；死亡消息为字面量 `"<name> died"`；放置仅允许空气目标；仅 `/kill` 或坠落/虚空伤害致死；`ClientboundSetTimePacket.STREAM_CODEC` 需 `world_clock` 注册表，`VerifyPlayPacket` 未直接解码该包，改用官方基准字节样本校准；合成/熔炉/红石/实体/WASM 插件/多世界留后续里程碑。
+- M22 推送状态（2026-12-25）：qexed 提交 `6a44df22b` 已推送至 `origin/r1`（同时补推此前 3 个本地提交 `07aaf998f`/`b73485f7b`/`3261678f8`）；GPL 插件仓库 `5246ff7` 已推送至 `origin/main`。工作树干净。
+
+## M23（插件与内核层多世界，维度感知 ChunkSource + 自定义同步世界）
+
+- 内核：新增 `qexed_kernel::world`（`WorldDescriptor`/`WorldChunkMode`/`WorldSource`）；`ChunkSource` 增加默认方法 `generate_chunk_in`/`generate_chunks_in`/`worlds`/`supports_dimension`，旧引擎零改动。
+- Core SDK：`register_world`/`unregister_world`/`registered_worlds`/`world_source`/`worlds`/`world`/`supports_dimension`/`generate_chunk_in`/`generate_chunks_in`/`load_chunk`/`save_chunk`/`unload_chunk`；自定义同步世界优先于区块引擎，归属插件在 `remove_plugin`/`clear_runtime` 清理；`CoreError::InvalidWorld` 拒绝空维度、重复维度与 `Asynchronous` 描述符。
+- 原版：`VanillaChunkSource` 按维度惰性缓存 `World<'static>`（共享数据包与密度函数），声明 overworld/the_nether/the_end 描述；`ProcessChunkSource::generate_chunk_in` 按请求维度发送 `GenerateChunk` 帧（协议 v1 不变）。
+- 验证：`cargo test -p qexed_kernel` 20 passed；`cargo test -p qexed_sdk_core` 11+4 passed；`cargo test -p qexed_world_plugin`（真实进程插件二进制）5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed；`qexed_bench all --strict` 8 项 `STRICT_OK`。
+- 提交/推送：代码 `e7b4eee97` + 文档 `8b9b5c4f9` 均已推送 `origin/r1`，工作树干净。
+- 限制：Play 层多世界（登录维度、`respawn` 参数化、维度区块键/存档布局/玩家 Dimension、传送门/切维度命令）尚未实现；下界地形约 0.92% 方块差异待对齐；自定义世界尚未接入 Play 会话。
+- 当前状态（2026-12-25）：M23 全部完成并验证，无未完成 TODO、无阻塞；下一步候选 M24 Play 层多世界。
+
+## M24（创建临时世界，2026-12-25）
+
+- 内核：`WorldPersistence::{Persistent,Temporary}`、`WorldDescriptor::temporary`、`WorldCreateRequest`（`custom`/`temporary`/`generated_from`/`with_source`）。
+- SDK：`EngineHub::create_world` + `CoreSdk::create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；临时世界可无 `WorldSource`，生成走区块引擎（`generator_dimension`，缺省世界维度），区块保存仅驻留宿主内存，删除/卸载/插件清理时丢弃；持久世界缺源、异步模式、重复维度、非临时描述符等返回 `CoreError::InvalidWorld`；`supports_dimension` 覆盖临时世界。
+- 验证：kernel 21 passed、sdk_core 11+5 passed、workspace 132 套件 0 failed、bench 8 项 `STRICT_OK`。代码 `7c95c2001` 已推送 `origin/r1`。
+- 状态：全部完成，无未完成 TODO、无阻塞；下一步候选 M25 Play 层多世界或下界表面特征对齐。
+
+## M25（进程插件通用调用协议 + 插件调用性能门禁，2026-12-25）
+
+- 远程服务：`qexed_sdk_core::remote::RemoteService`（call/notify/methods）+ `CoreSdk::register_remote_service`/`unregister_remote_service`/`registered_remote_services`/`remote_service`/`remote_methods`/`call_remote`/`notify_remote`；`remove_plugin`/`clear_runtime` 清理；拒绝空名/重复名（`CoreError::InvalidRemoteService`）；仅冷路径，禁止逐实体/方块热路径。
+- 进程协议扩展（version 仍为 1，向后兼容）：`OP_DESCRIBE=4`（方法列表 `u16 count + (u16 len + method)*`）、`OP_CALL=5`（`u16 method_len + method + payload`）、`OP_NOTIFY=6`（`u16 event_len + event + payload`）；旧 v1 插件未知 op 返回错误即视为不支持。`ProcessChunkSource::describe/call/notify` + 实现 `RemoteService`；`ProcessChunkPlugin` 以插件 id 注册远程服务。
+- 测试：`tests/process_call.rs`（fixture bin `qexed-test-process-plugin`，真实子进程）；`core_sdk` 新增 `facade_remote_service_routing_and_cleanup`；真实 v1 外部进程兼容（`qexed_world_plugin` 5 passed）。
+- 性能：`CoreSdk::generate_chunk_in(s)` 单次读锁路由；`qexed_bench` 新增 `plugin-call`/`plugin-call-sdk`/`plugin-call-require` ≈ 3.1 / 40.8 / 52.7 ns/call（p99 ≤ 1µs STRICT_OK）；全量 133 套件 0 failed、11 项 STRICT_OK。
+- 提交：代码 `b1478dbc1` + 文档提交，推送 `origin/r1`。限制：进程协议串行、无超时/取消/并发流水线、无 plugin→host 主动推送；下一步候选 M26 接入实时 Play tick 或 Play 层多世界。
+
+## M26（实时 tick 驱动 + 进程推送/超时，2026-12-25）
+
+- 实时 tick：`TickEvent`/`run_live_tick`/`scheduler_tick`；`PluginManager::run_tick/tick`；`qexed_server` 按 `QEXED_TICK_INTERVAL_MS`（默认 50，<=0 关闭）全局驱动并发布 TickEvent；`qexed.example` Status 暴露 `server_ticks`。测试：kernel 22、plugin live_tick 1、plugin_example 2、real server `tests/live_tick.rs` 2。
+- 进程插件：`STATUS_PUSH=255` 主动推送帧 + `ProcessChunkSource::set_event_handler`（释放锁分发）/`ProcessPluginEvent` 转发内核总线；请求超时默认 30s（`with_timeout`/`QEXED_PROCESS_TIMEOUT_MS`），超时杀进程重启并清方法缓存；fixture `pid`/`hang`/`emit_push`；`process_call` 6 passed；真实 v1 外部进程 `qexed_world_plugin` 5 passed。
+- 验证：`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 135 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK。代码提交 `5367da564` 已推送 `origin/r1`。
+- 状态：M26 完成；继续 M27 Play 层多世界（进行中）。
+
+## M27（Play 层多世界，2026-12-25）
+
+- `qexed_play_world`：`dimension` 模块（别名/类型 ID/原版目录）；会话维度 + NBT `Dimension`；按维度区块缓存/后台队列/就绪流/`chunk_in`、`get_block_in`、`set_block_in`、`spawn_y_in`；`respawn_payload_in`；`spawn_frames_for` 保存维度附加 respawn；`switch_dimension_for`；`/dimension` 命令；同维度广播隔离。
+- 测试：lib 22 + `multiworld` 2 + 既有 7 全绿；workspace 136 套件 0 failed；`qexed_bench all --strict` 11 项 STRICT_OK。代码提交 `799e0cfd3`。
+- 状态：M27 完成；M25–M27 全部验证通过，无阻塞、无未完成 TODO。
+## PR #37（2026-12-25）
+
+- 已合并 `upstream/r1`（`900031b11`，内容与分支历史 `ff0ee568a` 树一致），46 个 add/add 冲突按本分支 M27 解决，合并提交 `40c49820f` 的树与 `147e96c7a` 完全一致并已推送 `origin/r1`。
+- 已创建 PR https://github.com/qexed/qexed/pull/37（base `r1`，head `Inotart:r1`），状态 OPEN、MERGEABLE、96 个变更文件。
