@@ -4,6 +4,9 @@
 //! 转换为 `level_chunk_with_light`（779），并处理 `player_action` / `use_item_on`
 //! 实现原生客户端的方块破坏与放置；仅挂在 `PlayHooks` 上 opt-in，不改 `qexed_play`
 //! 原有基线，保证 54 协议矩阵零回归。
+//!
+//! M29 起：经 `qexed_translate` 投影到 779 权威层的 `764..=779` 客户端（含 26.3/777）
+//! 同样启用原生 Play 世界（[`hooks::supports_native_world`]）。
 
 pub mod codec;
 pub mod commands;
@@ -15,7 +18,7 @@ pub mod registry;
 pub mod world;
 
 pub use dimension::{OVERWORLD, THE_END, THE_NETHER};
-pub use hooks::PlayWorldHooks;
+pub use hooks::{supports_native_world, PlayWorldHooks, TRANSLATED_NATIVE_PROTOCOLS};
 pub use nbt_chunk::ChunkData;
 pub use player::{GameMode, Inventory, ItemStack, PlayerSession};
 pub use registry::Registry;

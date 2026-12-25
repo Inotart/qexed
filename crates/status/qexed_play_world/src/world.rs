@@ -19,16 +19,18 @@ use crate::codec::{
     PACKET_CHUNK_BATCH_START, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
     PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT, PACKET_LEVEL_CHUNK_WITH_LIGHT,
     PACKET_PLAYER_ABILITIES, PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_POSITION, PACKET_RESPAWN,
-    PACKET_SET_CHUNK_CACHE_CENTER, PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM,
+    PACKET_CUSTOM_PAYLOAD, PACKET_SET_CHUNK_CACHE_CENTER, PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM,
     PACKET_SET_DEFAULT_SPAWN_POSITION, PACKET_SET_EXPERIENCE, PACKET_SET_HEALTH,
-    PACKET_SET_HELD_SLOT, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, SERVERBOUND_CHANGE_GAME_MODE,
+    PACKET_SET_HELD_SLOT, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, BUNGEECORD_CHANNEL_MODERN, SERVERBOUND_CHANGE_GAME_MODE,
     SERVERBOUND_CHAT_COMMAND, SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT,
     SERVERBOUND_CLIENT_COMMAND, SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_MOVE_PLAYER_POS,
     SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_SET_CARRIED_ITEM,
     SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM_ON,
-    block_changed_ack_payload, block_update_payload, chunk_batch_finished_payload,
+    block_changed_ack_payload, block_update_payload, bungeecord_connect_payload,
+    chunk_batch_finished_payload,
     chunk_batch_start_payload, container_set_content_payload, container_set_slot_payload,
+    custom_payload_payload,
     forget_level_chunk_payload, game_event_payload, inventory_to_menu_slot, menu_slot_to_inventory,
     player_abilities_payload_for, player_combat_kill_payload, player_position_payload, read_f32_be,
     read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, respawn_payload_in,
@@ -109,10 +111,29 @@ fn env_save_dir() -> Option<PathBuf> {
     if let Ok(root) = std::env::var("QEXED_ROOT") {
         let trimmed = root.trim();
         if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("world"));
+            let root = PathBuf::from(trimmed);
+            // Paper `server.properties` 的 `level-name`（默认 `world`）。
+            let level = level_name_from_properties(&root).unwrap_or_else(|| "world".to_string());
+            return Some(root.join(level));
         }
     }
     None
+}
+
+/// 读取 `<root>/server.properties` 的 `level-name`；非法路径名或文件缺失返回 `None`。
+fn level_name_from_properties(root: &Path) -> Option<String> {
+    let props = qexed_properties::Properties::load_if_exists(&root.join("server.properties"))
+        .ok()??;
+    let raw = props.get_non_empty("level-name")?.trim();
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || raw.contains(['/', '\\'])
+    {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 impl PlayWorld {
@@ -1720,6 +1741,23 @@ impl PlayWorld {
                     Self::system_msg(&mut out, &format!("当前维度：{current}"));
                 }
             },
+            Command::Server { name } => match name {
+                Some(target) => {
+                    if let Err(reason) = commands::validate_server_name(&target) {
+                        Self::system_msg(&mut out, reason);
+                    } else {
+                        Self::system_msg(&mut out, &format!("正在发送你到 {target}..."));
+                        out.push((
+                            PACKET_CUSTOM_PAYLOAD,
+                            custom_payload_payload(
+                                BUNGEECORD_CHANNEL_MODERN,
+                                &bungeecord_connect_payload(&target),
+                            ),
+                        ));
+                    }
+                }
+                None => Self::system_msg(&mut out, "用法：/server <name>"),
+            },
             Command::GameMode { mode } => match mode {
                 Some(mode) => {
                     let frames = self.set_game_mode_for(uuid, mode);
@@ -1912,5 +1950,54 @@ fn direction_offset(direction: u8) -> Option<(i32, i32, i32)> {
         4 => Some((-1, 0, 0)),
         5 => Some((1, 0, 0)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod save_dir_tests {
+    use super::level_name_from_properties;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "qexed_play_world_level_name_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reads_level_name_from_server_properties() {
+        let root = temp_root("read");
+        fs::write(root.join("server.properties"), "level-name=dungeon_tpl\n").unwrap();
+        assert_eq!(
+            level_name_from_properties(&root).as_deref(),
+            Some("dungeon_tpl")
+        );
+        // 空值回退默认 world。
+        fs::write(root.join("server.properties"), "level-name=\n").unwrap();
+        assert_eq!(level_name_from_properties(&root), None);
+        // 路径穿越/分隔符拒绝。
+        fs::write(root.join("server.properties"), "level-name=../escape\n").unwrap();
+        assert_eq!(level_name_from_properties(&root), None);
+        // Windows 分隔符（properties 中需 `\\` 转义）同样拒绝。
+        fs::write(root.join("server.properties"), "level-name=sub\\\\dir\n").unwrap();
+        assert_eq!(level_name_from_properties(&root), None);
+        fs::write(root.join("server.properties"), "level-name=sub/dir\n").unwrap();
+        assert_eq!(level_name_from_properties(&root), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_properties_returns_none() {
+        let root = temp_root("missing");
+        assert_eq!(level_name_from_properties(&root), None);
+        let _ = fs::remove_dir_all(&root);
     }
 }

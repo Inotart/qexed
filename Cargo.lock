@@ -1013,6 +1013,7 @@ name = "qexed_login"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "hmac",
  "qexed_auth",
  "qexed_network",
  "qexed_packet",
@@ -1020,6 +1021,7 @@ dependencies = [
  "qexed_protocol",
  "qexed_status",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "uuid",
@@ -1133,6 +1135,7 @@ dependencies = [
  "qexed_packet_id_table",
  "qexed_play",
  "qexed_plugin",
+ "qexed_properties",
  "qexed_sdk_core",
  "qexed_status",
  "qexed_world",
@@ -1158,6 +1161,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1176,6 +1180,13 @@ dependencies = [
  "qexed_status",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "qexed_properties"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
@@ -1218,6 +1229,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_rcon"
+version = "0.0.1"
+dependencies = [
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "qexed_sdk_core"
 version = "0.0.1"
 dependencies = [
@@ -1232,14 +1251,22 @@ version = "0.0.1"
 dependencies = [
  "qexed_auth",
  "qexed_door",
+ "qexed_kernel",
+ "qexed_login",
+ "qexed_packet",
+ "qexed_play",
  "qexed_play_plugin",
  "qexed_plugin",
  "qexed_plugin_example",
+ "qexed_properties",
  "qexed_protocol_test",
+ "qexed_rcon",
+ "qexed_sdk_core",
  "qexed_status",
  "qexed_world_plugin",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

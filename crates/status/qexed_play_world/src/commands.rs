@@ -24,6 +24,9 @@ pub enum Command {
     XpQuery,
     /// `None` 表示查询当前维度。
     Dimension { dimension: Option<String> },
+    /// `/server <name>`：经代理插件消息（`bungeecord:main`）切换到子服；
+    /// `name = None` 表示缺少参数，返回用法提示。
+    Server { name: Option<String> },
     Unknown(String),
 }
 
@@ -44,6 +47,7 @@ pub fn help_lines() -> Vec<String> {
         "/clear - 清空背包".to_string(),
         "/xp add <n> | set <level> | query".to_string(),
         "/dimension [overworld|nether|end] - 查看或切换维度".to_string(),
+        "/server <name> - 通过代理切换到指定子服".to_string(),
     ]
 }
 
@@ -158,8 +162,23 @@ pub fn parse(input: &str) -> Command {
         "dimension" | "dim" | "world" => Command::Dimension {
             dimension: args.first().map(|raw| (*raw).to_string()),
         },
+        "server" => Command::Server {
+            name: args.first().map(|raw| (*raw).to_string()),
+        },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
+}
+
+/// 校验 `/server <name>` 的目标子服名：非空、长度受限、无控制/空白字符
+/// （Java `writeUTF` 长度字段为 u16，且空白会破坏命令 token 语义）。
+pub fn validate_server_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("服务器名无效");
+    }
+    if name.len() > 128 {
+        return Err("服务器名过长");
+    }
+    Ok(())
 }
 
 /// 规范化物品名：缺省补 `minecraft:` 前缀。
@@ -222,6 +241,15 @@ mod tests {
                 dimension: Some("nether".to_string())
             }
         );
+        assert_eq!(parse("/server"), Command::Server { name: None });
+        assert_eq!(
+            parse("/server Lobby"),
+            Command::Server {
+                name: Some("Lobby".to_string())
+            }
+        );
+        // 未知命令与 /server 前缀词不混淆。
+        assert!(matches!(parse("/serverlist"), Command::Unknown(_)));
         assert!(matches!(parse("/nope"), Command::Unknown(_)));
     }
 
@@ -229,5 +257,15 @@ mod tests {
     fn normalizes_item_names() {
         assert_eq!(normalize_item_name("stone"), "minecraft:stone");
         assert_eq!(normalize_item_name("Minecraft:DIRT"), "minecraft:dirt");
+    }
+
+    #[test]
+    fn validates_proxy_server_names() {
+        assert!(validate_server_name("lobby").is_ok());
+        assert!(validate_server_name("rpg-1.a").is_ok());
+        assert!(validate_server_name("").is_err());
+        assert!(validate_server_name("two words").is_err());
+        assert!(validate_server_name("bad\nname").is_err());
+        assert!(validate_server_name(&"a".repeat(129)).is_err());
     }
 }

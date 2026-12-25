@@ -32,6 +32,12 @@ pub enum CoreError {
     /// 版本名无法解析为 `qexed_protocol` 支持的版本。
     #[error("unknown minecraft version `{0}`: only qexed_protocol-supported versions are allowed")]
     UnknownMinecraftVersion(String),
+    /// 服务端命令名非法（空或包含不允许字符）。
+    #[error("invalid server command name `{0}`")]
+    InvalidServerCommand(String),
+    /// 服务端命令名已被其他插件注册。
+    #[error("server command `{0}` is already registered")]
+    CommandAlreadyRegistered(String),
 }
 
 impl From<qexed_protocol::VersionError> for CoreError {

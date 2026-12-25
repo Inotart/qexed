@@ -29,6 +29,7 @@ qexed_config = { version = "0.3.0", path = "crates/config/qexed_config", feature
 ] }
 qexed_config_macros = { version = "0.1.1", path = "crates/config/qexed_config_macros", features = [
 ] }
+qexed_properties.path = "crates/config/qexed_properties"
 
 qexed_nbt.path = "crates/data_analysis/qexed_nbt"
 qexed_packet.path = "crates/data_analysis/qexed_packet"
@@ -47,6 +48,7 @@ qexed_status.path = "crates/status/qexed_status"
 qexed_login.path = "crates/status/qexed_login"
 qexed_configuration.path = "crates/status/qexed_configuration"
 qexed_door.path = "crates/status/qexed_door"
+qexed_rcon.path = "crates/status/qexed_rcon"
 qexed_play.path = "crates/status/qexed_play"
 qexed_play_world.path = "crates/status/qexed_play_world"
 qexed_protocol_test.path = "crates/protocol/qexed_protocol_test"

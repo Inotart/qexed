@@ -31,6 +31,9 @@ pub enum HeadlessMode {
     PlayBreakPlace,
     /// 26.4.1 原生 Play 流式地图：跨区块移动并用原版 codec 校验加载/卸载。
     PlayWalkLoad,
+    /// 通用反射驱动 Play 就绪探测：保持连接直到收到首个 `level_chunk_with_light`
+    ///（覆盖 26.3/777 等经转译链进入原生 Play 世界的版本）。
+    PlayReady,
 }
 
 impl HeadlessMode {
@@ -40,6 +43,7 @@ impl HeadlessMode {
             Self::Login => "login",
             Self::PlayBreakPlace => "play-break-place",
             Self::PlayWalkLoad => "play-walk-load",
+            Self::PlayReady => "play-ready",
         }
     }
 }

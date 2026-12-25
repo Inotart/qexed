@@ -189,7 +189,7 @@ public final class HeadlessVanillaClientAny {
         connect();
         if ("status".equals(mode)) {
             doStatus();
-        } else if ("login".equals(mode)) {
+        } else if ("login".equals(mode) || "play-ready".equals(mode)) {
             doLogin();
         } else {
             throw new IllegalArgumentException("unsupported mode: " + mode);
@@ -789,7 +789,15 @@ public final class HeadlessVanillaClientAny {
                     }
                 }
                 step("handleLogin " + packet.getClass().getSimpleName() + " " + packetSummary(packet));
-                complete("Play");
+                if (!"play-ready".equals(mode)) {
+                    complete("Play");
+                }
+            }
+            case "handleLevelChunkWithLight", "handleLevelChunk" -> {
+                step("play.level_chunk " + packetSummary(args[0]));
+                if ("play-ready".equals(mode)) {
+                    complete("Play");
+                }
             }
             case "handleKeepAlive" -> {
                 Object id = firstCall(args[0], "getId", "id");

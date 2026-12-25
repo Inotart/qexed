@@ -19,6 +19,7 @@ pub const PACKET_CHUNK_BATCH_FINISHED: &str = "minecraft:chunk_batch_finished";
 pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
 pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
 pub const PACKET_CONTAINER_SET_SLOT: &str = "minecraft:container_set_slot";
+pub const PACKET_CUSTOM_PAYLOAD: &str = "minecraft:custom_payload";
 pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
@@ -46,6 +47,8 @@ pub const SERVERBOUND_CHAT_ACK: i32 = 6;
 pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
 pub const SERVERBOUND_CLIENT_COMMAND: i32 = 12;
 pub const SERVERBOUND_CONTAINER_CLICK: i32 = 18;
+/// 779 Play Serverbound `minecraft:custom_payload` 的包 ID（1.20.2+ 为 22）。
+pub const SERVERBOUND_CUSTOM_PAYLOAD: i32 = 22;
 pub const SERVERBOUND_KEEP_ALIVE: i32 = 28;
 pub const SERVERBOUND_MOVE_PLAYER_POS: i32 = 30;
 pub const SERVERBOUND_MOVE_PLAYER_POS_ROT: i32 = 31;
@@ -403,6 +406,62 @@ pub fn system_chat_payload(text: &str, overlay: bool) -> Vec<u8> {
     let mut out = component_literal(text);
     out.push(overlay as u8);
     out
+}
+
+/// Velocity/BungeeCord 在现代协议（>= 1.13 / 393+）使用的插件消息通道名。
+pub const BUNGEECORD_CHANNEL_MODERN: &str = "bungeecord:main";
+
+/// 写 Java `DataOutput.writeUTF` 字符串（2 字节大端无符号长度 + Modified UTF-8）。
+///
+/// Velocity 的 `BungeeCordMessageResponder` 以 `ByteBufDataInput.readUTF()`（Java
+/// `DataInput.readUTF` 语义）读取子通道与服务器名，因此必须用 Modified UTF-8：
+/// NUL 编码为 `0xC0 0x80`，补充字符按 UTF-16 代理对逐 3 字节编码。
+pub fn write_java_utf(out: &mut Vec<u8>, text: &str) {
+    let mut encoded = Vec::with_capacity(text.len());
+    for unit in text.encode_utf16() {
+        match unit {
+            0x0001..=0x007f => encoded.push(unit as u8),
+            0x0000 | 0x0080..=0x07ff => {
+                encoded.push(0xc0 | ((unit >> 6) & 0x1f) as u8);
+                encoded.push(0x80 | (unit & 0x3f) as u8);
+            }
+            _ => {
+                encoded.push(0xe0 | ((unit >> 12) & 0x0f) as u8);
+                encoded.push(0x80 | ((unit >> 6) & 0x3f) as u8);
+                encoded.push(0x80 | (unit & 0x3f) as u8);
+            }
+        }
+    }
+    let len = encoded.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(&encoded[..len]);
+}
+
+/// `bungeecord:main` 的 `Connect` 子通道载荷：`writeUTF("Connect") + writeUTF(serverName)`。
+///
+/// Velocity `BackendPlaySessionHandler` 收到后端发来的 `custom_payload` 后交给
+/// `BungeeCordMessageResponder`；其在 `bungee-plugin-message-channel = true` 时解析
+/// 子通道 `Connect` 并触发跨服跳转。
+pub fn bungeecord_connect_payload(server: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + server.len());
+    write_java_utf(&mut out, "Connect");
+    write_java_utf(&mut out, server);
+    out
+}
+
+/// 779 `ClientboundCustomPayloadPacket`：`channel: String` + `data: RestBuffer`。
+pub fn custom_payload_payload(channel: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(channel.len() + 1 + data.len());
+    write_string(&mut out, channel);
+    out.extend_from_slice(data);
+    out
+}
+
+/// 解析 779（1.8+）`custom_payload` 载荷为 `(channel, data)`。
+pub fn parse_custom_payload(payload: &[u8]) -> Option<(String, &[u8])> {
+    let mut pos = 0;
+    let channel = read_string(payload, &mut pos)?;
+    Some((channel, &payload[pos..]))
 }
 
 /// `ClientboundSetExperiencePacket`：f32 progress + VarInt level + VarInt totalExperience。
@@ -854,5 +913,39 @@ mod tests {
         assert_eq!(set_chunk_cache_center_payload(2, -1), vec![2, 255, 255, 255, 255, 15]);
         assert_eq!(set_chunk_cache_radius_payload(4), vec![4]);
         assert_eq!(forget_level_chunk_payload(1, -3), pack_chunk_pos(1, -3).to_be_bytes());
+    }
+
+    #[test]
+    fn bungeecord_connect_payload_matches_java_write_utf_and_channel_frame() {
+        // Java DataOutput.writeUTF("Connect") + writeUTF("lobby")
+        assert_eq!(
+            bungeecord_connect_payload("lobby"),
+            vec![
+                0x00, 0x07, b'C', b'o', b'n', b'n', b'e', b'c', b't', 0x00, 0x05, b'l', b'o',
+                b'b', b'b', b'y',
+            ]
+        );
+        // Modified UTF-8：NUL -> C0 80；BMP 非 ASCII 3 字节；补充字符 UTF-16 代理对 6 字节。
+        let mut out = Vec::new();
+        write_java_utf(&mut out, "\0é😀");
+        assert_eq!(
+            out,
+            vec![
+                0x00, 0x0a, 0xc0, 0x80, 0xc3, 0xa9, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x80,
+            ]
+        );
+        // 空串保持 2 字节零长度。
+        let mut empty = Vec::new();
+        write_java_utf(&mut empty, "");
+        assert_eq!(empty, vec![0x00, 0x00]);
+
+        // 779 ClientboundCustomPayloadPacket：channel:String + RestBuffer(data)
+        let data = bungeecord_connect_payload("lobby");
+        let payload = custom_payload_payload(BUNGEECORD_CHANNEL_MODERN, &data);
+        let (channel, rest) = parse_custom_payload(&payload).unwrap();
+        assert_eq!(channel, "bungeecord:main");
+        assert_eq!(rest, data.as_slice());
+        assert_eq!(payload[0], BUNGEECORD_CHANNEL_MODERN.len() as u8); // 15 单字节 VarInt
+        assert_eq!(&payload[1..16], BUNGEECORD_CHANNEL_MODERN.as_bytes());
     }
 }

@@ -5,8 +5,11 @@
 //! 出站逆序本跳为最后一跳（779 → p），入站正序本跳为第一跳（p → 779）。
 //! 守卫 `ctx.client_protocol == self.from`，且只在 `Stage::Play` 生效。
 //!
-//! 白名单仅 2 帧（`minecraft:login`、`minecraft:player_position`），其余 779 基准帧
-//! 一律 `skip() + record_dropped()`（避免仅换 ID 透传错解）；Serverbound 沿用
+//! 出站白名单仅 3 帧（`minecraft:login`、`minecraft:player_position`、
+//! `minecraft:custom_payload`），其余 779 基准帧一律 `skip() + record_dropped()`
+//! （避免仅换 ID 透传错解）；`custom_payload` 在 1.13+ 原样透传现代通道，
+//! 1.12.2 及更早映射 `minecraft:brand` → `MC|Brand`、`bungeecord:main` → `BungeeCord`，
+//! 1.7.x 另补 `ShortByteArray` 大端长度前缀；Serverbound 沿用
 //! `ProtocolStep340` 的基础移动/保活白名单（G1/G2 为 5 项，无 `accept_teleportation`；
 //! 1.9+ 为 6 项），其余全部 Drop。1.7.2/1.7.10（4/5）的 `move_player_pos`/`move_player_pos_rot`
 //! 线序为 `x, y, stance, z`、`keep_alive` 为 i32，升级时去掉 stance / 扩为 i64 以对齐 779。
@@ -36,9 +39,12 @@ pub const LEGACY_PLAY_PROTOCOLS: &[i32] = &[
     498, 573, 575, 578, 735, 736, 751, 753, 754, 755, 756, 757, 758, 759, 760, 761, 762, 763,
 ];
 
-/// 779→各布局族允许投影的 Play Clientbound 包名白名单（仅 2 帧）。
-pub const CLIENTBOUND_PROJECTORS: &[&str] =
-    &["minecraft:login", "minecraft:player_position"];
+/// 779→各布局族允许投影的 Play Clientbound 包名白名单（仅 3 帧）。
+pub const CLIENTBOUND_PROJECTORS: &[&str] = &[
+    "minecraft:login",
+    "minecraft:player_position",
+    "minecraft:custom_payload",
+];
 
 /// 各布局族→779 允许升级的 Play Serverbound 包名白名单（1.9+，与 340 一致）。
 pub const SERVERBOUND_UPGRADERS: &[&str] = protocol_340::SERVERBOUND_UPGRADERS;
@@ -509,6 +515,52 @@ impl ProtocolStepLegacyPlay {
         Ok(())
     }
 
+    /// 779 `minecraft:custom_payload` → 目标协议布局。
+    ///
+    /// - 1.13+（>= 393）：现代通道（含 `bungeecord:main`）合法，载荷原样透传；
+    /// - 1.12.2 及更早：只允许无命名空间通道，`minecraft:brand` → `MC|Brand`、
+    ///   `bungeecord:main` → `BungeeCord`，其余含 `:` 的通道（预 1.13 非法）丢弃；
+    /// - 1.7.x（4/5）：`data` 为 `ShortByteArray`（2 字节大端长度前缀）。
+    fn project_custom_payload(
+        packet: &mut TranslatedPacket,
+        protocol: i32,
+        ctx: &mut TranslationContext,
+    ) -> Result<(), TranslateError> {
+        let mut reader = WireCursor::new(&packet.payload);
+        let channel = reader.read_string()?;
+        let consumed = packet.payload.len() - reader.remaining();
+        let data = packet.payload.split_off(consumed);
+        let target_channel = if protocol >= 393 {
+            channel
+        } else {
+            match channel.as_str() {
+                "minecraft:brand" => "MC|Brand".to_string(),
+                "bungeecord:main" => "BungeeCord".to_string(),
+                other if other.contains(':') || other.is_empty() => {
+                    Self::drop_packet(packet, ctx);
+                    return Ok(());
+                }
+                other => other.to_string(),
+            }
+        };
+        let extra = if protocol <= 5 { 2 } else { 0 };
+        let mut out =
+            BytesMut::with_capacity(target_channel.len() + 1 + extra + data.len());
+        write_string(&mut out, &target_channel);
+        if protocol <= 5 {
+            let len = u16::try_from(data.len()).map_err(|_| {
+                TranslateError::FrameDecode(format!(
+                    "custom_payload data {} 字节超出 1.7 ShortByteArray 上限",
+                    data.len()
+                ))
+            })?;
+            out.extend_from_slice(&len.to_be_bytes());
+        }
+        out.extend_from_slice(&data);
+        packet.payload = out;
+        Ok(())
+    }
+
     /// 779 `minecraft:player_position` 61B → 33B 载荷（G1/G2，无 teleportId）。
     ///
     /// `4 | 5`：末字节 `onGround:bool=0`（779 基准无 onGround 位，恒 false）；
@@ -643,6 +695,9 @@ impl ProtocolStep for ProtocolStepLegacyPlay {
                 } else {
                     Self::project_position_34(packet)
                 }
+            }
+            "minecraft:custom_payload" => {
+                Self::project_custom_payload(packet, self.from, ctx)
             }
             _ => unreachable!("whitelist checked above"),
         }

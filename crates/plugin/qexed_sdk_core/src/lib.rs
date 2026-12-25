@@ -21,6 +21,7 @@ pub mod furnace;
 pub mod registry;
 pub mod remote;
 pub mod sdk;
+pub mod server_command;
 pub mod slot;
 
 pub use abi::{
@@ -42,6 +43,10 @@ pub use furnace::{
 pub use registry::{RegistryEntry, RegistryHub, RegistryKind};
 pub use remote::RemoteService;
 pub use sdk::CoreSdk;
+pub use server_command::{
+    ServerCommand, ServerCommandHandler, ServerCommandInfo, ServerCommandRegistry,
+    normalize_command_name,
+};
 pub use qexed_protocol::{
     DEFAULT_PRIMARY_PROTOCOL, MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT, ServerVersion,
     VersionError, allowed_primary_protocols, game_version_of_protocol, is_supported_protocol,

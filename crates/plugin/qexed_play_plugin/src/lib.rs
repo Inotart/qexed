@@ -4,9 +4,11 @@
 //! 包装为独立插件（清单 id [`PlayWorldPlugin::ID`] = `qexed.play.26_4_1`）：
 //! - `on_register` 中经 `ctx.require::<CoreSdk>()` / `ctx.require::<HookRegistry>()`
 //!   取得核心 SDK 与钩子聚合表，创建 `PlayWorld` 并注册 [`PlayHooks`]；
-//! - 仅在服务端主 MC 版本为 779（26.4.1）时激活：每次钩子调用先读取
-//!   `CoreSdk::primary_protocol()`，主版本被插件改为其它受支持版本时本插件自动停用
-//!   （退化到 `qexed_play` 最小 Play 基线，不追加 26.4.1 世界帧/命令/keepalive）；
+//! - 仅在服务端主 MC 版本为经 `qexed_translate` 投影到 779 权威层的协议家族
+//!   （`qexed_play_world::supports_native_world`，764..=779，含 26.3/777 与
+//!   26.4.1/779）时激活：每次钩子调用先读取 `CoreSdk::primary_protocol()`，
+//!   主版本被插件改为其它受支持版本时本插件自动停用（退化到 `qexed_play`
+//!   最小 Play 基线，不追加 779 世界帧/命令/keepalive）；
 //! - `ctx.on_cleanup` 移除本插件钩子并回滚自身设置的主版本；禁用/卸载/失败时自动生效。
 //!
 //! 未加载本插件时服务端仅保留 `qexed_play` 最小 Play 基线（54 协议矩阵零变化）。
@@ -18,15 +20,17 @@ use bytes::BytesMut;
 use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
 use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
-use qexed_play_world::{PlayWorld, PlayWorldHooks};
+use qexed_play_world::{PlayWorld, PlayWorldHooks, supports_native_world};
 use qexed_plugin::HookRegistry;
 use qexed_sdk_core::CoreSdk;
 
 /// 本插件声明的 26.4.1 协议号。
 pub const PLAY_PROTOCOL: i32 = 779;
 
-/// 按服务端主 MC 版本门控的 Play 钩子包装：仅当 `primary_protocol() == 779` 时委托
-/// 给内层 [`PlayWorldHooks`]。
+/// 按服务端主 MC 版本门控的 Play 钩子包装：主版本属于经 `qexed_translate`
+/// 投影到 779 权威层的协议家族（[`supports_native_world`]，`764..=779`，含
+/// 26.3/777 与 26.4.1/779）时委托给内层 [`PlayWorldHooks`]；其它旧协议主版本
+/// 自动停用，退化到 `qexed_play` 最小 Play 基线。
 struct PrimaryProtocolGate {
     core: CoreSdk,
     inner: PlayWorldHooks,
@@ -34,7 +38,7 @@ struct PrimaryProtocolGate {
 
 impl PrimaryProtocolGate {
     fn active(&self) -> bool {
-        self.core.primary_protocol() == PLAY_PROTOCOL
+        supports_native_world(self.core.primary_protocol())
     }
 }
 
@@ -154,11 +158,11 @@ impl PlayWorldPlugin {
         self.hooks.clone()
     }
 
-    /// 当前是否处于激活状态（已注册且服务端主版本为 779）。
+    /// 当前是否处于激活状态（已注册且主版本属于原生世界转译家族 764..=779）。
     pub fn is_active(&self) -> bool {
         self.core
             .as_ref()
-            .is_some_and(|core| core.primary_protocol() == PLAY_PROTOCOL)
+            .is_some_and(|core| supports_native_world(core.primary_protocol()))
     }
 }
 

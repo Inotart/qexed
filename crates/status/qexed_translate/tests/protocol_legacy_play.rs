@@ -283,7 +283,7 @@ fn chain_excluding_for_all_37_protocols_reaches_779() {
 
 #[test]
 fn id_name_bijection_for_whitelisted_frames() {
-    assert_eq!(LEGACY_PLAY_CLIENTBOUND_PROJECTORS.len(), 2);
+    assert_eq!(LEGACY_PLAY_CLIENTBOUND_PROJECTORS.len(), 3);
     assert_eq!(LEGACY_PLAY_SERVERBOUND_UPGRADERS.len(), 6);
     assert_eq!(G1_G2_SERVERBOUND_UPGRADERS.len(), 5);
     assert!(!G1_G2_SERVERBOUND_UPGRADERS.contains(&"minecraft:accept_teleportation"));
@@ -796,8 +796,8 @@ fn whitelist_outside_drops_all_other_frames() {
             assert!(out.is_none(), "protocol {protocol}: CB {} must drop", entry.name);
             dropped_cb += 1;
         }
-        assert_eq!(dropped_cb, 143, "protocol {protocol} CB drop count");
-        assert_eq!(translator.context().stats, TranslationStats { packets_dropped: 143, ..Default::default() });
+        assert_eq!(dropped_cb, 142, "protocol {protocol} CB drop count");
+        assert_eq!(translator.context().stats, TranslationStats { packets_dropped: 142, ..Default::default() });
 
         let sb = packets(protocol as u32, Stage::Play, Direction::Serverbound);
         let sb_whitelist = if (4..=47).contains(&protocol) {
@@ -818,6 +818,81 @@ fn whitelist_outside_drops_all_other_frames() {
         }
         assert_eq!(dropped_sb as usize, sb.len() - sb_whitelist.len(), "protocol {protocol} SB drop count");
     }
+}
+
+#[test]
+fn custom_payload_projection_maps_channel_and_legacy_frame_layout() {
+    fn string_payload(channel: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_varint(&mut out, channel.len() as i32);
+        out.extend_from_slice(channel.as_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+    let connect = b"\x00\x07Connect\x00\x05lobby";
+
+    // 1.13+（393）：命名空间通道与现代载荷原样保留，仅包 ID 映射 25 -> 25。
+    let frame = translate_outbound(
+        393,
+        &ProtocolStepLegacyPlay::chain_excluding_for(393),
+        "minecraft:custom_payload",
+        &string_payload("bungeecord:main", connect),
+    );
+    assert_eq!(
+        &frame[..],
+        &frame_of(25, &string_payload("bungeecord:main", connect))[..]
+    );
+
+    // 1.8..1.12.2（47）：`bungeecord:main` -> `BungeeCord`（无长度前缀）。
+    let frame = translate_outbound(
+        47,
+        &ProtocolStepLegacyPlay::chain_excluding_for(47),
+        "minecraft:custom_payload",
+        &string_payload("bungeecord:main", connect),
+    );
+    assert_eq!(&frame[..], &frame_of(63, &string_payload("BungeeCord", connect))[..]);
+
+    // 1.7.x（4）：通道映射 + `data: ShortByteArray`（2 字节大端长度前缀）。
+    let mut legacy = Vec::new();
+    write_varint(&mut legacy, "BungeeCord".len() as i32);
+    legacy.extend_from_slice(b"BungeeCord");
+    legacy.extend_from_slice(&(connect.len() as u16).to_be_bytes());
+    legacy.extend_from_slice(connect);
+    let frame = translate_outbound(
+        4,
+        &ProtocolStepLegacyPlay::chain_excluding_for(4),
+        "minecraft:custom_payload",
+        &string_payload("bungeecord:main", connect),
+    );
+    assert_eq!(&frame[..], &frame_of(63, &legacy)[..]);
+
+    // brand 通道在旧协议同样映射，且 1.7.x 同样补长度前缀。
+    let brand_data = b"qexed";
+    let mut brand = Vec::new();
+    write_varint(&mut brand, "MC|Brand".len() as i32);
+    brand.extend_from_slice(b"MC|Brand");
+    brand.extend_from_slice(&(brand_data.len() as u16).to_be_bytes());
+    brand.extend_from_slice(brand_data);
+    let frame = translate_outbound(
+        4,
+        &ProtocolStepLegacyPlay::chain_excluding_for(4),
+        "minecraft:custom_payload",
+        &string_payload("minecraft:brand", brand_data),
+    );
+    assert_eq!(&frame[..], &frame_of(63, &brand)[..]);
+
+    // 1.12.2 及更早：其它含命名空间的通道非法，必须 skip + record_dropped。
+    let chain = ProtocolStepLegacyPlay::chain_excluding_for(47);
+    let mut ctx = TranslationContext::new(47);
+    let frame = frame_of(
+        id_of(779, Stage::Play, Direction::Clientbound, "minecraft:custom_payload").unwrap(),
+        &string_payload("example:unknown", b"x"),
+    );
+    let mut packet =
+        TranslatedPacket::from_frame(frame, 779, Stage::Play, Direction::Clientbound).unwrap();
+    chain.translate_clientbound(&mut packet, &mut ctx).unwrap();
+    assert!(packet.skipped);
+    assert_eq!(ctx.stats, TranslationStats { packets_dropped: 1, ..Default::default() });
 }
 
 #[test]

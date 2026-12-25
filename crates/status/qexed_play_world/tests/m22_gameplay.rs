@@ -10,6 +10,7 @@ use qexed_play::PlayHooks;
 use qexed_play_world::codec::{
     self, pack_block_pos, read_varint, write_string, write_varint, PACKET_BLOCK_CHANGED_ACK,
     PACKET_BLOCK_UPDATE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
+    PACKET_CUSTOM_PAYLOAD,
     PACKET_GAME_EVENT, PACKET_PLAYER_ABILITIES, PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_POSITION,
     PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER, PACKET_SET_CURSOR_ITEM, PACKET_SET_EXPERIENCE,
     PACKET_SET_HELD_SLOT, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, SERVERBOUND_CHANGE_GAME_MODE,
@@ -186,6 +187,20 @@ fn chat_commands_inventory_and_creative_slots() {
     let reply = world.handle_inbound_for(&alice.uuid, &command("list"));
     let list_text = system_text(&reply);
     assert!(list_text.contains("Alice") && list_text.contains("Bob"));
+
+    // /server <name>：无参提示；带参先提示后发 bungeecord:main 的 Connect 插件消息。
+    let reply = world.handle_inbound_for(&alice.uuid, &command("server"));
+    assert!(system_text(&reply).contains("用法：/server <name>"));
+    assert!(!has(&reply, PACKET_CUSTOM_PAYLOAD));
+    let reply = world.handle_inbound_for(&alice.uuid, &command("server lobby"));
+    assert!(system_text(&reply).contains("正在发送你到 lobby..."));
+    let (_, connect_payload) = reply
+        .iter()
+        .find(|(name, _)| *name == PACKET_CUSTOM_PAYLOAD)
+        .expect("/server must emit custom_payload");
+    let (channel, data) = codec::parse_custom_payload(connect_payload).unwrap();
+    assert_eq!(channel, "bungeecord:main");
+    assert_eq!(data, b"\x00\x07Connect\x00\x05lobby");
 
     // /clear + /give diamond 3
     let reply = world.handle_inbound_for(&alice.uuid, &command("clear"));

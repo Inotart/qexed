@@ -14,12 +14,14 @@
 //! 热路径约束：本聚合层仅用于连接/阶段级钩子（每连接或每 tick 一次），不在实体热循环中。
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use uuid::Uuid;
 use qexed_configuration::ConfigurationHooks;
 use qexed_door::ConnectionHooks;
 use qexed_kernel::{
@@ -68,11 +70,23 @@ fn remove_entries<T: ?Sized>(list: &mut Vec<(PluginId, Arc<T>)>, plugin: &Plugin
     before - list.len()
 }
 
+/// 在线玩家条目（由进入/离开 Play 的钩子维护，供 RCON `list`/`tps` 等查询）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnlinePlayer {
+    /// 玩家 UUID。
+    pub uuid: Uuid,
+    /// 玩家名。
+    pub name: String,
+    /// 进入 Play 时的客户端协议号。
+    pub protocol: i32,
+}
+
 /// 多插件钩子聚合表（`Clone` 共享同一份内部表，可安全跨连接/线程使用）。
 #[derive(Clone)]
 pub struct HookRegistry {
     inner: Arc<RwLock<Inner>>,
     events: EventBus,
+    players: Arc<Mutex<BTreeMap<Uuid, OnlinePlayer>>>,
 }
 
 impl Default for HookRegistry {
@@ -87,7 +101,49 @@ impl HookRegistry {
         Self {
             inner: Arc::new(RwLock::new(Inner::default())),
             events,
+            players: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// 当前在线玩家快照（按 UUID 排序）。
+    pub fn online_players(&self) -> Vec<OnlinePlayer> {
+        self.players
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// 当前在线玩家数量。
+    pub fn online_player_count(&self) -> usize {
+        self.players
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+
+    /// 记录玩家进入 Play。
+    fn track_play_enter(&self, protocol: i32, profile: &GameProfile) {
+        self.players
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                profile.uuid,
+                OnlinePlayer {
+                    uuid: profile.uuid,
+                    name: profile.username.clone(),
+                    protocol,
+                },
+            );
+    }
+
+    /// 记录玩家离开 Play。
+    fn track_play_exit(&self, profile: &GameProfile) {
+        self.players
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&profile.uuid);
     }
 
     /// 绑定的冷事件总线。
@@ -153,6 +209,10 @@ impl HookRegistry {
         guard.play.clear();
         guard.connection.clear();
         guard.packet_hooks.clear();
+        self.players
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
     }
 
     /// 当前已注册钩子总数（所有类型合计）。
@@ -400,6 +460,7 @@ impl PlayHooks for HookRegistry {
         for hook in self.play_snapshot() {
             hook.on_play_enter(protocol, profile, baseline);
         }
+        self.track_play_enter(protocol, profile);
         let mut event = PlayEntered { protocol };
         self.publish(&mut event);
     }
@@ -457,6 +518,7 @@ impl PlayHooks for HookRegistry {
         for hook in self.play_snapshot() {
             hook.on_play_exit_profile(protocol, profile);
         }
+        self.track_play_exit(profile);
     }
 
     fn on_play_exit(&self, protocol: i32) {

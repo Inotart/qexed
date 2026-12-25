@@ -11,13 +11,21 @@ edition.workspace = true
 [dependencies]
 qexed_auth.workspace = true
 qexed_door.workspace = true
+qexed_kernel.workspace = true
 qexed_play_plugin.workspace = true
 qexed_plugin.workspace = true
 qexed_plugin_example.workspace = true
+qexed_properties.workspace = true
+qexed_rcon.workspace = true
+qexed_sdk_core.workspace = true
 qexed_status.workspace = true
 qexed_world_plugin.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+qexed_login.workspace = true
+qexed_packet.workspace = true
+qexed_play.workspace = true
 qexed_protocol_test.workspace = true
 serde_json.workspace = true
+uuid.workspace = true

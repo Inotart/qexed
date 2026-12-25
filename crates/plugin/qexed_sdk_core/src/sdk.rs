@@ -23,6 +23,7 @@ use crate::error::CoreError;
 use crate::furnace::{BlockEntityBatch, FurnaceBatch, FurnaceState, FurnaceTickStats};
 use crate::registry::{RegistryEntry, RegistryHub, RegistryKind};
 use crate::remote::{RemoteHub, RemoteService};
+use crate::server_command::{ServerCommand, ServerCommandInfo, ServerCommandRegistry};
 use crate::slot::{
     Behavior, BehaviorCtx, BehaviorOp, BehaviorRegistry, BehaviorResolution, FlatBehaviorTable,
     SlotDiagnostic, SlotKind,
@@ -36,6 +37,7 @@ struct CoreSdkInner {
     engines: RwLock<EngineHub>,
     furnace: RwLock<(Option<PluginId>, Arc<dyn BlockEntityBatch>)>,
     remote: RwLock<RemoteHub>,
+    server_commands: ServerCommandRegistry,
     /// 服务端主 MC 版本（与 `ServerSettings`/Status 共享同一份状态）。
     server_version: Arc<ServerVersion>,
     /// 当前显式设置主版本的插件（`None` 表示默认/未覆盖）。
@@ -66,6 +68,7 @@ impl CoreSdk {
                 engines: RwLock::new(EngineHub::with_defaults()),
                 furnace: RwLock::new((None, Arc::new(FurnaceBatch::new()))),
                 remote: RwLock::new(RemoteHub::default()),
+                server_commands: ServerCommandRegistry::new(),
                 server_version: Arc::new(ServerVersion::default_server()),
                 version_owner: RwLock::new(None),
             }),
@@ -666,6 +669,8 @@ impl CoreSdk {
 
         removed += self.write_remote().remove_plugin(plugin);
 
+        removed += self.inner.server_commands.remove_plugin(plugin);
+
         if self.reset_primary_protocol(plugin) {
             removed += 1;
         }
@@ -673,7 +678,7 @@ impl CoreSdk {
         removed
     }
 
-    /// 清空行为槽、红石中间件、自定义世界、远程服务与主版本覆盖（退出清理兜底）。
+    /// 清空行为槽、红石中间件、自定义世界、远程服务、插件命令与主版本覆盖（退出清理兜底）。
     pub fn clear_runtime(&self) {
         {
             let mut registry = self.lock_behaviors();
@@ -685,8 +690,35 @@ impl CoreSdk {
         self.write_engines().clear_runtime();
         *self.write_furnace() = (None, Arc::new(FurnaceBatch::new()));
         self.write_remote().clear();
+        self.inner.server_commands.clear();
         *self.write_version_owner() = None;
         self.inner.server_version.clear();
+    }
+
+    // ── 插件服务端命令（RCON / 控制台钩子） ──
+
+    /// 注册插件命令；同名已存在时返回 [`CoreError::CommandAlreadyRegistered`]。
+    pub fn register_server_command(
+        &self,
+        plugin: &PluginId,
+        command: ServerCommand,
+    ) -> Result<(), CoreError> {
+        self.inner.server_commands.register(plugin, command)
+    }
+
+    /// 注销归属该插件的命令，返回是否移除。
+    pub fn unregister_server_command(&self, plugin: &PluginId, name: &str) -> bool {
+        self.inner.server_commands.unregister(plugin, name)
+    }
+
+    /// 已注册的插件命令信息（按命令名排序）。
+    pub fn server_commands(&self) -> Vec<ServerCommandInfo> {
+        self.inner.server_commands.list()
+    }
+
+    /// 调用插件命令；未注册返回 `None`。
+    pub fn invoke_server_command(&self, name: &str, args: &[&str]) -> Option<String> {
+        self.inner.server_commands.invoke(name, args)
     }
 
     // ── 锁辅助 ──

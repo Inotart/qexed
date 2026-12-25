@@ -1,0 +1,16 @@
+[package]
+name = "qexed_rcon"
+version.workspace = true
+authors.workspace = true
+description = "Source RCON server for qexed (enable-rcon / rcon.port / rcon.password, Paper-compatible wire format)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

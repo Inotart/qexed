@@ -1,0 +1,12 @@
+[package]
+name = "qexed_properties"
+version = "0.1.0"
+edition = "2024"
+description = "Java .properties parser (Paper/Minecraft server.properties compatible) for qexed."
+license = "MIT"
+repository.workspace = true
+keywords = ["properties", "config", "minecraft", "paper"]
+categories = ["config", "parsers"]
+
+[dependencies]
+thiserror.workspace = true

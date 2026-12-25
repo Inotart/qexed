@@ -101,6 +101,27 @@ fn content_checksum(bytes: &[u8]) -> String {
     format!("{a:016x}{b:016x}")
 }
 
+#[test]
+fn custom_payload_passthrough_and_id_remap_for_777() {
+    // 777（26.3）的 custom_payload 与 779 同为 `channel:String + data:RestBuffer`，
+    // 仅 Play CB 包 ID 不同（779=25，777=24）；原样透传投影链（26.3 -> 779 出站）。
+    let chain = ProtocolStepLegacy::chain_excluding_for(777);
+    let translator = NetworkTranslator::with_chain_for_stage(777, chain, Stage::Play);
+    let mut payload = Vec::new();
+    write_string(&mut payload, "bungeecord:main");
+    payload.extend_from_slice(b"\x00\x07Connect\x00\x05lobby");
+    let id_779 = id_of(779, Stage::Play, Direction::Clientbound, "minecraft:custom_payload").unwrap();
+    let id_777 = id_of(777, Stage::Play, Direction::Clientbound, "minecraft:custom_payload").unwrap();
+    assert_eq!((id_779, id_777), (25, 24));
+    let out = translator
+        .translate_outbound(frame_of(id_779, &payload))
+        .unwrap()
+        .expect("777 custom_payload must be projected, not dropped");
+    assert_eq!(&out[..], &frame_of(id_777, &payload)[..]);
+    assert_eq!(translator.context().stats.packets_translated, 1);
+    assert_eq!(translator.context().stats.packets_dropped, 0);
+}
+
 fn raw_snapshot_bytes(protocol: i32, kind: &str) -> Vec<u8> {
     let path = format!(
         "{}/data/{}/{kind}.json",

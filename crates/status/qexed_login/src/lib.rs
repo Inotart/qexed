@@ -48,6 +48,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 pub mod hooks;
+pub mod velocity;
 
 pub use hooks::{LoginHooks, NoopLoginHooks};
 
@@ -98,6 +99,9 @@ pub enum LoginError {
     /// 插件在 [`LoginHooks::on_login_begin`] 中拒绝登录。
     #[error("login rejected: {0}")]
     Rejected(String),
+    /// Velocity modern forwarding 查询失败（无应答、签名错误、协议不支持等）。
+    #[error("velocity forwarding failed: {0}")]
+    VelocityForwarding(String),
 }
 
 impl LoginError {
@@ -105,6 +109,10 @@ impl LoginError {
     pub fn disconnect_text(&self) -> String {
         match self {
             LoginError::UnsupportedProtocol(_) => "Unsupported protocol version".to_string(),
+            // 不向客户端泄露验签/解析细节，统一给出 Paper 风格的代理要求。
+            LoginError::VelocityForwarding(_) => {
+                "This server requires you to connect with Velocity.".to_string()
+            }
             other => other.to_string(),
         }
     }
@@ -344,6 +352,70 @@ async fn read_expected<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     Ok(BytesMut::from(payload))
 }
 
+/// Login 阶段的 Velocity modern forwarding 查询：
+/// 发送 `minecraft:custom_query`（`velocity:player_info`，请求 version 1），
+/// 读取 `minecraft:custom_query_answer` 并验签解析转发档案。
+///
+/// 协议 < 393（无 `custom_query` 包）视为不支持；
+/// 代理未应答（`data = None`）、`message_id` 不符或验签失败均返回
+/// [`LoginError::VelocityForwarding`]。
+async fn query_velocity_forwarding<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    protocol: i32,
+    secret: &str,
+) -> Result<GameProfile, LoginError> {
+    use qexed_packet::net_types::RestBuffer;
+    use qexed_protocol::packets::custom_query::CustomQuery1_13_0LoginClientbound;
+    use qexed_protocol::packets::custom_query_answer::CustomQueryAnswer1_13_0LoginServerbound;
+
+    if protocol < 393 {
+        return Err(LoginError::VelocityForwarding(format!(
+            "protocol {protocol} has no login custom_query packet"
+        )));
+    }
+
+    sink.send_by_name(
+        "minecraft:custom_query",
+        Stage::Login,
+        Direction::Clientbound,
+        CustomQuery1_13_0LoginClientbound {
+            message_id: VarInt(velocity::VELOCITY_QUERY_MESSAGE_ID),
+            channel: velocity::VELOCITY_FORWARDING_CHANNEL.to_string(),
+            data: RestBuffer(vec![velocity::VELOCITY_FORWARDING_VERSION as u8]),
+        },
+    )
+    .await?;
+    sink.flush().await?;
+
+    let payload = read_expected(
+        packets,
+        sink,
+        settings,
+        "minecraft:custom_query_answer",
+        Stage::Login,
+        Direction::Serverbound,
+        "custom_query_answer",
+    )
+    .await?;
+    let answer: CustomQueryAnswer1_13_0LoginServerbound = decode_payload(&payload)?;
+    if answer.message_id.0 != velocity::VELOCITY_QUERY_MESSAGE_ID {
+        return Err(LoginError::VelocityForwarding(format!(
+            "unexpected custom_query message_id {}",
+            answer.message_id.0
+        )));
+    }
+    let Some(data) = answer.data else {
+        return Err(LoginError::VelocityForwarding(
+            "client did not respond to velocity:player_info".to_string(),
+        ));
+    };
+    let forwarded = velocity::parse_velocity_forwarding(&data.0, secret)
+        .map_err(|err| LoginError::VelocityForwarding(err.to_string()))?;
+    Ok(forwarded.profile)
+}
+
 /// 常量时间比较 32 字节摘要。
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0_u8;
@@ -573,7 +645,11 @@ async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<LoginOutcome, LoginError> {
     let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
-    let mut profile = if settings.online_mode {
+    // 启用 Velocity modern forwarding 时由代理完成认证：跳过本地 RSA 加密/会话校验，
+    // 直接用转发档案（UUID/用户名/属性）；未启用时保持原 online_mode/离线行为。
+    let mut profile = if let Some(velocity) = &settings.velocity_forwarding {
+        query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret).await?
+    } else if settings.online_mode {
         online_rsa_auth(
             packets,
             sink,
@@ -716,7 +792,9 @@ async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + U
 ) -> Result<LoginOutcome, LoginError> {
     let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
-    let mut profile = if settings.online_mode {
+    let mut profile = if let Some(velocity) = &settings.velocity_forwarding {
+        query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret).await?
+    } else if settings.online_mode {
         online_rsa_auth(
             packets,
             sink,
@@ -972,11 +1050,21 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     // 1) hello（username + player_uuid）
     let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
+    // 1.5) Velocity modern forwarding（如启用）：在 hello 之后立即查询并验签，
+    // 得到转发档案；此时不做本地正版认证，key 交换的 should_authenticate 置 false。
+    let forwarded_profile = match &settings.velocity_forwarding {
+        Some(velocity) => Some(
+            query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret)
+                .await?,
+        ),
+        None => None,
+    };
+
     // 2) 生成 X25519 会话密钥对与盐，发送 key CB（明文）
     let key_pair = SessionKeyPair::generate()?;
     let salt = create_salt();
     let server_name = DEFAULT_SERVER_NAME;
-    let should_authenticate = settings.online_mode;
+    let should_authenticate = settings.online_mode && forwarded_profile.is_none();
 
     sink.send_by_name(
         "minecraft:key",
@@ -1018,24 +1106,26 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         return Err(LoginError::InvalidKeySignature);
     }
 
-    // 4) 离线档案 / 在线校验 authentication_digest（此时仍未启用加密，失败为明文断开）
-    let mut profile = if should_authenticate {
-        match tokio::time::timeout(
-            settings.session_verify_timeout,
-            authenticator.verify_session_with_hash(
-                &username,
-                &derived.authentication_digest,
-                peer_ip,
-            ),
-        )
-        .await
-        {
-            Err(_) => return Err(LoginError::Timeout("session_verify")),
-            Ok(Err(err)) => return Err(LoginError::Auth(err)),
-            Ok(Ok(profile)) => profile,
+    // 4) 离线档案 / 转发档案 / 在线校验 authentication_digest（此时仍未启用加密，失败为明文断开）
+    let mut profile = match forwarded_profile {
+        Some(profile) => profile,
+        None if should_authenticate => {
+            match tokio::time::timeout(
+                settings.session_verify_timeout,
+                authenticator.verify_session_with_hash(
+                    &username,
+                    &derived.authentication_digest,
+                    peer_ip,
+                ),
+            )
+            .await
+            {
+                Err(_) => return Err(LoginError::Timeout("session_verify")),
+                Ok(Err(err)) => return Err(LoginError::Auth(err)),
+                Ok(Ok(profile)) => profile,
+            }
         }
-    } else {
-        offline_profile(&username)
+        None => offline_profile(&username),
     };
     hooks.on_profile(protocol, &mut profile);
 

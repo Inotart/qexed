@@ -21,6 +21,7 @@ qexed_packet.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

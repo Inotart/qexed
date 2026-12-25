@@ -48,7 +48,21 @@ impl KeepAliveState {
     }
 }
 
-/// 779 原生 Play 世界钩子；仅对协议 779 生效，旧协议保持原基线零回归。
+/// 经 `qexed_translate` 投影到 779 权威基准、可使用原生 Play 世界的客户端协议。
+///
+/// - 779（26.4.1）：直通 779 权威层；
+/// - 778（26.4）：由 `qexed_door` 注册默认链，按 779 表收发；
+/// - 764..=777（1.20.2..26.3）：`ProtocolStepLegacy` 把客户端帧升级为 779 权威语义、
+///   把 779 权威出站帧投影回客户端协议；`PlayWorldHooks` 看到的始终是 779 帧。
+pub const TRANSLATED_NATIVE_PROTOCOLS: std::ops::RangeInclusive<i32> = 764..=779;
+
+/// 客户端协议是否经转译链使用 779 原生 Play 世界。
+pub fn supports_native_world(protocol: i32) -> bool {
+    TRANSLATED_NATIVE_PROTOCOLS.contains(&protocol)
+}
+
+/// 779 原生 Play 世界钩子；对经转译链映射到 779 的协议（764..=779）生效，
+/// 其余旧协议保持原基线零回归。
 #[derive(Clone)]
 pub struct PlayWorldHooks {
     world: std::sync::Arc<PlayWorld>,
@@ -80,7 +94,7 @@ impl PlayHooks for PlayWorldHooks {
         profile: &GameProfile,
         baseline: &mut Vec<(&'static str, Vec<u8>)>,
     ) {
-        if protocol == 779 {
+        if supports_native_world(protocol) {
             baseline.extend(
                 self.world
                     .spawn_frames_for(&profile.uuid, &profile.username),
@@ -99,7 +113,7 @@ impl PlayHooks for PlayWorldHooks {
         tick: u64,
         profile: &GameProfile,
     ) -> ReplyFrames {
-        if protocol != 779 {
+        if !supports_native_world(protocol) {
             return Vec::new();
         }
         let mut out = self.world.on_tick_for(&profile.uuid, tick);
@@ -117,7 +131,7 @@ impl PlayHooks for PlayWorldHooks {
         profile: &GameProfile,
         frame: &mut BytesMut,
     ) -> ReplyFrames {
-        if protocol != 779 {
+        if !supports_native_world(protocol) {
             return Vec::new();
         }
         let mut out = self.world.handle_inbound_for(&profile.uuid, frame);
@@ -140,7 +154,7 @@ impl PlayHooks for PlayWorldHooks {
     }
 
     fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
-        if protocol == 779 {
+        if supports_native_world(protocol) {
             self.world.on_exit(&profile.uuid);
         }
     }
@@ -172,6 +186,18 @@ mod tests {
         assert_eq!(payload[pos], 1);
         pos += 1;
         assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(42));
+    }
+
+    #[test]
+    fn translated_protocols_use_native_world() {
+        for protocol in [764, 772, 777, 778, 779] {
+            assert!(supports_native_world(protocol), "{protocol}");
+        }
+        for protocol in [4, 47, 340, 763, 780] {
+            assert!(!supports_native_world(protocol), "{protocol}");
+        }
+        assert_eq!(*TRANSLATED_NATIVE_PROTOCOLS.start(), 764);
+        assert_eq!(*TRANSLATED_NATIVE_PROTOCOLS.end(), 779);
     }
 
     #[test]

@@ -52,6 +52,20 @@ pub struct ServerSettings {
     /// （仅允许 `qexed_protocol` 支持的版本）；显式设置后 Status JSON 的
     /// `version.name`/`version.protocol` 报告主版本，未设置时保持按客户端协议回显。
     pub server_version: Arc<ServerVersion>,
+    /// Velocity modern forwarding（`Some` 时登录期发送 `minecraft:custom_query`
+    /// 并在 `velocity:player_info` 上校验 HMAC-SHA256、采用转发档案，跳过本地认证）。
+    pub velocity_forwarding: Option<VelocityForwarding>,
+}
+
+/// Velocity modern forwarding 配置（对应 `config/paper-global.yml` 的
+/// `proxies.velocity`：`enabled: true` + `forwarding-mode: modern` + 非空 `secret`）。
+///
+/// `None`（[`ServerSettings::velocity_forwarding`] 默认）表示未启用代理转发，
+/// 登录行为与旧版完全一致（按 `online_mode` 走离线/正版校验）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VelocityForwarding {
+    /// 与代理端 `forwarding.secret` 相同的共享密钥。
+    pub secret: String,
 }
 
 impl Default for ServerSettings {
@@ -66,6 +80,7 @@ impl Default for ServerSettings {
             io_timeout: Duration::from_secs(10),
             session_verify_timeout: Duration::from_secs(15),
             server_version: Arc::new(ServerVersion::default_server()),
+            velocity_forwarding: None,
         }
     }
 }

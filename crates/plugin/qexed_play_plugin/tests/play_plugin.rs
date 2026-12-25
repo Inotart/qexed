@@ -122,11 +122,29 @@ fn play_plugin_registers_26_4_1_hooks_and_gates_on_primary_version() {
     assert!(!play.pending_work());
     assert_eq!(hooks.plugin_ids(), vec![id]);
 
-    // 合法主版本覆盖（协议号）：主版本改变，26.4.1 插件自动停用。
+    // 777（26.3）与 769（1.21.4）属于经 qexed_translate 投影到 779 权威层的
+    // 原生世界转译家族（764..=779）：主版本改为它们时插件保持激活。
     let other = PluginId::new("test.version");
-    assert_eq!(core.set_primary_protocol(&other, 769).unwrap(), 769);
-    assert_eq!(core.primary_protocol(), 769);
-    assert_eq!(core.primary_game_version(), Some("1.21.4"));
+    for protocol in [777, 769] {
+        assert_eq!(core.set_primary_protocol(&other, protocol).unwrap(), protocol);
+        assert_eq!(core.primary_protocol(), protocol);
+        assert!(core.primary_protocol_is_explicit());
+        assert_eq!(core.primary_protocol_owner(), Some(other.clone()));
+        let play = ConnectionHooks::play_hooks(&hooks).expect("play hooks registered");
+        assert_eq!(
+            play.tick_interval(),
+            Some(std::time::Duration::from_millis(40)),
+            "protocol {protocol} should keep native world hooks active"
+        );
+    }
+
+    // 合法主版本覆盖（协议号 4 = 1.7.2，非原生转译家族）：26.4.1 插件自动停用。
+    assert_eq!(core.set_primary_protocol(&other, 4).unwrap(), 4);
+    assert_eq!(core.primary_protocol(), 4);
+    assert_eq!(
+        core.primary_game_version(),
+        qexed_protocol::game_version_of_protocol(4)
+    );
     assert!(core.primary_protocol_is_explicit());
     assert_eq!(core.primary_protocol_owner(), Some(other.clone()));
     let play = ConnectionHooks::play_hooks(&hooks).expect("play hooks still registered");
@@ -145,12 +163,12 @@ fn play_plugin_registers_26_4_1_hooks_and_gates_on_primary_version() {
         core.set_primary_protocol(&other, 6),
         Err(CoreError::UnsupportedProtocol(6))
     ));
-    assert_eq!(core.primary_protocol(), 769);
+    assert_eq!(core.primary_protocol(), 4);
     assert!(matches!(
         core.set_primary_game_version(&other, "9.9.9"),
         Err(CoreError::UnknownMinecraftVersion(ref v)) if v == "9.9.9"
     ));
-    assert_eq!(core.primary_protocol(), 769);
+    assert_eq!(core.primary_protocol(), 4);
 
     // 合法版本名（含 779 对应版本）：恢复 26.4.1 后插件重新激活。
     assert_eq!(core.set_primary_game_version(&other, "26.4.1").unwrap(), 779);
@@ -167,6 +185,7 @@ fn play_plugin_registers_26_4_1_hooks_and_gates_on_primary_version() {
     assert!(!CoreSdk::is_protocol_supported(780));
     assert_eq!(CoreSdk::resolve_protocol("1.21.4"), Some(769));
     assert_eq!(CoreSdk::resolve_protocol("26_4_1"), Some(779));
+    assert_eq!(CoreSdk::resolve_protocol("26.3"), Some(777));
 
     // 归属校验：非归属插件无法回滚；归属插件回滚后恢复默认 779。
     let owner = core.primary_protocol_owner().unwrap();
@@ -195,10 +214,13 @@ fn plugin_manager_registers_shared_server_version_service() {
 
     let core = manager.core();
     let other = PluginId::new("test.service");
-    assert_eq!(core.set_primary_protocol(&other, 769).unwrap(), 769);
-    assert_eq!(service.primary(), 769);
+    assert_eq!(core.set_primary_protocol(&other, 4).unwrap(), 4);
+    assert_eq!(service.primary(), 4);
     assert!(service.is_explicit());
-    assert_eq!(service.primary_game_version(), Some("1.21.4"));
+    assert_eq!(
+        service.primary_game_version(),
+        qexed_protocol::game_version_of_protocol(4)
+    );
 
     assert!(core.reset_primary_protocol(&other));
     assert_eq!(service.primary(), 779);
@@ -219,7 +241,7 @@ fn unregistered_play_plugin_degrades_to_minimal_baseline() {
 #[test]
 fn disabling_play_plugin_removes_hooks_and_shutdown_resets_version_owner() {
     let root = temp_root("cleanup");
-    let (version_factory, outcome) = version_plugin_factory(VersionTarget::Protocol(769));
+    let (version_factory, outcome) = version_plugin_factory(VersionTarget::Protocol(4));
     let version_id = PluginId::new("test.version_setter");
     let loader = StaticLoader::new();
     loader
@@ -238,9 +260,9 @@ fn disabling_play_plugin_removes_hooks_and_shutdown_resets_version_owner() {
     assert!(report.is_enabled(PlayWorldPlugin::ID));
     assert!(report.is_enabled(version_id.as_str()));
 
-    // 测试插件把主版本设为 769：26.4.1 插件自动停用。
-    assert!(matches!(*outcome.lock().unwrap(), Some(Ok(769))));
-    assert_eq!(manager.core().primary_protocol(), 769);
+    // 测试插件把主版本设为 4（1.7.2，非原生转译家族）：26.4.1 插件自动停用。
+    assert!(matches!(*outcome.lock().unwrap(), Some(Ok(4))));
+    assert_eq!(manager.core().primary_protocol(), 4);
     assert_eq!(manager.core().primary_protocol_owner(), Some(version_id.clone()));
     let hooks = manager.hooks();
     let play = ConnectionHooks::play_hooks(&hooks).expect("play hooks registered");

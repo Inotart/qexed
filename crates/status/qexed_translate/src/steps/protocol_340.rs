@@ -279,7 +279,8 @@ impl ProtocolStep340 {
         Ok(())
     }
 
-    /// `custom_payload`：`minecraft:brand` → `MC|Brand`，其余合法 `|` 通道透传。
+    /// `custom_payload`：`minecraft:brand` → `MC|Brand`、`bungeecord:main` → `BungeeCord`，
+    /// 其余合法 `|` 通道透传，含命名空间的通道（1.12.2 非法）丢弃。
     fn project_custom_payload(
         packet: &mut TranslatedPacket,
         ctx: &mut TranslationContext,
@@ -290,6 +291,7 @@ impl ProtocolStep340 {
         let data = packet.payload.split_off(consumed);
         let target_channel = match channel.as_str() {
             "minecraft:brand" => "MC|Brand",
+            "bungeecord:main" => "BungeeCord",
             other if other.contains(':') || other.is_empty() => {
                 Self::drop_packet(packet, ctx);
                 return Ok(());

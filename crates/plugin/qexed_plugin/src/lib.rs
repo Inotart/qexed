@@ -23,7 +23,7 @@ pub mod loader;
 pub mod manager;
 pub mod process;
 
-pub use hooks::HookRegistry;
+pub use hooks::{HookRegistry, OnlinePlayer};
 pub use loader::{
     Discovery, LoadFailure, PluginCandidate, PluginLoader, PluginSource, StaticLoader,
 };

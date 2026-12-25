@@ -319,6 +319,15 @@ fn remaining_nine_baseline_projections_golden() {
     assert!(frame.windows(8).any(|w| w == b"MC|Brand"));
     assert!(!frame.windows(16).any(|w| w == b"minecraft:brand"));
 
+    // bungeecord:main -> BungeeCord（1.12.2 无命名空间通道），载荷原样透传。
+    let mut channel = Vec::new();
+    write_string(&mut channel, "bungeecord:main");
+    channel.extend_from_slice(b"\x00\x07Connect\x00\x05lobby");
+    let frame = translate_outbound(&chain, "minecraft:custom_payload", &channel);
+    assert!(frame.windows(10).any(|w| w == b"BungeeCord"));
+    assert!(!frame.windows(15).any(|w| w == b"bungeecord:main"));
+    assert!(frame.windows(16).any(|w| w == b"\x00\x07Connect\x00\x05lobby"));
+
     // set_held_slot 越界、非空 inventory/player_info 列表须 skip + record_dropped
     for (name, input) in [
         ("minecraft:set_held_slot", vec![0x80, 0x01]),
