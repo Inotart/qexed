@@ -86,3 +86,5 @@
   - `qexed_bench all --strict`（release）8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m22_final.log`）。
 - M22 关键决定/假设：默认创造模式保持即时破坏以确保现有回归零变化；`/gamemode survival` 才启用计时挖掘与生存；死亡消息使用字面量；仅放置消耗物品；`player_action` 丢弃不回 ACK；持久化默认关闭（仅显式目录），防止 `play_break_place`/`chunk_streaming` 污染工作目录。
 - M22 已知限制：无合成/熔炉/红石/实体/多世界维度/WASM 插件；`ChunkData::to_nbt` 仅覆盖地面方块与生物群系调色板，不含方块实体与光照数组重算。
+
+- 推送状态更新（2026-12-25）：qexed `6a44df22b` 已推送 `origin/r1`（覆盖此前 3 个本地提交）；插件仓库 `5246ff7` 已推送 `origin/main`。
