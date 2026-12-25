@@ -88,3 +88,11 @@
 - M22 已知限制：无合成/熔炉/红石/实体/多世界维度/WASM 插件；`ChunkData::to_nbt` 仅覆盖地面方块与生物群系调色板，不含方块实体与光照数组重算。
 
 - 推送状态更新（2026-12-25）：qexed `6a44df22b` 已推送 `origin/r1`（覆盖此前 3 个本地提交）；插件仓库 `5246ff7` 已推送 `origin/main`。
+## 当前状态（压缩前保存，2026-12-25）
+
+- 任务：对比 v4（协议 775）补齐 qexed r1（协议 779/26.4.1）缺失功能 → M22 已完成、验证并推送。
+- 提交：qexed HEAD `287112a68`（M22 代码 `6a44df22b` + 文档 `287112a68`）已推送 `origin/r1`（含此前 `07aaf998f`/`b73485f7b`/`3261678f8`）；插件仓库 `main` 已推送至 `5246ff7`；两工作树干净。
+- 未完成工作：无（M22 的 T22.1–T22.6 全部 `[x]`；`.opencode/sync-issues.md` 与 `verification-checklist.md` 不存在）。
+- 关键证据：`cargo test --workspace` 132 `test result: ok`、0 failed（`%TEMP%\opencode\qexed_test_workspace.log`；`play_break_place` 3 passed）；`cargo check --workspace --all-targets` 无 error；`m22_gameplay` 3 passed；`region_roundtrip` 1 passed；`VerifyPlayPacket` `VERIFIED_ALL:41`；`qexed_bench all --strict` 8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m22_final.log`）。
+- 下一步候选（未开始）：合成/物品组件、方块实体（箱子/熔炉）、多玩家同区块广播可见性；若要重跑全量：`\='E:\code\qexed-pumpkin-worldgen\target\release\qexed-pumpkin-worldgen.exe'; cargo test --workspace`。
+- 关键约束：简体中文回复；无人值守禁 question；GPL 插件与 MIT 本体边界清晰、不改 qexed 本体加载插件；不 force push。
