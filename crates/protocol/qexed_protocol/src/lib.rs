@@ -41,6 +41,15 @@ pub mod packets_manifest;
 /// 独立校验：扫描 JSON 并集并逐项断言 Rust 侧类型存在。
 pub mod verify;
 
+/// 受支持协议目录与服务端主版本（动态主 MC 版本）句柄。
+pub mod version;
+
+pub use version::{
+    DEFAULT_PRIMARY_PROTOCOL, MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT, ServerVersion,
+    VersionError, allowed_primary_protocols, game_version_of_protocol, is_supported_protocol,
+    resolve_protocol, supported_protocols, versions_of_protocol,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

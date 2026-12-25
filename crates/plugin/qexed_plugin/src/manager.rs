@@ -59,6 +59,10 @@ impl PluginManager {
         // 服务注册失败仅可能是同类型重复提供（此处不可能），忽略返回值。
         let _ = host.shared().services().provide(Arc::new(hooks.clone()));
         let _ = host.shared().services().provide(Arc::new(core.clone()));
+        let _ = host
+            .shared()
+            .services()
+            .provide(core.server_version());
         Self {
             host,
             hooks,

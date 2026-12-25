@@ -10,6 +10,7 @@
 //! 不硬编码。
 
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -17,6 +18,7 @@ use qexed_network::error::TcpConnectError;
 use qexed_network::{Direction, PacketSink, PacketStream, Stage};
 use qexed_packet::error::PacketError;
 use qexed_packet::{PacketCodec, PacketReader};
+use qexed_protocol::ServerVersion;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub mod hooks;
@@ -44,6 +46,12 @@ pub struct ServerSettings {
     pub io_timeout: Duration,
     /// 在线模式会话校验（`verify_session`）的超时时间。
     pub session_verify_timeout: Duration,
+    /// 服务端主 MC 版本（默认 779 / 26.4.1，未显式覆盖）。
+    ///
+    /// 插件可通过 `CoreSdk::set_primary_protocol` / `set_primary_game_version` 修改
+    /// （仅允许 `qexed_protocol` 支持的版本）；显式设置后 Status JSON 的
+    /// `version.name`/`version.protocol` 报告主版本，未设置时保持按客户端协议回显。
+    pub server_version: Arc<ServerVersion>,
 }
 
 impl Default for ServerSettings {
@@ -57,6 +65,7 @@ impl Default for ServerSettings {
             kick_message: "This server is not accepting players yet.".to_string(),
             io_timeout: Duration::from_secs(10),
             session_verify_timeout: Duration::from_secs(15),
+            server_version: Arc::new(ServerVersion::default_server()),
         }
     }
 }
@@ -160,8 +169,14 @@ pub async fn handle_status_with_hooks<R: AsyncRead + Unpin, W: AsyncWrite + Unpi
     let _request: StatusRequest1_20_2StatusServerbound = decode_payload(payload)?;
 
     // 2) status_response
-    let protocol = sink.effective_protocol()? as i32;
-    let game_version = qexed_packet_id_table::game_version_of_protocol(protocol as u32)
+    let client_protocol = sink.effective_protocol()? as i32;
+    // 默认按客户端协议回显（54 协议多版本兼容）；插件显式设置主版本后报告服务端主版本。
+    let protocol = if settings.server_version.is_explicit() {
+        settings.server_version.primary()
+    } else {
+        client_protocol
+    };
+    let game_version = qexed_protocol::game_version_of_protocol(protocol)
         .unwrap_or("unknown")
         .to_string();
     let mut body = serde_json::json!({

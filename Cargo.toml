@@ -56,6 +56,7 @@ qexed_kernel.path = "crates/kernel/qexed_kernel"
 qexed_plugin.path = "crates/plugin/qexed_plugin"
 qexed_plugin_example.path = "crates/plugin/qexed_plugin_example"
 qexed_sdk_core.path = "crates/plugin/qexed_sdk_core"
+qexed_play_plugin.path = "crates/plugin/qexed_play_plugin"
 qexed_world_plugin.path = "crates/plugin/qexed_world_plugin"
 
 serde = { "version" = "1", features = ["derive"] }

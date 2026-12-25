@@ -1,0 +1,192 @@
+//! `qexed_play_plugin`：26.4.1（协议 779）Play 世界逻辑 T0 静态插件。
+//!
+//! 把原先硬编码在服务端入口中的 `qexed_play_world::{PlayWorld, PlayWorldHooks}`
+//! 包装为独立插件（清单 id [`PlayWorldPlugin::ID`] = `qexed.play.26_4_1`）：
+//! - `on_register` 中经 `ctx.require::<CoreSdk>()` / `ctx.require::<HookRegistry>()`
+//!   取得核心 SDK 与钩子聚合表，创建 `PlayWorld` 并注册 [`PlayHooks`]；
+//! - 仅在服务端主 MC 版本为 779（26.4.1）时激活：每次钩子调用先读取
+//!   `CoreSdk::primary_protocol()`，主版本被插件改为其它受支持版本时本插件自动停用
+//!   （退化到 `qexed_play` 最小 Play 基线，不追加 26.4.1 世界帧/命令/keepalive）；
+//! - `ctx.on_cleanup` 移除本插件钩子并回滚自身设置的主版本；禁用/卸载/失败时自动生效。
+//!
+//! 未加载本插件时服务端仅保留 `qexed_play` 最小 Play 基线（54 协议矩阵零变化）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
+use qexed_packet::net_types::GameProfile;
+use qexed_play::PlayHooks;
+use qexed_play_world::{PlayWorld, PlayWorldHooks};
+use qexed_plugin::HookRegistry;
+use qexed_sdk_core::CoreSdk;
+
+/// 本插件声明的 26.4.1 协议号。
+pub const PLAY_PROTOCOL: i32 = 779;
+
+/// 按服务端主 MC 版本门控的 Play 钩子包装：仅当 `primary_protocol() == 779` 时委托
+/// 给内层 [`PlayWorldHooks`]。
+struct PrimaryProtocolGate {
+    core: CoreSdk,
+    inner: PlayWorldHooks,
+}
+
+impl PrimaryProtocolGate {
+    fn active(&self) -> bool {
+        self.core.primary_protocol() == PLAY_PROTOCOL
+    }
+}
+
+impl PlayHooks for PrimaryProtocolGate {
+    fn on_play_enter(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        baseline: &mut Vec<(&'static str, Vec<u8>)>,
+    ) {
+        if self.active() {
+            self.inner.on_play_enter(protocol, profile, baseline);
+        }
+    }
+
+    fn tick_interval(&self) -> Option<Duration> {
+        if self.active() {
+            self.inner.tick_interval()
+        } else {
+            None
+        }
+    }
+
+    fn on_tick(
+        &self,
+        protocol: i32,
+        tick: u64,
+        profile: &GameProfile,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        if self.active() {
+            self.inner.on_tick(protocol, tick, profile)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn pending_work(&self) -> bool {
+        self.active() && self.inner.pending_work()
+    }
+
+    fn on_clientbound(&self, protocol: i32, name: &str, payload: &mut Vec<u8>) -> bool {
+        !self.active() || self.inner.on_clientbound(protocol, name, payload)
+    }
+
+    fn on_serverbound(&self, protocol: i32, frame: &mut BytesMut) -> bool {
+        !self.active() || self.inner.on_serverbound(protocol, frame)
+    }
+
+    fn on_serverbound_reply(
+        &self,
+        protocol: i32,
+        profile: &GameProfile,
+        frame: &mut BytesMut,
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        if self.active() {
+            self.inner.on_serverbound_reply(protocol, profile, frame)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
+        if self.active() {
+            self.inner.on_play_exit_profile(protocol, profile);
+        }
+    }
+
+    fn on_play_exit(&self, protocol: i32) {
+        if self.active() {
+            self.inner.on_play_exit(protocol);
+        }
+    }
+}
+
+/// 26.4.1（协议 779）Play 世界逻辑插件。
+pub struct PlayWorldPlugin {
+    /// 插件注册后取得的 SDK 句柄（用于活动状态观测）。
+    core: Option<CoreSdk>,
+    /// 本插件持有的原生世界状态（插件创建，卸载时随引用释放）。
+    world: Option<Arc<PlayWorld>>,
+    /// 原始 779 世界钩子（测试/观测使用）。
+    hooks: Option<PlayWorldHooks>,
+}
+
+impl Default for PlayWorldPlugin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlayWorldPlugin {
+    /// 插件 id（与 `plugin.toml` 一致）。
+    pub const ID: &'static str = "qexed.play.26_4_1";
+
+    /// 创建尚未注册的插件实例。
+    pub fn new() -> Self {
+        Self {
+            core: None,
+            world: None,
+            hooks: None,
+        }
+    }
+
+    /// 内嵌清单（来自本 crate 的 `plugin.toml`）。
+    pub fn manifest() -> PluginManifest {
+        PluginManifest::parse_toml(include_str!("../plugin.toml"))
+            .expect("embedded play plugin manifest is valid")
+    }
+
+    /// 已创建的世界句柄（`on_register` 成功后可用）。
+    pub fn world(&self) -> Option<Arc<PlayWorld>> {
+        self.world.clone()
+    }
+
+    /// 已创建的 779 世界钩子（`on_register` 成功后可用）。
+    pub fn hooks(&self) -> Option<PlayWorldHooks> {
+        self.hooks.clone()
+    }
+
+    /// 当前是否处于激活状态（已注册且服务端主版本为 779）。
+    pub fn is_active(&self) -> bool {
+        self.core
+            .as_ref()
+            .is_some_and(|core| core.primary_protocol() == PLAY_PROTOCOL)
+    }
+}
+
+impl Plugin for PlayWorldPlugin {
+    fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
+        let id = ctx.id().clone();
+        let core: CoreSdk = (*ctx.require::<CoreSdk>()?).clone();
+        let registry: HookRegistry = (*ctx.require::<HookRegistry>()?).clone();
+
+        let world = PlayWorld::new(core.clone());
+        let world_hooks = PlayWorldHooks::new(world.clone());
+        let gate: Arc<dyn PlayHooks> = Arc::new(PrimaryProtocolGate {
+            core: core.clone(),
+            inner: world_hooks.clone(),
+        });
+        registry.register_play(id.clone(), gate);
+
+        let cleanup_registry = registry.clone();
+        let cleanup_core = core.clone();
+        let cleanup_id = id;
+        ctx.on_cleanup(move || {
+            cleanup_registry.remove_plugin(&cleanup_id);
+            cleanup_core.reset_primary_protocol(&cleanup_id);
+        });
+
+        self.core = Some(core);
+        self.world = Some(world);
+        self.hooks = Some(world_hooks);
+        Ok(())
+    }
+}

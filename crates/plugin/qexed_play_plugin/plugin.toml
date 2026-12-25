@@ -1,0 +1,21 @@
+# 26.4.1（协议 779）原生 Play 世界逻辑插件清单（内嵌于 `qexed_play_plugin`）。
+id = "qexed.play.26_4_1"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_play_plugin::PlayWorldPlugin"
+
+[provides]
+services = ["qexed:play_hooks"]
+
+[capabilities]
+env = [
+    "QEXED_PLAY_VIEW_RADIUS",
+    "QEXED_PLAY_SPAWN_RADIUS",
+    "QEXED_PLAY_SAVE_DIR",
+    "QEXED_SAVE_DIR",
+    "QEXED_ROOT",
+    "QEXED_WORLD_SEED",
+]
+net = false
+tick_budget_ms = 50.0

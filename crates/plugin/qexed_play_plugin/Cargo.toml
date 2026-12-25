@@ -1,0 +1,25 @@
+[package]
+name = "qexed_play_plugin"
+version.workspace = true
+authors.workspace = true
+description = "26.4.1 (protocol 779) Play world logic T0 static plugin for qexed"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+qexed_sdk_core.workspace = true
+qexed_play_world.workspace = true
+qexed_play.workspace = true
+qexed_packet.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+qexed_world_plugin.workspace = true
+qexed_status.workspace = true
+qexed_door.workspace = true
+qexed_protocol.workspace = true
+serde_json.workspace = true

@@ -1103,6 +1103,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_play_plugin"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "qexed_door",
+ "qexed_kernel",
+ "qexed_packet",
+ "qexed_play",
+ "qexed_play_world",
+ "qexed_plugin",
+ "qexed_protocol",
+ "qexed_sdk_core",
+ "qexed_status",
+ "qexed_world_plugin",
+ "serde_json",
+]
+
+[[package]]
 name = "qexed_play_world"
 version = "0.0.1"
 dependencies = [
@@ -1167,9 +1185,11 @@ dependencies = [
  "bytes",
  "qexed_nbt",
  "qexed_packet",
+ "qexed_packet_id_table",
  "qexed_packet_macros",
  "serde",
  "serde_json",
+ "thiserror",
  "uuid",
 ]
 
@@ -1202,6 +1222,7 @@ name = "qexed_sdk_core"
 version = "0.0.1"
 dependencies = [
  "qexed_kernel",
+ "qexed_protocol",
  "thiserror",
 ]
 
@@ -1209,15 +1230,9 @@ dependencies = [
 name = "qexed_server"
 version = "0.0.1"
 dependencies = [
- "bytes",
  "qexed_auth",
- "qexed_configuration",
  "qexed_door",
- "qexed_login",
- "qexed_network",
- "qexed_packet",
- "qexed_play",
- "qexed_play_world",
+ "qexed_play_plugin",
  "qexed_plugin",
  "qexed_plugin_example",
  "qexed_protocol_test",

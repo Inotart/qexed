@@ -16,6 +16,7 @@ use qexed_kernel::{
     RedstoneMiddleware, RedstoneRegion, RegistrySnapshot, WorldCreateRequest, WorldDescriptor,
     WorldSource,
 };
+use qexed_protocol::ServerVersion;
 
 use crate::engine::EngineHub;
 use crate::error::CoreError;
@@ -35,6 +36,10 @@ struct CoreSdkInner {
     engines: RwLock<EngineHub>,
     furnace: RwLock<(Option<PluginId>, Arc<dyn BlockEntityBatch>)>,
     remote: RwLock<RemoteHub>,
+    /// 服务端主 MC 版本（与 `ServerSettings`/Status 共享同一份状态）。
+    server_version: Arc<ServerVersion>,
+    /// 当前显式设置主版本的插件（`None` 表示默认/未覆盖）。
+    version_owner: RwLock<Option<PluginId>>,
 }
 
 /// Core SDK 门面（`Clone` 共享同一份内部状态）。
@@ -61,8 +66,89 @@ impl CoreSdk {
                 engines: RwLock::new(EngineHub::with_defaults()),
                 furnace: RwLock::new((None, Arc::new(FurnaceBatch::new()))),
                 remote: RwLock::new(RemoteHub::default()),
+                server_version: Arc::new(ServerVersion::default_server()),
+                version_owner: RwLock::new(None),
             }),
         }
+    }
+
+    // ── 服务端主 MC 版本（primary protocol） ──
+
+    /// 共享主版本句柄（与 `ServerSettings::server_version` 为同一实例时状态互通）。
+    pub fn server_version(&self) -> Arc<ServerVersion> {
+        self.inner.server_version.clone()
+    }
+
+    /// 当前主版本协议号（默认 779 / 26.4.1）。
+    pub fn primary_protocol(&self) -> i32 {
+        self.inner.server_version.primary()
+    }
+
+    /// 当前主版本游戏版本名（如 `"26.4.1"`）。
+    pub fn primary_game_version(&self) -> Option<&'static str> {
+        self.inner.server_version.primary_game_version()
+    }
+
+    /// 主版本是否被插件显式设置过。
+    pub fn primary_protocol_is_explicit(&self) -> bool {
+        self.inner.server_version.is_explicit()
+    }
+
+    /// 当前显式设置主版本的归属插件。
+    pub fn primary_protocol_owner(&self) -> Option<PluginId> {
+        self.read_version_owner().clone()
+    }
+
+    /// `qexed_protocol` 支持的协议号列表（升序）。
+    pub fn supported_protocols(&self) -> Vec<i32> {
+        qexed_protocol::allowed_primary_protocols()
+    }
+
+    /// 校验协议号是否为 `qexed_protocol` 支持的版本。
+    pub fn is_protocol_supported(protocol: i32) -> bool {
+        qexed_protocol::is_supported_protocol(protocol)
+    }
+
+    /// 解析游戏版本名（如 `"1.21.4"` / `"26.4.1"`）为受支持协议号。
+    pub fn resolve_protocol(version: &str) -> Option<i32> {
+        qexed_protocol::resolve_protocol(version)
+    }
+
+    /// 设置服务端主 MC 版本（协议号）。
+    ///
+    /// 只允许 `qexed_protocol` 支持的版本，否则返回 [`CoreError::UnsupportedProtocol`]
+    /// 且不改变当前值；成功后记录归属插件，`remove_plugin`/`clear_runtime` 时恢复默认
+    /// 779（26.4.1）。默认调用方为插件 `on_register` 或管理命令（冷路径）。
+    pub fn set_primary_protocol(
+        &self,
+        plugin: &PluginId,
+        protocol: i32,
+    ) -> Result<i32, CoreError> {
+        let applied = self.inner.server_version.set_primary(protocol)?;
+        *self.write_version_owner() = Some(plugin.clone());
+        Ok(applied)
+    }
+
+    /// 以游戏版本名设置服务端主 MC 版本（如 `"1.21.4"`），校验同 [`Self::set_primary_protocol`]。
+    pub fn set_primary_game_version(
+        &self,
+        plugin: &PluginId,
+        version: &str,
+    ) -> Result<i32, CoreError> {
+        let applied = self.inner.server_version.set_primary_version(version)?;
+        *self.write_version_owner() = Some(plugin.clone());
+        Ok(applied)
+    }
+
+    /// 回滚插件对主版本的覆盖（仅当归属该插件时生效），返回是否发生回滚。
+    pub fn reset_primary_protocol(&self, plugin: &PluginId) -> bool {
+        let mut owner = self.write_version_owner();
+        if owner.as_ref() != Some(plugin) {
+            return false;
+        }
+        *owner = None;
+        self.inner.server_version.clear();
+        true
     }
 
     // ── 行为槽 ──
@@ -580,10 +666,14 @@ impl CoreSdk {
 
         removed += self.write_remote().remove_plugin(plugin);
 
+        if self.reset_primary_protocol(plugin) {
+            removed += 1;
+        }
+
         removed
     }
 
-    /// 清空行为槽、红石中间件、自定义世界与远程服务（退出清理兜底）。
+    /// 清空行为槽、红石中间件、自定义世界、远程服务与主版本覆盖（退出清理兜底）。
     pub fn clear_runtime(&self) {
         {
             let mut registry = self.lock_behaviors();
@@ -595,6 +685,8 @@ impl CoreSdk {
         self.write_engines().clear_runtime();
         *self.write_furnace() = (None, Arc::new(FurnaceBatch::new()));
         self.write_remote().clear();
+        *self.write_version_owner() = None;
+        self.inner.server_version.clear();
     }
 
     // ── 锁辅助 ──
@@ -680,6 +772,20 @@ impl CoreSdk {
     fn write_remote(&self) -> RwLockWriteGuard<'_, RemoteHub> {
         self.inner
             .remote
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn read_version_owner(&self) -> RwLockReadGuard<'_, Option<PluginId>> {
+        self.inner
+            .version_owner
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_version_owner(&self) -> RwLockWriteGuard<'_, Option<PluginId>> {
+        self.inner
+            .version_owner
             .write()
             .unwrap_or_else(|err| err.into_inner())
     }

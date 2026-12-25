@@ -145,6 +145,49 @@ async fn hooks_rewrite_status_json_and_pong_time() {
 }
 
 #[tokio::test]
+async fn explicit_primary_version_overrides_status_while_default_echoes_client() {
+    // 默认（未显式覆盖）：Status 仍按客户端协议回显版本名/协议号。
+    let state = ConnectionState::new(PROTOCOL);
+    let mut packets = PacketStream::with_connection_state(
+        std::io::Cursor::new(status_request_frame()),
+        state.clone(),
+    );
+    let mut sink = PacketSink::with_connection_state(Vec::new(), state.clone());
+    handle_status(&mut packets, &mut sink, &settings()).await.unwrap();
+    let frames = read_frames(sink.into_inner()).await;
+    let response: StatusResponse1_20_2StatusClientbound = decode(&frames[0].1);
+    let json: serde_json::Value = serde_json::from_str(&response.json_response).unwrap();
+    assert_eq!(json["version"]["protocol"], PROTOCOL);
+    assert_eq!(
+        json["version"]["name"],
+        qexed_protocol::game_version_of_protocol(PROTOCOL).unwrap()
+    );
+
+    // 插件显式设置主版本为 769（1.21.4）：客户端仍以 779 查询，Status 报告主版本。
+    let version = qexed_protocol::ServerVersion::default_server();
+    assert_eq!(version.set_primary(769).unwrap(), 769);
+    let overridden = ServerSettings {
+        server_version: Arc::new(version),
+        ..settings()
+    };
+    let state = ConnectionState::new(PROTOCOL);
+    let mut packets = PacketStream::with_connection_state(
+        std::io::Cursor::new(status_request_frame()),
+        state.clone(),
+    );
+    let mut sink = PacketSink::with_connection_state(Vec::new(), state.clone());
+    handle_status(&mut packets, &mut sink, &overridden)
+        .await
+        .unwrap();
+    let frames = read_frames(sink.into_inner()).await;
+    let response: StatusResponse1_20_2StatusClientbound = decode(&frames[0].1);
+    let json: serde_json::Value = serde_json::from_str(&response.json_response).unwrap();
+    assert_eq!(json["version"]["protocol"], 769);
+    assert_eq!(json["version"]["name"], "1.21.4");
+    assert_eq!(json["description"]["text"], overridden.motd);
+}
+
+#[tokio::test]
 async fn noop_hooks_match_default_behavior() {
     let state = ConnectionState::new(PROTOCOL);
     let mut input = status_request_frame();

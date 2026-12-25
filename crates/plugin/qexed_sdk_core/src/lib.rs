@@ -42,6 +42,11 @@ pub use furnace::{
 pub use registry::{RegistryEntry, RegistryHub, RegistryKind};
 pub use remote::RemoteService;
 pub use sdk::CoreSdk;
+pub use qexed_protocol::{
+    DEFAULT_PRIMARY_PROTOCOL, MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT, ServerVersion,
+    VersionError, allowed_primary_protocols, game_version_of_protocol, is_supported_protocol,
+    resolve_protocol, supported_protocols,
+};
 pub use slot::{
     Behavior, BehaviorCtx, BehaviorOp, BehaviorRegistry, BehaviorResolution, BlockState,
     DiagnosticKind, FlatBehaviorTable, MAX_WRAP_DEPTH, ResolvedSlot, SlotDiagnostic, SlotKind,

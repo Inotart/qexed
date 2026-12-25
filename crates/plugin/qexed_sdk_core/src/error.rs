@@ -26,6 +26,25 @@ pub enum CoreError {
     /// 远程服务注册非法（空名称或重复名称）。
     #[error("invalid remote service registration: {0}")]
     InvalidRemoteService(String),
+    /// 主 MC 版本不在 `qexed_protocol` 支持范围内。
+    #[error("unsupported protocol version {0}: only qexed_protocol-supported versions are allowed")]
+    UnsupportedProtocol(i32),
+    /// 版本名无法解析为 `qexed_protocol` 支持的版本。
+    #[error("unknown minecraft version `{0}`: only qexed_protocol-supported versions are allowed")]
+    UnknownMinecraftVersion(String),
+}
+
+impl From<qexed_protocol::VersionError> for CoreError {
+    fn from(err: qexed_protocol::VersionError) -> Self {
+        match err {
+            qexed_protocol::VersionError::UnsupportedProtocol(protocol) => {
+                Self::UnsupportedProtocol(protocol)
+            }
+            qexed_protocol::VersionError::UnknownVersion(version) => {
+                Self::UnknownMinecraftVersion(version)
+            }
+        }
+    }
 }
 
 impl From<CoreError> for KernelError {
