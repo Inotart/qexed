@@ -146,3 +146,17 @@
 - `respawn_payload_in`（维度类型 ID + 维度键）；`spawn_frames_for` 保存维度非主世界时附加 respawn；`switch_dimension_for` 切维度重发初始帧；`/dimension [overworld|nether|end]` 命令；方块更新按维度广播隔离，聊天全服；`/spawn`、死亡重生使用当前维度。
 - 限制：客户端可见维度以三原版维度为准，自定义维度类型映射回退 0；时间仍为 overworld clock；无传送门/重力差异。
 - 验证：`qexed_play_world` lib 22 + multiworld 2 + 既有 7 全绿；`cargo check --workspace --all-targets` 无 error；workspace 136 套件 0 failed；bench 11 项 STRICT_OK。代码提交 `799e0cfd3`。
+## M28 设计假设与决策（2026-12-26）
+
+- 用户请求：「让插件能修改服务端支持的主要 MC 版本，但只能改为 `qexed_protocol` 支持的版本；同时把当前针对 26.4.1 的 Play 逻辑改为第三方插件。」
+- 解释（最保守合理）：
+  - 「主要 MC 版本」= 服务端主版本/权威可玩版本（primary protocol），默认 779（26.4.1）；插件经 `CoreSdk` 修改，只能设为 `qexed_protocol` 支持的 54 个协议之一（协议号或版本名如 `1.21.4`/`26.4.1`/`v1_21_4`），非法值返回 `CoreError::UnsupportedProtocol`。
+  - 默认行为零回退：未显式设置时 Status 仍按客户端协议回显版本；插件显式设置后 Status 的 `version.name/protocol` 报告主版本，且主版本变化影响 26.4.1 Play 插件是否生效。
+  - 「当前针对 26.4.1 的 Play 逻辑」= `qexed_play_world` 原生可玩世界层（PlayWorld/PlayWorldHooks/40ms tick/区块流/方块/背包/生存/命令/多世界/持久化），此前由 `qexed_server::ServerHooks` 直接硬绑定；现改为独立 T0 插件 crate `qexed_play_plugin`（清单 `qexed.play.26_4_1`），经 `PluginManager` 加载、`HookRegistry` 聚合、可禁用清理，`qexed_server` 不再直接引用 `qexed_play_world`。`qexed_play` 最小 Play 交接/54 协议转译基准仍保留在核心，保证既有协议矩阵零回归。
+- 限制：`qexed_translate` 以 779 为权威转译目标属于核心多版本转译实现，本里程碑不改；插件设置其他主版本主要用于声明与替换 Play 逻辑插件（26.4.1 插件自动停用），核心仍可对 54 协议提供最小 Play 交接；不改 `qexed-pumpkin-worldgen` 外部插件协议（v1 兼容）。
+
+## M28 完成记录（2026-12-26）
+
+- `qexed_protocol::version` 新增协议目录与 `ServerVersion`；`qexed_sdk_core` 接入主版本设置/校验/归属回滚并注册 `ServerVersion` 内核服务；`qexed_status` 支持显式主版本覆盖 Status（默认仍按客户端协议回显）。
+- 新增 `crates/plugin/qexed_play_plugin`（`qexed.play.26_4_1`）承载 26.4.1（779）Play 世界逻辑，主版本非 779 时门控停用；`qexed_server` 不再直接依赖/硬绑定 `qexed_play_world`，未启用插件时退化为最小 Play 基线。
+- 验证证据：workspace 139 套件 0 failed（带真实 v1 外部进程插件二进制）、bench 11 项 STRICT_OK；设计文档 §32 已同步。限制：`qexed_translate` 权威目标仍为 779，主版本设置当前作用于 Status 报告与 26.4.1 Play 插件启停。

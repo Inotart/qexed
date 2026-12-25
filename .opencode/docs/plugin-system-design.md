@@ -1530,3 +1530,27 @@ core.delete_world("acme:arena");                                 // 注销并丢
 
 - `cargo test -p qexed_play_world`：lib 22 passed（新增 `dimension` 规范化/路径测试、玩家 NBT 维度往返）、`multiworld` 2 passed（`/dimension nether/end/overworld` 的 respawn 类型 ID/名称/重新区块下发/重复切换、不支持维度与非法输入拒绝；下界方块写入 `DIM-1/region`、重载后仍在且主世界同坐标不受影响、退出保存维度后重新入服自动附加下界 respawn、同维度广播与跨维度隔离）、既有 `play_world` 3 + `m22_gameplay` 2 + `chunk_streaming` 2 全绿。
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）136 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m27.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\bench_m27.log`）。
+
+## 32. 服务端主 MC 版本插件化与 26.4.1 Play 逻辑独立插件（M28，2026-12-26）
+
+把「服务端主要 MC 版本」做成插件可修改的共享句柄（只允许 `qexed_protocol` 支持的 54 个协议），并把原先硬编码在服务端入口的 26.4.1 原生 Play 世界逻辑迁为独立 T0 插件；默认行为与 54 协议矩阵零回退。
+
+### 32.1 协议目录与主版本句柄（`qexed_protocol` / `qexed_sdk_core` / `qexed_status`）
+
+- `qexed_protocol::version`：运行时版本目录（唯一数据源 `qexed_packet_id_table`）——`MIN_PROTOCOL=4`/`MAX_PROTOCOL=779`/`PROTOCOL_COUNT=54`/`DEFAULT_PRIMARY_PROTOCOL=779`、`supported_protocols()`、`allowed_primary_protocols()`、`is_supported_protocol(i32)`、`game_version_of_protocol(i32)`、`versions_of_protocol(i32)`、`resolve_protocol(&str)`（接受协议号与 `26.4.1`/`26.4`/`v26_4_1`/`1.21.4` 等版本名）；`ServerVersion` 共享原子句柄（默认 779 且 `explicit=false`；`set_primary`/`set_primary_version` 先校验受支持，非法返回 `VersionError::{UnsupportedProtocol, UnknownVersion}` 且不改变当前值；`clear()` 恢复默认）。`qexed_protocol` 新增 `qexed_packet_id_table`/`thiserror` 依赖。
+- `qexed_sdk_core`：`CoreSdk::{server_version, primary_protocol, primary_game_version, primary_protocol_is_explicit, primary_protocol_owner, set_primary_protocol(plugin, i32), set_primary_game_version(plugin, &str), reset_primary_protocol(plugin), supported_protocols, is_protocol_supported, resolve_protocol}`；`CoreError::{UnsupportedProtocol, UnknownMinecraftVersion}`；按插件记录归属，`remove_plugin`/`clear_runtime` 回滚主版本到 779；`PluginManager::new` 把 `Arc<ServerVersion>` 注册为内核服务（与 `CoreSdk::server_version()` 同一状态）。
+- `qexed_status`：`ServerSettings.server_version: Arc<ServerVersion>`（默认 `ServerVersion::default_server()`）；未显式覆盖时 Status 仍按客户端协议回显 `version.name/protocol`（54 协议测试零回退），插件显式设置后报告主版本名/协议号；`qexed_server` 将 `settings.server_version` 绑定 `manager.core().server_version()`。
+
+### 32.2 26.4.1 Play 逻辑独立插件（`qexed_play_plugin`）
+
+- 新增 `crates/plugin/qexed_play_plugin`（清单 id `qexed.play.26_4_1`，内嵌 `plugin.toml`，`runtime="static"`）：包裹 `qexed_play_world::{PlayWorld, PlayWorldHooks}`，`on_register` 经 `ctx.require::<CoreSdk>()`/`ctx.require::<HookRegistry>()` 创建世界并注册 `PlayHooks`；`ctx.on_cleanup` 移除本插件钩子并回滚其设置的主版本。
+- 主版本门控：`PrimaryProtocolGate` 每次钩子调用检查 `CoreSdk::primary_protocol() == 779`；主版本被改为其它受支持版本时 26.4.1 插件自动停用（无 40ms tick/世界帧/命令/keepalive），回到 779 自动恢复；非法设置无法生效。
+- `qexed_server`：移除 `ServerHooks` 硬绑定与 `qexed_play_world` 依赖，内建注册 `PlayWorldPlugin` 并直接以 `Arc::new(manager.hooks())` 交给 `Door::bind_with_hooks`；未加载该插件时 `HookRegistry::play_hooks()` 为 `None`，退化到 `qexed_play` 最小 Play 基线。真实 26.4.1 客户端方块破坏/放置、流式加载、多世界与持久化既有测试全绿。
+- 边界：`qexed_translate::TARGET_PROTOCOL=779` 仍为核心权威转译基准；主版本设置当前体现于 Status 报告与 26.4.1 Play 插件启停；`qexed-pumpkin-worldgen` 外部进程插件协议 v1 不变。
+
+### 32.3 验证
+
+- `cargo test -p qexed_protocol --lib`：5 passed（新增版本目录/主版本 4 项）。
+- `cargo test -p qexed_play_plugin`：6 passed（清单 id、注册/门控/非法版本/归属、未注册退化、`ServerVersion` 服务共享、禁用与退出清理回滚）；`qexed_status` `status_hooks` 4 passed（新增主版本覆盖与默认回显）。
+- `cargo test -p qexed_server`：`play_break_place` 3 passed、`live_tick` 2 passed（真实子进程内建 `qexed.play.26_4_1` 生效）。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）139 套件 0 failed（日志 `%TEMP%\opencode\m28_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（日志 `%TEMP%\opencode\m28_bench.log`）。

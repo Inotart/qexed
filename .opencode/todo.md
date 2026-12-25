@@ -296,3 +296,15 @@
 ### T27.2: 测试与全量验证 | status: completed
 - [x] S27.2.1: `qexed_play_world` 新增 `dimension` 单测、NBT 维度往返、`tests/multiworld.rs` 2 passed（切维度/respawn/持久化 DIM-1/重载/广播隔离）；既有测试全绿
 - [x] S27.2.2: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 136 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK；设计文档 §31 与 `.opencode/` 状态同步并推送
+
+## M28: 插件可修改服务端主 MC 版本 + 26.4.1 Play 逻辑第三方插件化 | status: completed
+### T28.1: 主 MC 版本目录与动态主版本服务 | status: completed
+- [x] S28.1.1: `qexed_protocol` 暴露受支持协议目录（`supported_protocols`/`is_supported_protocol`/`resolve_protocol`/`game_version_of_protocol`、`MIN_PROTOCOL`/`MAX_PROTOCOL`/`PROTOCOL_COUNT`）与 `ServerVersion` 动态主版本句柄（校验只能设为 qexed_protocol 支持版本）；`cargo test -p qexed_protocol --lib` 5 passed
+- [x] S28.1.2: `qexed_sdk_core` 接入主版本：`CoreSdk::{primary_protocol,primary_game_version,set_primary_protocol,set_primary_game_version,server_version,supported_protocols}`、`CoreError` 新错误、插件归属与 `remove_plugin`/`clear_runtime` 回滚；`PluginManager` 注册 `ServerVersion` 内核服务；`cargo test -p qexed_sdk_core` 11+6 passed
+- [x] S28.1.3: `qexed_status` `ServerSettings.server_version` 接入；默认保持按客户端协议回显，插件显式设置主版本后 Status 报告主版本名/协议号；`status_hooks` 4 passed（新增覆盖/默认回显用例）
+### T28.2: 26.4.1 Play 逻辑迁为 T0 插件 | status: completed
+- [x] S28.2.1: 新增 `crates/plugin/qexed_play_plugin`（清单 id `qexed.play.26_4_1`），包装 `qexed_play_world::{PlayWorld,PlayWorldHooks}`，仅当主版本为 779 时注册/激活（`PrimaryProtocolGate`）；`ctx.on_cleanup` 移除钩子并回滚主版本；`tests/play_plugin.rs` 6 passed
+- [x] S28.2.2: `qexed_server` 移除硬绑定 `ServerHooks`/`PlayWorldHooks` 与 `qexed_play_world` 依赖，改为内建注册 `PlayWorldPlugin` 并直接用 `manager.hooks()`；未启用插件时退化到最小 Play 基线；`qexed_server` tests 3+2 passed（真实客户端）
+### T28.3: 测试、文档与全量验证 | status: completed
+- [x] S28.3.1: 新增/更新测试（版本目录合法/非法、主版本设置与回滚、Status 覆盖、`ServerVersion` 服务共享、插件注册/未注册退化、禁用/退出清理回滚）
+- [x] S28.3.2: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace`（带进程插件二进制）139 套件 0 failed（`%TEMP%\opencode\m28_workspace_tests.log`）、`qexed_bench all --strict` 11 项 STRICT_OK（`%TEMP%\opencode\m28_bench.log`）；设计文档 §32 与 `.opencode/` 状态同步并提交推送

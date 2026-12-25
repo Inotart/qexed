@@ -211,3 +211,12 @@
 
 - 已合并 `upstream/r1`（`900031b11`，内容与分支历史 `ff0ee568a` 树一致），46 个 add/add 冲突按本分支 M27 解决，合并提交 `40c49820f` 的树与 `147e96c7a` 完全一致并已推送 `origin/r1`。
 - 已创建 PR https://github.com/qexed/qexed/pull/37（base `r1`，head `Inotart:r1`），状态 OPEN、MERGEABLE、96 个变更文件。
+
+## M28（服务端主 MC 版本插件化 + 26.4.1 Play 逻辑独立插件，2026-12-26）
+
+- `qexed_protocol::version`：运行时协议目录（唯一数据源 `qexed_packet_id_table`）：`MIN_PROTOCOL=4`/`MAX_PROTOCOL=779`/`PROTOCOL_COUNT=54`/`DEFAULT_PRIMARY_PROTOCOL=779`、`supported_protocols`/`allowed_primary_protocols`/`is_supported_protocol`/`game_version_of_protocol`/`versions_of_protocol`/`resolve_protocol`；`ServerVersion` 共享句柄（默认 779 未显式覆盖；`set_primary`/`set_primary_version` 校验受支持，非法返回 `VersionError::{UnsupportedProtocol,UnknownVersion}` 且不改值；`clear` 恢复默认）。
+- `qexed_sdk_core`：`CoreSdk::{server_version,primary_protocol,primary_game_version,primary_protocol_is_explicit,primary_protocol_owner,set_primary_protocol,set_primary_game_version,reset_primary_protocol,supported_protocols,is_protocol_supported,resolve_protocol}`；`CoreError::{UnsupportedProtocol,UnknownMinecraftVersion}`；按插件归属，`remove_plugin`/`clear_runtime` 回滚到 779；`PluginManager::new` 注册 `ServerVersion` 内核服务。
+- `qexed_status`：`ServerSettings.server_version: Arc<ServerVersion>`；默认按客户端协议回显，显式覆盖后 Status 报告主版本名/协议号；`qexed_server` 共享同一句柄。
+- 新 T0 插件 `crates/plugin/qexed_play_plugin`（`qexed.play.26_4_1`）：包装 `qexed_play_world::{PlayWorld,PlayWorldHooks}`，`PrimaryProtocolGate` 仅在主版本 779 激活；`on_cleanup` 移除钩子并回滚主版本。`qexed_server` 移除 `ServerHooks` 硬绑定与 `qexed_play_world` 依赖，改为内建注册并直接用 `manager.hooks()`；缺失时退化到 `qexed_play` 最小 Play 基线。
+- 验证：`qexed_protocol` lib 5 passed；`qexed_sdk_core` 11+6 passed；`qexed_status` `status_hooks` 4 passed；`qexed_play_plugin` 6 passed；`qexed_server` `play_break_place` 3 + `live_tick` 2 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）139 套件 0 failed（`%TEMP%\opencode\m28_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\m28_bench.log`）。
+- 状态：M28 完成；无未完成 TODO、无阻塞；PR #37 仍 OPEN/MERGEABLE，后续推送 `origin/r1` 自动包含。
