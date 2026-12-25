@@ -24,6 +24,8 @@ pub enum PluginRuntime {
     Jvm,
     /// T4：脚本（不进热循环）。
     Script,
+    /// 外部进程插件（隔离运行，宿主通过 stdin/stdout 帧协议调用）。
+    Process,
 }
 
 /// 插件依赖项：插件 id + 版本约束（当前仅保存，供后续 semver 解析）。
@@ -188,6 +190,17 @@ impl PluginManifest {
                 self.id
             )));
         }
+        if self.runtime == PluginRuntime::Process
+            && self
+                .entry
+                .as_deref()
+                .map_or(true, |entry| entry.trim().is_empty())
+        {
+            return Err(KernelError::InvalidManifest(format!(
+                "process plugin `{}` requires non-empty `entry` command",
+                self.id
+            )));
+        }
         Ok(())
     }
 
@@ -246,6 +259,32 @@ tick_budget_ms = 2.0
         assert!(!manifest.capabilities.allows_registry_write("minecraft:stone"));
         assert!(!manifest.capabilities.net);
         assert_eq!(manifest.capabilities.tick_budget_ms, Some(2.0));
+    }
+
+    #[test]
+    fn parses_process_runtime_and_requires_entry() {
+        let manifest = PluginManifest::parse_toml(
+            r#"
+id = "acme.worldgen"
+version = "0.1.0"
+api = "0.1"
+runtime = "process"
+entry = "bin/acme-worldgen"
+"#,
+        )
+        .expect("process manifest");
+        assert_eq!(manifest.runtime, PluginRuntime::Process);
+        assert_eq!(manifest.entry.as_deref(), Some("bin/acme-worldgen"));
+
+        let missing_entry = PluginManifest::parse_toml(
+            r#"
+id = "acme.worldgen"
+version = "0.1.0"
+api = "0.1"
+runtime = "process"
+"#,
+        );
+        assert!(missing_entry.is_err());
     }
 
     #[test]

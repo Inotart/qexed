@@ -1,4 +1,4 @@
-//! `VanillaWorldPlugin` 集成测试：经 `PluginManager` 加载、默认原版地形、引擎替换/回退与钩子。
+﻿//! `VanillaWorldPlugin` 集成测试：经 `PluginManager` 加载、默认原版地形、引擎替换/回退与钩子。
 
 use std::sync::Arc;
 
@@ -208,4 +208,66 @@ fn chunk_generation_hook_edits_vanilla_terrain_and_clear_restores() {
 
     source.clear_hook();
     assert_eq!(source.generate_chunk(0, 0).expect("restored chunk"), baseline);
+}
+
+#[test]
+fn process_plugin_in_plugins_dir_switches_engine_and_falls_back_to_vanilla() {
+    let Ok(binary) = std::env::var("QEXED_TEST_PROCESS_CHUNK_BIN") else {
+        return;
+    };
+    let base = test_root("process_plugin");
+    let plugins = base.join("plugins");
+    let plugin_dir = plugins.join("qexed-pumpkin-worldgen");
+    std::fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+    let exe_name = format!("qexed-pumpkin-worldgen{}", std::env::consts::EXE_SUFFIX);
+    std::fs::copy(&binary, plugin_dir.join(&exe_name)).expect("copy process plugin binary");
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        r#"
+id = "test.external.worldgen"
+version = "0.1.0"
+api = "0.1"
+runtime = "process"
+entry = "qexed-pumpkin-worldgen"
+
+[dependencies]
+"qexed.world.vanilla" = "^0.1"
+"#,
+    )
+    .expect("write process plugin manifest");
+
+    let loader = StaticLoader::new();
+    loader
+        .register_builtin(VanillaWorldPlugin::manifest(), || {
+            Box::new(VanillaWorldPlugin::with_config(WorldConfig::default()))
+        })
+        .expect("valid manifest");
+    let mut manager = PluginManager::new(&base);
+    // 只注册静态插件加载器；ProcessLoader 由 PluginManager 默认提供，无需修改服务端。
+    manager.add_loader(Box::new(loader));
+    let report = manager.load_all(&plugins).clone();
+    assert!(!report.has_errors(), "unexpected failures: {:?}", report.failures);
+    assert!(report.is_enabled(VanillaWorldPlugin::ID));
+    assert!(report.is_enabled("test.external.worldgen"));
+
+    let core = manager.core();
+    assert_eq!(core.chunk_mode(), EngineMode::Optimized);
+    let bytes = core.generate_chunk(0, 0).expect("generate chunk through process plugin");
+    let nbt = VanillaChunkSource::decode_chunk_nbt(&bytes).expect("decode process chunk NBT");
+    assert_eq!(tag_int(&nbt, "DataVersion"), 5141);
+    assert_eq!(tag_int(&nbt, "xPos"), 0);
+    assert_eq!(tag_int(&nbt, "zPos"), 0);
+
+    manager
+        .host_mut()
+        .disable(&PluginId::new("test.external.worldgen"))
+        .expect("disable process plugin");
+    assert_eq!(core.chunk_mode(), EngineMode::Compatibility);
+    assert_eq!(core.chunk_fallback_activations(), 1);
+    let fallback = core.generate_chunk(0, 0).expect("fallback vanilla chunk");
+    let fallback_nbt = VanillaChunkSource::decode_chunk_nbt(&fallback).expect("decode fallback");
+    assert_eq!(tag_int(&fallback_nbt, "DataVersion"), 5141);
+
+    manager.shutdown();
+    let _ = std::fs::remove_dir_all(&base);
 }

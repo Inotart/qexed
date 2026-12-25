@@ -21,7 +21,6 @@ qexed_plugin.workspace = true
 qexed_plugin_example.workspace = true
 qexed_status.workspace = true
 qexed_world_plugin.workspace = true
-qexed_world_pumpkin_bridge.workspace = true
 bytes.workspace = true
 tokio.workspace = true
 

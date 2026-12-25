@@ -1,4 +1,4 @@
-﻿## M1: 完善 qexed_protocol_test 全版本真实客户端测试工具 | status: completed
+## M1: 完善 qexed_protocol_test 全版本真实客户端测试工具 | status: completed
 ### T1.1: 实现全版本真实客户端库与 CLI | status: completed
 - [x] S1.1.1: 实现版本分类、线格式辅助与真实客户端状态机（status/login/configuration/play）
 - [x] S1.1.2: 实现本地服务器 harness 与全版本套件驱动
@@ -222,13 +222,13 @@
 - [x] S20.1.4: 构建、全量测试、基准及记录（`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（130 套件）、`qexed_bench all --strict` 8 项 `STRICT_OK`；§24.9/context/status 同步，临时探针清理）
 
 
-## M21: 可选世界生成插件（GPL 独立进程 + MIT 桥接器） | status: completed
+## M21: 可选世界生成插件（GPL 独立进程 + MIT 通用进程加载器） | status: completed
 ### T21.1: GPL 侧 qexed-pumpkin-worldgen 服务 | status: completed
 - [x] S21.1.1: 插件仓库 fork 9 个 Pumpkin crate（GPL-3.0-only，基线 731287dd），裁剪 workspace/profile，补齐官方 26.4.1 数据包与资源，保留 LICENSE/NOTICE 与修改说明
 - [x] S21.1.2: 实现 stdin/stdout 长度前缀帧 IPC（Ping/GenerateChunk/Shutdown）与 generate_single_chunk + ChunkData::to_bytes() 26.4.1 命名 NBT 输出；cargo test -p qexed-pumpkin-worldgen --lib 5 passed（含真实 (0,0) overworld 区块 65,144 B）
-- [x] S21.1.3: cargo check --workspace --all-targets=0、cargo build --release -p qexed-pumpkin-worldgen=0（target/release 约 17.4 MB）；提交  5fe291（推送待网络恢复）
-### T21.2: MIT 侧桥接器与 qexed 可选注册 | status: completed
-- [x] S21.2.1: 新增 crates/plugin/qexed_world_pumpkin_bridge（不含 Pumpkin 源码）：帧协议客户端、PumpkinBridgeChunkSource（ChunkSource）、PumpkinWorldgenBridgePlugin（switch_chunk + on_cleanup emove_plugin + 关闭子进程）、内嵌 plugin.toml 依赖 qexed.world.vanilla；cargo fmt --check=0
-- [x] S21.2.2: qexed_server 仅在 QEXED_PUMPKIN_WORLDGEN_BIN 非空时注册桥接插件；默认 smoke discovered=2/enabled=2，桥接 smoke discovered=3/enabled=3，均 listening；未设置时默认原版行为不变
-- [x] S21.2.3: 桥接测试 6 passed（协议、帧、清单、禁用回退原版、真实 release 二进制经 ChunkData::from_nbt 解析与 24 section 高度图校验、PluginManager 真实切换/回退）；play_break_place 桥接模式真实 26.4.1 客户端 1 passed
-- [x] S21.2.4: 默认环境全量 cargo test --workspace EXIT=0（133 套件 0 failed，日志 workspace_test_m21_bridge.log）；更新 README/NOTICE 与 todo/context/status
+- [x] S21.1.3: cargo check --workspace --all-targets=0、cargo build --release -p qexed-pumpkin-worldgen=0（target/release 约 17.4 MB）；提交 05fe291 已推送 origin/main
+### T21.2: qexed 通用外部进程插件机制（不改 qexed_server 本体） | status: completed
+- [x] S21.2.1: `qexed_kernel::PluginRuntime` 新增 `Process`（清单要求非空 `entry`）；`qexed_plugin::process` 实现通用帧协议客户端（`ProcessChunkSource`，Mutex 串行、异常自动重启、2s 优雅退出）、`ProcessChunkPlugin`（`switch_chunk` + `on_cleanup` `remove_plugin` + 关闭子进程）与 `ProcessLoader`（扫描 `plugins/*/plugin.toml` 的 `runtime = "process"`，相对 `entry` 解析并自动补平台后缀）；`PluginManager::new` 默认注册 `ProcessLoader`
+- [x] S21.2.2: 删除 qexed 仓库中的 `qexed_world_pumpkin_bridge` 及其在 workspace/`qexed_server` 的依赖与条件注册；`qexed_server` 恢复为与 `e90e570c2` 一致（零 Pumpkin 相关代码）
+- [x] S21.2.3: 插件仓库新增 `plugin/plugin.toml`（id `qexed.world.pumpkin`、`runtime = "process"`、`entry = "qexed-pumpkin-worldgen"`、依赖 `qexed.world.vanilla`）与 `install.ps1`（构建 release 并复制到 `<QEXED_ROOT>/plugins/qexed-pumpkin-worldgen/`）；README 更新为“无需环境变量、无需修改 qexed 本体”
+- [x] S21.2.4: 验证：`cargo test -p qexed_kernel -p qexed_plugin -p qexed_world_plugin` 全通过（含 `process_plugin.rs` 3 passed、真实二进制经 `plugins/` 目录切换引擎并禁用回退原版 1 passed）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；启动 smoke（安装脚本 + `qexed_server`）`discovered=3 enabled=3 failed=0` 且 listening、无残留进程；更新 todo/context/status 与设计文档 §25

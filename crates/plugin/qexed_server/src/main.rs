@@ -26,9 +26,6 @@
 //! - `QEXED_WORLD_DIMENSION`（默认 `minecraft:overworld`；维度）
 //! - `QEXED_WORLD_DATA`（可选；覆盖内嵌的官方 26.4.1 数据包根目录）
 //! - `QEXED_PLAY_SPAWN_RADIUS`（默认 `0`；出生点周围额外加载区块半径，0 表示仅出生区块）
-//! - `QEXED_PUMPKIN_WORLDGEN_BIN`（可选；设置后注册 GPL 独立世界生成服务桥接插件
-//!   `qexed.world.pumpkin_bridge` 并切换主区块引擎，未设置时默认原版行为不变）
-//! - `QEXED_PUMPKIN_WORLDGEN_SEED` / `QEXED_PUMPKIN_WORLDGEN_DIMENSION`（可选；仅覆盖本桥接器）
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -45,7 +42,6 @@ use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_plugin_example::ExamplePlugin;
 use qexed_status::ServerSettings;
 use qexed_world_plugin::VanillaWorldPlugin;
-use qexed_world_pumpkin_bridge::{BridgeConfig, PumpkinWorldgenBridgePlugin};
 use tokio::sync::watch;
 
 /// 叠加插件连接钩子与 779 原生 Play 世界钩子的连接入口。
@@ -224,11 +220,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     loader.register_builtin(VanillaWorldPlugin::manifest(), || {
         Box::new(VanillaWorldPlugin::new())
     })?;
-    if let Some(config) = BridgeConfig::from_env() {
-        loader.register_builtin(PumpkinWorldgenBridgePlugin::manifest(), move || {
-            Box::new(PumpkinWorldgenBridgePlugin::new(config.clone()))
-        })?;
-    }
     loader.register_builtin(ExamplePlugin::manifest(), || Box::new(ExamplePlugin::new()))?;
     let mut manager = PluginManager::new(&root);
     manager.add_loader(Box::new(loader));

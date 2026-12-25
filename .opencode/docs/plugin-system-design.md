@@ -1243,3 +1243,30 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 验证：`cargo check --workspace --all-targets`=0（`m20b_check.log`）、`cargo test --workspace`=0（130 个测试套件、0 failed，含 54 协议回归与 `aquifer_vectors`/`biome_cache`/`terrain_performance`，`m20b_workspace_test.log`）、`qexed_bench all --strict` 8 项 `STRICT_OK`（`m20b_bench.log`）、`terrain_bench`/Java 三轮交替基准与冷跑日志位于 `%TEMP%\opencode\m20_cold2`。
 
 
+
+---
+
+## 25. 外部进程插件运行时（`runtime = "process"`，M21，2026-12-25）
+
+为满足「可选插件接入不修改 qexed 本体」且保持 GPL/MIT 边界，本轮新增通用外部进程插件机制：第三方实现可以是任意语言、任意许可证的独立可执行文件，宿主只包含通用协议客户端与加载器，不包含任何具体世界生成源码。
+
+### 25.1 机制
+
+- `qexed_kernel::PluginRuntime` 新增 `Process`（清单 `runtime = "process"`），`PluginManifest::parse_toml` 要求 `entry` 非空（可执行文件路径，相对插件目录或绝对路径）。
+- `qexed_plugin::process`：
+  - `ProcessLoader`（`PluginLoader`）：扫描 `<plugins_dir>/*/plugin.toml`，仅接管 `runtime = "process"` 的清单；`entry` 相对插件目录解析，缺失平台后缀时自动尝试追加 `.exe`。`StaticLoader` 对 `runtime = "process"` 清单静默跳过，解析错误只由 `ProcessLoader` 报告一次。`PluginManager::new` 默认注册 `ProcessLoader`，服务端无需改动。
+  - 帧协议 v1（整数 little-endian）：`u32 body_len` + body（上限 64 MiB）；请求 `u8 version(1) + u32 seq + u8 op + payload`；响应 `u8 version(1) + u32 seq + u8 status + payload`；op：`1` Ping、`2` GenerateChunk（`i64 seed + u16 dim_len + UTF-8 dim + i32 x + i32 z`，成功负载为 26.4.1 命名 NBT）、`3` Shutdown；status：`0` 成功 / `1` 失败（UTF-8 错误信息）。stdin/stdout 只承载协议帧，日志走 stderr；单连接串行并回显 `seq`。
+  - `ProcessChunkSource`（`ChunkSource`）：Mutex 串行、子进程惰性启动、异常退出后下次请求自动重启、`shutdown()` 发送 Shutdown 并等待最多 2 秒后强杀。
+  - `ProcessChunkPlugin`：`on_register` 先 Ping（失败则不替换主引擎），成功后 `CoreSdk::switch_chunk(&id, source, EngineMode::Optimized)`；`on_cleanup` 调用 `CoreSdk::remove_plugin(&id)` 回退原版并关闭子进程。不调用 `install_chunk`、不重复 `provide::<dyn ChunkSource>()`。
+  - 种子/维度取自宿主 `QEXED_WORLD_SEED`（默认 `12345`）与 `QEXED_WORLD_DIMENSION`（默认 `minecraft:overworld`），在每次 GenerateChunk 请求中传给子进程。
+
+### 25.2 与旧桥接方案的关系
+
+- 删除上一版 `crates/plugin/qexed_world_pumpkin_bridge` 以及 `qexed_server` 中的条件注册与依赖；`qexed_server` 恢复为与 `e90e570c2` 一致，默认原版行为零变化。
+- `qexed-pumpkin-worldgen`（GPL-3.0-only，独立仓库）只需在自身目录提供 `plugin/plugin.toml` 与二进制；`install.ps1` 将其复制到 `<QEXED_ROOT>/plugins/qexed-pumpkin-worldgen/`，启动 `qexed_server` 即自动启用，无需环境变量。
+
+### 25.3 安全与限制
+
+- 外部进程为受信任插件（与 T0 同级信任假设），崩溃/超时不拖垮宿主；单请求串行，当前仅支持区块源能力，后续能力需扩展协议版本。
+- 进程插件无法绕过内核清单校验与依赖拓扑（如 `qexed.world.vanilla`）；禁用/清理会回滚引擎并回收子进程。
+- 验证：`qexed_kernel`/`qexed_plugin`/`qexed_world_plugin` 测试全通过（含真实外部二进制经插件目录切换与回退）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed）；`install.ps1` + `qexed_server` smoke `discovered=3 enabled=3 failed=0`、listening、无残留进程。

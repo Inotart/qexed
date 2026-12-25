@@ -228,9 +228,12 @@ impl PluginLoader for StaticLoader {
             let manifest = match PluginManifest::parse_toml(&text) {
                 Ok(manifest) => manifest,
                 Err(err) => {
-                    discovery.failures.push(
-                        LoadFailure::new(err.to_string()).with_path(&manifest_path),
-                    );
+                    // `runtime = "process"` 的清单由 ProcessLoader 解析并报错，避免重复记录。
+                    if !crate::process::raw_declares_process(&text) {
+                        discovery.failures.push(
+                            LoadFailure::new(err.to_string()).with_path(&manifest_path),
+                        );
+                    }
                     continue;
                 }
             };

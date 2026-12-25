@@ -149,9 +149,10 @@
 - 1.7.2–1.14.3 无 Mojang 官方映射，已按用户要求使用社区 Yarn 映射无头原版客户端覆盖并明确标注 `community-yarn`；1.9/1.9.1/1.9.2 无精确 Yarn 映射，使用 1.9.4 回退 + 结构发现 + 服务端 G4 边界修正，仍为真实原版混淆客户端解码。
 - 离线测试跳过 Mojang 外网会话校验，在线分支由 `MockVerifier` 覆盖。
 
-## M21（可选世界生成插件：GPL 独立进程 + MIT 桥接器）
+## M21（可选世界生成插件：GPL 独立进程 + MIT 通用进程插件加载器）
 
-- 插件仓库 E:\code\qexed-pumpkin-worldgen 提交  5fe291 已推送 origin/main（git@github.com:qexed/qexed-pumpkin-worldgen.git）。
-- 桥接 crate crates/plugin/qexed_world_pumpkin_bridge 6 passed；qexed_server 可选注册（仅 QEXED_PUMPKIN_WORLDGEN_BIN 设置时），默认插件数 2、桥接模式 3，smoke 均 listening 且无残留子进程。
-- 桥接模式下真实 26.4.1 无头客户端 play_break_place 1 passed；默认环境全量 cargo test --workspace EXIT=0（133 套件 0 failed，workspace_test_m21_bridge.log）。
-- 已知限制：Full 阶段 3×3 生成单块开销高于默认原版优化引擎；未做区块缓存/批量流水线；HTTPS 推送重置，已改用 SSH remote 推送成功。
+- 插件仓库 `E:\code\qexed-pumpkin-worldgen` 提交 `05fe291` 已推送 `origin/main`（`git@github.com:qexed/qexed-pumpkin-worldgen.git`）；新增 `plugin/plugin.toml`、`install.ps1` 与 README 更新待提交。
+- qexed 侧删除 `crates/plugin/qexed_world_pumpkin_bridge` 及其在 workspace / `qexed_server` 的依赖与条件注册；`qexed_server` 恢复为与 `e90e570c2` 一致，不再包含任何 Pumpkin 相关代码或环境变量。
+- 新增通用外部进程插件机制：`PluginRuntime::Process`（要求非空 `entry`）、`qexed_plugin::process`（`ProcessLoader` / `ProcessChunkPlugin` / `ProcessChunkSource` 帧协议客户端）、`PluginManager::new` 默认注册 `ProcessLoader`；放入 `plugins/<dir>/plugin.toml`（`runtime = "process"`）与可执行文件即可被自动发现并切换区块源，禁用/清理时回退原版并关闭子进程。
+- 验证：`cargo test -p qexed_kernel -p qexed_plugin -p qexed_world_plugin` 全通过（`process_plugin.rs` 3 passed；`vanilla_world.rs` 4 passed，含真实 release 二进制经插件目录切换引擎、禁用回退原版）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed，`workspace_test_m21_process.log`）；`install.ps1` + `qexed_server` smoke `discovered=3 enabled=3 failed=0`、listening、`leftover=0`。
+- 已知限制：Full 阶段 3×3 生成单块开销高于默认原版优化引擎；未做区块缓存/批量流水线/跨进程持久化；当前进程插件协议仅覆盖区块源能力；HTTPS 推送重置，已改用 SSH remote 推送成功。

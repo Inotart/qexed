@@ -63,7 +63,9 @@ impl PluginManager {
             host,
             hooks,
             core,
-            loaders: Vec::new(),
+            // 默认启用外部进程插件加载器：放入 `plugins/<dir>/plugin.toml`
+            // （`runtime = "process"`）即可插拔区块源，无需修改服务端代码。
+            loaders: vec![Box::new(crate::process::ProcessLoader::new())],
             report: LoadReport::default(),
         }
     }
