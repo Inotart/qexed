@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use qexed_kernel::{
     BlockPos, Capabilities, EngineMode, EntityState, PluginId, RawId, RedstoneChange,
     RedstoneEngine, RedstoneMiddleware, RedstoneRegion, ScheduledRedstoneTick, SignalChange,
-    WorldChunkMode, WorldDescriptor, WorldSource,
+    WorldChunkMode, WorldCreateRequest, WorldDescriptor, WorldPersistence, WorldSource,
 };
 use qexed_sdk_core::{
     Behavior, BehaviorCtx, BehaviorOp, BlockEntityBatch, BlockRecord, CommandBuffer, CoreCommand,
@@ -478,4 +478,150 @@ fn facade_multi_world_routing_and_custom_world_rollback() {
     sdk.clear_runtime();
     assert!(sdk.registered_worlds().is_empty());
     assert!(sdk.load_chunk("acme:arena", 0, 0).is_err());
+}
+
+#[test]
+fn facade_temporary_world_lifecycle_and_host_memory_storage() {
+    let sdk = CoreSdk::new();
+    let vanilla = PluginId::new("qexed.world.vanilla");
+    let minigame = PluginId::new("acme.minigame");
+    sdk.install_chunk(
+        &vanilla,
+        Arc::new(MultiDimChunkSource),
+        EngineMode::Compatibility,
+    );
+
+    // 临时世界无自定义源：生成复用区块引擎的 overworld 维度，保存只进宿主内存。
+    let descriptor = sdk
+        .create_world(
+            &minigame,
+            WorldCreateRequest::temporary(WorldDescriptor::temporary(
+                "acme:arena",
+                "minecraft:normal",
+            ))
+            .generated_from("minecraft:overworld"),
+        )
+        .unwrap();
+    assert!(descriptor.is_temporary());
+    assert_eq!(
+        sdk.world("acme:arena").unwrap().persistence,
+        WorldPersistence::Temporary
+    );
+    assert!(sdk.supports_dimension("acme:arena"));
+    assert_eq!(
+        sdk.generate_chunk_in("acme:arena", 1, 2).unwrap(),
+        b"minecraft:overworld:1,2"
+    );
+    assert_eq!(
+        sdk.generate_chunks_in("acme:arena", &[(0, 0), (1, 1)]).unwrap(),
+        vec![b"minecraft:overworld:0,0".to_vec(), b"minecraft:overworld:1,1".to_vec()]
+    );
+    assert_eq!(sdk.load_chunk("acme:arena", 1, 2).unwrap(), None);
+    sdk.save_chunk("acme:arena", 1, 2, b"edited").unwrap();
+    assert_eq!(
+        sdk.load_chunk("acme:arena", 1, 2).unwrap(),
+        Some(b"edited".to_vec())
+    );
+    // 生成仍返回引擎地形；读取返回内存覆盖。
+    assert_eq!(
+        sdk.generate_chunk_in("acme:arena", 1, 2).unwrap(),
+        b"minecraft:overworld:1,2"
+    );
+    assert_eq!(sdk.reset_temporary_world("acme:arena").unwrap(), 1);
+    assert_eq!(sdk.load_chunk("acme:arena", 1, 2).unwrap(), None);
+
+    sdk.save_chunk("acme:arena", 0, 0, b"a1").unwrap();
+    sdk.save_chunk("acme:arena", 1, 1, b"a2").unwrap();
+    sdk.unload_chunk("acme:arena", 0, 0).unwrap();
+    assert_eq!(sdk.load_chunk("acme:arena", 0, 0).unwrap(), None);
+    assert_eq!(
+        sdk.load_chunk("acme:arena", 1, 1).unwrap(),
+        Some(b"a2".to_vec())
+    );
+
+    // 删除临时世界：注销并丢弃内存区块，维度回落到区块引擎。
+    assert!(sdk.delete_world("acme:arena"));
+    assert!(!sdk.delete_world("acme:arena"));
+    assert!(sdk.world("acme:arena").is_none());
+    assert!(sdk.load_chunk("acme:arena", 1, 1).is_err());
+    assert_eq!(
+        sdk.generate_chunk_in("acme:arena", 1, 2).unwrap(),
+        b"acme:arena:1,2"
+    );
+
+    // 临时世界 + 自定义源：save 只写宿主内存，不落源；unload 同步通知源。
+    let source = Arc::new(SyncWorldSource::new());
+    let with_source = sdk
+        .create_world(
+            &minigame,
+            WorldCreateRequest::temporary(WorldDescriptor::temporary(
+                "acme:temp",
+                "acme:temp",
+            ))
+            .with_source(source.clone()),
+        )
+        .unwrap();
+    assert!(with_source.is_temporary());
+    assert_eq!(
+        sdk.generate_chunk_in("acme:temp", 2, 3).unwrap(),
+        b"custom:acme:temp:2,3"
+    );
+    sdk.save_chunk("acme:temp", 2, 3, b"memory").unwrap();
+    assert_eq!(
+        sdk.load_chunk("acme:temp", 2, 3).unwrap(),
+        Some(b"memory".to_vec())
+    );
+    assert_eq!(source.unloaded_count(), 0);
+    assert_eq!(sdk.reset_temporary_world("acme:temp").unwrap(), 1);
+    sdk.unload_chunk("acme:temp", 2, 3).unwrap();
+    assert_eq!(source.unloaded_count(), 1);
+    assert_eq!(sdk.reset_temporary_world("acme:temp").unwrap(), 0);
+
+    // create_temporary_world 便捷入口（默认以自身维度请求引擎生成）。
+    let second = sdk
+        .create_temporary_world(
+            &minigame,
+            WorldDescriptor::temporary("acme:reset", "minecraft:normal"),
+        )
+        .unwrap();
+    assert!(second.is_temporary());
+    assert_eq!(
+        sdk.generate_chunk_in("acme:reset", 0, 0).unwrap(),
+        b"acme:reset:0,0"
+    );
+    assert_eq!(sdk.reset_temporary_world("acme:reset").unwrap(), 0);
+
+    // 校验：持久世界缺源、非同步、重复维度、非临时描述符走临时入口、非临时 reset。
+    assert!(matches!(
+        sdk.create_world(
+            &minigame,
+            WorldCreateRequest::temporary(WorldDescriptor::custom("acme:persist", "x"))
+        ),
+        Err(CoreError::InvalidWorld(_))
+    ));
+    let async_temp = WorldDescriptor::temporary("acme:async_temp", "x")
+        .with_chunk_mode(WorldChunkMode::Asynchronous);
+    assert!(matches!(
+        sdk.create_world(&minigame, WorldCreateRequest::temporary(async_temp)),
+        Err(CoreError::InvalidWorld(_))
+    ));
+    assert!(matches!(
+        sdk.create_temporary_world(&minigame, WorldDescriptor::custom("acme:not_temp", "x")),
+        Err(CoreError::InvalidWorld(_))
+    ));
+    assert!(matches!(
+        sdk.create_temporary_world(
+            &minigame,
+            WorldDescriptor::temporary("acme:temp", "x")
+        ),
+        Err(CoreError::InvalidWorld(_))
+    ));
+    assert!(sdk.reset_temporary_world("minecraft:overworld").is_err());
+    assert!(sdk.reset_temporary_world("acme:missing").is_err());
+
+    // 插件清理自动注销其全部临时世界。
+    assert_eq!(sdk.remove_plugin(&minigame), 2);
+    assert!(sdk.registered_worlds().is_empty());
+    assert!(sdk.world("acme:temp").is_none());
+    assert!(sdk.load_chunk("acme:temp", 2, 3).is_err());
 }

@@ -3,11 +3,13 @@
 //!
 //! 热切换只在启用/重载期（tick 边界）调用；tick 热路径直接读取当前引擎 `Arc`。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use qexed_kernel::{
     BlockPos, ChunkSource, DifferentialOutcome, EngineMode, EngineSlot, PathPlanner, PathRequest,
-    PluginId, RedstoneEngine, RedstoneMiddleware, RedstoneRegion, WorldDescriptor, WorldSource,
+    PluginId, RedstoneEngine, RedstoneMiddleware, RedstoneRegion, WorldCreateRequest,
+    WorldDescriptor, WorldPersistence, WorldSource,
 };
 
 use crate::error::CoreError;
@@ -40,11 +42,118 @@ impl PathPlanner for NoopPathPlanner {
     }
 }
 
-/// 插件注册的自定义世界（同步区块操作契约）。
-struct RegisteredWorld {
+/// 插件注册的自定义/临时世界（同步区块操作契约）。
+#[derive(Clone)]
+pub(crate) struct RegisteredWorld {
     owner: PluginId,
     descriptor: WorldDescriptor,
-    source: Arc<dyn WorldSource>,
+    source: Option<Arc<dyn WorldSource>>,
+    generator_dimension: Option<String>,
+    /// 临时世界的宿主内存区块存储（`(x, z) -> NBT 载荷`）。
+    temporary_chunks: Option<Arc<Mutex<HashMap<(i32, i32), Vec<u8>>>>>,
+}
+
+impl RegisteredWorld {
+    pub(crate) fn descriptor(&self) -> &WorldDescriptor {
+        &self.descriptor
+    }
+
+    pub(crate) fn generate_chunk(
+        &self,
+        engine: &dyn ChunkSource,
+        x: i32,
+        z: i32,
+    ) -> Result<Vec<u8>, String> {
+        match &self.source {
+            Some(source) => source.generate_chunk(&self.descriptor.dimension, x, z),
+            None => {
+                let dimension = self
+                    .generator_dimension
+                    .as_deref()
+                    .unwrap_or(&self.descriptor.dimension);
+                engine.generate_chunk_in(dimension, x, z)
+            }
+        }
+    }
+
+    pub(crate) fn generate_chunks(
+        &self,
+        engine: &dyn ChunkSource,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        match &self.source {
+            Some(source) => source.generate_chunks(&self.descriptor.dimension, targets),
+            None => {
+                let dimension = self
+                    .generator_dimension
+                    .as_deref()
+                    .unwrap_or(&self.descriptor.dimension);
+                engine.generate_chunks_in(dimension, targets)
+            }
+        }
+    }
+
+    pub(crate) fn load_chunk(&self, x: i32, z: i32) -> Result<Option<Vec<u8>>, String> {
+        if let Some(chunks) = &self.temporary_chunks {
+            let stored = chunks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&(x, z))
+                .cloned();
+            if stored.is_some() {
+                return Ok(stored);
+            }
+        }
+        match &self.source {
+            Some(source) => source.load_chunk(&self.descriptor.dimension, x, z),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn save_chunk(&self, x: i32, z: i32, data: &[u8]) -> Result<(), String> {
+        if let Some(chunks) = &self.temporary_chunks {
+            chunks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .insert((x, z), data.to_vec());
+            return Ok(());
+        }
+        match &self.source {
+            Some(source) => source.save_chunk(&self.descriptor.dimension, x, z, data),
+            None => Err(format!(
+                "world `{}` has no world source for saving",
+                self.descriptor.dimension
+            )),
+        }
+    }
+
+    pub(crate) fn unload_chunk(&self, x: i32, z: i32) -> Result<(), String> {
+        if let Some(chunks) = &self.temporary_chunks {
+            chunks
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&(x, z));
+        }
+        if let Some(source) = &self.source {
+            source.unload_chunk(&self.descriptor.dimension, x, z)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_temporary_chunks(&self) -> Result<usize, String> {
+        match &self.temporary_chunks {
+            Some(chunks) => {
+                let mut chunks = chunks.lock().unwrap_or_else(|err| err.into_inner());
+                let removed = chunks.len();
+                chunks.clear();
+                Ok(removed)
+            }
+            None => Err(format!(
+                "world `{}` is not a temporary world",
+                self.descriptor.dimension
+            )),
+        }
+    }
 }
 
 /// 引擎服务集合。
@@ -183,6 +292,21 @@ impl EngineHub {
         descriptor: WorldDescriptor,
         source: Arc<dyn WorldSource>,
     ) -> Result<(), CoreError> {
+        self.create_world(plugin, WorldCreateRequest::custom(descriptor, source))
+            .map(|_| ())
+    }
+
+    /// 按请求创建世界（持久自定义世界或临时世界）。
+    ///
+    /// 校验：维度非空、未重复注册、描述符为同步区块模式；
+    /// 持久世界必须提供 `WorldSource`；临时世界无 `source` 时使用当前区块引擎
+    /// 按 `generator_dimension`（缺省为世界维度）生成，并由宿主内存保存区块。
+    pub fn create_world(
+        &mut self,
+        plugin: PluginId,
+        request: WorldCreateRequest,
+    ) -> Result<WorldDescriptor, CoreError> {
+        let descriptor = request.descriptor;
         if descriptor.dimension.trim().is_empty() {
             return Err(CoreError::InvalidWorld(
                 "world dimension must not be empty".to_string(),
@@ -204,22 +328,33 @@ impl EngineHub {
                 descriptor.dimension
             )));
         }
+        if descriptor.persistence == WorldPersistence::Persistent && request.source.is_none() {
+            return Err(CoreError::InvalidWorld(format!(
+                "persistent world `{}` requires a WorldSource",
+                descriptor.dimension
+            )));
+        }
+        let temporary_chunks = descriptor
+            .is_temporary()
+            .then(|| Arc::new(Mutex::new(HashMap::new())));
         self.worlds.push(RegisteredWorld {
             owner: plugin,
-            descriptor,
-            source,
+            descriptor: descriptor.clone(),
+            source: request.source,
+            generator_dimension: request.generator_dimension,
+            temporary_chunks,
         });
-        Ok(())
+        Ok(descriptor)
     }
 
-    /// 注销指定维度的自定义世界；返回是否存在并已移除。
+    /// 注销指定维度的自定义/临时世界；返回是否存在并已移除（临时世界内存区块随之丢弃）。
     pub fn unregister_world(&mut self, dimension: &str) -> bool {
         let before = self.worlds.len();
         self.worlds.retain(|world| world.descriptor.dimension != dimension);
         self.worlds.len() != before
     }
 
-    /// 已注册的插件自定义世界描述（按注册顺序）。
+    /// 已注册的插件自定义/临时世界描述（按注册顺序）。
     pub fn registered_worlds(&self) -> Vec<WorldDescriptor> {
         self.worlds
             .iter()
@@ -227,12 +362,17 @@ impl EngineHub {
             .collect()
     }
 
-    /// 查询指定维度的插件自定义世界源。
-    pub fn world_source(&self, dimension: &str) -> Option<Arc<dyn WorldSource>> {
+    /// 查询指定维度的自定义/临时世界路由句柄（克隆后可在锁外执行操作）。
+    pub(crate) fn world_entry(&self, dimension: &str) -> Option<RegisteredWorld> {
         self.worlds
             .iter()
             .find(|world| world.descriptor.dimension == dimension)
-            .map(|world| world.source.clone())
+            .cloned()
+    }
+
+    /// 查询指定维度的插件自定义/临时世界源（临时世界无自定义源时返回 `None`）。
+    pub fn world_source(&self, dimension: &str) -> Option<Arc<dyn WorldSource>> {
+        self.world_entry(dimension).and_then(|world| world.source)
     }
 
     /// 推进一个红石区域：中间件过滤/观测 → 当前红石引擎。

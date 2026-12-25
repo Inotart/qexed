@@ -60,4 +60,6 @@ pub use schedule::{
     SystemDescriptor, SystemId, TickReport,
 };
 pub use service::ServiceRegistry;
-pub use world::{WorldChunkMode, WorldDescriptor, WorldSource};
+pub use world::{
+    WorldChunkMode, WorldCreateRequest, WorldDescriptor, WorldPersistence, WorldSource,
+};
