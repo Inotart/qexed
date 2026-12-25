@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::density::{Sampler, SamplerContext};
-use crate::generator::settings::FluidStatus;
+use crate::generator::settings::{FluidStatus, GlobalFluidPicker};
 use crate::math;
 use crate::noise::random::PositionalRandomFactory;
 use crate::volume::DensityVolume;
@@ -33,6 +33,35 @@ pub type Substance = Option<u32>;
 pub const SOLID: Substance = Some(0);
 pub const AIR: Substance = None;
 
+/// Global fluid picker used before aquifer cells are evaluated.
+/// The default overworld picker is inlined to avoid a dynamic call per air block.
+pub enum FluidPicker {
+    Global(GlobalFluidPicker),
+    Custom(Box<dyn Fn(i32, i32, i32) -> FluidStatus>),
+}
+
+impl FluidPicker {
+    #[inline]
+    fn pick(&self, x: i32, y: i32, z: i32) -> FluidStatus {
+        match self {
+            FluidPicker::Global(p) => p.pick(y),
+            FluidPicker::Custom(f) => f(x, y, z),
+        }
+    }
+}
+
+impl From<GlobalFluidPicker> for FluidPicker {
+    fn from(p: GlobalFluidPicker) -> Self {
+        FluidPicker::Global(p)
+    }
+}
+
+impl From<Box<dyn Fn(i32, i32, i32) -> FluidStatus>> for FluidPicker {
+    fn from(f: Box<dyn Fn(i32, i32, i32) -> FluidStatus>) -> Self {
+        FluidPicker::Custom(f)
+    }
+}
+
 pub struct Aquifer {
     barrier: Arc<dyn Sampler>,
     fluid_level_floodedness: Arc<dyn Sampler>,
@@ -43,7 +72,7 @@ pub struct Aquifer {
     positional_random_factory: PositionalRandomFactory,
     aquifer_cache: Vec<Option<FluidStatus>>,
     aquifer_location_cache: Vec<Option<(i32, i32, i32)>>,
-    global_fluid_picker: Box<dyn Fn(i32, i32, i32) -> FluidStatus>,
+    global_fluid_picker: FluidPicker,
     pub skip_sampling_above_y: i32,
     pub min_grid_x: i32,
     pub min_grid_y: i32,
@@ -58,10 +87,11 @@ pub struct Aquifer {
 
 impl Aquifer {
     pub fn disabled(
-        global_fluid_picker: Box<dyn Fn(i32, i32, i32) -> FluidStatus>,
+        global_fluid_picker: impl Into<FluidPicker>,
         water_state_id: u32,
         lava_state_id: u32,
     ) -> Self {
+        let global_fluid_picker = global_fluid_picker.into();
         let c = Arc::new(crate::density::ConstantSampler(0.0)) as Arc<dyn Sampler>;
         Self {
             barrier: c.clone(),
@@ -97,11 +127,12 @@ impl Aquifer {
         surface_level: Arc<dyn Sampler>,
         positional_random_factory: PositionalRandomFactory,
         volume: &DensityVolume,
-        global_fluid_picker: Box<dyn Fn(i32, i32, i32) -> FluidStatus>,
+        global_fluid_picker: impl Into<FluidPicker>,
         water_state_id: u32,
         lava_state_id: u32,
         ctx: &mut SamplerContext,
     ) -> Self {
+        let global_fluid_picker = global_fluid_picker.into();
         let min_grid_x = grid_x(volume.min_block_x + -5);
         let max_grid_x = grid_x(volume.max_block_x() + -5) + 1;
         let grid_size_x = max_grid_x - min_grid_x + 1;
@@ -203,6 +234,21 @@ impl Aquifer {
         ((y * self.grid_size_z + z) * self.grid_size_x + x) as usize
     }
 
+    /// True when `compute_substance` would return `AIR` for this block Y
+    /// without evaluating aquifer cells or a custom picker. This is the common
+    /// case for all air above the aquifer sampling ceiling.
+    #[inline]
+    pub fn is_obviously_air_above(&self, block_y: i32) -> bool {
+        match &self.global_fluid_picker {
+            FluidPicker::Global(p) => {
+                block_y >= p.max_fluid_level
+                    && (self.aquifer_cache.is_empty()
+                        || block_y > self.skip_sampling_above_y)
+            }
+            FluidPicker::Custom(_) => false,
+        }
+    }
+
     pub fn compute_substance(
         &mut self,
         block_x: i32,
@@ -215,7 +261,7 @@ impl Aquifer {
             self.should_schedule_fluid_update = false;
             return SOLID;
         }
-        let global = (self.global_fluid_picker)(block_x, block_y, block_z);
+        let global = self.global_fluid_picker.pick(block_x, block_y, block_z);
         if self.aquifer_cache.is_empty() {
             self.should_schedule_fluid_update = false;
             return fluid_at(global, block_y);
@@ -300,7 +346,7 @@ impl Aquifer {
             }
             return fluid_state;
         }
-        let below = (self.global_fluid_picker)(block_x, block_y - 1, block_z);
+        let below = self.global_fluid_picker.pick(block_x, block_y - 1, block_z);
         if fluid_state == Some(self.water_state_id())
             && fluid_at(below, block_y - 1) == Some(self.lava_state_id())
         {
@@ -388,7 +434,7 @@ impl Aquifer {
     }
 
     fn compute_fluid(&mut self, x: i32, y: i32, z: i32, ctx: &mut SamplerContext) -> FluidStatus {
-        let global = (self.global_fluid_picker)(x, y, z);
+        let global = self.global_fluid_picker.pick(x, y, z);
         let mut lowest_preliminary_surface = i32::MAX;
         let top_of_cell = y + 12;
         let bottom_of_cell = y - 12;
@@ -405,7 +451,7 @@ impl Aquifer {
             }
             let pokes_above = top_of_cell > adjusted;
             if pokes_above || start {
-                let global_at_surface = (self.global_fluid_picker)(sample_x, adjusted, sample_z);
+                let global_at_surface = self.global_fluid_picker.pick(sample_x, adjusted, sample_z);
                 if fluid_at(global_at_surface, adjusted).is_some() {
                     if start {
                         surface_at_center_under_global_fluid = true;

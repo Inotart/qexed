@@ -1,4 +1,4 @@
-//! Compiled density function samplers (26.4.1 semantics).
+﻿//! Compiled density function samplers (26.4.1 semantics).
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use crate::data::VanillaData;
 use crate::density::ast::*;
-use crate::density::upscale::{AxisPlan, Upscaler, UpscalerParameters, plan_upsample};
+use crate::density::upscale::{
+    AxisPlan, Upscaler, UpscalerParameters, linear_484_cell_volume, plan_upsample,
+};
 use crate::error::{WorldError, WorldResult};
 use crate::math::{self, lerp_f};
 use crate::noise::blended::{BlendedNoise, BlendedNoiseSampler};
@@ -20,6 +22,8 @@ use crate::volume::DensityVolume;
 #[derive(Debug, Default)]
 pub struct SamplerContext {
     cells: Vec<CacheCell>,
+    /// Reusable scratch buffers for volume sampling temporaries.
+    scratch: Vec<Vec<f32>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -28,6 +32,17 @@ struct CacheCell {
     buffer: Vec<f32>,
     value_key: i64,
     value: f32,
+    /// `LinearLattice` grid currently held in `buffer` (`(gx, gz)` block origin).
+    lattice_ready: bool,
+    lattice_grid_x: i32,
+    lattice_grid_z: i32,
+    /// Per-column interpolation cache for the current `(x, z, y_cell)`.
+    lc_valid: bool,
+    lc_x: i32,
+    lc_z: i32,
+    lc_iy: i32,
+    lc_b0: f32,
+    lc_b1: f32,
 }
 
 impl SamplerContext {
@@ -35,37 +50,55 @@ impl SamplerContext {
         Self::default()
     }
 
+    #[inline]
+    fn take_buf(&mut self, n: usize) -> Vec<f32> {
+        let mut buf = self.scratch.pop().unwrap_or_default();
+        // Pooled buffers are reused: always return a zero-filled buffer because
+        // noise `add_to_volume` implementations accumulate into it.
+        buf.clear();
+        buf.resize(n, 0.0);
+        buf
+    }
+
+    #[inline]
+    fn give_buf(&mut self, buf: Vec<f32>) {
+        if self.scratch.len() < 16 {
+            self.scratch.push(buf);
+        }
+    }
+
     fn ensure_cell(&mut self, id: usize) -> &mut CacheCell {
         if self.cells.len() <= id {
-            self.cells.resize_with(id + 1, CacheCell::default);
-            for c in self.cells.iter_mut().skip(id) {
-                c.value = f32::NAN;
-            }
+            self.cells.resize_with(id + 1, || CacheCell {
+                value: f32::NAN,
+                ..Default::default()
+            });
         }
         &mut self.cells[id]
     }
 
-    fn sample_volume_cached(
+    fn cached_volume(
         &mut self,
         cache_id: usize,
         input: &dyn Sampler,
-        out: &mut [f32],
         volume: &DensityVolume,
-    ) {
-        let hit = {
-            let cell = self.ensure_cell(cache_id);
-            cell.volume == Some(*volume) && cell.buffer.len() == volume.size()
+    ) -> &[f32] {
+        let size = volume.size();
+        let hit = match self.cells.get(cache_id) {
+            Some(cell) => cell.volume == Some(*volume) && cell.buffer.len() == size,
+            None => false,
         };
         if !hit {
-            let size = volume.size();
-            let mut buffer = vec![0.0f32; size];
+            let cell = self.ensure_cell(cache_id);
+            let mut buffer = std::mem::take(&mut cell.buffer);
+            buffer.clear();
+            buffer.resize(size, 0.0);
             input.sample_volume(self, &mut buffer, volume);
             let cell = self.ensure_cell(cache_id);
             cell.volume = Some(*volume);
             cell.buffer = buffer;
         }
-        let cell = self.ensure_cell(cache_id);
-        out[..volume.size()].copy_from_slice(&cell.buffer[..volume.size()]);
+        &self.cells[cache_id].buffer
     }
 
     fn sample_value_cached(
@@ -76,7 +109,11 @@ impl SamplerContext {
         y: i32,
         z: i32,
     ) -> f32 {
-        let key = block_pos_as_long(x, y, z);
+        let key = if input.is_y_independent() {
+            block_pos_as_long(x, 0, z)
+        } else {
+            block_pos_as_long(x, y, z)
+        };
         {
             let cell = self.ensure_cell(cache_id);
             if cell.value_key == key && !cell.value.is_nan() {
@@ -104,23 +141,21 @@ fn block_pos_as_long(x: i32, y: i32, z: i32) -> i64 {
 
 #[inline]
 fn java_min_f(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
+    let min = if a < b { a } else { b };
+    if a.is_nan() | b.is_nan() {
         f32::NAN
-    } else if a < b {
-        a
     } else {
-        b
+        min
     }
 }
 
 #[inline]
 fn java_max_f(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
+    let max = if a > b { a } else { b };
+    if a.is_nan() | b.is_nan() {
         f32::NAN
-    } else if a > b {
-        a
     } else {
-        b
+        max
     }
 }
 
@@ -135,11 +170,45 @@ fn java_clamp_f(v: f32, min: f32, max: f32) -> f32 {
     }
 }
 
+#[inline]
+fn const_f32(df: &Df) -> Option<f32> {
+    match df {
+        Df::Constant(v) => Some(*v),
+        _ => None,
+    }
+}
+
+#[inline]
+fn cache_inner(df: &Arc<Df>) -> &Arc<Df> {
+    match df.as_ref() {
+        Df::Cache { input } => input,
+        _ => df,
+    }
+}
+
 /// A compiled density function sampler.
 pub trait Sampler: Send + Sync + Debug {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume);
 
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32;
+
+    /// True when `sample_value` ignores the Y coordinate. Used to widen scalar
+    /// cache keys so column probes (e.g. `find_top_surface`) reuse 2D results.
+    fn is_y_independent(&self) -> bool {
+        false
+    }
+
+    /// Returns the inner upscale sampler when this sampler is (or directly
+    /// forwards to) an `UpscaleSampler`, allowing fused block interpolation.
+    fn as_upscale_sampler(&self) -> Option<&UpscaleSampler> {
+        None
+    }
+
+    /// Returns the fused cave-noodle sampler when this is one, allowing the
+    /// final-density pass to combine directly without an intermediate buffer.
+    fn as_noodle_fused(&self) -> Option<&NoodleFused> {
+        None
+    }
 }
 
 /// Naive volume sampling in vanilla index order (x, z, y).
@@ -188,6 +257,18 @@ pub struct NoiseSampler {
 
 impl Sampler for NoiseSampler {
     fn sample_volume(&self, _ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+        if self.y_scale == 0.0 && volume.size_y > 1 {
+            let plane = DensityVolume { size_y: 1, ..*volume };
+            let n = plane.size();
+            out[..n].fill(0.0);
+            self.noise.add_to_volume(&mut out[..n], &plane, self.xz_scale, 0.0, 1.0);
+            let height = volume.stride_z();
+            for i in (0..n).rev() {
+                let value = out[i];
+                out[i * height..(i + 1) * height].fill(value);
+            }
+            return;
+        }
         let n = volume.size();
         out[..n].fill(0.0);
         self.noise
@@ -215,13 +296,24 @@ impl Sampler for ShiftedXzNoiseSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
         self.shift_x.sample_volume(ctx, out, volume);
-        let mut shift_z_buf = vec![0.0f32; n];
+        let mut shift_z_buf = ctx.take_buf(n);
         self.shift_z.sample_volume(ctx, &mut shift_z_buf, volume);
         let mut index = 0usize;
         for ix in 0..volume.size_x {
             let base_x = volume.block_x(ix) as f64 * self.xz_scale;
             for iz in 0..volume.size_z {
                 let base_z = volume.block_z(iz) as f64 * self.xz_scale;
+                // A zero Y scale alone is insufficient: data packs may provide
+                // Y-dependent shifts. Only broadcast identical inputs.
+                let end = index + volume.size_y as usize;
+                if self.y_scale == 0.0 && volume.size_y > 1
+                    && out[index..end].iter().all(|v| v.to_bits() == out[index].to_bits())
+                    && shift_z_buf[index..end].iter().all(|v| v.to_bits() == shift_z_buf[index].to_bits()) {
+                    let value = self.noise.get(base_x + out[index] as f64, 0.0, base_z + shift_z_buf[index] as f64);
+                    out[index..end].fill(value);
+                    index = end;
+                    continue;
+                }
                 for iy in 0..volume.size_y {
                     let nx = base_x + out[index] as f64;
                     let ny = volume.block_y(iy) as f64 * self.y_scale;
@@ -231,6 +323,7 @@ impl Sampler for ShiftedXzNoiseSampler {
                 }
             }
         }
+        ctx.give_buf(shift_z_buf);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let sx = self.shift_x.sample_value(ctx, x, y, z);
@@ -256,9 +349,9 @@ impl Sampler for ShiftedXyzNoiseSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
         self.shift_x.sample_volume(ctx, out, volume);
-        let mut shift_y_buf = vec![0.0f32; n];
+        let mut shift_y_buf = ctx.take_buf(n);
         self.shift_y.sample_volume(ctx, &mut shift_y_buf, volume);
-        let mut shift_z_buf = vec![0.0f32; n];
+        let mut shift_z_buf = ctx.take_buf(n);
         self.shift_z.sample_volume(ctx, &mut shift_z_buf, volume);
         let mut index = 0usize;
         for ix in 0..volume.size_x {
@@ -274,6 +367,8 @@ impl Sampler for ShiftedXyzNoiseSampler {
                 }
             }
         }
+        ctx.give_buf(shift_y_buf);
+        ctx.give_buf(shift_z_buf);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let sx = self.shift_x.sample_value(ctx, x, y, z);
@@ -312,7 +407,7 @@ pub struct ShiftBSampler {
 }
 
 impl Sampler for ShiftBSampler {
-    fn sample_volume(&self, _ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let transposed = DensityVolume::with_step(
             volume.size_z,
             volume.size_x,
@@ -324,7 +419,7 @@ impl Sampler for ShiftBSampler {
             volume.step_block_x,
             1,
         );
-        let mut buffer = vec![0.0f32; transposed.size()];
+        let mut buffer = ctx.take_buf(transposed.size());
         self.noise
             .add_to_volume(&mut buffer, &transposed, 0.25, 0.25, 4.0);
         for ix in 0..volume.size_x {
@@ -336,6 +431,7 @@ impl Sampler for ShiftBSampler {
                 }
             }
         }
+        ctx.give_buf(buffer);
     }
     fn sample_value(&self, _ctx: &mut SamplerContext, x: i32, _y: i32, z: i32) -> f32 {
         self.noise.get(z as f64 * 0.25, x as f64 * 0.25, 0.0) * 4.0
@@ -505,7 +601,7 @@ pub struct OldBlendedNoiseSampler {
 }
 
 impl Sampler for OldBlendedNoiseSampler {
-    fn sample_volume(&self, _ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
         let s = &self.sampler;
         let main_xz = s.xz_multiplier / s.xz_factor;
@@ -517,17 +613,15 @@ impl Sampler for OldBlendedNoiseSampler {
         for v in &mut out[..n] {
             *v = java_clamp_f(*v + 0.5, 0.0, 1.0);
         }
-        let mut first = vec![0.0f32; n];
+        let mut first = ctx.take_buf(n);
         s.min_limit_noise
             .add_to_volume(&mut first, volume, s.xz_multiplier, s.y_multiplier, 1.0);
-        let mut second = vec![0.0f32; n];
+        let mut second = ctx.take_buf(n);
         s.max_limit_noise
             .add_to_volume(&mut second, volume, s.xz_multiplier, s.y_multiplier, 1.0);
-        for i in 0..n {
-            let alpha = out[i];
-            let f = first[i];
-            let sec = second[i];
-            out[i] = if alpha == 0.0 {
+        for ((o, &f), &sec) in out[..n].iter_mut().zip(&first[..n]).zip(&second[..n]) {
+            let alpha = *o;
+            *o = if alpha == 0.0 {
                 f
             } else if alpha == 1.0 {
                 sec
@@ -535,6 +629,8 @@ impl Sampler for OldBlendedNoiseSampler {
                 lerp_f(alpha, f, sec)
             };
         }
+        ctx.give_buf(first);
+        ctx.give_buf(second);
     }
     fn sample_value(&self, _ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let s = &self.sampler;
@@ -669,6 +765,113 @@ impl BinarySampler {
         }
     }
 
+    fn apply_assign(&self, out: &mut [f32], right: &[f32]) {
+        match self.op {
+            BinaryOp::Add => {
+                for (o, &r) in out.iter_mut().zip(right) {
+                    *o += r;
+                }
+            }
+            BinaryOp::Sub => {
+                for (o, &r) in out.iter_mut().zip(right) {
+                    *o -= r;
+                }
+            }
+            BinaryOp::Mul => {
+                for (o, &r) in out.iter_mut().zip(right) {
+                    *o *= r;
+                }
+            }
+            BinaryOp::Div => {
+                for (o, &r) in out.iter_mut().zip(right) {
+                    let l = *o;
+                    *o = if l == 0.0 { 0.0 } else { l / r };
+                }
+            }
+            BinaryOp::Min => {
+                for (o, &r) in out.iter_mut().zip(right) {
+                    *o = java_min_f(*o, r);
+                }
+            }
+            BinaryOp::Max => {
+                for (o, &r) in out.iter_mut().zip(right) {
+                    *o = java_max_f(*o, r);
+                }
+            }
+        }
+    }
+
+    fn apply_left_const(&self, out: &mut [f32], lc: f32) {
+        match self.op {
+            BinaryOp::Add => {
+                for o in out.iter_mut() {
+                    *o = lc + *o;
+                }
+            }
+            BinaryOp::Sub => {
+                for o in out.iter_mut() {
+                    *o = lc - *o;
+                }
+            }
+            BinaryOp::Mul => {
+                for o in out.iter_mut() {
+                    *o = lc * *o;
+                }
+            }
+            BinaryOp::Div => {
+                for o in out.iter_mut() {
+                    *o = lc / *o;
+                }
+            }
+            BinaryOp::Min => {
+                for o in out.iter_mut() {
+                    *o = java_min_f(lc, *o);
+                }
+            }
+            BinaryOp::Max => {
+                for o in out.iter_mut() {
+                    *o = java_max_f(lc, *o);
+                }
+            }
+        }
+    }
+
+    fn apply_right_const(&self, out: &mut [f32], rc: f32) {
+        match self.op {
+            BinaryOp::Add => {
+                for o in out.iter_mut() {
+                    *o += rc;
+                }
+            }
+            BinaryOp::Sub => {
+                for o in out.iter_mut() {
+                    *o -= rc;
+                }
+            }
+            BinaryOp::Mul => {
+                for o in out.iter_mut() {
+                    *o *= rc;
+                }
+            }
+            BinaryOp::Div => {
+                let inv = 1.0f32 / rc;
+                for o in out.iter_mut() {
+                    *o *= inv;
+                }
+            }
+            BinaryOp::Min => {
+                for o in out.iter_mut() {
+                    *o = java_min_f(*o, rc);
+                }
+            }
+            BinaryOp::Max => {
+                for o in out.iter_mut() {
+                    *o = java_max_f(*o, rc);
+                }
+            }
+        }
+    }
+
     fn left_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         match self.left_const {
             Some(c) => c,
@@ -688,29 +891,33 @@ impl Sampler for BinarySampler {
         let n = volume.size();
         match (self.left_const, self.right_const) {
             (Some(lc), Some(rc)) => {
-                let v = self.apply(lc, rc);
-                out[..n].fill(v);
+                let out = &mut out[..n];
+                match self.op {
+                    BinaryOp::Add => out.fill(lc + rc),
+                    BinaryOp::Sub => out.fill(lc - rc),
+                    BinaryOp::Mul => out.fill(lc * rc),
+                    BinaryOp::Div => out.fill(lc * (1.0f32 / rc)),
+                    BinaryOp::Min => out.fill(java_min_f(lc, rc)),
+                    BinaryOp::Max => out.fill(java_max_f(lc, rc)),
+                }
             }
             (Some(lc), None) => {
-                let mut right = vec![0.0f32; n];
-                self.right.sample_volume(ctx, &mut right, volume);
-                for i in 0..n {
-                    out[i] = self.apply(lc, right[i]);
-                }
+                let out = &mut out[..n];
+                self.right.sample_volume(ctx, out, volume);
+                self.apply_left_const(out, lc);
             }
             (None, Some(rc)) => {
+                let out = &mut out[..n];
                 self.left.sample_volume(ctx, out, volume);
-                for i in 0..n {
-                    out[i] = self.apply(out[i], rc);
-                }
+                self.apply_right_const(out, rc);
             }
             (None, None) => {
+                let out = &mut out[..n];
                 self.left.sample_volume(ctx, out, volume);
-                let mut right = vec![0.0f32; n];
+                let mut right = ctx.take_buf(n);
                 self.right.sample_volume(ctx, &mut right, volume);
-                for i in 0..n {
-                    out[i] = self.apply(out[i], right[i]);
-                }
+                self.apply_assign(out, &right[..n]);
+                ctx.give_buf(right);
             }
         }
     }
@@ -732,8 +939,10 @@ impl Sampler for ClampSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
         self.input.sample_volume(ctx, out, volume);
-        for i in 0..n {
-            out[i] = java_clamp_f(out[i], self.min, self.max);
+        let min = self.min;
+        let max = self.max;
+        for v in &mut out[..n] {
+            *v = java_clamp_f(*v, min, max);
         }
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
@@ -771,26 +980,28 @@ impl Sampler for LerpSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
         self.alpha.sample_volume(ctx, out, volume);
-        let mut first = vec![0.0f32; n];
+        let mut first = ctx.take_buf(n);
         match self.first_const {
             Some(c) => first.fill(c),
             None => self.first.sample_volume(ctx, &mut first, volume),
         }
-        let mut second = vec![0.0f32; n];
+        let mut second = ctx.take_buf(n);
         match self.second_const {
             Some(c) => second.fill(c),
             None => self.second.sample_volume(ctx, &mut second, volume),
         }
-        for i in 0..n {
-            let a = out[i];
-            out[i] = if a == 0.0 {
-                first[i]
+        for ((o, &f), &sec) in out[..n].iter_mut().zip(&first[..n]).zip(&second[..n]) {
+            let a = *o;
+            *o = if a == 0.0 {
+                f
             } else if a == 1.0 {
-                second[i]
+                sec
             } else {
-                lerp_f(a, first[i], second[i])
+                lerp_f(a, f, sec)
             };
         }
+        ctx.give_buf(first);
+        ctx.give_buf(second);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let a = self.alpha.sample_value(ctx, x, y, z);
@@ -813,6 +1024,8 @@ pub struct RangeChoiceSampler {
     pub max_exclusive: f32,
     pub when_in_range: Arc<dyn Sampler>,
     pub when_out_of_range: Arc<dyn Sampler>,
+    pub in_const: Option<f32>,
+    pub out_const: Option<f32>,
 }
 
 impl RangeChoiceSampler {
@@ -825,34 +1038,66 @@ impl RangeChoiceSampler {
 impl Sampler for RangeChoiceSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
-        let mut input = vec![0.0f32; n];
+        let mut input = ctx.take_buf(n);
         self.input.sample_volume(ctx, &mut input, volume);
-        let mut first_in: Option<Vec<f32>> = None;
-        let mut first_out: Option<Vec<f32>> = None;
-        for i in 0..n {
-            if self.is_in_range(input[i]) {
-                if first_in.is_none() {
-                    let mut b = vec![0.0f32; n];
-                    self.when_in_range.sample_volume(ctx, &mut b, volume);
-                    first_in = Some(b);
-                }
-                out[i] = first_in.as_ref().unwrap()[i];
+        let mut any_in = false;
+        let mut any_out = false;
+        for &v in &input[..n] {
+            if self.is_in_range(v) {
+                any_in = true;
             } else {
-                if first_out.is_none() {
-                    let mut b = vec![0.0f32; n];
-                    self.when_out_of_range.sample_volume(ctx, &mut b, volume);
-                    first_out = Some(b);
-                }
-                out[i] = first_out.as_ref().unwrap()[i];
+                any_out = true;
+            }
+            if any_in && any_out {
+                break;
             }
         }
+        if any_in && !any_out {
+            match self.in_const {
+                Some(c) => out[..n].fill(c),
+                None => self.when_in_range.sample_volume(ctx, out, volume),
+            }
+        } else if any_out && !any_in {
+            match self.out_const {
+                Some(c) => out[..n].fill(c),
+                None => self.when_out_of_range.sample_volume(ctx, out, volume),
+            }
+        } else {
+            // Sample the in-range branch into `out` and the out-of-range branch
+            // into a scratch buffer, then merge in place.
+            match self.in_const {
+                Some(c) => out[..n].fill(c),
+                None => self.when_in_range.sample_volume(ctx, out, volume),
+            }
+            let mut alt = ctx.take_buf(n);
+            match self.out_const {
+                Some(c) => alt[..n].fill(c),
+                None => self.when_out_of_range.sample_volume(ctx, &mut alt, volume),
+            }
+            let min_inclusive = self.min_inclusive;
+            let max_exclusive = self.max_exclusive;
+            let alt_slice = &alt[..n];
+            for (i, (o, &inp)) in out[..n].iter_mut().zip(&input[..n]).enumerate() {
+                if !(inp >= min_inclusive && inp < max_exclusive) {
+                    *o = alt_slice[i];
+                }
+            }
+            ctx.give_buf(alt);
+        }
+        ctx.give_buf(input);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let input = self.input.sample_value(ctx, x, y, z);
         if self.is_in_range(input) {
-            self.when_in_range.sample_value(ctx, x, y, z)
+            match self.in_const {
+                Some(c) => c,
+                None => self.when_in_range.sample_value(ctx, x, y, z),
+            }
         } else {
-            self.when_out_of_range.sample_value(ctx, x, y, z)
+            match self.out_const {
+                Some(c) => c,
+                None => self.when_out_of_range.sample_value(ctx, x, y, z),
+            }
         }
     }
 }
@@ -862,6 +1107,426 @@ pub struct IntervalSelectSampler {
     pub input: Arc<dyn Sampler>,
     pub thresholds: Vec<f32>,
     pub functions: Vec<Arc<dyn Sampler>>,
+}
+
+#[derive(Debug, Clone)]
+struct FusedUpscaleInput {
+    input: Arc<dyn Sampler>,
+    x: UpscaleAxis,
+    y: UpscaleAxis,
+    z: UpscaleAxis,
+}
+
+struct FusedCells {
+    cell_volume: DensityVolume,
+    /// `[input, thickness, ridge_a, ridge_b]` cell lattices.
+    data: [Vec<f32>; 4],
+}
+
+#[inline(always)]
+fn linear_at(
+    arr: &[f32],
+    i: usize,
+    sx: usize,
+    sz: usize,
+    one_minus_ax: f32,
+    ax: f32,
+    one_minus_az: f32,
+    az: f32,
+) -> f32 {
+    let low = one_minus_ax * arr[i] + ax * arr[i + sx];
+    let high = one_minus_ax * arr[i + sz] + ax * arr[i + sx + sz];
+    one_minus_az * low + az * high
+}
+
+fn release_fused_cells(ctx: &mut SamplerContext, cells: FusedCells) {
+    for buf in cells.data {
+        ctx.give_buf(buf);
+    }
+}
+
+/// Fused `overworld/final_density`:
+/// `add(min(squeeze(main_upscale), noodle), beardifier)` with a constant-zero
+/// beardifier. Evaluates squeeze/min/add in one pass over the volume.
+#[derive(Debug)]
+pub struct FinalDensityFused {
+    pub main: Arc<dyn Sampler>,
+    pub noodle: Arc<dyn Sampler>,
+}
+
+impl FinalDensityFused {
+    #[inline]
+    fn combine(main_value: f32, noodle_value: f32) -> f32 {
+        let c = java_clamp_f(main_value, -1.0, 1.0);
+        let squeezed = c / 2.0 - (c * c * c) / 24.0;
+        java_min_f(squeezed, noodle_value) + 0.0
+    }
+
+    fn write_fused(
+        &self,
+        out: &mut [f32],
+        volume: &DensityVolume,
+        cell_volume: &DensityVolume,
+        main_cell: &[f32],
+        cells: &FusedCells,
+    ) {
+        let sx = cell_volume.stride_x();
+        let sz = cell_volume.stride_z();
+        let size_y = volume.size_y as usize;
+        let noodle = self.noodle.as_noodle_fused().unwrap();
+        let min_inclusive = noodle.min_inclusive;
+        let max_exclusive = noodle.max_exclusive;
+        let in_const = noodle.in_const;
+        let mul_const = noodle.mul_const;
+        let [input, thickness, a, b] = &cells.data;
+        for x in 0..volume.size_x {
+            let ax = (x & 3) as f32 * 0.25;
+            let one_minus_ax = 1.0 - ax;
+            for z in 0..volume.size_z {
+                let az = (z & 3) as f32 * 0.25;
+                let one_minus_az = 1.0 - az;
+                let base = cell_volume.index_unchecked(x / 4, 0, z / 4);
+                let start = volume.index_unchecked(x, 0, z);
+                let mut first_m = linear_at(
+                    main_cell, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                );
+                let mut first_in = linear_at(
+                    input, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                );
+                let mut first_t = linear_at(
+                    thickness, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                );
+                let mut first_a =
+                    linear_at(a, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_b =
+                    linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let column = &mut out[start..start + size_y];
+                for (gy, group) in column.chunks_exact_mut(8).enumerate() {
+                    let next = base + gy + 1;
+                    let next_m = linear_at(
+                        main_cell, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                    );
+                    let next_in = linear_at(
+                        input, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                    );
+                    let next_t = linear_at(
+                        thickness, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                    );
+                    let next_a =
+                        linear_at(a, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_b =
+                        linear_at(b, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let step_m = (next_m - first_m) * 0.125;
+                    let step_in = (next_in - first_in) * 0.125;
+                    let step_t = (next_t - first_t) * 0.125;
+                    let step_a = (next_a - first_a) * 0.125;
+                    let step_b = (next_b - first_b) * 0.125;
+                    for (k, slot) in group.iter_mut().enumerate() {
+                        let kf = k as f32;
+                        let main_value = first_m + step_m * kf;
+                        let in_value = first_in + step_in * kf;
+                        let t_value = first_t + step_t * kf;
+                        let a_value = first_a + step_a * kf;
+                        let b_value = first_b + step_b * kf;
+                        let noodle_value = if in_value >= min_inclusive && in_value < max_exclusive
+                        {
+                            in_const
+                        } else {
+                            let m = java_max_f(a_value.abs(), b_value.abs());
+                            t_value + m * mul_const
+                        };
+                        *slot = Self::combine(main_value, noodle_value);
+                    }
+                    first_m = next_m;
+                    first_in = next_in;
+                    first_t = next_t;
+                    first_a = next_a;
+                    first_b = next_b;
+                }
+            }
+        }
+    }
+}
+
+impl Sampler for FinalDensityFused {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+        let n = volume.size();
+        // Fully fused path: main upscale and noodle upscales all share the
+        // same 4/8/4 linear cell lattice. Sample the five cell grids once and
+        // emit the final density directly, avoiding 5 full-volume buffers.
+        if let Some(noodle) = self.noodle.as_noodle_fused() {
+            if let Some(main_up) = self.main.as_upscale_sampler() {
+                if let (Some(noodle_cv), Some(main_cv)) = (
+                    noodle.fused_cell_volume(volume),
+                    linear_484_cell_volume(volume, main_up.x, main_up.y, main_up.z),
+                ) {
+                    if noodle_cv == main_cv {
+                        let cell_volume = main_cv;
+                        let nc = cell_volume.size();
+                        let mut main_cell = ctx.take_buf(nc);
+                        main_up
+                            .input
+                            .sample_volume(ctx, &mut main_cell, &cell_volume);
+                        let cells = noodle.sample_fused_cells_at(ctx, &cell_volume);
+                        self.write_fused(
+                            &mut out[..n],
+                            volume,
+                            &cell_volume,
+                            &main_cell[..nc],
+                            &cells,
+                        );
+                        ctx.give_buf(main_cell);
+                        release_fused_cells(ctx, cells);
+                        return;
+                    }
+                }
+            }
+        }
+        self.main.sample_volume(ctx, out, volume);
+        if let Some(noodle) = self.noodle.as_noodle_fused() {
+            if let Some(cells) = noodle.sample_fused_cells(ctx, volume) {
+                noodle.write_fused::<true>(&mut out[..n], volume, &cells);
+                release_fused_cells(ctx, cells);
+                return;
+            }
+        }
+        let mut noodle = ctx.take_buf(n);
+        self.noodle.sample_volume(ctx, &mut noodle, volume);
+        let out_slice = &mut out[..n];
+        let noodle_slice = &noodle[..n];
+        for i in 0..n {
+            out_slice[i] = Self::combine(out_slice[i], noodle_slice[i]);
+        }
+        ctx.give_buf(noodle);
+    }
+    fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        let m = self.main.sample_value(ctx, x, y, z);
+        let n = self.noodle.sample_value(ctx, x, y, z);
+        Self::combine(m, n)
+    }
+}
+
+/// Fused `overworld/caves/noodle`:
+/// `range_choice(upscale(noise), [min, max), const, add(
+///     upscale(thickness), mul(max(abs(upscale(a)), abs(upscale(b))), k)))`.
+/// Combines the out-of-range branch and the range choice merge into one pass.
+#[derive(Debug)]
+pub struct NoodleFused {
+    pub input: Arc<dyn Sampler>,
+    pub thickness: Arc<dyn Sampler>,
+    pub ridge_a: Arc<dyn Sampler>,
+    pub ridge_b: Arc<dyn Sampler>,
+    pub min_inclusive: f32,
+    pub max_exclusive: f32,
+    pub in_const: f32,
+    pub mul_const: f32,
+    fused_upscale_inputs: Option<[FusedUpscaleInput; 4]>,
+}
+
+impl NoodleFused {
+    #[inline]
+    fn out_value(&self, thickness: f32, a: f32, b: f32) -> f32 {
+        let m = java_max_f(a.abs(), b.abs());
+        thickness + m * self.mul_const
+    }
+
+    fn fused_cell_volume(&self, volume: &DensityVolume) -> Option<DensityVolume> {
+        let inputs = self.fused_upscale_inputs.as_ref()?;
+        let cell_volume =
+            linear_484_cell_volume(volume, inputs[0].x, inputs[0].y, inputs[0].z)?;
+        for input in &inputs[1..] {
+            if linear_484_cell_volume(volume, input.x, input.y, input.z)? != cell_volume {
+                return None;
+            }
+        }
+        Some(cell_volume)
+    }
+
+    fn sample_fused_cells_at(
+        &self,
+        ctx: &mut SamplerContext,
+        cell_volume: &DensityVolume,
+    ) -> FusedCells {
+        let inputs = self.fused_upscale_inputs.as_ref().unwrap();
+        let n = cell_volume.size();
+        let mut input = ctx.take_buf(n);
+        let mut thickness = ctx.take_buf(n);
+        let mut a = ctx.take_buf(n);
+        let mut b = ctx.take_buf(n);
+        inputs[0]
+            .input
+            .sample_volume(ctx, &mut input, cell_volume);
+        inputs[1]
+            .input
+            .sample_volume(ctx, &mut thickness, cell_volume);
+        inputs[2].input.sample_volume(ctx, &mut a, cell_volume);
+        inputs[3].input.sample_volume(ctx, &mut b, cell_volume);
+        FusedCells {
+            cell_volume: *cell_volume,
+            data: [input, thickness, a, b],
+        }
+    }
+
+    fn sample_fused_cells(
+        &self,
+        ctx: &mut SamplerContext,
+        volume: &DensityVolume,
+    ) -> Option<FusedCells> {
+        let cell_volume = self.fused_cell_volume(volume)?;
+        Some(self.sample_fused_cells_at(ctx, &cell_volume))
+    }
+
+    fn write_fused<const COMBINE: bool>(
+        &self,
+        out: &mut [f32],
+        volume: &DensityVolume,
+        cells: &FusedCells,
+    ) {
+        let cell_volume = &cells.cell_volume;
+        let sx = cell_volume.stride_x();
+        let sz = cell_volume.stride_z();
+        let size_y = volume.size_y as usize;
+        let min_inclusive = self.min_inclusive;
+        let max_exclusive = self.max_exclusive;
+        let in_const = self.in_const;
+        let mul_const = self.mul_const;
+        let [input, thickness, a, b] = &cells.data;
+        for x in 0..volume.size_x {
+            let ax = (x & 3) as f32 * 0.25;
+            let one_minus_ax = 1.0 - ax;
+            for z in 0..volume.size_z {
+                let az = (z & 3) as f32 * 0.25;
+                let one_minus_az = 1.0 - az;
+                let base = cell_volume.index_unchecked(x / 4, 0, z / 4);
+                let start = volume.index_unchecked(x, 0, z);
+                let mut first_in = linear_at(
+                    input, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                );
+                let mut first_t = linear_at(
+                    thickness, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                );
+                let mut first_a =
+                    linear_at(a, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_b =
+                    linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let column = &mut out[start..start + size_y];
+                for (gy, group) in column.chunks_exact_mut(8).enumerate() {
+                    let next = base + gy + 1;
+                    let next_in = linear_at(
+                        input, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                    );
+                    let next_t = linear_at(
+                        thickness, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
+                    );
+                    let next_a =
+                        linear_at(a, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_b =
+                        linear_at(b, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let step_in = (next_in - first_in) * 0.125;
+                    let step_t = (next_t - first_t) * 0.125;
+                    let step_a = (next_a - first_a) * 0.125;
+                    let step_b = (next_b - first_b) * 0.125;
+                    for (k, slot) in group.iter_mut().enumerate() {
+                        let kf = k as f32;
+                        let in_value = first_in + step_in * kf;
+                        let noodle_value = if in_value >= min_inclusive && in_value < max_exclusive
+                        {
+                            in_const
+                        } else {
+                            let t_value = first_t + step_t * kf;
+                            let a_value = first_a + step_a * kf;
+                            let b_value = first_b + step_b * kf;
+                            let m = java_max_f(a_value.abs(), b_value.abs());
+                            t_value + m * mul_const
+                        };
+                        if COMBINE {
+                            *slot = FinalDensityFused::combine(*slot, noodle_value);
+                        } else {
+                            *slot = noodle_value;
+                        }
+                    }
+                    first_in = next_in;
+                    first_t = next_t;
+                    first_a = next_a;
+                    first_b = next_b;
+                }
+            }
+        }
+    }
+}
+
+impl Sampler for NoodleFused {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+        let n = volume.size();
+        if let Some(cells) = self.sample_fused_cells(ctx, volume) {
+            self.write_fused::<false>(&mut out[..n], volume, &cells);
+            release_fused_cells(ctx, cells);
+            return;
+        }
+        let mut input = ctx.take_buf(n);
+        self.input.sample_volume(ctx, &mut input, volume);
+        let min_inclusive = self.min_inclusive;
+        let max_exclusive = self.max_exclusive;
+        let mut any_in = false;
+        let mut any_out = false;
+        for &v in &input[..n] {
+            if v >= min_inclusive && v < max_exclusive {
+                any_in = true;
+            } else {
+                any_out = true;
+            }
+            if any_in && any_out {
+                break;
+            }
+        }
+        if any_in && !any_out {
+            out[..n].fill(self.in_const);
+        } else {
+            let mut thickness = ctx.take_buf(n);
+            self.thickness.sample_volume(ctx, &mut thickness, volume);
+            let mut a = ctx.take_buf(n);
+            self.ridge_a.sample_volume(ctx, &mut a, volume);
+            let mut b = ctx.take_buf(n);
+            self.ridge_b.sample_volume(ctx, &mut b, volume);
+            let t = &thickness[..n];
+            let a_s = &a[..n];
+            let b_s = &b[..n];
+            if any_in {
+                let inp = &input[..n];
+                for i in 0..n {
+                    let v = inp[i];
+                    if v >= min_inclusive && v < max_exclusive {
+                        out[i] = self.in_const;
+                    } else {
+                        let m = java_max_f(a_s[i].abs(), b_s[i].abs());
+                        out[i] = t[i] + m * self.mul_const;
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let m = java_max_f(a_s[i].abs(), b_s[i].abs());
+                    out[i] = t[i] + m * self.mul_const;
+                }
+            }
+            ctx.give_buf(thickness);
+            ctx.give_buf(a);
+            ctx.give_buf(b);
+        }
+        ctx.give_buf(input);
+    }
+    fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        let inp = self.input.sample_value(ctx, x, y, z);
+        if inp >= self.min_inclusive && inp < self.max_exclusive {
+            return self.in_const;
+        }
+        let thickness = self.thickness.sample_value(ctx, x, y, z);
+        let a = self.ridge_a.sample_value(ctx, x, y, z);
+        let b = self.ridge_b.sample_value(ctx, x, y, z);
+        self.out_value(thickness, a, b)
+    }
+    fn as_noodle_fused(&self) -> Option<&NoodleFused> {
+        Some(self)
+    }
 }
 
 impl IntervalSelectSampler {
@@ -879,18 +1544,54 @@ impl IntervalSelectSampler {
 impl Sampler for IntervalSelectSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
-        let mut input = vec![0.0f32; n];
+        let mut input = ctx.take_buf(n);
         self.input.sample_volume(ctx, &mut input, volume);
-        let mut buffers: Vec<Option<Vec<f32>>> = (0..self.functions.len()).map(|_| None).collect();
-        for i in 0..n {
-            let idx = self.select(input[i]);
-            if buffers[idx].is_none() {
-                let mut b = vec![0.0f32; n];
-                self.functions[idx].sample_volume(ctx, &mut b, volume);
-                buffers[idx] = Some(b);
+        let count = self.functions.len();
+        let mut seen = vec![false; count];
+        let mut used = 0usize;
+        let mut first_idx = 0usize;
+        for &v in &input[..n] {
+            let idx = self.select(v);
+            first_idx = idx;
+            if !seen[idx] {
+                seen[idx] = true;
+                used += 1;
             }
-            out[i] = buffers[idx].as_ref().unwrap()[i];
         }
+        if used == 1 {
+            self.functions[first_idx].sample_volume(ctx, out, volume);
+        } else if used == count {
+            // Every interval is represented: sample each function once and merge.
+            let mut buffers: Vec<Vec<f32>> = Vec::with_capacity(count);
+            for f in &self.functions {
+                let mut b = ctx.take_buf(n);
+                f.sample_volume(ctx, &mut b, volume);
+                buffers.push(b);
+            }
+            for i in 0..n {
+                out[i] = buffers[self.select(input[i])][i];
+            }
+            for b in buffers {
+                ctx.give_buf(b);
+            }
+        } else {
+            let mut buffers: Vec<Option<Vec<f32>>> = (0..count).map(|_| None).collect();
+            for i in 0..count {
+                if seen[i] {
+                    let mut b = ctx.take_buf(n);
+                    self.functions[i].sample_volume(ctx, &mut b, volume);
+                    buffers[i] = Some(b);
+                }
+            }
+            for i in 0..n {
+                let idx = self.select(input[i]);
+                out[i] = buffers[idx].as_ref().unwrap()[i];
+            }
+            for b in buffers.into_iter().flatten() {
+                ctx.give_buf(b);
+            }
+        }
+        ctx.give_buf(input);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let input = self.input.sample_value(ctx, x, y, z);
@@ -970,7 +1671,12 @@ impl CompiledSpline {
         }
     }
 
-    fn sample_at(&self, coordinate_values: &HashMap<usize, Vec<f32>>, index: usize) -> f32 {
+    fn sample_at(
+        &self,
+        coords: &[Arc<dyn Sampler>],
+        coordinate_values: &[Vec<f32>],
+        index: usize,
+    ) -> f32 {
         match self {
             CompiledSpline::Constant(v) => *v,
             CompiledSpline::Multipoint {
@@ -980,17 +1686,21 @@ impl CompiledSpline {
                 values,
             } => {
                 let key = Arc::as_ptr(coordinate) as *const () as usize;
-                let input = coordinate_values[&key][index];
+                let pos = coords
+                    .iter()
+                    .position(|c| Arc::as_ptr(c) as *const () as usize == key)
+                    .unwrap();
+                let input = coordinate_values[pos][index];
                 if input.is_nan() {
                     return f32::NAN;
                 }
                 let last = locations.len() - 1;
                 if input <= locations[0] {
-                    let v = values[0].sample_at(coordinate_values, index);
+                    let v = values[0].sample_at(coords, coordinate_values, index);
                     return Self::linear_extend(input, locations, v, derivatives, 0);
                 }
                 if input >= locations[last] {
-                    let v = values[last].sample_at(coordinate_values, index);
+                    let v = values[last].sample_at(coords, coordinate_values, index);
                     return Self::linear_extend(input, locations, v, derivatives, last);
                 }
                 let mut i2 = 1usize;
@@ -1000,8 +1710,8 @@ impl CompiledSpline {
                 let i1 = i2 - 1;
                 let x1 = locations[i1];
                 let x2 = locations[i2];
-                let y1 = values[i1].sample_at(coordinate_values, index);
-                let y2 = values[i2].sample_at(coordinate_values, index);
+                let y1 = values[i1].sample_at(coords, coordinate_values, index);
+                let y2 = values[i2].sample_at(coords, coordinate_values, index);
                 let dx = x2 - x1;
                 let dy = y2 - y1;
                 let t = (input - x1) / dx;
@@ -1041,14 +1751,31 @@ impl Sampler for SplineSampler {
         let n = volume.size();
         let mut coords = Vec::new();
         self.spline.collect_coordinates(&mut coords);
-        let mut buffers: HashMap<usize, Vec<f32>> = HashMap::new();
+        let mut buffers: Vec<Vec<f32>> = Vec::with_capacity(coords.len());
         for c in &coords {
-            let mut b = vec![0.0f32; n];
+            let mut b = ctx.take_buf(n);
             c.sample_volume(ctx, &mut b, volume);
-            buffers.insert(Arc::as_ptr(c) as *const () as usize, b);
+            buffers.push(b);
         }
-        for i in 0..n {
-            out[i] = self.spline.sample_at(&buffers, i);
+        // Most overworld splines depend on X/Z only. Test the actual inputs
+        // so data packs with Y-dependent coordinates still use full 3D sampling.
+        let height = volume.stride_z().max(1);
+        for (i, column) in out[..n].chunks_mut(height).enumerate() {
+            let start = i * height;
+            if buffers.iter().all(|v| {
+                v[start..start + height]
+                    .iter()
+                    .all(|a| a.to_bits() == v[start].to_bits())
+            }) {
+                column.fill(self.spline.sample_at(&coords, &buffers, start));
+            } else {
+                for (y, value) in column.iter_mut().enumerate() {
+                    *value = self.spline.sample_at(&coords, &buffers, start + y);
+                }
+            }
+        }
+        for b in buffers {
+            ctx.give_buf(b);
         }
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
@@ -1068,10 +1795,180 @@ pub struct CacheSampler {
 
 impl Sampler for CacheSampler {
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
-        ctx.sample_volume_cached(self.cache_id, self.input.as_ref(), out, volume);
+        let cached = ctx.cached_volume(self.cache_id, self.input.as_ref(), volume);
+        out[..volume.size()].copy_from_slice(cached);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         ctx.sample_value_cached(self.cache_id, self.input.as_ref(), x, y, z)
+    }
+}
+
+/// For scalar interpolation (notably ore veins), neighbouring columns reuse
+/// the same lattice vertices. Cache the input, not interpolated values: the
+/// scalar and volume upscalers deliberately round the Y interpolation differently.
+#[derive(Debug)]
+pub(crate) struct LinearLattice {
+    cache_id: usize,
+    sampler: UpscaleSampler,
+    min_y: i32,
+    height: i32,
+    grid: DensityVolume,
+    grid_size: usize,
+    stride_x: usize,
+    stride_z: usize,
+}
+
+impl LinearLattice {
+    #[inline]
+    pub(crate) fn sample_impl(
+        &self,
+        ctx: &mut SamplerContext,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> f32 {
+        if y < self.min_y || y >= self.min_y + self.height || (x & 3 | y & 7 | z & 3) == 0 {
+            return self.sampler.sample_value(ctx, x, y, z);
+        }
+        let gx = x & !15;
+        let gz = z & !15;
+        let hit = match ctx.cells.get(self.cache_id) {
+            Some(cell) => {
+                cell.lattice_ready
+                    && cell.lattice_grid_x == gx
+                    && cell.lattice_grid_z == gz
+                    && cell.buffer.len() == self.grid_size
+            }
+            None => false,
+        };
+        if !hit {
+            let grid = DensityVolume {
+                min_block_x: gx,
+                min_block_z: gz,
+                ..self.grid
+            };
+            let _ = ctx.cached_volume(self.cache_id, self.sampler.input.as_ref(), &grid);
+            let cell = ctx.ensure_cell(self.cache_id);
+            cell.lattice_ready = true;
+            cell.lattice_grid_x = gx;
+            cell.lattice_grid_z = gz;
+            cell.lc_valid = false;
+        }
+        let ix = ((x & 15) >> 2) as usize;
+        let iy = ((y - self.min_y) >> 3) as i32;
+        let iz = ((z & 15) >> 2) as usize;
+        let ax = (x & 3) as f32 * 0.25;
+        let az = (z & 3) as f32 * 0.25;
+        let ay = (y & 7) as f32 * 0.125;
+        let cell = &mut ctx.cells[self.cache_id];
+        if cell.lc_valid && cell.lc_x == x && cell.lc_z == z && cell.lc_iy == iy {
+            return (1.0 - ay) * cell.lc_b0 + ay * cell.lc_b1;
+        }
+        let start = iy as usize + (iz + ix * 5) * self.stride_z;
+        let sx = self.stride_x;
+        let sz = self.stride_z;
+        let (b0, b1) = {
+            let vertices = &cell.buffer;
+            let v00 = vertices[start];
+            let v10 = vertices[start + sx];
+            let v01 = vertices[start + sz];
+            let v11 = vertices[start + sz + sx];
+            let b0 = (1.0 - az) * ((1.0 - ax) * v00 + ax * v10)
+                + az * ((1.0 - ax) * v01 + ax * v11);
+            let s1 = start + 1;
+            let v00 = vertices[s1];
+            let v10 = vertices[s1 + sx];
+            let v01 = vertices[s1 + sz];
+            let v11 = vertices[s1 + sz + sx];
+            let b1 = (1.0 - az) * ((1.0 - ax) * v00 + ax * v10)
+                + az * ((1.0 - ax) * v01 + ax * v11);
+            (b0, b1)
+        };
+        cell.lc_valid = true;
+        cell.lc_x = x;
+        cell.lc_z = z;
+        cell.lc_iy = iy;
+        cell.lc_b0 = b0;
+        cell.lc_b1 = b1;
+        (1.0 - ay) * b0 + ay * b1
+    }
+}
+
+impl Sampler for LinearLattice {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], v: &DensityVolume) {
+        self.sampler.sample_volume(ctx, out, v);
+    }
+
+    fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        self.sample_impl(ctx, x, y, z)
+    }
+
+    fn as_upscale_sampler(&self) -> Option<&UpscaleSampler> {
+        Some(&self.sampler)
+    }
+}
+
+/// Recognized fast-path ore vein density (overworld copper/iron shape):
+/// `range_choice(y band, range_choice(mask, range_choice(expr, positive, -1), -1))`.
+/// Bypasses the generic sampler tree (caches, range choices, unary/binary
+/// wrappers) while preserving the exact arithmetic and evaluation order.
+#[derive(Debug)]
+pub struct OreVeinDensity {
+    toggle: Arc<LinearLattice>,
+    a: Arc<LinearLattice>,
+    b: Arc<LinearLattice>,
+    negate_toggle: bool,
+    band_hi: f32,
+    band_lo: f32,
+    positive: f32,
+    y_min: i32,
+    y_max: i32,
+}
+
+impl OreVeinDensity {
+    #[inline]
+    fn sample(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        if y < self.y_min || y >= self.y_max {
+            return -1.0;
+        }
+        let toggle = self.toggle.sample_impl(ctx, x, y, z);
+        if toggle >= -0.4f32 && toggle < 0.4f32 {
+            return -1.0;
+        }
+        // The expression only depends on `toggle` and `y`, while the mask
+        // requires sampling the two ridge lattices. Evaluate the cheap test
+        // first: both must pass and neither has side effects, so the result
+        // is identical while most positions skip the ridge samples.
+        let tv = if self.negate_toggle { -toggle } else { toggle };
+        let yv = y as f32;
+        let hi = self.band_hi - yv;
+        let lo = yv - self.band_lo;
+        let v = java_min_f(hi, lo);
+        let c = java_clamp_f(v, 0.0f32, 20.0f32);
+        let t = c * 0.01f32;
+        let r = t + (-0.2f32);
+        let expr = (tv - 0.4f32) + r;
+        if !(expr >= 0.0f32 && expr < 1_000_000.0f32) {
+            return -1.0;
+        }
+        let a = self.a.sample_impl(ctx, x, y, z);
+        let b = self.b.sample_impl(ctx, x, y, z);
+        let m = java_max_f(a.abs(), b.abs());
+        let mask = 0.08f32 - m;
+        if mask >= 0.0f32 && mask < 1_000_000.0f32 {
+            self.positive
+        } else {
+            -1.0
+        }
+    }
+}
+
+impl Sampler for OreVeinDensity {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+        sample_volume_naive(self, ctx, out, volume);
+    }
+    fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        self.sample(ctx, x, y, z)
     }
 }
 
@@ -1102,11 +1999,12 @@ impl Sampler for SliceSampler {
                     volume.step_block_z,
                 );
                 let slice_size = input_volume.size();
-                let mut buf = vec![0.0f32; slice_size];
+                let mut buf = ctx.take_buf(slice_size);
                 self.input.sample_volume(ctx, &mut buf, &input_volume);
                 for i in (0..volume.size()).step_by(slice_size) {
                     out[i..i + slice_size].copy_from_slice(&buf);
                 }
+                ctx.give_buf(buf);
             }
             Axis::Z => {
                 if volume.size_z == 1 && volume.min_block_z == self.coordinate {
@@ -1124,7 +2022,7 @@ impl Sampler for SliceSampler {
                     volume.step_block_y,
                     volume.step_block_z,
                 );
-                let mut buf = vec![0.0f32; input_volume.size()];
+                let mut buf = ctx.take_buf(input_volume.size());
                 self.input.sample_volume(ctx, &mut buf, &input_volume);
                 let mut input_index = 0usize;
                 for ix in 0..volume.size_x {
@@ -1137,6 +2035,7 @@ impl Sampler for SliceSampler {
                         }
                     }
                 }
+                ctx.give_buf(buf);
             }
             Axis::Y => {
                 if volume.size_y == 1 && volume.min_block_y == self.coordinate {
@@ -1154,7 +2053,7 @@ impl Sampler for SliceSampler {
                     volume.step_block_y,
                     volume.step_block_z,
                 );
-                let mut buf = vec![0.0f32; input_volume.size()];
+                let mut buf = ctx.take_buf(input_volume.size());
                 self.input.sample_volume(ctx, &mut buf, &input_volume);
                 for i in 0..input_volume.size() {
                     let value = buf[i];
@@ -1163,6 +2062,7 @@ impl Sampler for SliceSampler {
                         *v = value;
                     }
                 }
+                ctx.give_buf(buf);
             }
         }
     }
@@ -1320,7 +2220,7 @@ impl Sampler for NearestNeighborUpscaleSampler {
             self.cell_size_y,
             self.cell_size_z,
         );
-        let mut cell_buffer = vec![0.0f32; cell_volume.size()];
+        let mut cell_buffer = ctx.take_buf(cell_volume.size());
         self.input
             .sample_volume(ctx, &mut cell_buffer, &cell_volume);
 
@@ -1362,6 +2262,7 @@ impl Sampler for NearestNeighborUpscaleSampler {
                 x_in_cell -= step * self.cell_size_x;
             }
         }
+        ctx.give_buf(cell_buffer);
     }
     fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         let cx = x.div_euclid(self.cell_size_x);
@@ -1403,7 +2304,7 @@ impl UpscaleSampler {
             1,
             1,
         );
-        let mut block_buffer = vec![0.0f32; block_volume.size()];
+        let mut block_buffer = ctx.take_buf(block_volume.size());
         let px = plan_upsample(self.x, block_volume.min_block_x, block_volume.size_x, 1).unwrap();
         let py = plan_upsample(self.y, block_volume.min_block_y, block_volume.size_y, 1).unwrap();
         let pz = plan_upsample(self.z, block_volume.min_block_z, block_volume.size_z, 1).unwrap();
@@ -1420,6 +2321,7 @@ impl UpscaleSampler {
                 }
             }
         }
+        ctx.give_buf(block_buffer);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1447,11 +2349,12 @@ impl UpscaleSampler {
             y.cell_sample_step,
             z.cell_sample_step,
         );
-        let mut cell_buffer = vec![0.0f32; cell_volume.size()];
+        let mut cell_buffer = ctx.take_buf(cell_volume.size());
         self.input
             .sample_volume(ctx, &mut cell_buffer, &cell_volume);
         self.upscaler
             .do_upscale(x, y, z, out, volume, &cell_buffer, &cell_volume);
+        ctx.give_buf(cell_buffer);
     }
 }
 
@@ -1506,9 +2409,15 @@ impl Sampler for UpscaleSampler {
             self.y.cell_size,
             self.z.cell_size,
         );
-        let mut buffer = vec![0.0f32; volume.size()];
-        self.input.sample_volume(ctx, &mut buffer, &volume);
-        self.upscaler.upscale_value_fast(x_in, y_in, z_in, &buffer)
+        // All interpolation kernels have at most four samples per axis.
+        let mut buffer = [0.0f32; 4 * 4 * 4];
+        let cell = &mut buffer[..volume.size()];
+        self.input.sample_volume(ctx, cell, &volume);
+        self.upscaler.upscale_value_fast(x_in, y_in, z_in, cell)
+    }
+
+    fn as_upscale_sampler(&self) -> Option<&UpscaleSampler> {
+        Some(self)
     }
 }
 
@@ -1552,6 +2461,7 @@ pub struct CompileContext<'a> {
     cache_ids: HashMap<(u64, u64), usize>,
     next_cache_id: usize,
     compiled: HashMap<usize, Arc<dyn Sampler>>,
+    linear_lattices: HashMap<usize, Arc<LinearLattice>>,
     pub end_island_noise: Option<Arc<SimplexNoise>>,
     random_factories: HashMap<String, PositionalRandomFactory>,
 }
@@ -1575,6 +2485,7 @@ impl<'a> CompileContext<'a> {
             cache_ids: HashMap::new(),
             next_cache_id: 0,
             compiled: HashMap::new(),
+            linear_lattices: HashMap::new(),
             end_island_noise: None,
             random_factories: HashMap::new(),
         }
@@ -1655,7 +2566,572 @@ impl<'a> CompileContext<'a> {
         Ok(sampler)
     }
 
+    /// True when `input` evaluates to exactly `y` for every valid world Y.
+    fn is_exact_y_gradient(&self, input: &Df) -> bool {
+        let Df::Gradient {
+            axis: Axis::Y,
+            tiling: TilingMode::ClampToEdge,
+            from_coordinate,
+            to_coordinate,
+            from_value,
+            to_value,
+        } = input
+        else {
+            return false;
+        };
+        let from = self.vertical.resolve(*from_coordinate);
+        let to = self.vertical.resolve(*to_coordinate);
+        if from == to {
+            return false;
+        }
+        let min_c = from.min(to);
+        let max_c = from.max(to);
+        if self.vertical.min_y < min_c || self.vertical.max_y() > max_c {
+            return false;
+        }
+        // compile() derives factor = (to_value - from_value) / (to - from);
+        // matching endpoint values give factor 1.0 and value == y exactly.
+        *from_value == from as f32 && *to_value == to as f32
+    }
+
+    /// Specializes a density root of the form
+    /// `range_choice(y, [min, max), in, const<=0)` used by ore veins.
+    /// Returns the compiled in-range branch and the integer Y band where
+    /// `min <= y as f32 < max`. Outside the band the full function would
+    /// return a non-positive constant, which callers treat as "no contribution".
+    pub fn compile_y_range_choice(
+        &mut self,
+        df: &Arc<Df>,
+    ) -> WorldResult<(Arc<dyn Sampler>, i32, i32)> {
+        if let Df::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            when_out_of_range,
+        } = df.as_ref()
+        {
+            if self.is_exact_y_gradient(input) {
+                if let Df::Constant(v) = when_out_of_range.as_ref() {
+                    if *v <= 0.0 {
+                        let world_lo = self.vertical.min_y as i64;
+                        let world_hi = (self.vertical.max_y() as i64) + 1;
+                        let lo = if *min_inclusive == f32::NEG_INFINITY {
+                            world_lo
+                        } else {
+                            (*min_inclusive as f64).ceil() as i64
+                        };
+                        let hi = if *max_exclusive == f32::INFINITY {
+                            world_hi
+                        } else {
+                            (*max_exclusive as f64).ceil() as i64
+                        };
+                        let lo = lo.clamp(world_lo, world_hi) as i32;
+                        let hi = hi.clamp(world_lo, world_hi) as i32;
+                        let sampler = self.compile(when_in_range)?;
+                        return Ok((sampler, lo, hi));
+                    }
+                }
+            }
+        }
+        Ok((self.compile(df)?, i32::MIN, i32::MAX))
+    }
+
+    /// Linear 4/8/4 upscale cells used by the overworld terrain density tree.
+    fn is_linear_upscale_484(x: &UpscaleAxis, y: &UpscaleAxis, z: &UpscaleAxis) -> bool {
+        [x.mode, y.mode, z.mode] == [UpscaleMode::InterpolateLinear; 3]
+            && (x.cell_size, y.cell_size, z.cell_size) == (4, 8, 4)
+    }
+
+    /// Returns the shared `LinearLattice` for a 4/8/4 linear upscale of a
+    /// `range_choice`, compiling and registering it if needed. Registered in
+    /// `compiled` so later generic compiles of the same node reuse it.
+    fn get_or_compile_linear_lattice(
+        &mut self,
+        df: &Arc<Df>,
+    ) -> WorldResult<Option<Arc<LinearLattice>>> {
+        let key = Arc::as_ptr(df) as *const () as usize;
+        if let Some(l) = self.linear_lattices.get(&key) {
+            return Ok(Some(l.clone()));
+        }
+        let Df::Upscale { input, x, y, z } = df.as_ref() else {
+            return Ok(None);
+        };
+        if !Self::is_linear_upscale_484(x, y, z)
+            || !matches!(input.as_ref(), Df::RangeChoice { .. })
+        {
+            return Ok(None);
+        }
+        if self.compiled.contains_key(&key) {
+            return Ok(None);
+        }
+        let compiled = self.compile(input)?;
+        let params = UpscalerParameters {
+            mode_x: x.mode,
+            mode_y: y.mode,
+            mode_z: z.mode,
+            cell_size_x: x.cell_size,
+            cell_size_y: y.cell_size,
+            cell_size_z: z.cell_size,
+        };
+        let cache_id = self.next_cache_id;
+        self.next_cache_id += 1;
+        let sampler = UpscaleSampler {
+            input: compiled,
+            x: *x,
+            y: *y,
+            z: *z,
+            upscaler: Upscaler::new(params),
+        };
+        let min_y = self.vertical.min_y & !7;
+        let height = (self.vertical.height + (self.vertical.min_y & 7) + 7) & !7;
+        let grid = DensityVolume::with_step(5, height / 8 + 1, 5, 0, min_y, 0, 4, 8, 4);
+        let lattice = Arc::new(LinearLattice {
+            cache_id,
+            sampler,
+            min_y,
+            height,
+            grid_size: grid.size(),
+            stride_x: grid.stride_x(),
+            stride_z: grid.stride_z(),
+            grid,
+        });
+        self.linear_lattices.insert(key, lattice.clone());
+        let as_dyn: Arc<dyn Sampler> = lattice.clone();
+        self.compiled.insert(key, as_dyn);
+        Ok(Some(lattice))
+    }
+
+    /// Specializes the overworld ore vein density expression
+    /// `range_choice(y band, range_choice(mask, range_choice(expr, positive, -1), -1))`
+    /// where `mask` and `toggle` are cached 4/8/4 linear lattices. Returns the
+    /// compiled fast evaluator and the integer Y band (same bounds as
+    /// [`Self::compile_y_range_choice`]).
+    pub fn try_compile_ore_density(
+        &mut self,
+        df: &Arc<Df>,
+    ) -> WorldResult<Option<(OreVeinDensity, i32, i32)>> {
+        let Df::RangeChoice {
+            input: outer_input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            when_out_of_range,
+        } = df.as_ref()
+        else {
+            return Ok(None);
+        };
+        if !self.is_exact_y_gradient(outer_input) {
+            return Ok(None);
+        }
+        let Df::Constant(out_const) = when_out_of_range.as_ref() else {
+            return Ok(None);
+        };
+        if !(*out_const <= 0.0) {
+            return Ok(None);
+        }
+        let Df::RangeChoice {
+            input: mask_input,
+            min_inclusive: m1_min,
+            max_exclusive: m1_max,
+            when_in_range: inner_rc,
+            when_out_of_range: m1_out,
+        } = when_in_range.as_ref()
+        else {
+            return Ok(None);
+        };
+        if *m1_min != 0.0 || *m1_max != 1_000_000.0 || const_f32(m1_out) != Some(-1.0) {
+            return Ok(None);
+        }
+        let Df::RangeChoice {
+            input: expr_input,
+            min_inclusive: m2_min,
+            max_exclusive: m2_max,
+            when_in_range: m2_in,
+            when_out_of_range: m2_out,
+        } = inner_rc.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Some(positive) = const_f32(m2_in) else {
+            return Ok(None);
+        };
+        if *m2_min != 0.0
+            || *m2_max != 1_000_000.0
+            || const_f32(m2_out) != Some(-1.0)
+            || !(positive > 0.0)
+        {
+            return Ok(None);
+        }
+
+        // mask = cache(range_choice(toggle, [-0.4, 0.4), -1, 0.08 - max(|a|, |b|)))
+        let Df::RangeChoice {
+            input: toggle_input,
+            min_inclusive: t_min,
+            max_exclusive: t_max,
+            when_in_range: t_in,
+            when_out_of_range: mask_expr,
+        } = cache_inner(mask_input).as_ref()
+        else {
+            return Ok(None);
+        };
+        if *t_min != -0.4 || *t_max != 0.4 || const_f32(t_in) != Some(-1.0) {
+            return Ok(None);
+        }
+        let Df::Binary {
+            op: BinaryOp::Sub,
+            left: mask_left,
+            right: mask_right,
+        } = mask_expr.as_ref()
+        else {
+            return Ok(None);
+        };
+        if const_f32(mask_left) != Some(0.08) {
+            return Ok(None);
+        }
+        let Df::Binary {
+            op: BinaryOp::Max,
+            left: a_abs,
+            right: b_abs,
+        } = mask_right.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Unary {
+            op: UnaryOp::Abs,
+            input: a_input,
+        } = a_abs.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Unary {
+            op: UnaryOp::Abs,
+            input: b_input,
+        } = b_abs.as_ref()
+        else {
+            return Ok(None);
+        };
+        let toggle_upscale = cache_inner(toggle_input);
+
+        // expr = add(sub(toggle|negate(toggle), 0.4), add(mul(clamp(min(hi - y, y - lo), 0, 20), 0.01), -0.2))
+        let Df::Binary {
+            op: BinaryOp::Add,
+            left: expr_left,
+            right: expr_right,
+        } = expr_input.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Binary {
+            op: BinaryOp::Sub,
+            left: toggle_ref,
+            right: sub_const,
+        } = expr_left.as_ref()
+        else {
+            return Ok(None);
+        };
+        if const_f32(sub_const) != Some(0.4) {
+            return Ok(None);
+        }
+        let negate_toggle = match toggle_ref.as_ref() {
+            Df::Unary {
+                op: UnaryOp::Negate,
+                input: inner,
+            } => {
+                if !Arc::ptr_eq(inner, toggle_input) {
+                    return Ok(None);
+                }
+                true
+            }
+            _ => {
+                if !Arc::ptr_eq(toggle_ref, toggle_input) {
+                    return Ok(None);
+                }
+                false
+            }
+        };
+        let Df::Binary {
+            op: BinaryOp::Add,
+            left: mul_expr,
+            right: bias_const,
+        } = expr_right.as_ref()
+        else {
+            return Ok(None);
+        };
+        if const_f32(bias_const) != Some(-0.2) {
+            return Ok(None);
+        }
+        let Df::Binary {
+            op: BinaryOp::Mul,
+            left: clamp_expr,
+            right: scale_const,
+        } = mul_expr.as_ref()
+        else {
+            return Ok(None);
+        };
+        if const_f32(scale_const) != Some(0.01) {
+            return Ok(None);
+        }
+        let Df::Clamp {
+            input: min_expr,
+            min: cmin,
+            max: cmax,
+        } = clamp_expr.as_ref()
+        else {
+            return Ok(None);
+        };
+        if *cmin != 0.0 || *cmax != 20.0 {
+            return Ok(None);
+        }
+        let Df::Binary {
+            op: BinaryOp::Min,
+            left: hi_expr,
+            right: lo_expr,
+        } = min_expr.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Binary {
+            op: BinaryOp::Sub,
+            left: hi_const,
+            right: hi_y,
+        } = hi_expr.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Binary {
+            op: BinaryOp::Sub,
+            left: lo_y,
+            right: lo_const,
+        } = lo_expr.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Some(band_hi) = const_f32(hi_const) else {
+            return Ok(None);
+        };
+        let Some(band_lo) = const_f32(lo_const) else {
+            return Ok(None);
+        };
+        if !self.is_exact_y_gradient(hi_y) || !self.is_exact_y_gradient(lo_y) {
+            return Ok(None);
+        }
+
+        let world_lo = self.vertical.min_y as i64;
+        let world_hi = (self.vertical.max_y() as i64) + 1;
+        let lo = if *min_inclusive == f32::NEG_INFINITY {
+            world_lo
+        } else {
+            (*min_inclusive as f64).ceil() as i64
+        };
+        let hi = if *max_exclusive == f32::INFINITY {
+            world_hi
+        } else {
+            (*max_exclusive as f64).ceil() as i64
+        };
+        let lo = lo.clamp(world_lo, world_hi) as i32;
+        let hi = hi.clamp(world_lo, world_hi) as i32;
+
+        let Some(toggle) = self.get_or_compile_linear_lattice(toggle_upscale)? else {
+            return Ok(None);
+        };
+        let Some(a) = self.get_or_compile_linear_lattice(a_input)? else {
+            return Ok(None);
+        };
+        let Some(b) = self.get_or_compile_linear_lattice(b_input)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            OreVeinDensity {
+                toggle,
+                a,
+                b,
+                negate_toggle,
+                band_hi,
+                band_lo,
+                positive,
+                y_min: lo,
+                y_max: hi,
+            },
+            lo,
+            hi,
+        )))
+    }
+
+    /// Recognizes `add(min(squeeze(upscale(main)), noodle), beardifier)`.
+    fn try_compile_final_density(
+        &mut self,
+        df: &Arc<Df>,
+    ) -> WorldResult<Option<Arc<dyn Sampler>>> {
+        let Df::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = df.as_ref()
+        else {
+            return Ok(None);
+        };
+        if !matches!(right.as_ref(), Df::Beardifier) {
+            return Ok(None);
+        }
+        let Df::Binary {
+            op: BinaryOp::Min,
+            left: min_left,
+            right: noodle,
+        } = left.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Unary {
+            op: UnaryOp::Squeeze,
+            input: squeeze_input,
+        } = min_left.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Upscale { input, x, y, z } = squeeze_input.as_ref() else {
+            return Ok(None);
+        };
+        if !Self::is_linear_upscale_484(x, y, z) {
+            return Ok(None);
+        }
+        let _ = input;
+        let main = self.compile(squeeze_input)?;
+        let noodle = self.compile(noodle)?;
+        Ok(Some(Arc::new(FinalDensityFused { main, noodle })))
+    }
+
+    /// Recognizes the overworld `caves/noodle` range choice expression.
+    fn try_compile_noodle(&mut self, df: &Arc<Df>) -> WorldResult<Option<Arc<dyn Sampler>>> {
+        let Df::RangeChoice {
+            input,
+            min_inclusive,
+            max_exclusive,
+            when_in_range,
+            when_out_of_range,
+        } = df.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Constant(in_const) = when_in_range.as_ref() else {
+            return Ok(None);
+        };
+        let Df::Binary {
+            op: BinaryOp::Add,
+            left: thickness,
+            right: ridge,
+        } = when_out_of_range.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Upscale {
+            x: tx,
+            y: ty,
+            z: tz,
+            ..
+        } = thickness.as_ref()
+        else {
+            return Ok(None);
+        };
+        if !Self::is_linear_upscale_484(tx, ty, tz) {
+            return Ok(None);
+        }
+        let Df::Binary {
+            op: BinaryOp::Mul,
+            left: max_node,
+            right: mul_const,
+        } = ridge.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Constant(mul_const) = mul_const.as_ref() else {
+            return Ok(None);
+        };
+        let Df::Binary {
+            op: BinaryOp::Max,
+            left: abs_a,
+            right: abs_b,
+        } = max_node.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Unary {
+            op: UnaryOp::Abs,
+            input: up_a,
+        } = abs_a.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Unary {
+            op: UnaryOp::Abs,
+            input: up_b,
+        } = abs_b.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Upscale {
+            x: ax,
+            y: ay,
+            z: az,
+            ..
+        } = up_a.as_ref()
+        else {
+            return Ok(None);
+        };
+        let Df::Upscale {
+            x: bx,
+            y: by,
+            z: bz,
+            ..
+        } = up_b.as_ref()
+        else {
+            return Ok(None);
+        };
+        if !Self::is_linear_upscale_484(ax, ay, az) || !Self::is_linear_upscale_484(bx, by, bz) {
+            return Ok(None);
+        }
+        let _ = (input, mul_const);
+        let input = self.compile(input)?;
+        let thickness = self.compile(thickness)?;
+        let ridge_a = self.compile(up_a)?;
+        let ridge_b = self.compile(up_b)?;
+        let fuse = |s: &Arc<dyn Sampler>| {
+            s.as_upscale_sampler().map(|u| FusedUpscaleInput {
+                input: u.input.clone(),
+                x: u.x,
+                y: u.y,
+                z: u.z,
+            })
+        };
+        let fused_upscale_inputs = match (
+            fuse(&input),
+            fuse(&thickness),
+            fuse(&ridge_a),
+            fuse(&ridge_b),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => Some([a, b, c, d]),
+            _ => None,
+        };
+        Ok(Some(Arc::new(NoodleFused {
+            input,
+            thickness,
+            ridge_a,
+            ridge_b,
+            min_inclusive: *min_inclusive,
+            max_exclusive: *max_exclusive,
+            in_const: *in_const,
+            mul_const: *mul_const,
+            fused_upscale_inputs,
+        })))
+    }
+
     fn compile_inner(&mut self, df: &Arc<Df>) -> WorldResult<Arc<dyn Sampler>> {
+        if let Some(fused) = self.try_compile_final_density(df)? {
+            return Ok(fused);
+        }
+        if let Some(fused) = self.try_compile_noodle(df)? {
+            return Ok(fused);
+        }
         let sampler: Arc<dyn Sampler> = match df.as_ref() {
             Df::Constant(v) => Arc::new(ConstantSampler(*v)),
             Df::Noise {
@@ -1825,13 +3301,25 @@ impl<'a> CompileContext<'a> {
                 max_exclusive,
                 when_in_range,
                 when_out_of_range,
-            } => Arc::new(RangeChoiceSampler {
-                input: self.compile(input)?,
-                min_inclusive: *min_inclusive,
-                max_exclusive: *max_exclusive,
-                when_in_range: self.compile(when_in_range)?,
-                when_out_of_range: self.compile(when_out_of_range)?,
-            }),
+            } => {
+                let in_const = match when_in_range.as_ref() {
+                    Df::Constant(v) => Some(*v),
+                    _ => None,
+                };
+                let out_const = match when_out_of_range.as_ref() {
+                    Df::Constant(v) => Some(*v),
+                    _ => None,
+                };
+                Arc::new(RangeChoiceSampler {
+                    input: self.compile(input)?,
+                    min_inclusive: *min_inclusive,
+                    max_exclusive: *max_exclusive,
+                    when_in_range: self.compile(when_in_range)?,
+                    when_out_of_range: self.compile(when_out_of_range)?,
+                    in_const,
+                    out_const,
+                })
+            }
             Df::IntervalSelect {
                 input,
                 thresholds,
@@ -1883,13 +3371,40 @@ impl<'a> CompileContext<'a> {
                         cell_size_y: y.cell_size,
                         cell_size_z: z.cell_size,
                     };
-                    Arc::new(UpscaleSampler {
+                    // Material rules query nearby blocks in the same lattice cell.
+                    // Keep the source vertices in this chunk's SamplerContext.
+                    let cache_id = self.next_cache_id;
+                    self.next_cache_id += 1;
+                    let mut sampler = UpscaleSampler {
                         input: compiled,
                         x: *x,
                         y: *y,
                         z: *z,
                         upscaler: Upscaler::new(params),
-                    })
+                    };
+                    let min_y = self.vertical.min_y & !7;
+                    let height = (self.vertical.height + (self.vertical.min_y & 7) + 7) & !7;
+                    if (x.cell_size, y.cell_size, z.cell_size) == (4, 8, 4)
+                        && [x.mode,y.mode,z.mode] == [UpscaleMode::InterpolateLinear;3]
+                        && matches!(input.as_ref(), Df::RangeChoice { .. })
+                    {
+                        let grid = DensityVolume::with_step(
+                            5, height / 8 + 1, 5, 0, min_y, 0, 4, 8, 4,
+                        );
+                        Arc::new(LinearLattice {
+                            cache_id,
+                            sampler,
+                            min_y,
+                            height,
+                            grid_size: grid.size(),
+                            stride_x: grid.stride_x(),
+                            stride_z: grid.stride_z(),
+                            grid,
+                        })
+                    } else {
+                        sampler.input = Arc::new(CacheSampler {cache_id, input: sampler.input});
+                        Arc::new(sampler)
+                    }
                 }
             }
             Df::Slice {

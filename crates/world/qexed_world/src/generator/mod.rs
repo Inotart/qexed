@@ -35,6 +35,7 @@ pub struct WorldGenerator<'a> {
     pub chunk_min_y: i32,
     pub chunk_height: i32,
     pub biome_source: BiomeSource,
+    common_carver_biome: Option<String>,
     pub compile: CompileContext<'a>,
     final_density: Arc<dyn Sampler>,
     aquifer_samplers: Option<[Arc<dyn Sampler>; 6]>,
@@ -103,6 +104,14 @@ impl<'a> WorldGenerator<'a> {
         } else {
             BiomeSource::from_world_preset(data, &preset_id, &dimension_id)?
         };
+        // If every possible biome has the same ordered list, resolving the
+        // climate of all 17x17 source chunks cannot change the carving mask.
+        let possible = biome_source.possible_biomes();
+        let carvers = |id: &str| data.raw("biome", id).and_then(|v| v.get("carvers"));
+        let common_carver_biome = possible.first().filter(|first| {
+            let list = carvers(first);
+            possible.iter().all(|id| id.starts_with("minecraft:") && carvers(id) == list)
+        }).cloned();
         let vertical = VerticalAnchors {
             min_y: settings.noise_settings.min_y,
             height: settings.noise_settings.height,
@@ -141,6 +150,7 @@ impl<'a> WorldGenerator<'a> {
             chunk_min_y,
             chunk_height,
             biome_source,
+            common_carver_biome,
             compile,
             final_density,
             aquifer_samplers,
@@ -167,7 +177,7 @@ impl<'a> WorldGenerator<'a> {
     ) -> WorldResult<NoiseChunk> {
         let ns = self.settings.noise_settings;
         let volume = DensityVolume::new(16, ns.height, 16, chunk_x << 4, ns.min_y, chunk_z << 4);
-        let picker = self.settings.fluid_picker();
+        let picker = self.settings.global_fluid_picker();
         let aquifer = match &self.aquifer_samplers {
             Some(s) => Aquifer::new(
                 s[0].clone(),
@@ -215,7 +225,9 @@ impl<'a> WorldGenerator<'a> {
             &anchor_ctx,
             min_y,
             height,
-            |sx, sz| biome_source.get_noise_biome(sx << 2, 0, sz << 2, climate, ctx),
+            |sx, sz| self.common_carver_biome.clone().unwrap_or_else(|| {
+                biome_source.get_noise_biome(sx << 2, 0, sz << 2, climate, ctx)
+            }),
         )
     }
 }

@@ -1,6 +1,7 @@
-# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）+ 自动化测试工具加固：真实窗口探针与自动诊断（M16）+ Play 阶段 keepalive/ping 与真实客户端自动移动加载区块（M17）+ 真实客户端区块光数据/流体计数/视距修复与画面证据（M18）全部完成
+# 任务状态：全版本无头原版 Minecraft 客户端测试（M1–M7）+ 插件系统 Stage 0 hook 预留（M8）+ 插件系统 v1 T0 运行时（M9）+ Core SDK v1 与基准插件（M10）+ `qexed_world` 默认插件接入（M11）+ Play 阶段原生可玩世界（M12）+ 走遍地图动态流式加载/卸载与真实客户端修复（M13）+ 真实原版客户端进程 Java Agent 钩子（M14）+ 修复「卡在加载地形中」（M15）+ 自动化测试工具加固：真实窗口探针与自动诊断（M16）+ Play 阶段 keepalive/ping 与真实客户端自动移动加载区块（M17）+ 真实客户端区块光数据/流体计数/视距修复与画面证据（M18）+ 走图地形消失根因与 quart 缓存优化（M19）+ 区块生成性能对标原版 26.4.1（M20）全部完成
 
-- status: completed
+- status: completed（M20）
+- M20：两轮生成热路径优化后，三轮交替实测 Rust `mean 16.828–17.599 ms`（56.82–59.42 chunks/s）对比同机原版 26.4.1 Java `mean 35.084–38.171 ms`（26.20–28.50 chunks/s），heights 全为 16105；52 块 canonical NBT 指纹与 `4dae2f4e4` 基线零差异；真实客户端隔离冷跑（`127.0.0.1:25581`，`m20_cold2`）满载 49 块约 1.0s、144 采样无崩溃/无真实包错误；`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（130 套件）、`qexed_bench all --strict` 8 项 `STRICT_OK`。详见 `.opencode/docs/plugin-system-design.md` §24.9 与 `.opencode/context.md`。
 - 目标：按用户要求启用使用 `org.spongepowered.gradle.vanilla` 的无头原版 Minecraft 客户端测试，修复 1.18.2 / 1.17 进服时的维度 NBT 解码错误，全部具备 Mojang 官方映射的版本使用官方映射无头原版客户端进服，1.7.2–1.14.3 走社区映射方案，一次性并行跑完 54 协议矩阵，按版本派多 actor 缩短耗时；不以自研 TCP 客户端或混淆 jar 反射帧解码冒充官方映射原版客户端，明确区分官方/社区映射来源，不夸大覆盖。
 - M8 追加目标：按 `.opencode/docs/plugin-system-design.md` 在现有代码中预留默认零行为变化的插件 hook（内核基础 crate、网络包钩子、Status/Login/Configuration/Play 阶段钩子、连接入口钩子、世界生成钩子、插件配置/数据路径、转译跳扩展点），为后续「万物皆插件」实现铺路。
 - M9 追加目标：实现插件系统 v1（T0 静态插件运行时、多插件钩子聚合、统一冷事件、示例插件与 `qexed_server` 入口），保持 54 协议行为与既有测试零回退。

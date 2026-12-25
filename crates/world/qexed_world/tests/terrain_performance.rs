@@ -1,0 +1,54 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use qexed_world::World;
+use qexed_world::chunk::nbt::chunk_to_nbt;
+use qexed_world::data::VanillaData;
+use qexed_world::density::{ParsedDensityFunctions, Sampler, SamplerContext};
+use qexed_world::volume::DensityVolume;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug)]
+struct CountSamples(Arc<dyn Sampler>, AtomicUsize);
+
+impl Sampler for CountSamples {
+    fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
+        self.1.fetch_add(volume.size(), Ordering::Relaxed);
+        self.0.sample_volume(ctx, out, volume);
+    }
+
+    fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.sample_value(ctx, x, y, z)
+    }
+}
+
+#[test]
+fn preliminary_surface_is_sampled_at_most_once_per_column() {
+    let data = VanillaData::bundled().unwrap();
+    let parsed = ParsedDensityFunctions::load(&data).unwrap();
+    let mut world = World::new(&data, &parsed, 12345, "normal", "overworld").unwrap();
+    let samples = Arc::new(CountSamples(world.system.preliminary_surface.clone(), AtomicUsize::new(0)));
+    world.system.preliminary_surface = samples.clone();
+    world.generate_chunk(1, 0).unwrap();
+    let count = samples.1.load(Ordering::Relaxed);
+    assert!((1..=256).contains(&count), "sampled {count} times for 256 columns");
+}
+
+#[test]
+fn canonical_chunks_match_before_optimisation() {
+    // Reference: release World::generate_chunk at 4dae2f4e4, not a hash of
+    // the optimized implementation or just a height/length comparison.
+    let data = VanillaData::bundled().unwrap();
+    let parsed = ParsedDensityFunctions::load(&data).unwrap();
+    for (seed,x,z,expected) in [
+        (12345,-8,-1,"c5d9e722477eef1ba7de0cf3eadd91c81b66cfb013f0b9c9a556797a92ee4801"),
+        (-579,-321,187,"829e9e7010e80236f253bcd2853349b39ee2229e7e142a1da38ea093391411a8"),
+        (12345,1500,-2300,"4fecf3172f757624633cc61c5a482cbac61229be9161c1726146ea980105caca"),
+    ] {
+        let mut world = World::new(&data, &parsed, seed, "normal", "overworld").unwrap();
+        let chunk = world.generate_chunk(x,z).unwrap();
+        let bytes = qexed_nbt::to_vec_canonical("", &chunk_to_nbt(&data,&chunk)).unwrap();
+        assert_eq!(format!("{:x}",Sha256::digest(bytes)),expected,"{seed}: {x},{z}");
+    }
+}

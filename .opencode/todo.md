@@ -214,3 +214,10 @@
 - [x] S19.2.1: `BiomeSource::quart_at_block` + `compute_biomes` quart 缓存，单块 15.4s→0.86s（5 个区块 NBT 长度不变）；真实客户端走图 `loadedChunks=49`、`expectedChunks=0`、`visibleSections=58`、`renderedSections=40`，画面恢复
 - [x] S19.2.2: `cargo check --workspace --all-targets`=0、`cargo test --workspace`=0、`qexed_bench all --strict` 8 项 `STRICT_OK`；重建重启 `127.0.0.1:25580`，同步文档并提交推送
 
+## M20: 区块生成性能对标原版 26.4.1 | status: completed
+### T20.1: 实测、优化与验收 | status: completed
+- [x] S20.1.1: 建立同机原版地形基准与回归失败证据（官方 26.4.1 首测 39.672 ms；地表采样 24,893 次/256 列失败，按列复用后通过）
+- [x] S20.1.2: 优化气候查找、材质与地形热点，验证生成一致性（含 Perlin 栈缓冲/共享插值、FinalDensity 融合写出、OreVein 快路径、FluidPicker 枚举、规则与 fill 精简；52 块 NBT 指纹零差异、biome/surface 等价测试通过）
+- [x] S20.1.3: 验证同工作量吞吐达到原版及真实客户端冷跑（三轮交替 Rust 16.828–17.599 ms vs Java 35.084–38.171 ms，heights=16105；隔离 25581 冷跑 144 采样满载 49 块、0 真实错误）
+- [x] S20.1.4: 构建、全量测试、基准及记录（`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（130 套件）、`qexed_bench all --strict` 8 项 `STRICT_OK`；§24.9/context/status 同步，临时探针清理）
+

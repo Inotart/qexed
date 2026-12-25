@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::chunk::Chunk;
 use crate::data::VanillaData;
+use crate::density::sampler::OreVeinDensity;
 use crate::density::{
     CompileContext, Df, GradientCoord, ParsedDensityFunctions, Sampler, SamplerContext,
     parse_gradient_coord,
@@ -189,6 +190,7 @@ pub struct MaterialSystem {
     surface_secondary_noise: Arc<dyn Noise>,
     noise_random: PositionalRandomFactory,
     biome_climates: HashMap<String, BiomeClimate>,
+    biome_ids: HashMap<String, u32>,
     temperature_noise: SimplexNoise,
     frozen_temperature_noise: Vec<(SimplexNoise, f64, f32)>,
     biome_info_noise: SimplexNoise,
@@ -211,7 +213,7 @@ impl MaterialSystem {
             compile.create_noise_sampler("minecraft:surface_secondary")?;
         let mut bands_random = noise_random.from_hash_of("minecraft:clay_bands");
         let clay_bands = generate_bands(data, &mut bands_random);
-        let biome_climates = load_biome_climates(data);
+        let (biome_climates, biome_ids) = load_biome_climates(data);
 
         // These biome temperature noises are static vanilla noises initialized
         // from fixed LegacyRandomSource seeds, not the world seed.
@@ -242,6 +244,7 @@ impl MaterialSystem {
             surface_secondary_noise,
             noise_random,
             biome_climates,
+            biome_ids,
             temperature_noise,
             frozen_temperature_noise,
             biome_info_noise,
@@ -253,6 +256,12 @@ impl MaterialSystem {
         let noise = self.surface_noise.get(block_x as f64, 0.0, block_z as f64) as f64;
         let extra = self.noise_random.at(block_x, 0, block_z).next_double() * 0.25;
         (noise * 2.75 + 3.0 + extra) as i32
+    }
+
+    /// Numeric biome id used by compiled biome conditions; `u32::MAX` when the
+    /// name is not in the biome registry (conditions then fall back to strings).
+    pub fn biome_numeric_id(&self, biome: &str) -> u32 {
+        self.biome_ids.get(biome).copied().unwrap_or(u32::MAX)
     }
 
     pub fn get_surface_secondary(&self, block_x: i32, block_z: i32) -> f64 {
@@ -366,23 +375,28 @@ impl MaterialSystem {
     }
 }
 
-fn load_biome_climates(data: &VanillaData) -> HashMap<String, BiomeClimate> {
-    data.ids("biome")
-        .into_iter()
-        .filter_map(|id| {
-            let raw = data.raw("biome", id)?;
-            let base_temperature = raw.get("temperature")?.as_f64()? as f32;
-            let frozen_modifier =
-                raw.get("temperature_modifier").and_then(Value::as_str) == Some("frozen");
-            Some((
-                id.to_string(),
-                BiomeClimate {
-                    base_temperature,
-                    frozen_modifier,
-                },
-            ))
-        })
-        .collect()
+fn load_biome_climates(data: &VanillaData) -> (HashMap<String, BiomeClimate>, HashMap<String, u32>) {
+    let mut climates = HashMap::new();
+    let mut ids = HashMap::new();
+    for (idx, id) in data.ids("biome").into_iter().enumerate() {
+        ids.insert(id.to_string(), idx as u32);
+        let Some(raw) = data.raw("biome", id) else {
+            continue;
+        };
+        let Some(base_temperature) = raw.get("temperature").and_then(Value::as_f64) else {
+            continue;
+        };
+        let frozen_modifier =
+            raw.get("temperature_modifier").and_then(Value::as_str) == Some("frozen");
+        climates.insert(
+            id.to_string(),
+            BiomeClimate {
+                base_temperature: base_temperature as f32,
+                frozen_modifier,
+            },
+        );
+    }
+    (climates, ids)
 }
 
 fn generate_bands(data: &VanillaData, random: &mut RandomSource) -> Vec<u32> {
@@ -453,13 +467,19 @@ pub struct MaterialRuntime<'a> {
     pub stone_depth_below: i32,
     pub water_height: i32,
     pub biome: &'a str,
+    pub biome_id: u32,
     last_update_xz: i64,
     last_update_y: i64,
     surface_secondary: f64,
     last_surface_secondary_xz: i64,
-    min_surface_level: i32,
-    last_min_surface_level_xz: i64,
+    /// Per-column cache for 2D (`is_3d == false`) noise threshold conditions.
+    noise2d_cache: [f32; NOISE2D_CACHE],
+    noise2d_valid: u64,
+    /// Minimum surface level for the current (x, z) column, sampled once per column.
+    pub min_surface_level_y: i32,
 }
+
+const NOISE2D_CACHE: usize = 64;
 
 impl<'a> MaterialRuntime<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -471,8 +491,13 @@ impl<'a> MaterialRuntime<'a> {
         surface_gradient_x: i32,
         surface_gradient_z: i32,
         biome: &'a str,
+        biome_id: u32,
     ) -> Self {
         let surface_depth = system.get_surface_depth(block_x, block_z);
+        let preliminary = system
+            .preliminary_surface
+            .sample_value(ctx, block_x, 0, block_z);
+        let min_surface_level_y = math::floor_f(preliminary) + surface_depth - SURFACE_DEPTH_OFFSET;
         Self {
             system,
             ctx,
@@ -486,15 +511,18 @@ impl<'a> MaterialRuntime<'a> {
             stone_depth_below: 0,
             water_height: i32::MIN,
             biome,
+            biome_id,
             last_update_xz: 0,
             last_update_y: 0,
             surface_secondary: 0.0,
             last_surface_secondary_xz: -1,
-            min_surface_level: 0,
-            last_min_surface_level_xz: -1,
+            noise2d_cache: [0.0; NOISE2D_CACHE],
+            noise2d_valid: 0,
+            min_surface_level_y,
         }
     }
 
+    #[inline]
     pub fn update_xz(&mut self, block_x: i32, block_z: i32, gx: i32, gz: i32) {
         self.last_update_xz += 1;
         self.last_update_y += 1;
@@ -503,8 +531,18 @@ impl<'a> MaterialRuntime<'a> {
         self.surface_gradient_x = gx;
         self.surface_gradient_z = gz;
         self.surface_depth = self.system.get_surface_depth(block_x, block_z);
+        let preliminary = self.system.preliminary_surface.sample_value(
+            self.ctx,
+            block_x,
+            0,
+            block_z,
+        );
+        self.min_surface_level_y =
+            math::floor_f(preliminary) + self.surface_depth - SURFACE_DEPTH_OFFSET;
+        self.noise2d_valid = 0;
     }
 
+    #[inline]
     pub fn update_y(
         &mut self,
         stone_depth_above: i32,
@@ -529,19 +567,9 @@ impl<'a> MaterialRuntime<'a> {
         self.surface_secondary
     }
 
-    pub fn get_min_surface_level(&mut self) -> i32 {
-        if self.last_min_surface_level_xz != self.last_update_xz {
-            self.last_min_surface_level_xz = self.last_update_xz;
-            let level = self.system.preliminary_surface.sample_value(
-                self.ctx,
-                self.block_x,
-                0,
-                self.block_z,
-            );
-            self.min_surface_level =
-                math::floor_f(level) + self.surface_depth - SURFACE_DEPTH_OFFSET;
-        }
-        self.min_surface_level
+    #[inline]
+    pub fn get_min_surface_level(&self) -> i32 {
+        self.min_surface_level_y
     }
 }
 
@@ -896,34 +924,91 @@ fn parse_condition(
 // Compiled evaluator
 // ---------------------------------------------------------------------------
 
-pub struct CompiledRule(CompiledRuleKind);
+/// Compact depth-first program. A failed condition skips its entire subtree;
+/// the first successful material still terminates the enclosing sequence.
+pub struct CompiledRule {
+    program: Vec<CompiledOp>,
+    conditions: Vec<CompiledCondition>,
+    ores: Vec<OreVeinRuntime>,
+}
 
-enum CompiledRuleKind {
+#[derive(Clone, Copy)]
+enum CompiledOp {
     Block(u32),
     Bandlands,
-    Sequence(Vec<CompiledRule>),
-    Condition(CompiledCondition, Box<CompiledRule>),
-    OreVein {
-        ore_block: u32,
-        raw_ore_block: u32,
-        filler_block: u32,
-        raw_ore_chance: f32,
-        density: Arc<dyn Sampler>,
-        richness: Arc<dyn Sampler>,
-        filler_gap: Arc<dyn Sampler>,
-        random_factory: PositionalRandomFactory,
-    },
+    Condition { cond: u32, destination: u32 },
+    OreVein(u32),
+}
+
+enum OreDensity {
+    Fast(OreVeinDensity),
+    Generic(Arc<dyn Sampler>),
+}
+
+impl OreDensity {
+    #[inline]
+    fn sample_value(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
+        match self {
+            OreDensity::Fast(d) => Sampler::sample_value(d, ctx, x, y, z),
+            OreDensity::Generic(s) => s.sample_value(ctx, x, y, z),
+        }
+    }
+}
+
+struct OreVeinRuntime {
+    ore_block: u32,
+    raw_ore_block: u32,
+    filler_block: u32,
+    raw_ore_chance: f32,
+    density: OreDensity,
+    richness: Arc<dyn Sampler>,
+    filler_gap: Arc<dyn Sampler>,
+    y_min: i32,
+    y_max: i32,
+    /// Static upper bound on positive density outputs (`INFINITY` if unknown).
+    max_density: f32,
+    random_factory: PositionalRandomFactory,
+}
+
+/// Static upper bound on the value returned by `df`, when every possible
+/// branch output is a bounded constant (used for ore vein densities whose
+/// only positive branch is a literal). Returns `None` when unknown.
+fn density_positive_upper_bound(df: &Df) -> Option<f32> {
+    match df {
+        Df::Constant(v) if !v.is_nan() => Some(*v),
+        Df::Clamp { max, .. } if !max.is_nan() => Some(*max),
+        Df::RangeChoice {
+            when_in_range,
+            when_out_of_range,
+            ..
+        } => {
+            let a = density_positive_upper_bound(when_in_range)?;
+            let b = density_positive_upper_bound(when_out_of_range)?;
+            Some(a.max(b))
+        }
+        _ => None,
+    }
 }
 
 pub struct CompiledCondition(CompiledConditionKind);
 
+enum CompiledBiomeSet {
+    One(u32),
+    /// Biome numeric ids below 128 (vanilla has 68 biomes).
+    Bitset { lo: u64, hi: u64 },
+    Many(Vec<u32>),
+    Names(Vec<String>),
+}
+
 enum CompiledConditionKind {
-    Biome(Vec<String>),
+    Biome(CompiledBiomeSet),
     NoiseThreshold {
         noise: Arc<dyn Noise>,
         min_threshold: f64,
         max_threshold: f64,
         is_3d: bool,
+        /// Per-column cache slot for 2D noise, or `-1` when uncached.
+        cache_slot: i32,
     },
     VerticalGradient {
         true_at_and_below: i32,
@@ -953,25 +1038,59 @@ enum CompiledConditionKind {
     },
 }
 
+struct RuleBuilder {
+    program: Vec<CompiledOp>,
+    conditions: Vec<CompiledCondition>,
+    ores: Vec<OreVeinRuntime>,
+    noise2d_slots: u32,
+}
+
 pub fn compile_rule(
     rule: &MaterialRule,
     compile: &mut CompileContext,
     system: &MaterialSystem,
 ) -> WorldResult<CompiledRule> {
-    let kind = match rule {
-        MaterialRule::Block(id) => CompiledRuleKind::Block(*id),
-        MaterialRule::Bandlands => CompiledRuleKind::Bandlands,
+    let mut builder = RuleBuilder {
+        program: Vec::new(),
+        conditions: Vec::new(),
+        ores: Vec::new(),
+        noise2d_slots: 0,
+    };
+    emit_rule(rule, compile, system, &mut builder)?;
+    Ok(CompiledRule {
+        program: builder.program,
+        conditions: builder.conditions,
+        ores: builder.ores,
+    })
+}
+
+fn emit_rule(
+    rule: &MaterialRule,
+    compile: &mut CompileContext,
+    system: &MaterialSystem,
+    builder: &mut RuleBuilder,
+) -> WorldResult<()> {
+    match rule {
+        MaterialRule::Block(id) => builder.program.push(CompiledOp::Block(*id)),
+        MaterialRule::Bandlands => builder.program.push(CompiledOp::Bandlands),
         MaterialRule::Sequence(rules) => {
-            let mut compiled = Vec::with_capacity(rules.len());
             for r in rules {
-                compiled.push(compile_rule(r, compile, system)?);
+                emit_rule(r, compile, system, builder)?;
             }
-            CompiledRuleKind::Sequence(compiled)
         }
         MaterialRule::Condition(cond, then) => {
-            let c = compile_condition(cond, compile, system)?;
-            let t = compile_rule(then, compile, system)?;
-            CompiledRuleKind::Condition(c, Box::new(t))
+            let c = compile_condition(cond, compile, system, &mut builder.noise2d_slots)?;
+            let cond_idx = builder.conditions.len() as u32;
+            builder.conditions.push(c);
+            let branch = builder.program.len();
+            builder
+                .program
+                .push(CompiledOp::Condition { cond: cond_idx, destination: 0 });
+            emit_rule(then, compile, system, builder)?;
+            let next = builder.program.len() as u32;
+            if let CompiledOp::Condition { destination, .. } = &mut builder.program[branch] {
+                *destination = next;
+            }
         }
         MaterialRule::OreVein {
             ore_block,
@@ -981,27 +1100,81 @@ pub fn compile_rule(
             density,
             richness,
             filler_gap,
-        } => CompiledRuleKind::OreVein {
-            ore_block: *ore_block,
-            raw_ore_block: *raw_ore_block,
-            filler_block: *filler_block,
-            raw_ore_chance: *raw_ore_chance,
-            density: compile.compile(density)?,
-            richness: compile.compile(richness)?,
-            filler_gap: compile.compile(filler_gap)?,
-            random_factory: compile.get_or_create_random_factory("minecraft:ore"),
-        },
-    };
-    Ok(CompiledRule(kind))
+        } => {
+            let max_density =
+                density_positive_upper_bound(density).unwrap_or(f32::INFINITY);
+            let (density, y_min, y_max) = match compile.try_compile_ore_density(density)? {
+                Some((fast, y_min, y_max)) => (OreDensity::Fast(fast), y_min, y_max),
+                None => {
+                    let (d, y_min, y_max) = compile.compile_y_range_choice(density)?;
+                    (OreDensity::Generic(d), y_min, y_max)
+                }
+            };
+            let ore_idx = builder.ores.len() as u32;
+            builder.ores.push(OreVeinRuntime {
+                ore_block: *ore_block,
+                raw_ore_block: *raw_ore_block,
+                filler_block: *filler_block,
+                raw_ore_chance: *raw_ore_chance,
+                density,
+                richness: compile.compile(richness)?,
+                filler_gap: compile.compile(filler_gap)?,
+                y_min,
+                y_max,
+                max_density,
+                random_factory: compile.get_or_create_random_factory("minecraft:ore"),
+            });
+            builder.program.push(CompiledOp::OreVein(ore_idx));
+        }
+    }
+    Ok(())
 }
 
 fn compile_condition(
     cond: &Condition,
     compile: &mut CompileContext,
-    _system: &MaterialSystem,
+    system: &MaterialSystem,
+    noise2d_slots: &mut u32,
 ) -> WorldResult<CompiledCondition> {
     let kind = match cond {
-        Condition::Biome(list) => CompiledConditionKind::Biome(list.clone()),
+        Condition::Biome(list) => {
+            let mut ids = Vec::with_capacity(list.len());
+            let mut all = !list.is_empty();
+            for name in list {
+                match system.biome_ids.get(name) {
+                    Some(&id) => ids.push(id),
+                    None => {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            let set = if all {
+                if ids.len() == 1 {
+                    CompiledBiomeSet::One(ids[0])
+                } else {
+                    ids.sort_unstable();
+                    ids.dedup();
+                    if ids.last().is_some_and(|&id| id < 128) {
+                        let mut lo = 0u64;
+                        let mut hi = 0u64;
+                        for &id in &ids {
+                            if id < 64 {
+                                lo |= 1u64 << id;
+                            } else {
+                                hi |= 1u64 << (id - 64);
+                            }
+                        }
+                        CompiledBiomeSet::Bitset { lo, hi }
+                    } else {
+                        CompiledBiomeSet::Many(ids)
+                    }
+                }
+            } else {
+                CompiledBiomeSet::Names(list.clone())
+            };
+            CompiledConditionKind::Biome(set)
+        }
         Condition::NoiseThreshold {
             noise,
             min_threshold,
@@ -1009,11 +1182,22 @@ fn compile_condition(
             is_3d,
         } => {
             let n = compile.create_noise_sampler(noise)?;
+            let cache_slot = if *is_3d {
+                -1
+            } else if (*noise2d_slots as usize) < NOISE2D_CACHE {
+                let slot = *noise2d_slots as i32;
+                *noise2d_slots += 1;
+                slot
+            } else {
+                *noise2d_slots += 1;
+                -1
+            };
             CompiledConditionKind::NoiseThreshold {
                 noise: n,
                 min_threshold: *min_threshold,
                 max_threshold: *max_threshold,
                 is_3d: *is_3d,
+                cache_slot,
             }
         }
         Condition::VerticalGradient {
@@ -1045,9 +1229,12 @@ fn compile_condition(
         },
         Condition::Temperature => CompiledConditionKind::Temperature,
         Condition::Steep => CompiledConditionKind::Steep,
-        Condition::Not(inner) => {
-            CompiledConditionKind::Not(Box::new(compile_condition(inner, compile, _system)?))
-        }
+        Condition::Not(inner) => CompiledConditionKind::Not(Box::new(compile_condition(
+            inner,
+            compile,
+            system,
+            noise2d_slots,
+        )?)),
         Condition::Hole => CompiledConditionKind::Hole,
         Condition::AbovePreliminarySurface => CompiledConditionKind::AbovePreliminarySurface,
         Condition::StoneDepth {
@@ -1067,73 +1254,122 @@ fn compile_condition(
 
 impl CompiledRule {
     /// Returns `Some(block_state_id)` if a rule matched, `None` otherwise.
+    #[inline]
     pub fn try_apply(&self, rt: &mut MaterialRuntime) -> Option<u32> {
-        match &self.0 {
-            CompiledRuleKind::Block(id) => Some(*id),
-            CompiledRuleKind::Bandlands => {
-                Some(rt.system.get_band(rt.block_x, rt.block_y, rt.block_z))
+        self.try_apply_inner(rt)
+    }
+
+    #[inline]
+    fn apply_ore(ore: &OreVeinRuntime, rt: &mut MaterialRuntime) -> Option<u32> {
+        // The positional random is local to this block position, so rolling
+        // first is observationally identical while skipping the density
+        // evaluation whenever the roll cannot pass.
+        let roll = ore.random_factory.next_float_at(rt.block_x, rt.block_y, rt.block_z);
+        if roll > ore.max_density {
+            return None;
+        }
+        let d = ore
+            .density
+            .sample_value(rt.ctx, rt.block_x, rt.block_y, rt.block_z);
+        if d <= 0.0 || roll > d {
+            return None;
+        }
+        let r = ore
+            .richness
+            .sample_value(rt.ctx, rt.block_x, rt.block_y, rt.block_z);
+        let mut random = ore
+            .random_factory
+            .at_after_one_float(rt.block_x, rt.block_y, rt.block_z);
+        if random.next_float() < r {
+            let gap = ore
+                .filler_gap
+                .sample_value(rt.ctx, rt.block_x, rt.block_y, rt.block_z);
+            if gap < 0.0 {
+                Some(if random.next_float() < ore.raw_ore_chance {
+                    ore.raw_ore_block
+                } else {
+                    ore.ore_block
+                })
+            } else {
+                Some(ore.filler_block)
             }
-            CompiledRuleKind::Sequence(rules) => {
-                for r in rules {
-                    if let Some(id) = r.try_apply(rt) {
-                        return Some(id);
+        } else {
+            Some(ore.filler_block)
+        }
+    }
+
+    fn try_apply_inner(&self, rt: &mut MaterialRuntime) -> Option<u32> {
+        let mut pc = 0usize;
+        while let Some(&op) = self.program.get(pc) {
+            pc += 1;
+            match op {
+                CompiledOp::Block(id) => return Some(id),
+                CompiledOp::Bandlands => {
+                    return Some(rt.system.get_band(rt.block_x, rt.block_y, rt.block_z));
+                }
+                CompiledOp::Condition { cond, destination } => {
+                    let ok = self.conditions[cond as usize].test(rt);
+                    if !ok {
+                        pc = destination as usize;
                     }
                 }
-                None
-            }
-            CompiledRuleKind::Condition(cond, then) => {
-                if cond.test(rt) {
-                    then.try_apply(rt)
-                } else {
-                    None
-                }
-            }
-            CompiledRuleKind::OreVein {
-                ore_block,
-                raw_ore_block,
-                filler_block,
-                raw_ore_chance,
-                density,
-                richness,
-                filler_gap,
-                random_factory,
-            } => {
-                let d = density.sample_value(rt.ctx, rt.block_x, rt.block_y, rt.block_z);
-                if d <= 0.0 {
-                    return None;
-                }
-                let mut random = random_factory.at(rt.block_x, rt.block_y, rt.block_z);
-                if random.next_float() > d {
-                    return None;
-                }
-                let r = richness.sample_value(rt.ctx, rt.block_x, rt.block_y, rt.block_z);
-                let gap = filler_gap.sample_value(rt.ctx, rt.block_x, rt.block_y, rt.block_z);
-                if random.next_float() < r && gap < 0.0 {
-                    Some(if random.next_float() < *raw_ore_chance {
-                        *raw_ore_block
-                    } else {
-                        *ore_block
-                    })
-                } else {
-                    Some(*filler_block)
+                CompiledOp::OreVein(idx) => {
+                    let ore = &self.ores[idx as usize];
+                    if rt.block_y < ore.y_min || rt.block_y >= ore.y_max {
+                        continue;
+                    }
+                    if let Some(block) = Self::apply_ore(ore, rt) {
+                        return Some(block);
+                    }
                 }
             }
         }
+        None
     }
 }
 
 impl CompiledCondition {
+    #[inline]
     fn test(&self, rt: &mut MaterialRuntime) -> bool {
+        self.test_inner(rt)
+    }
+    fn test_inner(&self, rt: &mut MaterialRuntime) -> bool {
         match &self.0 {
-            CompiledConditionKind::Biome(list) => list.iter().any(|b| b == rt.biome),
+            CompiledConditionKind::Biome(set) => match set {
+                CompiledBiomeSet::One(id) => rt.biome_id == *id,
+                CompiledBiomeSet::Bitset { lo, hi } => {
+                    let id = rt.biome_id;
+                    if id < 64 {
+                        (*lo >> id) & 1 != 0
+                    } else if id < 128 {
+                        (*hi >> (id - 64)) & 1 != 0
+                    } else {
+                        false
+                    }
+                }
+                CompiledBiomeSet::Many(ids) => ids.contains(&rt.biome_id),
+                CompiledBiomeSet::Names(names) => names.iter().any(|b| b == rt.biome),
+            },
             CompiledConditionKind::NoiseThreshold {
                 noise,
                 min_threshold,
                 max_threshold,
                 is_3d,
+                cache_slot,
             } => {
                 let v = if *is_3d {
                     noise.get(rt.block_x as f64, rt.block_y as f64, rt.block_z as f64)
+                } else if *cache_slot >= 0 {
+                    let slot = *cache_slot as usize;
+                    let bit = 1u64 << slot;
+                    if rt.noise2d_valid & bit != 0 {
+                        rt.noise2d_cache[slot]
+                    } else {
+                        let value = noise.get(rt.block_x as f64, 0.0, rt.block_z as f64);
+                        rt.noise2d_cache[slot] = value;
+                        rt.noise2d_valid |= bit;
+                        value
+                    }
                 } else {
                     noise.get(rt.block_x as f64, 0.0, rt.block_z as f64)
                 } as f64;

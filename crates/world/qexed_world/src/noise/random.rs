@@ -433,6 +433,47 @@ impl PositionalRandomFactory {
         }
     }
 
+    /// Equivalent to `self.at(x, y, z).next_float()` without constructing a
+    /// `RandomSource`; hot path for rejected ore vein rolls.
+    #[inline]
+    pub fn next_float_at(&self, x: i32, y: i32, z: i32) -> f32 {
+        let pos_seed = math::seed(x, y, z);
+        match *self {
+            PositionalRandomFactory::Xoroshiro { lo, hi } => {
+                let mut rng = Xoroshiro128PlusPlus::new(pos_seed ^ lo, hi);
+                let bits = ((rng.next_long() as u64) >> 40) as i64;
+                bits as f32 * 5.9604645e-8f32
+            }
+            PositionalRandomFactory::Legacy { seed } => {
+                let mut r = LegacyRandomSource::new(pos_seed ^ seed);
+                r.next_float()
+            }
+        }
+    }
+
+    /// Equivalent to creating `self.at(x, y, z)` and consuming one
+    /// `next_float()` draw, yielding the same subsequent state.
+    #[inline]
+    pub fn at_after_one_float(&self, x: i32, y: i32, z: i32) -> RandomSource {
+        let pos_seed = math::seed(x, y, z);
+        match *self {
+            PositionalRandomFactory::Xoroshiro { lo, hi } => {
+                let mut rng = Xoroshiro128PlusPlus::new(pos_seed ^ lo, hi);
+                let _ = rng.next_long();
+                RandomSource::Xoroshiro(XoroshiroRandomSource {
+                    rng,
+                    gauss_next: 0.0,
+                    gauss_have: false,
+                })
+            }
+            PositionalRandomFactory::Legacy { seed } => {
+                let mut r = LegacyRandomSource::new(pos_seed ^ seed);
+                let _ = r.next_float();
+                RandomSource::Legacy(r)
+            }
+        }
+    }
+
     pub fn from_hash_of(&self, name: &str) -> RandomSource {
         match *self {
             PositionalRandomFactory::Xoroshiro { lo, hi } => {

@@ -1218,4 +1218,28 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 效果：release 单块生成 **15.4s → 0.86s（约 17×）**，5 个区块 NBT 字节长度与优化前逐一相同；超过 5 格/秒走图所需 0.31 区块/秒，服务端流式加载可稳定跟上。注意首屏填满 49 块仍需后台线程约 40s，属渐进加载而非渲染失败。
 - 验证：`cargo test --release -p qexed_world --test biome_cache` 1 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0；`qexed_bench all --strict` 8 项 `STRICT_OK`；重建重启 `127.0.0.1:25580` release 服务并做真实客户端走图回归。
 
+### 24.9 区块生成性能对标原版 26.4.1（M20，2026-12-25）
+
+- 目标：默认原版地形 `qexed.world.vanilla` 单在途区块生成吞吐至少达到随仓库打包的 Minecraft 26.4.1 原版同阶段性能，不以降低生成质量、缩视距或热缓存命中冒充提升；保持默认地形输出与 54 协议测试零回退。
+- 对照口径：`crates/world/qexed_world/tools/TerrainBench.java`（官方映射 `joined-26.4.1.jar` 编译）与 `examples/terrain_bench.rs` 同为单在途、无跨块缓存、全新坐标；计入口径为群系（6×98×6 quart 气候网格 + Voronoi）、噪声密度、含水层、雕刻、材质规则、高度图，排除结构/FEATURES/光照/存储/网络。参数 `12345 64 256 -8 -1`（16×16 共 256 个区块），每组 `heights=16105` 完全一致。
+- 同机三轮交替实测（release，`12345 64 256 -8 -1`，heights 全 16105）：
+  - 原版 Java：`mean 35.084–38.171 ms`，`p50 33.459–36.767 ms`，`p95 52.908–57.584 ms`，`26.20–28.50 chunks/s`。
+  - Rust `qexed_world`：`mean 16.828–17.599 ms`，`p50 16.041–16.363 ms`，`p95 25.947–30.111 ms`，`56.82–59.42 chunks/s`；均值快约 2.0–2.2 倍（吞吐约 2.0–2.2 倍），p95 约为原版一半。**为 5 格/秒直行、视距 3 所需 7×5/16=2.19 chunks/s 的约 26 倍**。
+  - 单块阶段耗时（clean `phase_probe` 临时探针，已移除）：init≈0.07 ms、biome≈1.6–1.8 ms、carve≈0.8 ms、noise≈6.0–6.5 ms、fill≈8.1–8.5 ms、height≈0.8 ms、total≈18.0 ms/块。
+- 优化要点（`crates/world/qexed_world`）：
+  - `generator/climate.rs`：`ParameterList` 按深度分组构建 BVH，节点用 interval bounds 剪枝，列解析一次搜索；相同 fitness 仍按原下标取最小并保留 interval 边界语义，新增/保留索引与线性扫描对照测试。
+  - `chunk/mod.rs` + `generator/biome.rs`：`compute_biomes` 直接构造 6×98×6 quart 网格，`BiomeSource::fill_quarts` 一次批量采样 6 项气候通道并批量解析参数列，`biome_fiddle` 按 quart 角点复用 Voronoi jitter；调色板保持原首用顺序，Voronoi 位序与严格 `<` 比较逐段对齐 `quart_at_block`。
+  - `density/sampler.rs` + `density/upscale.rs`：零 Y 缩放噪声按平面广播并验证输入逐列位相等（兼容 Y 依赖数据包）；常量左值二元采样原地复用输出；仅 X/Z 依赖的 spline 按列广播；缓存 cell 复用缓冲；线性 4×8×4 upscaler 增加 `LinearLattice` 顶点缓存与 `linear_columns` 连续列快路径；标量 upscale 用 4³ 栈缓冲替代逐次堆分配。
+  - `material/mod.rs` + `chunk/mod.rs`：`CompiledRule` 改为深度优先扁平程序（失败条件跳转整棵子树）；每列复用 `MaterialRuntime`（`surface_depth`/preliminary surface 仅依赖 X/Z，`block_y`/stone_depth/water_height/biome 每个固体 Y 刷新）；用 `block_tags.contains` 取代每块 HashSet 分配，生物群系调色板 clone 移出内循环避免逐块 String 分配。
+  - `generator/carver.rs` + `generator/mod.rs`：17×17 来源区块 carver 配置按群系缓存；所有可能群系共享同一 carver 列表时跳过 17×17 气候解析。
+  - `chunk/nbt.rs`：方块状态与群系调色板使用稠密槽位映射与直接位打包，去掉逐 section HashMap 构建与二次索引查找。
+  - `noise/perlin.rs`：预计算并共享 Perlin 梯度表；普通与 Smeared Perlin 共享 `add_with_y_samples`/`add_column`，梯度/permute 按 Y 样本复用；Y/XZ/XY 缓存改为栈缓冲（长度 >64 才回退堆分配），保持 `wrap`/`floor`/`smoothstep`/`lerp3_f` 算术顺序逐位一致。
+  - `density/sampler.rs` + `density/upscale.rs`：`OreVeinDensity` 快路径（先求表达式、后求 a/b 掩码）与 `LinearLattice` 列缓存；新增 4×8×4 单元体积辅助 `linear_484_cell_volume`，`FinalDensityFused`/`NoodleFused` 通过 `write_fused` 直接写出最终密度，省去多张整体积中间缓冲；`OldBlendedNoiseSampler` 复用 scratch 缓冲。
+  - `noise/random.rs`：`PositionalRandomFactory::next_float_at` / `at_after_one_float` 快路径，与 `at(x,y,z).next_float()` 位一致。
+  - `generator/settings.rs` + `generator/aquifer.rs`：`GlobalFluidPicker`/`FluidPicker` 枚举化去虚化；`is_obviously_air_above` 早退；含水层表面高度/缓存路径与 `compute_substance` 近邻计算精简。
+  - `material/mod.rs` + `chunk/mod.rs`：`OreDensity` 枚举去虚化，`apply_ore` 先 roll 再按需求密度（不可通过即早退）；`fill_chunk` 固体块路径内联 biome 单元格索引并通过 `CarvingMask::column_base`/`is_carved_at` 判定雕刻。
+- 生成一致性：52 块 canonical NBT SHA-256（3 组参数：`12345 2 32 -8 -1`、`-579 0 12 -321 187`、`12345 0 8 1500 -2300`）与优化前 `4dae2f4e4` 基线逐条相同（最新一轮 52 条哈希对 `m20-original/fingerprints.txt` 零差异，`HASH52_OK diff=0`；此前结果保存为 `m20-current-fp.txt`）；`tests/terrain_performance.rs` 断言 preliminary surface 每列最多采样一次与 3 组 canonical 指纹；`tests/biome_cache.rs` 扩展为 4 组 seed/坐标（含负坐标）98,304 方块逐一对齐原逐方块路径；`generator::climate` 2 项 BVH/边界等价测试通过；全部临时 profiler/探针已从源码移除。
+- 真实客户端冷启动连续跑图：全新 release 服务（隔离 `127.0.0.1:25581`、空 root 与 plugins 目录）连接全新 26.4.1 真实 `Main` 客户端（独立 gameDir、仓库外临时探针 Agent，真实 SDL/Vulkan 窗口 + 5 格/秒沿 +X 连续移动 60s 至 x≈305，跨 19 个区块列）。144 次 0.5s 探针结果：首采样 `ms=548 loadedChunks=41 expectedChunks=7 renderedSections=11`（初始加载中）；`ms=1020 loadedChunks=49 expectedChunks=0 renderedSections=30`（视距 3 满载 7×7 区块约 1.0s）。行走期间 `loadedChunks` 有 12 次跨区块边界的瞬时欠载（41–48，立即恢复 49），`expectedChunks` 最大 7（加载初期，稳态为 0），稳态 `renderedSections` 22–62；结束时 `ms=72139 loadedChunks=49 expectedChunks=0 visibleSections=63 renderedSections=46 chunksEntered=364`；无 `crash`/`uncaught_exception`/`diag_error`/`walk_error`，非 `RunningOnDifferentThreadException` 的 `packet_error` 为 0。对比 M19 前修复阶段 `loadedChunks=1→0 renderedSections=0`，冷跑全程地形持续渲染。
+- 验证：`cargo check --workspace --all-targets`=0（`m20b_check.log`）、`cargo test --workspace`=0（130 个测试套件、0 failed，含 54 协议回归与 `aquifer_vectors`/`biome_cache`/`terrain_performance`，`m20b_workspace_test.log`）、`qexed_bench all --strict` 8 项 `STRICT_OK`（`m20b_bench.log`）、`terrain_bench`/Java 三轮交替基准与冷跑日志位于 `%TEMP%\opencode\m20_cold2`。
+
 
