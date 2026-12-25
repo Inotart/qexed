@@ -5,7 +5,8 @@ use std::io::{self, BufReader, BufWriter};
 
 use qexed_plugin::process::{
     OP_CALL, OP_DESCRIBE, OP_GENERATE, OP_NOTIFY, OP_PING, OP_SHUTDOWN, PROTOCOL_VERSION,
-    STATUS_ERROR, STATUS_OK, encode_process_response, read_process_frame, write_process_frame,
+    STATUS_ERROR, STATUS_OK, encode_process_response, encode_push_event, read_process_frame,
+    write_process_frame,
 };
 
 struct Request<'a> {
@@ -89,7 +90,7 @@ fn main() {
             }
             OP_DESCRIBE => (
                 STATUS_OK,
-                encode_methods(&["echo", "upper", "fail", "notify_count"]),
+                encode_methods(&["echo", "upper", "fail", "notify_count", "pid", "hang"]),
             ),
             OP_CALL => match parse_named(request.payload) {
                 Ok(("echo", payload)) => (STATUS_OK, payload.to_vec()),
@@ -99,6 +100,12 @@ fn main() {
                 ),
                 Ok(("fail", _)) => (STATUS_ERROR, b"fixture failure".to_vec()),
                 Ok(("notify_count", _)) => (STATUS_OK, notifications.to_string().into_bytes()),
+                Ok(("pid", _)) => (STATUS_OK, std::process::id().to_string().into_bytes()),
+                // 测试超时：休眠超过宿主请求超时，用于验证超时杀进程与自动重启。
+                Ok(("hang", _)) => {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    (STATUS_OK, b"done".to_vec())
+                }
                 Ok((method, _)) => (
                     STATUS_ERROR,
                     format!("unknown method `{method}`").into_bytes(),
@@ -106,7 +113,14 @@ fn main() {
                 Err(err) => (STATUS_ERROR, err.into_bytes()),
             },
             OP_NOTIFY => match parse_named(request.payload) {
-                Ok((_event, _payload)) => {
+                Ok((event, payload)) => {
+                    // 测试主动推送：先发一帧 plugin → host 推送，再回响应帧。
+                    if event == "emit_push" {
+                        let push = encode_push_event("fixture.pushed", payload);
+                        if write_process_frame(&mut writer, &push).is_err() {
+                            break;
+                        }
+                    }
                     notifications += 1;
                     (STATUS_OK, Vec::new())
                 }

@@ -28,6 +28,8 @@
 //! - `QEXED_PLAY_SPAWN_RADIUS` / `QEXED_PLAY_VIEW_RADIUS`（默认 `0`/`3`；779 Play 视距半径，0..=3）
 //! - `QEXED_PLAY_SAVE_DIR` / `QEXED_SAVE_DIR`（可选；779 玩家数据与 `.mca` 存档目录。
 //!   未设置时若 `QEXED_ROOT` 已显式设置则使用 `<root>/world`，否则纯内存不落盘）
+//! - `QEXED_TICK_INTERVAL_MS`（默认 `50`，即 20 TPS；`<= 0` 关闭实时插件 tick 驱动。
+//!   每个 tick 运行 `PluginManager::run_tick`：全部阶段系统 + 冷事件 `TickEvent`）
 //! - `QEXED_WORLD_SEED`（默认 `12345`；原版世界种子）
 
 use std::error::Error;
@@ -210,6 +212,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let min_protocol = env_i32("QEXED_MIN_PROTOCOL", 4)?;
     let max_protocol = env_i32("QEXED_MAX_PROTOCOL", 779)?;
     let root = env_string("QEXED_ROOT", ".");
+    let tick_interval_ms = env_i32("QEXED_TICK_INTERVAL_MS", 50)?;
     let plugins_dir = match std::env::var("QEXED_PLUGINS_DIR") {
         Ok(dir) if !dir.trim().is_empty() => PathBuf::from(dir),
         _ => PathBuf::from(&root).join("plugins"),
@@ -255,9 +258,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let local_addr = door.local_addr()?;
     println!("qexed_server listening on {local_addr}");
 
+    // 全局实时 tick 驱动：固定间隔运行插件阶段系统并发布 TickEvent 冷事件。
+    // 与每个连接各自的 Play tick 循环解耦（多连接不会重复驱动同一系统）。
+    let tick_task = if tick_interval_ms > 0 {
+        let shared = manager.shared();
+        let interval = std::time::Duration::from_millis(tick_interval_ms as u64);
+        Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // 消费第一次立即到期的 tick，使首个真实 tick 在一个间隔之后。
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _report = shared.run_live_tick();
+            }
+        }))
+    } else {
+        None
+    };
+
     // 发送端保持存活：服务一直运行直到进程被终止。
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let result = door.run(shutdown_rx).await;
+    if let Some(task) = tick_task {
+        task.abort();
+    }
 
     // 退出清理：逆依赖顺序卸载插件并清理钩子。
     for (id, err) in manager.shutdown() {

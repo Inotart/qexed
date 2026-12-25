@@ -46,7 +46,7 @@ pub use event::{
 };
 pub use events::{
     ConnectionClosed, ConnectionOpened, HandshakeReceived, LoginFailed, LoginSucceeded,
-    PlayEntered, PlayExited,
+    PlayEntered, PlayExited, TickEvent,
 };
 pub use manifest::{
     Capabilities, KERNEL_API_VERSION, PluginDependency, PluginManifest, PluginRuntime, Provides,

@@ -31,7 +31,14 @@
 //!   `4` Describe（空负载；成功负载 `u16 count + (u16 len + UTF-8 method)*`）、
 //!   `5` Call（`u16 method_len + UTF-8 method + payload`；成功负载为原始响应字节）、
 //!   `6` Notify（`u16 event_len + UTF-8 event + payload`；成功负载为空）
-//! - status：`0` 成功，`1` 失败（负载为 UTF-8 错误信息）
+//! - 主动推送帧（plugin → host，连续时间任意时刻，与响应帧同构）：`version = 1` +
+//!   `seq = 0` + `status = 255` + `u16 event_len` + UTF-8 事件名 + 负载；宿主在等待
+//!   响应期间收到推送帧时先回调事件处理器（`ProcessChunkSource::set_event_handler`，
+//!   `ProcessChunkPlugin` 会转发到内核冷事件总线 [`ProcessPluginEvent`]）再继续等待。
+//! - status：`0` 成功，`1` 失败（负载为 UTF-8 错误信息），`255` 主动推送
+//! - 单次请求受超时约束（默认 [`DEFAULT_TIMEOUT_MS`]，可用
+//!   `ProcessChunkSource::with_timeout` 或环境变量 `QEXED_PROCESS_TIMEOUT_MS` 覆盖）；
+//!   超时/异常退出后杀掉子进程并在下次调用时自动重启（方法列表缓存失效）
 //! - stdin/stdout 只承载协议帧，日志/错误写 stderr；单连接串行处理并回显 `seq`
 //!
 //! 种子在每个 GenerateChunk 请求中携带；维度默认来自宿主环境变量
@@ -40,8 +47,10 @@
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use qexed_kernel::{
@@ -73,6 +82,13 @@ pub const OP_NOTIFY: u8 = 6;
 pub const STATUS_OK: u8 = 0;
 /// 失败状态码。
 pub const STATUS_ERROR: u8 = 1;
+/// 主动推送事件帧的状态码（plugin → host 帧，仅出现在响应帧之外）。
+pub const STATUS_PUSH: u8 = 255;
+
+/// 单次进程请求默认超时（毫秒），可用 [`ProcessChunkSource::with_timeout`] 覆盖。
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+/// 进程请求超时环境变量（毫秒）；缺失、非法或 0 时使用 [`DEFAULT_TIMEOUT_MS`]。
+pub const ENV_PROCESS_TIMEOUT: &str = "QEXED_PROCESS_TIMEOUT_MS";
 
 /// 默认世界种子。
 pub const DEFAULT_SEED: i64 = 12345;
@@ -295,6 +311,59 @@ pub fn decode_process_response(payload: &[u8]) -> Result<ProcessResponse, String
     })
 }
 
+/// 编码一条插件 → 宿主的主动推送事件帧 body（不含帧长度前缀）。
+///
+/// 帧格式与响应帧同构，`seq = 0`、`status = STATUS_PUSH`，负载为
+/// `u16 event_len + UTF-8 event + payload`。宿主在等待响应期间收到推送帧时先
+/// 回调事件处理器再继续等待目标 `seq` 的响应；旧插件从不发送该状态码，保持兼容。
+#[must_use]
+pub fn encode_push_event(event: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + 2 + event.len() + payload.len());
+    out.push(PROTOCOL_VERSION);
+    push_u32(&mut out, 0);
+    out.push(STATUS_PUSH);
+    push_named_bytes(&mut out, event, payload);
+    out
+}
+
+/// 解码推送事件帧为 `(event, payload)`；校验版本与 `STATUS_PUSH` 状态码。
+pub fn decode_push_event(frame: &[u8]) -> Result<(String, Vec<u8>), String> {
+    if frame.len() < 8 {
+        return Err(format!("push frame too short: {} bytes", frame.len()));
+    }
+    if frame[0] != PROTOCOL_VERSION {
+        return Err(format!(
+            "unsupported protocol version {} (expected {PROTOCOL_VERSION})",
+            frame[0]
+        ));
+    }
+    if frame[5] != STATUS_PUSH {
+        return Err(format!("push frame status {} is not {STATUS_PUSH}", frame[5]));
+    }
+    let body = &frame[6..];
+    let len = usize::from(u16::from_le_bytes([body[0], body[1]]));
+    if body.len() < 2 + len {
+        return Err("push frame event name truncated".to_string());
+    }
+    let event = std::str::from_utf8(&body[2..2 + len])
+        .map_err(|err| format!("push event is not utf-8: {err}"))?
+        .to_string();
+    Ok((event, body[2 + len..].to_vec()))
+}
+
+/// 进程插件主动推送到宿主的事件（经 `CoreSdk` 内核事件总线广播）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessPluginEvent {
+    /// 来源进程插件的插件 id。
+    pub plugin: String,
+    /// 事件名（UTF-8）。
+    pub event: String,
+    /// 事件负载（双方约定）。
+    pub payload: Vec<u8>,
+}
+
+impl qexed_kernel::Event for ProcessPluginEvent {}
+
 /// 写入一个长度前缀帧并刷新。
 pub fn write_process_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len())
@@ -327,7 +396,8 @@ pub fn read_process_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>
 struct ProcessHandle {
     child: Child,
     stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    frames: Receiver<Result<Vec<u8>, String>>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl ProcessHandle {
@@ -348,27 +418,92 @@ impl ProcessHandle {
             .stdout
             .take()
             .ok_or_else(|| "process plugin has no stdout".to_string())?;
+        // 独立读线程：阻塞读 stdout 并送入通道，使请求可超时、可先处理主动推送帧。
+        let (tx, frames) = mpsc::channel();
+        let reader = std::thread::Builder::new()
+            .name("qexed-process-plugin-reader".to_string())
+            .spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                loop {
+                    match read_process_frame(&mut stdout) {
+                        Ok(Some(frame)) => {
+                            if tx.send(Ok(frame)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {
+                            let _ = tx.send(Err("process plugin closed stdout".to_string()));
+                            break;
+                        }
+                        Err(err) => {
+                            let _ =
+                                tx.send(Err(format!("read response frame: {err}")));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|err| format!("spawn process reader thread: {err}"))?;
         Ok(Self {
             child,
             stdin: BufWriter::new(stdin),
-            stdout: BufReader::new(stdout),
+            frames,
+            reader: Some(reader),
         })
     }
 
-    fn request(&mut self, seq: u32, payload: &[u8]) -> Result<ProcessResponse, String> {
+    /// 发送请求并等待匹配 `seq` 的响应；期间收到的主动推送帧追加到 `pushes`。
+    fn request(
+        &mut self,
+        seq: u32,
+        payload: &[u8],
+        timeout: Duration,
+        pushes: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<ProcessResponse, String> {
         write_process_frame(&mut self.stdin, payload)
             .map_err(|err| format!("write request: {err}"))?;
-        let frame = read_process_frame(&mut self.stdout)
-            .map_err(|err| format!("read response frame: {err}"))?
-            .ok_or_else(|| "process plugin closed stdout".to_string())?;
-        let response = decode_process_response(&frame)?;
-        if response.seq != seq {
-            return Err(format!(
-                "response seq mismatch: expected {seq}, got {}",
-                response.seq
-            ));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!(
+                    "process plugin timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(format!(
+                    "process plugin timed out after {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            match self.frames.recv_timeout(remaining) {
+                Ok(Ok(frame)) => {
+                    if frame.len() >= 6 && frame[5] == STATUS_PUSH {
+                        let (event, event_payload) = decode_push_event(&frame)?;
+                        pushes.push((event, event_payload));
+                        continue;
+                    }
+                    let response = decode_process_response(&frame)?;
+                    if response.seq != seq {
+                        return Err(format!(
+                            "response seq mismatch: expected {seq}, got {}",
+                            response.seq
+                        ));
+                    }
+                    return Ok(response);
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "process plugin timed out after {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("process plugin closed stdout".to_string());
+                }
+            }
         }
-        Ok(response)
     }
 }
 
@@ -376,6 +511,9 @@ impl Drop for ProcessHandle {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -394,19 +532,57 @@ impl ClientState {
     }
 }
 
-/// 外部进程客户端（串行化单在途请求；子进程异常退出后下次调用自动重启）。
+/// 进程主动推送事件的宿主回调（在调用方线程上执行，不得回调同一 [`ProcessChunkSource`]）。
+pub type ProcessEventHandler = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
+
+/// 外部进程客户端（串行化单在途请求；子进程异常退出/超时后下次调用自动重启）。
 pub struct ProcessChunkSource {
     config: ProcessChunkConfig,
+    timeout: Duration,
     state: Mutex<ClientState>,
+    event_handler: RwLock<Option<ProcessEventHandler>>,
 }
 
 impl ProcessChunkSource {
-    /// 按配置创建客户端（子进程在首次请求时惰性启动）。
+    /// 按配置创建客户端（子进程在首次请求时惰性启动，默认超时 [`DEFAULT_TIMEOUT_MS`]）。
     #[must_use]
     pub fn new(config: ProcessChunkConfig) -> Self {
         Self {
             config,
+            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             state: Mutex::new(ClientState::default()),
+            event_handler: RwLock::new(None),
+        }
+    }
+
+    /// 设置单次请求超时（超时后杀掉子进程并在下次调用时自动重启）。
+    /// 传入 `Duration::ZERO` 按 1ms 计，避免永久阻塞。
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// 当前单次请求超时。
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// 注册插件主动推送事件处理器（收到 `STATUS_PUSH` 帧时在调用方线程调用）。
+    pub fn set_event_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str, &[u8]) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.event_handler.write() {
+            *guard = Some(Arc::new(handler));
+        }
+    }
+
+    /// 清除插件主动推送事件处理器。
+    pub fn clear_event_handler(&self) {
+        if let Ok(mut guard) = self.event_handler.write() {
+            *guard = None;
         }
     }
 
@@ -420,10 +596,39 @@ impl ProcessChunkSource {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
+    fn dispatch_pushes(&self, pushes: Vec<(String, Vec<u8>)>) {
+        if pushes.is_empty() {
+            return;
+        }
+        let handler = self
+            .event_handler
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(handler) = handler {
+            for (event, payload) in &pushes {
+                handler(event, payload);
+            }
+        }
+    }
+
     fn send(&self, build: impl Fn(u32) -> Vec<u8>) -> Result<ProcessResponse, String> {
+        let mut pushes = Vec::new();
+        let result = self.send_inner(build, &mut pushes);
+        // 推送事件在释放客户端状态锁之后分发，避免处理器回调导致死锁。
+        self.dispatch_pushes(pushes);
+        result
+    }
+
+    fn send_inner(
+        &self,
+        build: impl Fn(u32) -> Vec<u8>,
+        pushes: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<ProcessResponse, String> {
         let mut state = self.lock_state();
         let seq = state.allocate_seq();
         let payload = build(seq);
+        let timeout = self.timeout;
         let mut retried = false;
         loop {
             let spawned_now = state.process.is_none();
@@ -431,7 +636,7 @@ impl ProcessChunkSource {
                 state.process = Some(ProcessHandle::spawn(&self.config.binary)?);
             }
             let result = match state.process.as_mut() {
-                Some(process) => process.request(seq, &payload),
+                Some(process) => process.request(seq, &payload, timeout, pushes),
                 None => Err("process plugin handle missing".to_string()),
             };
             match result {
@@ -466,7 +671,9 @@ impl ProcessChunkSource {
         };
         let seq = state.allocate_seq();
         let payload = encode_shutdown_request(seq);
-        let _ = process.request(seq, &payload);
+        let mut pushes = Vec::new();
+        let shutdown_timeout = self.timeout.min(Duration::from_secs(2));
+        let _ = process.request(seq, &payload, shutdown_timeout, &mut pushes);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match process.child.try_wait() {
@@ -481,6 +688,9 @@ impl ProcessChunkSource {
                 }
             }
         }
+        drop(process);
+        drop(state);
+        self.dispatch_pushes(pushes);
     }
 
     fn generate_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
@@ -568,11 +778,19 @@ pub struct ProcessChunkPlugin {
 }
 
 impl ProcessChunkPlugin {
-    /// 按配置创建插件实例。
+    /// 按配置创建插件实例（默认请求超时 [`DEFAULT_TIMEOUT_MS`]）。
     #[must_use]
     pub fn new(config: ProcessChunkConfig) -> Self {
         Self {
             source: Arc::new(ProcessChunkSource::new(config)),
+        }
+    }
+
+    /// 按配置与请求超时创建插件实例。
+    #[must_use]
+    pub fn with_timeout(config: ProcessChunkConfig, timeout: Duration) -> Self {
+        Self {
+            source: Arc::new(ProcessChunkSource::new(config).with_timeout(timeout)),
         }
     }
 
@@ -596,6 +814,17 @@ impl Plugin for ProcessChunkPlugin {
         // 以插件 id 为名称登记远程服务，供其他插件经 `CoreSdk::call_remote` 调用扩展方法。
         let remote: Arc<dyn RemoteService> = self.source.clone();
         core.register_remote_service(&id, id.to_string(), remote)?;
+        // 插件主动推送事件（`STATUS_PUSH` 帧）转发到内核冷事件总线。
+        let events = ctx.events().clone();
+        let plugin_id = id.as_str().to_string();
+        self.source.set_event_handler(move |event, payload| {
+            let mut pushed = ProcessPluginEvent {
+                plugin: plugin_id.clone(),
+                event: event.to_string(),
+                payload: payload.to_vec(),
+            };
+            events.publish(&mut pushed);
+        });
         // 仅切换主引擎；原版等插件提供的回退引擎保持不变，禁用时自动回退。
         core.switch_chunk(&id, source, EngineMode::Optimized);
 
@@ -751,7 +980,13 @@ impl PluginLoader for ProcessLoader {
             )));
         }
         let config = ProcessChunkConfig::from_env(binary);
-        Ok(Box::new(ProcessChunkPlugin::new(config)))
+        let timeout = std::env::var(ENV_PROCESS_TIMEOUT)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .map(Duration::from_millis)
+            .unwrap_or_else(|| Duration::from_millis(DEFAULT_TIMEOUT_MS));
+        Ok(Box::new(ProcessChunkPlugin::with_timeout(config, timeout)))
     }
 }
 

@@ -120,11 +120,20 @@ fn example_plugin_registers_hooks_and_reports_stats() {
     let hooks = manager.hooks();
     assert_eq!(hooks.plugin_ids(), vec![PluginId::new(ExamplePlugin::ID)]);
 
+    // 实时 tick：`manager.run_tick()` 驱动系统并发布 TickEvent，示例插件计数递增。
+    assert_eq!(state.server_ticks(), 0);
+    let report0 = manager.run_tick();
+    let report1 = manager.run_tick();
+    assert_eq!((report0.tick, report1.tick), (0, 1));
+    assert_eq!(state.server_ticks(), 2);
+    assert_eq!(manager.tick(), 2);
+
     let status = ConnectionHooks::status_hooks(&hooks).expect("status hooks");
     let mut response = serde_json::json!({"version": {"name": "qexed"}});
     status.on_status_response(779, &mut response);
     assert_eq!(response["qexed_example"]["status_requests"], 1);
     assert_eq!(response["qexed_example"]["login_successes"], 0);
+    assert_eq!(response["qexed_example"]["server_ticks"], 2);
 
     let login = ConnectionHooks::login_hooks(&hooks).expect("login hooks");
     let mut username = "Alex".to_string();
@@ -154,10 +163,13 @@ fn example_plugin_registers_hooks_and_reports_stats() {
     assert_eq!(state.connections_opened(), 1);
     assert_eq!(state.connections_closed(), 1);
 
-    // 退出清理：插件 cleanup 移除全部钩子。
+    // 退出清理：插件 cleanup 移除全部钩子与 TickEvent 订阅。
     assert!(manager.shutdown().is_empty());
     assert!(manager.hooks().is_empty());
     assert!(manager.host().list().is_empty());
+    // 卸载后 tick 不再驱动示例插件。
+    manager.run_tick();
+    assert_eq!(state.server_ticks(), 2);
     let _ = std::fs::remove_dir_all(&base);
 }
 

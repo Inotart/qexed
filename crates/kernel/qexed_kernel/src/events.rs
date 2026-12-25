@@ -81,6 +81,18 @@ pub struct PlayExited {
 
 impl Event for PlayExited {}
 
+/// 服务器完成一次实时 tick（调度器全部阶段执行后发布；`tick` 从 0 递增）。
+///
+/// 由服务端实时循环（默认 20 TPS）每个 tick 发布一次；订阅者应快速返回，
+/// 重计算放到阶段系统或引擎插件中（热路径不逐实体走冷事件）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TickEvent {
+    /// 本次完成的 tick 编号（与 [`SystemContext::tick`](crate::SystemContext) 一致）。
+    pub tick: u64,
+}
+
+impl Event for TickEvent {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,5 +144,37 @@ mod tests {
                 "login_failed:779:denied".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn live_tick_runs_systems_then_publishes_tick_event() {
+        use crate::plugin::KernelShared;
+        use crate::schedule::{Phase, SystemContext, SystemDescriptor};
+
+        let shared = KernelShared::new(".");
+        let system_ticks = Arc::new(Mutex::new(Vec::new()));
+        let system_ticks_clone = system_ticks.clone();
+        shared.register_system_fn(
+            Phase::Entities,
+            SystemDescriptor::new("test.sys"),
+            move |ctx: &mut SystemContext| {
+                system_ticks_clone.lock().unwrap().push(ctx.tick);
+            },
+        );
+        let event_ticks = Arc::new(Mutex::new(Vec::new()));
+        let event_ticks_clone = event_ticks.clone();
+        shared
+            .events()
+            .subscribe::<TickEvent, _>(EventPriority::Normal, move |event| {
+                event_ticks_clone.lock().unwrap().push(event.tick);
+            });
+
+        let first = shared.run_live_tick();
+        let second = shared.run_live_tick();
+        assert_eq!((first.tick, second.tick), (0, 1));
+        assert_eq!(first.systems, 1);
+        assert_eq!(*system_ticks.lock().unwrap(), vec![0, 1]);
+        assert_eq!(*event_ticks.lock().unwrap(), vec![0, 1]);
+        assert_eq!(shared.scheduler_tick(), 2);
     }
 }

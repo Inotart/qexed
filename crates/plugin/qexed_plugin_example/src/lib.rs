@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use bytes::BytesMut;
 use qexed_configuration::ConfigurationHooks;
 use qexed_door::ConnectionHooks;
-use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
+use qexed_kernel::{EventPriority, KernelError, Plugin, PluginContext, PluginManifest, TickEvent};
 use qexed_login::{LoginError, LoginHooks, LoginOutcome};
 use qexed_packet::net_types::GameProfile;
 use qexed_plugin::HookRegistry;
@@ -37,6 +37,7 @@ pub struct ExampleState {
     login_failures: AtomicU64,
     play_entries: AtomicU64,
     play_exits: AtomicU64,
+    server_ticks: AtomicU64,
     usernames: Mutex<Vec<String>>,
 }
 
@@ -81,6 +82,11 @@ impl ExampleState {
         self.play_exits.load(Ordering::Relaxed)
     }
 
+    /// 已完成的实时服务器 tick 数（订阅 TickEvent 累计）。
+    pub fn server_ticks(&self) -> u64 {
+        self.server_ticks.load(Ordering::Relaxed)
+    }
+
     /// 已观测到的用户名（按登录顺序）。
     pub fn usernames(&self) -> Vec<String> {
         self.usernames.lock().unwrap_or_else(|err| err.into_inner()).clone()
@@ -111,6 +117,7 @@ impl StatusHooks for ExampleState {
                     "login_failures": self.login_failures(),
                     "play_entries": self.play_entries(),
                     "play_exits": self.play_exits(),
+                    "server_ticks": self.server_ticks(),
                 }),
             );
         }
@@ -221,6 +228,14 @@ impl Plugin for ExamplePlugin {
         hooks.register_play(id.clone(), play);
         let connection: Arc<dyn ConnectionHooks> = state;
         hooks.register_connection(id.clone(), connection);
+
+        // 实时服务器 tick 观测：每个全局 tick 发布一次 TickEvent（禁用时自动取消订阅）。
+        let tick_state = self.state.clone();
+        ctx.subscribe_cold::<TickEvent, _>(EventPriority::Normal, move |event| {
+            tick_state
+                .server_ticks
+                .store(event.tick.saturating_add(1), Ordering::Relaxed);
+        });
 
         let cleanup = hooks.clone();
         let cleanup_id = id;
