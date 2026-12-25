@@ -207,3 +207,7 @@
 - `qexed_play_world`：`dimension` 模块（别名/类型 ID/原版目录）；会话维度 + NBT `Dimension`；按维度区块缓存/后台队列/就绪流/`chunk_in`、`get_block_in`、`set_block_in`、`spawn_y_in`；`respawn_payload_in`；`spawn_frames_for` 保存维度附加 respawn；`switch_dimension_for`；`/dimension` 命令；同维度广播隔离。
 - 测试：lib 22 + `multiworld` 2 + 既有 7 全绿；workspace 136 套件 0 failed；`qexed_bench all --strict` 11 项 STRICT_OK。代码提交 `799e0cfd3`。
 - 状态：M27 完成；M25–M27 全部验证通过，无阻塞、无未完成 TODO。
+## PR #37（2026-12-25）
+
+- 已合并 `upstream/r1`（`900031b11`，内容与分支历史 `ff0ee568a` 树一致），46 个 add/add 冲突按本分支 M27 解决，合并提交 `40c49820f` 的树与 `147e96c7a` 完全一致并已推送 `origin/r1`。
+- 已创建 PR https://github.com/qexed/qexed/pull/37（base `r1`，head `Inotart:r1`），状态 OPEN、MERGEABLE、96 个变更文件。
