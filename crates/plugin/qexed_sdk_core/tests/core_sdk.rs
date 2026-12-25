@@ -1,11 +1,13 @@
 //! `CoreSdk` 门面集成测试：行为拍平/回滚、注册表能力校验、引擎中间件与差分、熔炉批处理。
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use qexed_kernel::{
     BlockPos, Capabilities, EngineMode, EntityState, PluginId, RawId, RedstoneChange,
     RedstoneEngine, RedstoneMiddleware, RedstoneRegion, ScheduledRedstoneTick, SignalChange,
+    WorldChunkMode, WorldDescriptor, WorldSource,
 };
 use qexed_sdk_core::{
     Behavior, BehaviorCtx, BehaviorOp, BlockEntityBatch, BlockRecord, CommandBuffer, CoreCommand,
@@ -284,4 +286,196 @@ fn facade_chunk_engine_install_switch_and_fallback() {
     // 默认原版插件自身卸载 → 引擎回到空操作默认。
     assert_eq!(sdk.remove_plugin(&vanilla), 1);
     assert!(sdk.generate_chunk(1, 2).is_err());
+}
+
+struct MultiDimChunkSource;
+
+impl qexed_kernel::ChunkSource for MultiDimChunkSource {
+    fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        Ok(format!("default:{x},{z}").into_bytes())
+    }
+
+    fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        Ok(format!("{dimension}:{x},{z}").into_bytes())
+    }
+
+    fn worlds(&self) -> Vec<WorldDescriptor> {
+        vec![
+            WorldDescriptor::vanilla("minecraft:overworld", "minecraft:normal", -64, 384, 63),
+            WorldDescriptor::vanilla("minecraft:the_nether", "minecraft:normal", 0, 256, 32),
+        ]
+    }
+}
+
+struct SyncWorldSource {
+    chunks: Mutex<HashMap<(String, i32, i32), Vec<u8>>>,
+    unloaded: Mutex<Vec<(String, i32, i32)>>,
+}
+
+impl SyncWorldSource {
+    fn new() -> Self {
+        Self {
+            chunks: Mutex::new(HashMap::new()),
+            unloaded: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn unloaded_count(&self) -> usize {
+        self.unloaded.lock().unwrap().len()
+    }
+}
+
+impl WorldSource for SyncWorldSource {
+    fn generate_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        Ok(format!("custom:{dimension}:{x},{z}").into_bytes())
+    }
+
+    fn generate_chunks(
+        &self,
+        dimension: &str,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        Ok(targets
+            .iter()
+            .map(|&(x, z)| format!("batch:{dimension}:{x},{z}").into_bytes())
+            .collect())
+    }
+
+    fn load_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .chunks
+            .lock()
+            .unwrap()
+            .get(&(dimension.to_string(), x, z))
+            .cloned())
+    }
+
+    fn save_chunk(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        self.chunks
+            .lock()
+            .unwrap()
+            .insert((dimension.to_string(), x, z), data.to_vec());
+        Ok(())
+    }
+
+    fn unload_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<(), String> {
+        self.chunks
+            .lock()
+            .unwrap()
+            .remove(&(dimension.to_string(), x, z));
+        self.unloaded
+            .lock()
+            .unwrap()
+            .push((dimension.to_string(), x, z));
+        Ok(())
+    }
+}
+
+#[test]
+fn facade_multi_world_routing_and_custom_world_rollback() {
+    let sdk = CoreSdk::new();
+    let vanilla = PluginId::new("qexed.world.vanilla");
+    let custom_plugin = PluginId::new("acme.worlds");
+
+    // 区块引擎声明多维度：按维度路由，旧接口保持默认维度。
+    sdk.install_chunk(
+        &vanilla,
+        Arc::new(MultiDimChunkSource),
+        EngineMode::Compatibility,
+    );
+    assert_eq!(sdk.generate_chunk(1, 2).unwrap(), b"default:1,2");
+    assert_eq!(
+        sdk.generate_chunk_in("minecraft:the_nether", 1, 2).unwrap(),
+        b"minecraft:the_nether:1,2"
+    );
+    assert_eq!(
+        sdk.generate_chunks_in("minecraft:overworld", &[(0, 0), (2, 2)]).unwrap(),
+        vec![b"minecraft:overworld:0,0".to_vec(), b"minecraft:overworld:2,2".to_vec()]
+    );
+    let worlds = sdk.worlds();
+    assert_eq!(worlds.len(), 2);
+    assert_eq!(sdk.world("minecraft:the_nether").unwrap().min_y, 0);
+    assert_eq!(sdk.world("minecraft:the_nether").unwrap().sea_level, 32);
+    assert!(sdk.supports_dimension("minecraft:the_nether"));
+    assert!(!sdk.supports_dimension("acme:arena"));
+    assert!(sdk.load_chunk("minecraft:overworld", 0, 0).is_err());
+
+    // 插件自定义同步世界：生成/批量/保存/读取/卸载全部同步完成。
+    let source = Arc::new(SyncWorldSource::new());
+    let arena = WorldDescriptor::custom("acme:arena", "acme:arena").with_bounds(0, 256, 64);
+    assert!(arena.is_synchronous());
+    sdk.register_world(&custom_plugin, arena.clone(), source.clone())
+        .unwrap();
+    assert_eq!(sdk.registered_worlds(), vec![arena.clone()]);
+    assert!(sdk
+        .worlds()
+        .iter()
+        .any(|world| world.dimension == "acme:arena" && world.custom));
+    assert_eq!(sdk.world("acme:arena").unwrap(), arena);
+    assert!(sdk.supports_dimension("acme:arena"));
+    assert_eq!(
+        sdk.generate_chunk_in("acme:arena", 3, 4).unwrap(),
+        b"custom:acme:arena:3,4"
+    );
+    assert_eq!(
+        sdk.generate_chunks_in("acme:arena", &[(0, 0), (1, 1)]).unwrap(),
+        vec![b"batch:acme:arena:0,0".to_vec(), b"batch:acme:arena:1,1".to_vec()]
+    );
+    assert_eq!(sdk.load_chunk("acme:arena", 3, 4).unwrap(), None);
+    sdk.save_chunk("acme:arena", 3, 4, b"saved").unwrap();
+    assert_eq!(
+        sdk.load_chunk("acme:arena", 3, 4).unwrap(),
+        Some(b"saved".to_vec())
+    );
+    sdk.unload_chunk("acme:arena", 3, 4).unwrap();
+    assert_eq!(sdk.load_chunk("acme:arena", 3, 4).unwrap(), None);
+    assert_eq!(source.unloaded_count(), 1);
+
+    // 校验：重复维度、非同步模式、空维度被拒绝。
+    assert!(matches!(
+        sdk.register_world(&custom_plugin, arena.clone(), source.clone()),
+        Err(CoreError::InvalidWorld(_))
+    ));
+    let async_world = WorldDescriptor::custom("acme:async", "acme:async")
+        .with_chunk_mode(WorldChunkMode::Asynchronous);
+    assert!(matches!(
+        sdk.register_world(&custom_plugin, async_world, source.clone()),
+        Err(CoreError::InvalidWorld(_))
+    ));
+    let empty = WorldDescriptor::custom("  ", "acme:empty");
+    assert!(matches!(
+        sdk.register_world(&custom_plugin, empty, source.clone()),
+        Err(CoreError::InvalidWorld(_))
+    ));
+
+    // 显式注销后回落到区块引擎。
+    assert!(sdk.unregister_world("acme:arena"));
+    assert!(!sdk.unregister_world("acme:arena"));
+    assert!(!sdk.supports_dimension("acme:arena"));
+    assert_eq!(
+        sdk.generate_chunk_in("acme:arena", 3, 4).unwrap(),
+        b"acme:arena:3,4"
+    );
+
+    // 插件清理自动注销归属自定义世界。
+    sdk.register_world(&custom_plugin, arena.clone(), source.clone())
+        .unwrap();
+    assert_eq!(sdk.remove_plugin(&custom_plugin), 1);
+    assert!(sdk.registered_worlds().is_empty());
+    assert_eq!(
+        sdk.generate_chunk_in("acme:arena", 3, 4).unwrap(),
+        b"acme:arena:3,4"
+    );
+
+    // 退出清理兜底清空自定义世界。
+    sdk.register_world(&custom_plugin, arena, source).unwrap();
+    sdk.clear_runtime();
+    assert!(sdk.registered_worlds().is_empty());
+    assert!(sdk.load_chunk("acme:arena", 0, 0).is_err());
 }

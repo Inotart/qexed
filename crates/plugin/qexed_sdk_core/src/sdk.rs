@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuar
 
 use qexed_kernel::{
     Capabilities, ChunkSource, DifferentialOutcome, EngineMode, PluginId, RawId, RedstoneEngine,
-    RedstoneMiddleware, RedstoneRegion, RegistrySnapshot,
+    RedstoneMiddleware, RedstoneRegion, RegistrySnapshot, WorldDescriptor, WorldSource,
 };
 
 use crate::engine::EngineHub;
@@ -221,6 +221,133 @@ impl CoreSdk {
         self.chunk_source().generate_chunks(targets)
     }
 
+    // ── 多世界与自定义世界 ──
+
+    /// 注册插件自定义世界（同步区块操作契约）。
+    ///
+    /// 维度必须非空、未被注册，且描述符须为 [`qexed_kernel::WorldChunkMode::Synchronous`]，
+    /// 与 [`WorldSource`] 的同步语义一致；否则返回 [`CoreError::InvalidWorld`]。
+    /// 由该插件清理/卸载时自动注销。
+    pub fn register_world(
+        &self,
+        plugin: &PluginId,
+        descriptor: WorldDescriptor,
+        source: Arc<dyn WorldSource>,
+    ) -> Result<(), CoreError> {
+        self.write_engines()
+            .register_world(plugin.clone(), descriptor, source)
+    }
+
+    /// 注销指定维度的自定义世界；返回是否存在并已移除。
+    pub fn unregister_world(&self, dimension: &str) -> bool {
+        self.write_engines().unregister_world(dimension)
+    }
+
+    /// 已注册的插件自定义世界描述（按注册顺序）。
+    pub fn registered_worlds(&self) -> Vec<WorldDescriptor> {
+        self.read_engines().registered_worlds()
+    }
+
+    /// 查询指定维度的插件自定义世界源。
+    pub fn world_source(&self, dimension: &str) -> Option<Arc<dyn WorldSource>> {
+        self.read_engines().world_source(dimension)
+    }
+
+    /// 当前可用世界描述：自定义世界优先，其后为区块引擎声明的世界（按维度去重）；
+    /// 当前区块引擎未声明世界时补充回退引擎的声明（如进程插件回退到原版三维度）。
+    pub fn worlds(&self) -> Vec<WorldDescriptor> {
+        let mut worlds = self.registered_worlds();
+        let active = self.chunk_source();
+        let mut engine_worlds = active.worlds();
+        if engine_worlds.is_empty() {
+            let fallback = self.chunk_fallback();
+            if !Arc::ptr_eq(&active, &fallback) {
+                engine_worlds = fallback.worlds();
+            }
+        }
+        for world in engine_worlds {
+            if !worlds
+                .iter()
+                .any(|existing| existing.dimension == world.dimension)
+            {
+                worlds.push(world);
+            }
+        }
+        worlds
+    }
+
+    /// 查询指定维度的世界描述（自定义世界或区块引擎声明）。
+    pub fn world(&self, dimension: &str) -> Option<WorldDescriptor> {
+        self.worlds()
+            .into_iter()
+            .find(|world| world.dimension == dimension)
+    }
+
+    /// 是否支持指定维度：已注册自定义世界，或当前区块引擎支持该维度。
+    pub fn supports_dimension(&self, dimension: &str) -> bool {
+        self.world_source(dimension).is_some() || self.chunk_source().supports_dimension(dimension)
+    }
+
+    /// 生成指定维度单个区块：自定义世界源优先，否则走当前区块引擎。
+    pub fn generate_chunk_in(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(source) = self.world_source(dimension) {
+            return source.generate_chunk(dimension, x, z);
+        }
+        self.chunk_source().generate_chunk_in(dimension, x, z)
+    }
+
+    /// 批量生成指定维度区块：自定义世界源优先，否则走当前区块引擎。
+    pub fn generate_chunks_in(
+        &self,
+        dimension: &str,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        if let Some(source) = self.world_source(dimension) {
+            return source.generate_chunks(dimension, targets);
+        }
+        self.chunk_source().generate_chunks_in(dimension, targets)
+    }
+
+    /// 从自定义世界同步读取区块载荷；`Ok(None)` 表示无现成数据（可回退生成）。
+    pub fn load_chunk(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let source = self.world_source(dimension).ok_or_else(|| {
+            format!("no custom world source registered for `{dimension}`")
+        })?;
+        source.load_chunk(dimension, x, z)
+    }
+
+    /// 向自定义世界同步保存区块载荷。
+    pub fn save_chunk(
+        &self,
+        dimension: &str,
+        x: i32,
+        z: i32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let source = self.world_source(dimension).ok_or_else(|| {
+            format!("no custom world source registered for `{dimension}`")
+        })?;
+        source.save_chunk(dimension, x, z, data)
+    }
+
+    /// 同步卸载自定义世界中的区块状态。
+    pub fn unload_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<(), String> {
+        let source = self.world_source(dimension).ok_or_else(|| {
+            format!("no custom world source registered for `{dimension}`")
+        })?;
+        source.unload_chunk(dimension, x, z)
+    }
+
     /// 安装红石中间件（归属插件，`remove_plugin` 时自动移除）。
     pub fn add_redstone_middleware(&self, plugin: &PluginId, middleware: Arc<dyn RedstoneMiddleware>) {
         self.write_engines()
@@ -298,7 +425,8 @@ impl CoreSdk {
     // ── 回滚 ──
 
     /// 移除插件在 Core SDK 中的全部注册：行为槽声明（并重新拍平）、红石中间件、
-    /// 由该插件切换的红石/区块引擎（回退参考引擎）与熔炉批处理器（恢复默认）。
+    /// 由该插件切换的红石/区块引擎（回退参考引擎）、熔炉批处理器（恢复默认）
+    /// 与自定义世界。
     ///
     /// 返回移除的注册项数量（注册表条目按只追加语义保留，不计入）。
     pub fn remove_plugin(&self, plugin: &PluginId) -> usize {
@@ -328,7 +456,7 @@ impl CoreSdk {
         removed
     }
 
-    /// 清空行为槽与红石中间件（退出清理兜底）。
+    /// 清空行为槽、红石中间件与自定义世界（退出清理兜底）。
     pub fn clear_runtime(&self) {
         {
             let mut registry = self.lock_behaviors();

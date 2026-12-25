@@ -12,6 +12,7 @@
 //! - [`schedule`]：tick 阶段、系统描述符（数据访问声明）、阶段栅栏与延迟命令队列；
 //! - [`registry`]：命名空间键注册表、只追加 [`RawId`] 与不可变快照；
 //! - [`engine`]：可替换引擎槽（兼容档/差分测试/回退）、行为槽与伤害管线；
+//! - [`world`]：多世界契约（维度描述、同步区块操作模式与插件自定义世界源）；
 //! - [`budget`]：每插件 tick/热事件预算与看门狗计数；
 //! - [`paths`]：每插件数据/配置目录。
 //!
@@ -29,6 +30,7 @@ pub mod plugin;
 pub mod registry;
 pub mod schedule;
 pub mod service;
+pub mod world;
 
 pub use budget::PluginBudget;
 pub use engine::{
@@ -58,3 +60,4 @@ pub use schedule::{
     SystemDescriptor, SystemId, TickReport,
 };
 pub use service::ServiceRegistry;
+pub use world::{WorldChunkMode, WorldDescriptor, WorldSource};

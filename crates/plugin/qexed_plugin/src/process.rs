@@ -30,9 +30,9 @@
 //! - status：`0` 成功，`1` 失败（负载为 UTF-8 错误信息）
 //! - stdin/stdout 只承载协议帧，日志/错误写 stderr；单连接串行处理并回显 `seq`
 //!
-//! 种子与维度在每个 GenerateChunk 请求中携带，来自宿主环境变量
+//! 种子在每个 GenerateChunk 请求中携带；维度默认来自宿主环境变量
 //! `QEXED_WORLD_SEED`（默认 `12345`）与 `QEXED_WORLD_DIMENSION`（默认
-//! `minecraft:overworld`）。
+//! `minecraft:overworld`），`ChunkSource::generate_chunk_in` 会按请求维度覆盖后者。
 
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -388,12 +388,10 @@ impl ProcessChunkSource {
             }
         }
     }
-}
 
-impl ChunkSource for ProcessChunkSource {
-    fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+    fn generate_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
         let response = self.send(|seq| {
-            encode_generate_request(seq, self.config.seed, &self.config.dimension, x, z)
+            encode_generate_request(seq, self.config.seed, dimension, x, z)
         })?;
         if response.is_ok() {
             Ok(response.body)
@@ -405,6 +403,18 @@ impl ChunkSource for ProcessChunkSource {
                 message
             })
         }
+    }
+}
+
+impl ChunkSource for ProcessChunkSource {
+    /// 旧接口：使用配置的默认维度（`QEXED_WORLD_DIMENSION`）。
+    fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        self.generate_in(&self.config.dimension, x, z)
+    }
+
+    /// 多世界接口：每个 GenerateChunk 请求携带调用方指定的维度。
+    fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        self.generate_in(dimension, x, z)
     }
 }
 

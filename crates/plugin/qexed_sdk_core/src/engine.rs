@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use qexed_kernel::{
     BlockPos, ChunkSource, DifferentialOutcome, EngineMode, EngineSlot, PathPlanner, PathRequest,
-    PluginId, RedstoneEngine, RedstoneMiddleware, RedstoneRegion,
+    PluginId, RedstoneEngine, RedstoneMiddleware, RedstoneRegion, WorldDescriptor, WorldSource,
 };
+
+use crate::error::CoreError;
 
 /// 默认区块生成引擎（未安装真实实现时返回错误）。
 #[derive(Debug, Default, Clone, Copy)]
@@ -38,6 +40,13 @@ impl PathPlanner for NoopPathPlanner {
     }
 }
 
+/// 插件注册的自定义世界（同步区块操作契约）。
+struct RegisteredWorld {
+    owner: PluginId,
+    descriptor: WorldDescriptor,
+    source: Arc<dyn WorldSource>,
+}
+
 /// 引擎服务集合。
 pub struct EngineHub {
     chunk: EngineSlot<dyn ChunkSource>,
@@ -47,6 +56,7 @@ pub struct EngineHub {
     chunk_fallback_owner: Option<PluginId>,
     redstone_middlewares: Vec<(PluginId, Arc<dyn RedstoneMiddleware>)>,
     redstone_owner: Option<PluginId>,
+    worlds: Vec<RegisteredWorld>,
 }
 
 impl EngineHub {
@@ -67,6 +77,7 @@ impl EngineHub {
             chunk_fallback_owner: None,
             redstone_middlewares: Vec::new(),
             redstone_owner: None,
+            worlds: Vec::new(),
         }
     }
 
@@ -163,6 +174,67 @@ impl EngineHub {
         self.path.activate_fallback()
     }
 
+    // ── 插件自定义世界 ──
+
+    /// 注册插件自定义世界：要求维度非空、未重复注册且为同步区块操作模式。
+    pub fn register_world(
+        &mut self,
+        plugin: PluginId,
+        descriptor: WorldDescriptor,
+        source: Arc<dyn WorldSource>,
+    ) -> Result<(), CoreError> {
+        if descriptor.dimension.trim().is_empty() {
+            return Err(CoreError::InvalidWorld(
+                "world dimension must not be empty".to_string(),
+            ));
+        }
+        if !descriptor.is_synchronous() {
+            return Err(CoreError::InvalidWorld(format!(
+                "custom world `{}` must use WorldChunkMode::Synchronous",
+                descriptor.dimension
+            )));
+        }
+        if self
+            .worlds
+            .iter()
+            .any(|world| world.descriptor.dimension == descriptor.dimension)
+        {
+            return Err(CoreError::InvalidWorld(format!(
+                "world `{}` is already registered",
+                descriptor.dimension
+            )));
+        }
+        self.worlds.push(RegisteredWorld {
+            owner: plugin,
+            descriptor,
+            source,
+        });
+        Ok(())
+    }
+
+    /// 注销指定维度的自定义世界；返回是否存在并已移除。
+    pub fn unregister_world(&mut self, dimension: &str) -> bool {
+        let before = self.worlds.len();
+        self.worlds.retain(|world| world.descriptor.dimension != dimension);
+        self.worlds.len() != before
+    }
+
+    /// 已注册的插件自定义世界描述（按注册顺序）。
+    pub fn registered_worlds(&self) -> Vec<WorldDescriptor> {
+        self.worlds
+            .iter()
+            .map(|world| world.descriptor.clone())
+            .collect()
+    }
+
+    /// 查询指定维度的插件自定义世界源。
+    pub fn world_source(&self, dimension: &str) -> Option<Arc<dyn WorldSource>> {
+        self.worlds
+            .iter()
+            .find(|world| world.descriptor.dimension == dimension)
+            .map(|world| world.source.clone())
+    }
+
     /// 推进一个红石区域：中间件过滤/观测 → 当前红石引擎。
     pub fn tick_redstone(&self, region: &mut RedstoneRegion) {
         for (_, middleware) in &self.redstone_middlewares {
@@ -217,6 +289,9 @@ impl EngineHub {
             }
             removed += 1;
         }
+        let before_worlds = self.worlds.len();
+        self.worlds.retain(|world| &world.owner != plugin);
+        removed += before_worlds - self.worlds.len();
         removed
     }
 
@@ -235,6 +310,7 @@ impl EngineHub {
                 self.chunk.activate_fallback();
             }
         }
+        self.worlds.clear();
     }
 }
 

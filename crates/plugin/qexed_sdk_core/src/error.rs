@@ -20,6 +20,9 @@ pub enum CoreError {
     /// 内核错误（如服务缺失）。
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    /// 自定义世界注册非法（空维度、重复维度或非同步区块模式）。
+    #[error("invalid world registration: {0}")]
+    InvalidWorld(String),
 }
 
 impl From<CoreError> for KernelError {

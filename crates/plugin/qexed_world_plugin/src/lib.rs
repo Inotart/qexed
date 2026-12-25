@@ -5,6 +5,10 @@
 //!
 //! - 默认配置：`minecraft:normal` 世界预设、`minecraft:overworld` 维度、
 //!   seed `12345`、随 crate 内嵌的官方 26.4.1 数据包（`VanillaData::bundled`）；
+//! - 多维度：`ChunkSource::generate_chunk` 使用 `WorldConfig.dimension`（默认主世界），
+//!   `ChunkSource::generate_chunk_in` 按请求维度惰性创建并缓存 `World`
+//!   （`minecraft:overworld` / `minecraft:the_nether` / `minecraft:the_end`，短名自动补
+//!   `minecraft:` 前缀）；`worlds()` 声明三维度描述；
 //! - 可通过 `QEXED_WORLD_SEED` / `QEXED_WORLD_PRESET` / `QEXED_WORLD_DIMENSION` /
 //!   `QEXED_WORLD_DATA` 覆盖；
 //! - 生成的区块载荷为 26.4.1 命名 NBT（`DataVersion=5141`，`status=minecraft:full`），
@@ -14,11 +18,12 @@
 //!   本插件提供的原版地形；本插件也可通过 [`VanillaChunkSource::set_hook`] 安装
 //!   `qexed_world::ChunkGenerationHook`。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use qexed_kernel::{
-    ChunkSource, EngineMode, KernelError, Plugin, PluginContext, PluginManifest,
+    ChunkSource, EngineMode, KernelError, Plugin, PluginContext, PluginManifest, WorldDescriptor,
 };
 use qexed_nbt::{Tag, to_vec_canonical};
 use qexed_sdk_core::CoreSdk;
@@ -42,7 +47,8 @@ pub struct WorldConfig {
     pub seed: i64,
     /// 世界预设 id（默认 `minecraft:normal`）。
     pub preset: String,
-    /// 维度 id（默认 `minecraft:overworld`）。
+    /// 默认维度 id（默认 `minecraft:overworld`），供 `ChunkSource::generate_chunk` 使用；
+    /// `ChunkSource::generate_chunk_in` 可按请求切换到其他维度。
     pub dimension: String,
     /// 覆盖数据包根目录（默认使用 `VanillaData::bundled()`）。
     pub data_root: Option<PathBuf>,
@@ -103,11 +109,14 @@ impl WorldConfig {
     }
 }
 
-/// 惰性初始化的原版地形状态。
+/// 惰性初始化的原版地形状态（按维度缓存 `World`）。
 struct VanillaState {
     /// 数据包以 `Box::leak` 固定为 `'static`，供 `World<'static>` 安全持有。
     data: &'static VanillaData,
-    world: Mutex<World<'static>>,
+    /// 解析后的密度函数，首次创建任意维度 `World` 时复用。
+    parsed: ParsedDensityFunctions,
+    /// 维度 id -> 该维度的原版世界生成器（首次请求时创建）。
+    worlds: Mutex<HashMap<String, World<'static>>>,
 }
 
 /// `qexed_world` 的 `ChunkSource` 适配器（`Clone` 共享同一份世界状态）。
@@ -146,9 +155,9 @@ impl VanillaChunkSource {
         DATA_VERSION
     }
 
-    /// 立即初始化数据包与地形规则（默认首次生成区块时惰性完成）。
+    /// 立即初始化数据包、密度函数与默认维度地形规则（默认首次生成区块时惰性完成）。
     pub fn initialize(&self) -> Result<(), String> {
-        self.state().map(|_| ())
+        self.with_world(&self.config.dimension, |_, _| Ok(()))
     }
 
     /// 数据包只读引用（初始化后可用）。
@@ -186,18 +195,51 @@ impl VanillaChunkSource {
                 ));
                 let parsed = ParsedDensityFunctions::load(data)
                     .map_err(|err| format!("parse density functions: {err}"))?;
-                let world = World::new(
+                Ok(VanillaState {
                     data,
-                    &parsed,
-                    self.config.seed,
-                    &self.config.preset,
-                    &self.config.dimension,
-                )
-                .map_err(|err| format!("init vanilla world: {err}"))?;
-                Ok(VanillaState { data, world: Mutex::new(world) })
+                    parsed,
+                    worlds: Mutex::new(HashMap::new()),
+                })
             })
             .as_ref()
             .map_err(|err| err.clone())
+    }
+
+    /// 把 `overworld` 等短名规范化为 `minecraft:overworld`。
+    fn normalize_dimension(dimension: &str) -> String {
+        let dimension = dimension.trim();
+        if dimension.contains(':') {
+            dimension.to_string()
+        } else {
+            format!("minecraft:{dimension}")
+        }
+    }
+
+    /// 按维度取（或惰性创建）世界生成器并在同一把锁内执行生成。
+    fn with_world<R>(
+        &self,
+        dimension: &str,
+        f: impl FnOnce(&mut World<'static>, &'static VanillaData) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let state = self.state()?;
+        let dimension = Self::normalize_dimension(dimension);
+        let mut worlds = state.worlds.lock().unwrap_or_else(|err| err.into_inner());
+        if !worlds.contains_key(&dimension) {
+            let world = World::new(
+                state.data,
+                &state.parsed,
+                self.config.seed,
+                &self.config.preset,
+                &dimension,
+            )
+            .map_err(|err| format!("init vanilla world `{dimension}`: {err}"))?;
+            worlds.insert(dimension.clone(), world);
+        }
+        let world = worlds
+            .get_mut(&dimension)
+            .expect("world was inserted immediately above");
+        self.apply_hook(world);
+        f(world, state.data)
     }
 
     fn apply_hook(&self, world: &mut World<'_>) {
@@ -217,25 +259,60 @@ fn encode_chunk(data: &VanillaData, chunk: &Chunk) -> Result<Vec<u8>, String> {
 
 impl ChunkSource for VanillaChunkSource {
     fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
-        let state = self.state()?;
-        let mut world = state.world.lock().unwrap_or_else(|err| err.into_inner());
-        self.apply_hook(&mut world);
-        let chunk = world.generate_chunk(x, z).map_err(|err| err.to_string())?;
-        encode_chunk(state.data, &chunk)
+        self.generate_chunk_in(&self.config.dimension, x, z)
     }
 
     /// 走完整原版流水线：目标及其 3×3 邻域地形 + 生物群系特征装饰。
     fn generate_chunks(&self, targets: &[(i32, i32)]) -> Result<Vec<Vec<u8>>, String> {
-        let state = self.state()?;
-        let mut world = state.world.lock().unwrap_or_else(|err| err.into_inner());
-        self.apply_hook(&mut world);
-        let chunks = world
-            .generate_chunks(targets)
-            .map_err(|err| err.to_string())?;
-        chunks
+        self.generate_chunks_in(&self.config.dimension, targets)
+    }
+
+    /// 按请求维度生成单个区块；维度在首次使用时惰性初始化并缓存。
+    fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        self.with_world(dimension, |world, data| {
+            let chunk = world.generate_chunk(x, z).map_err(|err| err.to_string())?;
+            encode_chunk(data, &chunk)
+        })
+    }
+
+    /// 按请求维度批量生成区块（完整原版流水线）。
+    fn generate_chunks_in(
+        &self,
+        dimension: &str,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        self.with_world(dimension, |world, data| {
+            let chunks = world
+                .generate_chunks(targets)
+                .map_err(|err| err.to_string())?;
+            chunks
+                .iter()
+                .map(|chunk| encode_chunk(data, chunk))
+                .collect()
+        })
+    }
+
+    /// 声明原版世界预设可生成的三主维度（以及配置中额外的默认维度）。
+    fn worlds(&self) -> Vec<WorldDescriptor> {
+        let preset = self.config.preset.clone();
+        let mut worlds = vec![
+            WorldDescriptor::vanilla("minecraft:overworld", preset.clone(), -64, 384, 63),
+            WorldDescriptor::vanilla("minecraft:the_nether", preset.clone(), 0, 256, 32),
+            WorldDescriptor::vanilla("minecraft:the_end", preset.clone(), 0, 256, 0),
+        ];
+        let default = Self::normalize_dimension(&self.config.dimension);
+        if !worlds.iter().any(|world| world.dimension == default) {
+            worlds.push(WorldDescriptor::vanilla(default, preset, -64, 384, 63));
+        }
+        worlds
+    }
+
+    /// 是否支持指定维度（短名按 `minecraft:` 规范化）。
+    fn supports_dimension(&self, dimension: &str) -> bool {
+        let dimension = Self::normalize_dimension(dimension);
+        self.worlds()
             .iter()
-            .map(|chunk| encode_chunk(state.data, chunk))
-            .collect()
+            .any(|world| world.dimension == dimension)
     }
 }
 
