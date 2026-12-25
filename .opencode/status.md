@@ -179,3 +179,10 @@
 - 提交/推送：代码 `e7b4eee97` + 文档 `8b9b5c4f9` 均已推送 `origin/r1`，工作树干净。
 - 限制：Play 层多世界（登录维度、`respawn` 参数化、维度区块键/存档布局/玩家 Dimension、传送门/切维度命令）尚未实现；下界地形约 0.92% 方块差异待对齐；自定义世界尚未接入 Play 会话。
 - 当前状态（2026-12-25）：M23 全部完成并验证，无未完成 TODO、无阻塞；下一步候选 M24 Play 层多世界。
+
+## M24（创建临时世界，2026-12-25）
+
+- 内核：`WorldPersistence::{Persistent,Temporary}`、`WorldDescriptor::temporary`、`WorldCreateRequest`（`custom`/`temporary`/`generated_from`/`with_source`）。
+- SDK：`EngineHub::create_world` + `CoreSdk::create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；临时世界可无 `WorldSource`，生成走区块引擎（`generator_dimension`，缺省世界维度），区块保存仅驻留宿主内存，删除/卸载/插件清理时丢弃；持久世界缺源、异步模式、重复维度、非临时描述符等返回 `CoreError::InvalidWorld`；`supports_dimension` 覆盖临时世界。
+- 验证：kernel 21 passed、sdk_core 11+5 passed、workspace 132 套件 0 failed、bench 8 项 `STRICT_OK`。代码 `7c95c2001` 已推送 `origin/r1`。
+- 状态：全部完成，无未完成 TODO、无阻塞；下一步候选 M25 Play 层多世界或下界表面特征对齐。

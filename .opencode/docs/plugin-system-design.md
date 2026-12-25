@@ -1388,3 +1388,44 @@ core.register_world(
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 个 `test result: ok`、0 failed（日志 `%TEMP%\opencode\qexed_test_workspace_m23.log`）。
 - `qexed_bench all --strict`（release）8 项全 `STRICT_OK`（日志 `%TEMP%\opencode\bench_m23.log`）。
 - 代码提交 `e7b4eee97` 已推送 `origin/r1`。
+
+## 28. 创建主动请求：临时世界与自定义世界生命周期（M24，2026-12-25）
+
+在 M23 多世界契约之上补齐「创建临时世界等主动请求」，让插件在本 Layer 内自行创建/销毁/重置世界；仍不涉及 Play 层会话。
+
+### 28.1 世界描述与请求（`qexed_kernel`）
+
+- `WorldPersistence::{Persistent, Temporary}`：`Temporary` 表示仅驻留宿主内存，删除/卸载即丢弃，不保留宿主侧数据。
+- `WorldDescriptor` 新增 `persistence` 字段，新增构造器 `WorldDescriptor::temporary(dimension, preset)`（`custom = true`、默认 -64..320、海平面 63、同步区块模式、`Temporary`），builder `with_persistence(...)` 与查询 `is_temporary()`；`vanilla`/`custom` 默认 `Persistent`。
+- 新增 `WorldCreateRequest { descriptor, source: Option<Arc<dyn WorldSource>>, generator_dimension: Option<String> }`：
+  - `WorldCreateRequest::custom(descriptor, source)`：持久自定义世界，必须提供同步 `WorldSource`；
+  - `WorldCreateRequest::temporary(descriptor)`：临时世界，`source` 可为空 —— 生成走当前区块引擎（`generator_dimension`，缺省为世界自身维度），`save_chunk` 写入宿主内存，`unload_chunk`/`delete_world`/插件清理丢弃；
+  - builder `generated_from(dimension)` / `with_source(source)`。
+
+### 28.2 EngineHub / CoreSdk
+
+- `EngineHub::create_world(plugin, request) -> Result<WorldDescriptor, CoreError>`：校验维度非空、未重复、描述符 `Synchronous`；`Persistent` 无 `source` 返回 `CoreError::InvalidWorld`；`Temporary` 自动附带宿主内存区块存储 `Mutex<HashMap<(i32, i32), Vec<u8>>>`。
+- `CoreSdk` 新增：`create_world`、`create_temporary_world`（要求描述符为 `Temporary`）、`delete_world`（注销自定义或临时世界，临时内存区块随注册丢弃）、`reset_temporary_world(dimension)`（清空该临时世界全部内存区块并返回数量；非临时或未注册报错）。
+- 路由：`generate_chunk_in`/`generate_chunks_in` 对临时世界无 `source` 时委托当前区块引擎按 `generator_dimension` 生成；`load_chunk` 先读宿主内存再询问自定义源；`save_chunk` 对临时世界只写宿主内存（不落源）；`unload_chunk` 丢弃内存副本并通知自定义源；`supports_dimension` 覆盖已注册临时世界。
+- 生命周期：`remove_plugin` 计入并移除归属插件的全部自定义/临时世界，`clear_runtime` 清空；`unregister_world`/`delete_world` 删除后维度回落到区块引擎（若无该维度由引擎报错）。
+
+### 28.3 示例
+
+```rust
+// 临时副本世界：地形复用原版主世界生成，编辑只进宿主内存，赛后删除。
+let desc = WorldDescriptor::temporary("acme:arena", "minecraft:normal").with_bounds(0, 256, 64);
+core.create_temporary_world(ctx.id(), desc)?;
+let layout = core.generate_chunk_in("acme:arena", 0, 0)?;      // 走区块引擎 overworld（或 generated_from 指定）
+core.save_chunk("acme:arena", 0, 0, &edited_nbt)?;              // 仅宿主内存
+let reloaded = core.load_chunk("acme:arena", 0, 0)?;            // Some(edited_nbt)
+core.reset_temporary_world("acme:arena")?;                       // 清空内存区块（重开一局）
+core.delete_world("acme:arena");                                 // 注销并丢弃
+```
+
+### 28.4 验证
+
+- `cargo test -p qexed_kernel`：21 passed（含 `world::tests::create_request_constructors_and_builders` 与 `descriptor_constructors_and_builders` 临时/持久断言）。
+- `cargo test -p qexed_sdk_core`：11 单测 + `core_sdk` 5 passed（`facade_temporary_world_lifecycle_and_host_memory_storage`：无源临时世界走引擎生成 + 内存保存/读取/重置、基于自定义源的临时世界 `save` 不落源且 `unload` 通知源、`create_temporary_world` 便捷入口、持久缺源/异步/重复/非临时入口校验、插件移除清理）。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）132 套件 0 failed（日志 `%TEMP%\opencode\qexed_test_workspace_m24.log`）。
+- `qexed_bench all --strict`（release）8 项全 `STRICT_OK`（日志 `%TEMP%\opencode\bench_m24.log`）。
+- 代码提交 `7c95c2001` 已推送 `origin/r1`。

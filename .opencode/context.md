@@ -107,4 +107,13 @@
 - 验证证据：`cargo test -p qexed_kernel` 20 passed；`cargo test -p qexed_sdk_core` 11 单测 + `core_sdk` 4 passed；`cargo test -p qexed_world_plugin`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）5 passed（下界/末地与直接 World 逐字节一致；进程插件下界请求返回非空气下界区块）；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m23.log`）；`qexed_bench all --strict` 8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m23.log`）。
 - 提交/推送：代码 `e7b4eee97` + 文档 `8b9b5c4f9` 均已推送 `origin/r1`，工作树干净。
 - 已知限制：Play 层仍单主世界（登录维度、`respawn`、set_time clock、`PlayWorld` 区块键无维度、`<save>/region`、玩家 NBT 无 Dimension）；下界生成仍有约 0.92% 方块差异；自定义世界仅插件/内核层可用，未接入 Play 会话与网络切维度。
-- 下一步候选（未开始）：M24 Play 层多世界（PlayWorld 维度键/存档维度化/登录与 respawn 参数化/切维度命令）或下界表面特征对齐。当前无未完成 TODO、无阻塞。
+- 下一步候选（未开始）：M25 Play 层多世界（PlayWorld 维度键/存档维度化/登录与 respawn 参数化/切维度命令）或下界表面特征对齐。当前无未完成 TODO、无阻塞。
+
+## M24（创建临时世界与自定义世界生命周期，2026-12-25）
+
+- 用户请求：「我们还有创建临时世界等请求」→ 在 M23 多世界契约上补齐创建/删除/重置世界。
+- 内核 `qexed_kernel::world`：`WorldPersistence::{Persistent,Temporary}`；`WorldDescriptor.persistence` + `temporary()`/`with_persistence`/`is_temporary`；`WorldCreateRequest { descriptor, source: Option<Arc<dyn WorldSource>>, generator_dimension }`（`custom`/`temporary`/`generated_from`/`with_source`）；`qexed_kernel` 根 re-export。
+- `EngineHub::create_world`：校验空维度/重复/必须 Synchronous、持久世界必须带源（`CoreError::InvalidWorld`）；临时世界自动带宿主内存 `Mutex<HashMap<(i32,i32),Vec<u8>>>`；`unregister_world`/`remove_plugin`/`clear_runtime` 清空。
+- `CoreSdk`：`create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；`generate_*_in` 对无源临时世界委托区块引擎按 `generator_dimension` 生成；`load_chunk` 先内存后源；`save_chunk` 临时世界只写内存；`unload_chunk` 清内存并通知源；`supports_dimension` 覆盖临时世界。
+- 验证：`cargo test -p qexed_kernel` 21 passed；`cargo test -p qexed_sdk_core` 11+5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed；`qexed_bench all --strict` 8 项 `STRICT_OK`。代码提交 `7c95c2001`，文档随后提交，均推送 `origin/r1`。
+- 限制不变：临时/自定义世界仅插件/内核层可用，Play 层仍单主世界。

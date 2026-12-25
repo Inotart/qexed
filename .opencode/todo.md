@@ -260,3 +260,11 @@
 - [x] S23.3.1: VanillaChunkSource 按维度惰性缓存 World 并声明三主维度描述（overworld -64/384/63、the_nether 0/256/32、the_end 0/256/0），短名规范化；ProcessChunkSource::generate_chunk_in 按请求传维度；`vanilla_chunk_source_generates_all_three_vanilla_dimensions` 与真实进程插件下界测试通过
 ### T23.4: 测试、文档与验证 | status: completed
 - [x] S23.4.1: 新增内核/SDK/原版/进程多世界测试；`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 132 套件 0 failed、`qexed_bench all --strict` 8 项 STRICT_OK；同步设计文档 §27 与 `.opencode/` 状态；代码提交 `e7b4eee97` 与文档提交已推送 `origin/r1`
+
+## M24: 创建临时世界与自定义世界生命周期 | status: completed
+### T24.1: 世界描述、请求与生命周期模型（内核） | status: completed
+- [x] S24.1.1: qexed_kernel 新增 `WorldPersistence::{Persistent,Temporary}`、`WorldDescriptor::temporary`/`with_persistence`/`is_temporary`、`WorldCreateRequest`（`custom`/`temporary`/`generated_from`/`with_source`）；`world::tests` 覆盖
+### T24.2: EngineHub / CoreSdk 创建、删除、重置 | status: completed
+- [x] S24.2.1: `EngineHub::create_world` 校验并支持临时世界宿主内存存储；`CoreSdk` 新增 `create_world`/`create_temporary_world`/`delete_world`/`reset_temporary_world`；`supports_dimension` 覆盖临时世界；`facade_temporary_world_lifecycle_and_host_memory_storage` 通过
+### T24.3: 测试、文档与验证 | status: completed
+- [x] S24.3.1: `cargo test -p qexed_kernel` 21 passed、`cargo test -p qexed_sdk_core` 11+5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）132 套件 0 failed；`qexed_bench all --strict` 8 项 STRICT_OK；同步设计文档 §28 与 `.opencode/` 状态并推送
