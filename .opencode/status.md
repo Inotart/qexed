@@ -169,3 +169,12 @@
 - 验证：`cargo test -p qexed_play_world`（lib 20 + `chunk_streaming` 2 + `play_world` 2 + `m22_gameplay` 3 全 passed）；`cargo test -p qexed_world --lib region_roundtrip` 1 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 `test result: ok`、0 failed（含 `play_break_place` 3 passed 与进程插件二进制测试，日志 `%TEMP%\opencode\qexed_test_workspace.log`）；`VerifyPlayPacket` 对 M22 导出帧 `VERIFIED_ALL:41`；`qexed_bench all --strict` 8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m22_final.log`）。
 - 已知简化/限制：仅生存模式放置消耗物品；`player_action` 4/5 丢弃未回 `block_changed_ack`；死亡消息为字面量 `"<name> died"`；放置仅允许空气目标；仅 `/kill` 或坠落/虚空伤害致死；`ClientboundSetTimePacket.STREAM_CODEC` 需 `world_clock` 注册表，`VerifyPlayPacket` 未直接解码该包，改用官方基准字节样本校准；合成/熔炉/红石/实体/WASM 插件/多世界留后续里程碑。
 - M22 推送状态（2026-12-25）：qexed 提交 `6a44df22b` 已推送至 `origin/r1`（同时补推此前 3 个本地提交 `07aaf998f`/`b73485f7b`/`3261678f8`）；GPL 插件仓库 `5246ff7` 已推送至 `origin/main`。工作树干净。
+
+## M23（插件与内核层多世界，维度感知 ChunkSource + 自定义同步世界）
+
+- 内核：新增 `qexed_kernel::world`（`WorldDescriptor`/`WorldChunkMode`/`WorldSource`）；`ChunkSource` 增加默认方法 `generate_chunk_in`/`generate_chunks_in`/`worlds`/`supports_dimension`，旧引擎零改动。
+- Core SDK：`register_world`/`unregister_world`/`registered_worlds`/`world_source`/`worlds`/`world`/`supports_dimension`/`generate_chunk_in`/`generate_chunks_in`/`load_chunk`/`save_chunk`/`unload_chunk`；自定义同步世界优先于区块引擎，归属插件在 `remove_plugin`/`clear_runtime` 清理；`CoreError::InvalidWorld` 拒绝空维度、重复维度与 `Asynchronous` 描述符。
+- 原版：`VanillaChunkSource` 按维度惰性缓存 `World<'static>`（共享数据包与密度函数），声明 overworld/the_nether/the_end 描述；`ProcessChunkSource::generate_chunk_in` 按请求维度发送 `GenerateChunk` 帧（协议 v1 不变）。
+- 验证：`cargo test -p qexed_kernel` 20 passed；`cargo test -p qexed_sdk_core` 11+4 passed；`cargo test -p qexed_world_plugin`（真实进程插件二进制）5 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 套件 0 failed；`qexed_bench all --strict` 8 项 `STRICT_OK`。
+- 提交/推送：代码 `e7b4eee97` 已推送 `origin/r1`；文档/状态提交随后推送。
+- 限制：Play 层多世界（登录维度、`respawn` 参数化、维度区块键/存档布局/玩家 Dimension、传送门/切维度命令）尚未实现；下界地形约 0.92% 方块差异待对齐；自定义世界尚未接入 Play 会话。

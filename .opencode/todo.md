@@ -250,3 +250,13 @@
 ### T22.6: 回归测试、端到端验证与文档 | status: completed
 - [x] S22.6.1: 新增单测/集成测试（背包/聊天/命令/挖掘/生存/死亡重生/玩家与区块持久化）；保持 `play_world.rs`/`chunk_streaming.rs`/`play_break_place.rs` 零回归
 - [x] S22.6.2: 运行 `cargo check --workspace --all-targets`、`cargo test --workspace`（含进程插件二进制）、`qexed_bench all --strict`、官方 codec 校验；同步 `.opencode/` 文档并提交
+
+## M23: 插件与内核层多世界（维度感知 ChunkSource + 自定义世界） | status: completed
+### T23.1: 内核多世界契约 | status: completed
+- [x] S23.1.1: qexed_kernel 新增 world 模块（WorldDescriptor、WorldChunkMode、WorldSource 同步区块操作契约）；ChunkSource 增加默认维度感知方法 generate_chunk_in/generate_chunks_in/worlds/supports_dimension（`world::tests` + `engine::tests::chunk_source_dimension_defaults_and_multi_world_override` 通过）
+### T23.2: Core SDK 多世界路由与自定义世界 | status: completed
+- [x] S23.2.1: EngineHub/CoreSdk 支持 register_world/unregister_world/registered_worlds/worlds/world/world_source/generate_chunk_in/generate_chunks_in/load_chunk/save_chunk/unload_chunk；remove_plugin/clear_runtime 清理归属世界；`CoreError::InvalidWorld` 校验空维度/重复/非同步；`facade_multi_world_routing_and_custom_world_rollback` 通过
+### T23.3: 原版与进程插件多维度 | status: completed
+- [x] S23.3.1: VanillaChunkSource 按维度惰性缓存 World 并声明三主维度描述（overworld -64/384/63、the_nether 0/256/32、the_end 0/256/0），短名规范化；ProcessChunkSource::generate_chunk_in 按请求传维度；`vanilla_chunk_source_generates_all_three_vanilla_dimensions` 与真实进程插件下界测试通过
+### T23.4: 测试、文档与验证 | status: completed
+- [x] S23.4.1: 新增内核/SDK/原版/进程多世界测试；`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 132 套件 0 failed、`qexed_bench all --strict` 8 项 STRICT_OK；同步设计文档 §27 与 `.opencode/` 状态；代码提交 `e7b4eee97` 与文档提交已推送 `origin/r1`

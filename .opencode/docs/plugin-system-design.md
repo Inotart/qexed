@@ -1323,3 +1323,68 @@ pub trait RedstoneMiddleware: Send + Sync {
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 个 `test result: ok`、0 failed（含进程插件二进制环境、`play_break_place` 3 passed、`qexed_server` 启动、54 协议回归；日志 `%TEMP%\opencode\qexed_test_workspace.log`）。
 - `VerifyPlayPacket` 对 `QEXED_PLAY_WORLD_DUMP_DIR` 导出的 M22 帧逐一解码：`VERIFIED_ALL:41`（含 `system_chat` 文本内容、`set_cursor_item` 0/12 diamond、`set_experience`、`set_health` 等）。
 - `qexed_bench all --strict`（release）8 项全 `STRICT_OK`（日志 `%TEMP%\opencode\bench_m22_final.log`）。
+
+## 27. 插件与内核层多世界（M23，2026-12-25）
+
+在插件与内核层支持多维度/多世界，并允许插件定义「全区块操作同步」的自定义世界。Play 层（登录维度、`respawn`、存档目录与玩家维度字段）仍保持主世界单世界模型，留待后续里程碑。
+
+### 27.1 内核多世界契约（`qexed_kernel`）
+
+- 新增 `world` 模块：
+  - `WorldDescriptor { dimension, preset, min_y, height, sea_level, custom, chunk_mode }`，构造器 `vanilla(dimension, preset, min_y, height, sea_level)` 与 `custom(dimension, preset)`（默认 -64..320、海平面 63、同步模式），builder `with_bounds` / `with_chunk_mode`，`is_synchronous()`。
+  - `WorldChunkMode::{Synchronous, Asynchronous}`：`Synchronous` 表示生成/读取/保存/卸载在调用返回前完成，无后台队列。
+  - `WorldSource: Send + Sync`：插件自定义世界的同步区块操作契约 —— `generate_chunk(dimension, x, z)`、`generate_chunks(dimension, targets)`（默认逐块）、`load_chunk`（默认 `Ok(None)`）、`save_chunk`/`unload_chunk`（默认空操作）。
+- `ChunkSource` 保持旧方法不变，新增带默认实现的方法（所有旧引擎零改动可用）：
+  - `generate_chunk_in(dimension, x, z)` / `generate_chunks_in(dimension, targets)` 默认转发到旧方法；
+  - `worlds() -> Vec<WorldDescriptor>` 默认空；`supports_dimension(dimension)` 默认按 `worlds()` 判断，未声明世界时接受任意维度。
+
+### 27.2 Core SDK 多世界路由与自定义世界（`qexed_sdk_core`）
+
+- `EngineHub`/`CoreSdk` 新增：
+  - `register_world(&PluginId, WorldDescriptor, Arc<dyn WorldSource>) -> Result<(), CoreError>`：校验维度非空、不重复、且描述符必须为 `Synchronous`（否则 `CoreError::InvalidWorld`）；记录归属插件，`remove_plugin` 自动注销，`clear_runtime` 清空。
+  - `unregister_world(dimension) -> bool`、`registered_worlds()`、`world_source(dimension)`。
+  - `worlds()`：已注册自定义世界优先，其后为当前区块引擎声明的世界（按维度去重）；当前引擎未声明世界时补充回退引擎声明（例如进程插件回退到原版三维度）。
+  - `world(dimension)`、`supports_dimension(dimension)`。
+  - `generate_chunk_in` / `generate_chunks_in`：自定义世界源优先，否则路由到当前区块引擎的维度感知方法。
+  - `load_chunk` / `save_chunk` / `unload_chunk`：同步调用自定义世界源；无自定义世界源时返回错误（引擎提供的维度不隐式落盘）。
+- 自定义同步世界示例：
+
+```rust
+struct ArenaWorld;
+impl WorldSource for ArenaWorld {
+    fn generate_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        Ok(vec![/* 26.4.1 命名 NBT 区块载荷 */])
+    }
+}
+
+let core = ctx.require::<CoreSdk>()?;
+core.register_world(
+    ctx.id(),
+    WorldDescriptor::custom("acme:arena", "acme:arena").with_bounds(0, 256, 64),
+    Arc::new(ArenaWorld),
+)?;
+// 其他插件随后可调用：
+// core.generate_chunk_in("acme:arena", x, z)
+// core.generate_chunks_in("acme:arena", &[(x, z), ...])
+// core.save_chunk("acme:arena", x, z, &nbt) / core.load_chunk(...) / core.unload_chunk(...)
+```
+
+### 27.3 原版与外部进程插件多维度
+
+- `VanillaChunkSource`：`VanillaState` 持有共享 `VanillaData`、解析后的 `ParsedDensityFunctions` 与 `Mutex<HashMap<String, World<'static>>>`；`generate_chunk_in` 按请求维度惰性创建并缓存 `World`（短名自动补 `minecraft:` 前缀），`generate_chunk`/`generate_chunks` 使用 `WorldConfig.dimension` 默认维度保持不变；`worlds()` 声明 `minecraft:overworld`（-64/384/63）、`minecraft:the_nether`（0/256/32）、`minecraft:the_end`（0/256/0）；`supports_dimension` 按规范化维度匹配。
+- `ProcessChunkSource`：`GenerateChunk` 帧原本就携带 `u16 dim_len + UTF-8 dimension`；`generate_chunk_in` 现按调用方请求维度编码请求，旧 `generate_chunk` 仍使用 `QEXED_WORLD_DIMENSION`（默认主世界）；协议版本与帧格式不变，无需重建旧插件。`ProcessChunkSource::worlds()` 保持默认空（通用协议不声明能力，按任意维度透传，由外部进程校验）；`CoreSdk::worlds()` 因此回退显示原版三维度描述。
+
+### 27.4 已知限制与后续
+
+- Play 层仍硬编码主世界：`minimal_login_payload`（`dimensionType=0`/`minecraft:overworld`）、`codec::respawn_payload`（overworld/seaLevel 63）、`set_time` 固定 overworld clock、`PlayWorld` 区块键 `(cx, cz)` 无维度、存档 `<save>/region` 单目录、玩家 NBT 无 `Dimension` 字段；需要 PlayWorld 维度键、`respawn` 参数化、存档 `dimensions/<ns>/<path>/region` 布局与维度切换命令后才能端到端多世界玩法。
+- 下界生成仍有约 0.92% 方块差异（表面/特征装饰），末地完全一致；`the_nether`/`the_end` parity 尚未纳入自动测试。
+- 插件自定义世界目前只在插件/内核层可调用；将自定义世界/多维度接入 Play 会话与网络出生/切维度流程留待后续。
+
+### 27.5 验证
+
+- `cargo test -p qexed_kernel`：20 passed（含 `engine::tests::chunk_source_dimension_defaults_and_multi_world_override`、`world::tests::descriptor_constructors_and_builders`）。
+- `cargo test -p qexed_sdk_core`：11 单测 + `core_sdk` 4 passed（含 `facade_multi_world_routing_and_custom_world_rollback`：多维度路由、自定义同步世界生成/批量/保存/读取/卸载、重复/异步/空维度拒绝、插件清理与 `clear_runtime`）。
+- `cargo test -p qexed_world_plugin`（带 `QEXED_TEST_PROCESS_CHUNK_BIN` 真实 release 二进制）：5 passed，其中 `vanilla_chunk_source_generates_all_three_vanilla_dimensions` 校验下界/末地结果与直接 `World` 生成逐字节一致；进程插件测试校验 `generate_chunk_in("minecraft:the_nether", 0, 0)` 返回非主世界且非空气的下界区块，`core.worlds()` 回退包含三维度。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 个 `test result: ok`、0 failed（日志 `%TEMP%\opencode\qexed_test_workspace_m23.log`）。
+- `qexed_bench all --strict`（release）8 项全 `STRICT_OK`（日志 `%TEMP%\opencode\bench_m23.log`）。
+- 代码提交 `e7b4eee97` 已推送 `origin/r1`。
