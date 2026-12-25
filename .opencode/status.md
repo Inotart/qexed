@@ -194,3 +194,10 @@
 - 测试：`tests/process_call.rs`（fixture bin `qexed-test-process-plugin`，真实子进程）；`core_sdk` 新增 `facade_remote_service_routing_and_cleanup`；真实 v1 外部进程兼容（`qexed_world_plugin` 5 passed）。
 - 性能：`CoreSdk::generate_chunk_in(s)` 单次读锁路由；`qexed_bench` 新增 `plugin-call`/`plugin-call-sdk`/`plugin-call-require` ≈ 3.1 / 40.8 / 52.7 ns/call（p99 ≤ 1µs STRICT_OK）；全量 133 套件 0 failed、11 项 STRICT_OK。
 - 提交：代码 `b1478dbc1` + 文档提交，推送 `origin/r1`。限制：进程协议串行、无超时/取消/并发流水线、无 plugin→host 主动推送；下一步候选 M26 接入实时 Play tick 或 Play 层多世界。
+
+## M26（实时 tick 驱动 + 进程推送/超时，2026-12-25）
+
+- 实时 tick：`TickEvent`/`run_live_tick`/`scheduler_tick`；`PluginManager::run_tick/tick`；`qexed_server` 按 `QEXED_TICK_INTERVAL_MS`（默认 50，<=0 关闭）全局驱动并发布 TickEvent；`qexed.example` Status 暴露 `server_ticks`。测试：kernel 22、plugin live_tick 1、plugin_example 2、real server `tests/live_tick.rs` 2。
+- 进程插件：`STATUS_PUSH=255` 主动推送帧 + `ProcessChunkSource::set_event_handler`（释放锁分发）/`ProcessPluginEvent` 转发内核总线；请求超时默认 30s（`with_timeout`/`QEXED_PROCESS_TIMEOUT_MS`），超时杀进程重启并清方法缓存；fixture `pid`/`hang`/`emit_push`；`process_call` 6 passed；真实 v1 外部进程 `qexed_world_plugin` 5 passed。
+- 验证：`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 135 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK。代码提交 `5367da564` 已推送 `origin/r1`。
+- 状态：M26 完成；继续 M27 Play 层多世界（进行中）。

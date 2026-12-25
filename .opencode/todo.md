@@ -278,3 +278,13 @@
 ### T25.3: 调用路由优化、基准与文档验证 | status: completed
 - [x] S25.3.1: `generate_chunk_in(s)` 单次读锁内取 world 与当前引擎；`qexed_bench` 新增 `plugin-call`/`plugin-call-sdk`/`plugin-call-require`（约 3.1 / 40.8 / 52.7 ns/call，p99 ≤ 1µs STRICT_OK）
 - [x] S25.3.2: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 133 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK；设计文档 §29 与 `.opencode/` 状态同步并推送
+
+## M26: 实时 tick 驱动插件系统与进程插件推送/超时 | status: completed
+### T26.1: 实时 tick 驱动（内核/插件运行时/服务端） | status: completed
+- [x] S26.1.1: 新增 `TickEvent`、`KernelShared::run_live_tick`/`scheduler_tick`、`PluginManager::run_tick`/`tick`；`qexed_server` 全局 `QEXED_TICK_INTERVAL_MS`（默认 50ms）tick 任务；`qexed.example` 订阅并上报 `qexed_example.server_ticks`
+- [x] S26.1.2: 测试：kernel 22 passed、`qexed_plugin::live_tick` 1 passed、`qexed_plugin_example` 2 passed、`qexed_server --test live_tick` 2 passed（真实服务端 tick 推进与 `=0` 关闭）
+### T26.2: 进程插件主动推送与请求超时 | status: completed
+- [x] S26.2.1: 进程客户端读线程 + 超时（默认 30s，`with_timeout`/`QEXED_PROCESS_TIMEOUT_MS`）、`STATUS_PUSH` 推送帧编解码、`set_event_handler`/`clear_event_handler`、`ProcessPluginEvent` 转发内核事件总线；`ProcessChunkPlugin::with_timeout`
+- [x] S26.2.2: fixture 增加 `pid`/`hang`/`emit_push`；`process_call` 6 passed 覆盖推送分发、超时重启、经 CoreSdk 总线事件；真实 v1 外部进程 `qexed_world_plugin` 5 passed 零回归
+### T26.3: 文档与全量验证 | status: completed
+- [x] S26.3.1: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 135 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK；设计文档 §30 与 `.opencode/` 状态同步并推送

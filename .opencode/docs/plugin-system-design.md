@@ -1471,3 +1471,33 @@ core.delete_world("acme:arena");                                 // 注销并丢
 - `cargo test -p qexed_world_plugin`（带 `QEXED_TEST_PROCESS_CHUNK_BIN` 真实 v1 外部进程）：5 passed，确认旧插件无需修改。
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）133 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m25.log`）；`qexed_bench all --strict` 11 项全 `STRICT_OK`（`%TEMP%\opencode\bench_m25.log`）。
 - 代码提交 `b1478dbc1` 已推送 `origin/r1`。
+
+## 30. 实时 tick 驱动与进程插件推送/超时（M26，2026-12-25）
+
+把插件系统接入服务端真实时钟：全局 20 TPS 循环运行 `Scheduler` 阶段系统并发布冷事件 `TickEvent`；同时补齐进程插件的主动推送与请求超时。
+
+### 30.1 实时 tick（`qexed_kernel` / `qexed_plugin` / `qexed_server`）
+
+- 新增 `qexed_kernel::events::TickEvent { tick: u64 }`（冷事件，每个全局 tick 在全部阶段系统执行完毕后发布；`tick` 与 `SystemContext::tick` 一致，从 0 递增）。
+- `KernelShared::run_live_tick() -> TickReport`：获取调度器锁执行 `run_tick(SystemContext::new(tick))`，释放锁后发布 `TickEvent`；`KernelShared::scheduler_tick()` 查询已完成 tick 数。
+- `PluginManager::run_tick()` / `PluginManager::tick()` 委托内核；插件在 `on_register` 中用 `ctx.register_system_fn` 注册阶段系统、`ctx.subscribe_cold::<TickEvent, _>` 订阅每 tick 观测事件，禁用/卸载时自动回滚。
+- `qexed_server` 启动全局 tick 任务：`QEXED_TICK_INTERVAL_MS`（默认 `50`，20 TPS；`<= 0` 关闭）按固定间隔调用 `shared.run_live_tick()`，`MissedTickBehavior::Skip`，退出前 abort；与各连接的 Play tick 循环解耦，多连接不会重复驱动同一系统。
+- 示例插件 `qexed.example` 订阅 `TickEvent` 并把 `server_ticks` 写入 Status JSON（`qexed_example.server_ticks`），作为真实服务端 tick 推进的可观测证据。
+- 边界说明：热路径行为槽/热事件/红石/熔炉仍由插件系统在自己的阶段内以批量切片调用（`CoreSdk::flat_behaviors`、`tick_furnaces`、红石引擎等），服务端每个 tick 驱动这些系统一次；仓库尚无实体/红石世界模拟，PlayWorld 负责方块/背包/流式加载并继续按连接 40ms tick。
+
+### 30.2 进程插件主动推送与请求超时（`qexed_plugin::process`，协议 v1 兼容）
+
+- 主动推送帧（plugin → host，任意时刻，与响应帧同构）：`version=1` + `seq=0` + `status=255`（`STATUS_PUSH`）+ `u16 event_len + UTF-8 event + payload`；`encode_push_event` / `decode_push_event` 校验版本与状态码。
+- 进程客户端改为独立读线程 + 通道：`ProcessHandle` 读线程持续读帧送入 `mpsc`，`ProcessChunkSource::send` 在等待目标 `seq` 响应期间遇到推送帧先收集，释放状态锁后通过 `set_event_handler` 回调分发（回调在调用方线程执行，不得回调同一来源）；`clear_event_handler` 可清除。
+- `ProcessChunkPlugin::on_register` 自动设置事件处理器，把推送事件包装为 `ProcessPluginEvent { plugin, event, payload }`（实现 `Event`）发布到内核冷事件总线，其他插件可 `ctx.subscribe_cold::<ProcessPluginEvent, _>` 订阅。
+- 请求超时：默认 `DEFAULT_TIMEOUT_MS = 30_000`，`ProcessChunkSource::with_timeout(Duration)` 或环境变量 `QEXED_PROCESS_TIMEOUT_MS`（`ProcessLoader` 读取）覆盖；等待响应超时/子进程退出/帧错误时杀掉子进程、清空 `methods` 缓存并返回错误；沿用既有重试语义（非刚启动的进程先自动重启重试一次），下次调用自动重新拉起。
+- 仍为单连接串行请求（同一时刻单在途），不支持并发流水线/取消；旧 v1 插件不发送 `status=255`，行为不变。
+
+### 30.3 验证
+
+- `cargo test -p qexed_kernel`：22 passed（`live_tick_runs_systems_then_publishes_tick_event`：系统 tick 0/1 + `TickEvent` + `scheduler_tick`）。
+- `cargo test -p qexed_plugin`：unit 3 + `live_tick` 1 + `process_call` 6 + 既有 hooks/manager/process_plugin 全绿；`process_call` 覆盖推送帧编解码/等待响应期间分发/清除处理器、超时杀进程与自动重启（耗时受控、PID 变化、方法缓存重建）、经 `PluginManager` 转发 `ProcessPluginEvent` 到内核总线。
+- `cargo test -p qexed_plugin_example`：2 passed（`manager.run_tick()` 驱动 `server_ticks` 计数与 Status JSON；卸载后 tick 不再回调）。
+- `cargo test -p qexed_server --test live_tick`：2 passed（真实 `qexed_server` 子进程 `QEXED_TICK_INTERVAL_MS=20` 下 Status `server_ticks` 随时间增长；`=0` 保持 0）。
+- `cargo test -p qexed_world_plugin`（带真实 v1 外部进程）：5 passed；`cargo test -p qexed_plugin_example` 2 passed；`cargo test -p qexed_sdk_core` 11+6 passed。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）135 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m26.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\bench_m26.log`）。

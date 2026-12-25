@@ -129,3 +129,12 @@
   5. 文档：设计文档 §29、todo M25、context/status；代码与文档分别提交并推送 `origin/r1`。
 - 已知后续（M26 候选）：插件调用接入实时 Play tick（Scheduler/行为槽/热事件/红石引擎驱动真实世界）、进程插件事件推送（plugin→host 帧）、Play 层多世界。
 - 完成结果（2026-12-25）：代码 `b1478dbc1` 已提交，文档同步后推 `origin/r1`；`qexed_sdk_core` 11+6 passed、`qexed_plugin` 全绿（含 `process_call` 4 passed：fixture 子进程 describe/call/notify + PluginManager/CoreSdk 路由）、`qexed_world_plugin` 5 passed（真实 v1 外部进程兼容）、`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 133 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK（plugin-call 3.1 / 40.8 / 52.7 ns/call）。限制：协议串行无超时/取消/并发流水线与 plugin→host 推送；远程服务仅冷路径。无未完成 TODO、无阻塞。
+
+## M26（实时 tick 驱动 + 进程插件推送/超时，2026-12-25）
+
+- 用户指令：「无人值守，继续。彻底完成」→ 在 M25 基础上接入真实服务端 20 TPS tick 驱动，并补齐进程插件主动推送与超时重启；随后继续 Play 层多世界（M27）。
+- `qexed_kernel`：`TickEvent { tick }`（冷事件）、`KernelShared::run_live_tick()`（调度器全部阶段 → 释放锁 → 发布 TickEvent）、`scheduler_tick()`；`qexed_plugin::PluginManager::run_tick()/tick()`。
+- `qexed_server`：`QEXED_TICK_INTERVAL_MS`（默认 50，<=0 关闭）tokio 固定间隔任务调用 `shared.run_live_tick()`；退出前 abort。`qexed.example` 订阅 `TickEvent` 并在 Status JSON 暴露 `qexed_example.server_ticks`。
+- `qexed_plugin::process`：读线程 + 通道；主动推送帧 `STATUS_PUSH=255`（`encode_push_event`/`decode_push_event`），`set_event_handler` 在释放状态锁后分发、`ProcessPluginEvent` 经 `ProcessChunkPlugin` 注册的处理器发布到内核冷事件总线；请求超时默认 30s（`with_timeout` / `QEXED_PROCESS_TIMEOUT_MS`），超时/退出杀进程、清方法缓存并沿用自动重启重试一次语义。fixture 新增 `pid`/`hang`/`emit_push`。
+- 验证：kernel 22 passed、`qexed_plugin` unit 3 + live_tick 1 + process_call 6、plugin_example 2、`qexed_server --test live_tick` 2（真实服务端 tick 推进与 =0 关闭）、world_plugin 5（真实 v1 外部进程）；`cargo check --workspace --all-targets` 无 error、workspace 135 套件 0 failed、bench 11 项 STRICT_OK。代码 `5367da564`。
+- 代码提交 `5367da564`，文档随后提交并推送 `origin/r1`。未完成：Play 层多世界（M27）。
