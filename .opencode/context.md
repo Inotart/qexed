@@ -160,3 +160,10 @@
 - `qexed_protocol::version` 新增协议目录与 `ServerVersion`；`qexed_sdk_core` 接入主版本设置/校验/归属回滚并注册 `ServerVersion` 内核服务；`qexed_status` 支持显式主版本覆盖 Status（默认仍按客户端协议回显）。
 - 新增 `crates/plugin/qexed_play_plugin`（`qexed.play.26_4_1`）承载 26.4.1（779）Play 世界逻辑，主版本非 779 时门控停用；`qexed_server` 不再直接依赖/硬绑定 `qexed_play_world`，未启用插件时退化为最小 Play 基线。
 - 验证证据：workspace 139 套件 0 failed（带真实 v1 外部进程插件二进制）、bench 11 项 STRICT_OK；设计文档 §32 已同步。限制：`qexed_translate` 权威目标仍为 779，主版本设置当前作用于 Status 报告与 26.4.1 Play 插件启停。
+
+## 会话检查点（2026-12-26，M28 收尾）
+
+- 目标：M28「插件可修改服务端主 MC 版本（仅限 `qexed_protocol` 支持版本）+ 26.4.1 Play 逻辑迁为第三方 T0 插件」已全部完成并推送 `origin/r1`（PR #37 自动包含）。
+- 代码提交：`2d13b42bd`（feat）、`77bbc47be`（docs）；工作树干净，`r1` 与 `origin/r1` 同步，未 force push。
+- 未完成/阻塞：无。下一步：等待 PR #37 合并或用户新指令；仍保持「代码提交 + 文档提交」路径与免费模型优先策略。
+- 关键证据：`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（`QEXED_TEST_PROCESS_CHUNK_BIN=E:\code\qexed-pumpkin-worldgen\target\release\qexed-pumpkin-worldgen.exe`）139 套件 0 failed（`C:\Users\12198\AppData\Local\Temp\opencode\m28_workspace_tests.log`）；`cargo run --quiet --release -p qexed_bench_plugins --bin qexed_bench -- all --strict` 11 项 `STRICT_OK`（`...\m28_bench.log`）。设计文档见 `.opencode/docs/plugin-system-design.md` §32。
