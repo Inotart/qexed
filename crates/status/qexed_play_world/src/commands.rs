@@ -22,6 +22,8 @@ pub enum Command {
     XpAdd(i32),
     XpSet(i32),
     XpQuery,
+    /// `None` 表示查询当前维度。
+    Dimension { dimension: Option<String> },
     Unknown(String),
 }
 
@@ -41,6 +43,7 @@ pub fn help_lines() -> Vec<String> {
         "/kill - 自杀".to_string(),
         "/clear - 清空背包".to_string(),
         "/xp add <n> | set <level> | query".to_string(),
+        "/dimension [overworld|nether|end] - 查看或切换维度".to_string(),
     ]
 }
 
@@ -152,6 +155,9 @@ pub fn parse(input: &str) -> Command {
             Some("query") => Command::XpQuery,
             _ => Command::XpQuery,
         },
+        "dimension" | "dim" | "world" => Command::Dimension {
+            dimension: args.first().map(|raw| (*raw).to_string()),
+        },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -209,6 +215,13 @@ mod tests {
         assert_eq!(parse("/xp set 5"), Command::XpSet(5));
         assert_eq!(parse("/kill"), Command::Kill);
         assert_eq!(parse("/clear"), Command::Clear);
+        assert_eq!(parse("/dimension"), Command::Dimension { dimension: None });
+        assert_eq!(
+            parse("/dim nether"),
+            Command::Dimension {
+                dimension: Some("nether".to_string())
+            }
+        );
         assert!(matches!(parse("/nope"), Command::Unknown(_)));
     }
 

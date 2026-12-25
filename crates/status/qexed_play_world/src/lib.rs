@@ -7,12 +7,14 @@
 
 pub mod codec;
 pub mod commands;
+pub mod dimension;
 pub mod hooks;
 pub mod nbt_chunk;
 pub mod player;
 pub mod registry;
 pub mod world;
 
+pub use dimension::{OVERWORLD, THE_END, THE_NETHER};
 pub use hooks::PlayWorldHooks;
 pub use nbt_chunk::ChunkData;
 pub use player::{GameMode, Inventory, ItemStack, PlayerSession};

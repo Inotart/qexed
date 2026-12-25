@@ -31,12 +31,13 @@ use crate::codec::{
     chunk_batch_start_payload, container_set_content_payload, container_set_slot_payload,
     forget_level_chunk_payload, game_event_payload, inventory_to_menu_slot, menu_slot_to_inventory,
     player_abilities_payload_for, player_combat_kill_payload, player_position_payload, read_f32_be,
-    read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, respawn_payload,
+    read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, respawn_payload_in,
     set_chunk_cache_center_payload, set_chunk_cache_radius_payload, set_cursor_item_payload,
     set_default_spawn_position_payload, set_experience_payload, set_health_payload_values,
     set_held_slot_payload, set_time_payload, split_inbound, system_chat_payload, unpack_block_pos,
 };
 use crate::commands::{self, Command};
+use crate::dimension::{self, OVERWORLD};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
     GameMode, Inventory, ItemStack, MAX_HEALTH, PendingDig, PlayerSession, block_hardness,
@@ -51,8 +52,8 @@ pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
 const MAX_DIRTY_CHUNKS: usize = 512;
 
 struct WorkQueue {
-    queue: VecDeque<(Uuid, (i32, i32))>,
-    inflight: HashSet<(Uuid, (i32, i32))>,
+    queue: VecDeque<(Uuid, String, (i32, i32))>,
+    inflight: HashSet<(Uuid, String, (i32, i32))>,
 }
 
 impl WorkQueue {
@@ -65,6 +66,7 @@ impl WorkQueue {
 }
 
 struct SpawnSnapshot {
+    dimension: String,
     cx: i32,
     cz: i32,
     position: (f64, f64, f64),
@@ -84,10 +86,12 @@ pub struct PlayWorld {
     view_radius: i32,
     save_dir: Option<PathBuf>,
     players: Mutex<HashMap<Uuid, PlayerSession>>,
-    chunks: Mutex<HashMap<(i32, i32), ChunkData>>,
+    /// 按维度分隔的区块缓存：`dimension -> (cx, cz) -> ChunkData`。
+    chunks: Mutex<HashMap<String, HashMap<(i32, i32), ChunkData>>>,
     work: Mutex<WorkQueue>,
     work_cond: Condvar,
-    ready: Mutex<Vec<(Uuid, (i32, i32), Vec<u8>)>>,
+    /// 后台就绪区块：`(owner, dimension, (cx, cz), 779 payload)`。
+    ready: Mutex<Vec<(Uuid, String, (i32, i32), Vec<u8>)>>,
     broadcasts: Mutex<HashMap<Uuid, VecDeque<ReplyFrames>>>,
     world_time: AtomicI64,
     seed: i64,
@@ -166,11 +170,11 @@ impl PlayWorld {
             let Some(world) = weak.upgrade() else {
                 return;
             };
-            let (uuid, coord) = {
+            let (uuid, dimension, coord) = {
                 let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if let Some(item) = queue.queue.pop_front() {
-                        queue.inflight.insert(item);
+                        queue.inflight.insert(item.clone());
                         break item;
                     }
                     queue = world
@@ -179,26 +183,34 @@ impl PlayWorld {
                         .unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let built = world.build_chunk_frame(&uuid, coord);
+            let built = world.build_chunk_frame(&uuid, &dimension, coord);
             {
                 let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
-                queue.inflight.remove(&(uuid, coord));
+                queue.inflight.remove(&(uuid, dimension.clone(), coord));
             }
             if let Some(payload) = built {
                 world
                     .ready
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((uuid, coord, payload));
+                    .push((uuid, dimension, coord, payload));
             }
         }
     }
 
-    /// 后台生成单个区块并编码为 779 帧；若玩家已走远/离开则跳过。
-    fn build_chunk_frame(&self, uuid: &Uuid, coord: (i32, i32)) -> Option<Vec<u8>> {
+    /// 后台生成单个区块并编码为 779 帧；若玩家已走远/离开/切换维度则跳过。
+    fn build_chunk_frame(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        coord: (i32, i32),
+    ) -> Option<Vec<u8>> {
         let (center, already_sent) = {
             let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let session = players.get(uuid)?;
+            if session.dimension != dimension {
+                return None;
+            }
             (session.center, session.sent.contains(&coord))
         };
         if already_sent {
@@ -207,9 +219,9 @@ impl PlayWorld {
         if !Self::surrounding(center.0, center.1, self.view_radius).contains(&coord) {
             return None;
         }
-        self.chunk(coord.0, coord.1).ok()?;
+        self.chunk_in(dimension, coord.0, coord.1).ok()?;
         let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        let chunk = guard.get(&coord)?;
+        let chunk = guard.get(dimension)?.get(&coord)?;
         Some(chunk.level_chunk_with_light_payload())
     }
 
@@ -272,40 +284,69 @@ impl PlayWorld {
             .len()
     }
 
-    /// 读取或惰性生成指定区块：启用存档时优先读 `.mca`，否则经 `CoreSdk::generate_chunk`。
+    /// 读取或惰性生成主世界区块：启用存档时优先读 `.mca`，否则经 `CoreSdk::generate_chunk_in`。
     pub fn chunk(&self, cx: i32, cz: i32) -> Result<(), String> {
+        self.chunk_in(OVERWORLD, cx, cz)
+    }
+
+    /// 读取或惰性生成指定维度区块：启用存档时优先读该维度 `.mca`，
+    /// 否则经 `CoreSdk::generate_chunk_in` 交给当前区块引擎/自定义世界。
+    pub fn chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
+        let dimension = dimension::normalize(dimension)
+            .ok_or_else(|| format!("invalid dimension `{dimension}`"))?;
         {
             let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.contains_key(&(cx, cz)) {
+            if guard
+                .get(&dimension)
+                .is_some_and(|chunks| chunks.contains_key(&(cx, cz)))
+            {
                 return Ok(());
             }
         }
         if let Some(save) = &self.save_dir {
-            let region = qexed_world::region::region_path(&save.join("region"), cx, cz);
+            let region = qexed_world::region::region_path(
+                &dimension::region_dir(save, &dimension),
+                cx,
+                cz,
+            );
             let local_x = cx.rem_euclid(32);
             let local_z = cz.rem_euclid(32);
             if let Ok(Some(bytes)) = qexed_world::region::read_chunk(&region, local_x, local_z) {
                 if let Ok(data) = ChunkData::from_nbt(&bytes, self.registry) {
                     let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.entry((cx, cz)).or_insert(data);
+                    guard
+                        .entry(dimension.clone())
+                        .or_default()
+                        .entry((cx, cz))
+                        .or_insert(data);
                     return Ok(());
                 }
             }
         }
-        let nbt = self.core.generate_chunk(cx, cz)?;
+        let nbt = self.core.generate_chunk_in(&dimension, cx, cz)?;
         let data = ChunkData::from_nbt(&nbt, self.registry)?;
         let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry((cx, cz)).or_insert(data);
+        guard
+            .entry(dimension)
+            .or_default()
+            .entry((cx, cz))
+            .or_insert(data);
         Ok(())
     }
 
-    fn persist_chunk(&self, cx: i32, cz: i32) {
+    fn persist_chunk_in(&self, dimension: &str, cx: i32, cz: i32) {
         let Some(save) = &self.save_dir else {
+            return;
+        };
+        let Some(dimension) = dimension::normalize(dimension) else {
             return;
         };
         let bytes = {
             let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(chunk) = guard.get_mut(&(cx, cz)) else {
+            let Some(chunk) = guard
+                .get_mut(&dimension)
+                .and_then(|chunks| chunks.get_mut(&(cx, cz)))
+            else {
                 return;
             };
             if !chunk.dirty {
@@ -317,17 +358,21 @@ impl PlayWorld {
             chunk.dirty = false;
             bytes
         };
-        let region = qexed_world::region::region_path(&save.join("region"), cx, cz);
+        let region = qexed_world::region::region_path(
+            &dimension::region_dir(save, &dimension),
+            cx,
+            cz,
+        );
         let local_x = cx.rem_euclid(32);
         let local_z = cz.rem_euclid(32);
         let _ = qexed_world::region::write_chunk(&region, local_x, local_z, &bytes);
     }
 
     /// 将尚未发送且未排队的区块交给后台工作线程生成。
-    fn enqueue_for(&self, uuid: &Uuid, coords: &[(i32, i32)]) {
+    fn enqueue_for(&self, uuid: &Uuid, dimension: &str, coords: &[(i32, i32)]) {
         let mut queue = self.work.lock().unwrap_or_else(|e| e.into_inner());
         for &coord in coords {
-            let key = (*uuid, coord);
+            let key = (*uuid, dimension.to_string(), coord);
             if !queue.queue.contains(&key) && !queue.inflight.contains(&key) {
                 queue.queue.push_back(key);
             }
@@ -335,22 +380,45 @@ impl PlayWorld {
         self.work_cond.notify_all();
     }
 
+    /// 读取主世界方块状态。
     pub fn get_block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
-        let cx = x.div_euclid(16);
-        let cz = z.div_euclid(16);
-        self.chunk(cx, cz).ok()?;
-        let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        guard.get(&(cx, cz))?.block(x.rem_euclid(16), y, z.rem_euclid(16))
+        self.get_block_in(OVERWORLD, x, y, z)
     }
 
-    /// 修改方块并返回修改前的值（启用存档时立即写回 `.mca`）。
-    pub fn set_block(&self, x: i32, y: i32, z: i32, state_id: u32) -> Option<u32> {
+    /// 读取指定维度方块状态。
+    pub fn get_block_in(&self, dimension: &str, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dimension = dimension::normalize(dimension)?;
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
-        self.chunk(cx, cz).ok()?;
+        self.chunk_in(&dimension, cx, cz).ok()?;
+        let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&dimension)?
+            .get(&(cx, cz))?
+            .block(x.rem_euclid(16), y, z.rem_euclid(16))
+    }
+
+    /// 修改主世界方块并返回修改前的值（启用存档时立即写回 `.mca`）。
+    pub fn set_block(&self, x: i32, y: i32, z: i32, state_id: u32) -> Option<u32> {
+        self.set_block_in(OVERWORLD, x, y, z, state_id)
+    }
+
+    /// 修改指定维度方块并返回修改前的值（启用存档时立即写回该维度 `.mca`）。
+    pub fn set_block_in(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) -> Option<u32> {
+        let dimension = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        self.chunk_in(&dimension, cx, cz).ok()?;
         let prev = {
             let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            let chunk = guard.get_mut(&(cx, cz))?;
+            let chunk = guard.get_mut(&dimension)?.get_mut(&(cx, cz))?;
             let lx = x.rem_euclid(16);
             let lz = z.rem_euclid(16);
             let prev = chunk.block(lx, y, lz)?;
@@ -361,16 +429,22 @@ impl PlayWorld {
             }
         };
         if prev.is_some() {
-            self.persist_chunk(cx, cz);
+            self.persist_chunk_in(&dimension, cx, cz);
         }
         prev
     }
 
+    /// 主世界出生点地面高度。
     pub fn spawn_y(&self, x: i32, z: i32) -> i32 {
+        self.spawn_y_in(OVERWORLD, x, z)
+    }
+
+    /// 指定维度出生点地面高度。
+    pub fn spawn_y_in(&self, dimension: &str, x: i32, z: i32) -> i32 {
         let mut surface = MIN_Y + 1;
         for y in (MIN_Y..MIN_Y + 384).rev() {
             if self
-                .get_block(x, y, z)
+                .get_block_in(dimension, x, y, z)
                 .is_some_and(|state| state != AIR_STATE_ID as u32)
             {
                 surface = y + 1;
@@ -396,12 +470,19 @@ impl PlayWorld {
     }
 
     /// 为已缓存区块构造 `level_chunk_with_light` 帧；未缓存坐标返回空。
-    fn cached_chunk_frames(&self, coords: &[(i32, i32)]) -> (ReplyFrames, Vec<(i32, i32)>) {
+    fn cached_chunk_frames(
+        &self,
+        dimension: &str,
+        coords: &[(i32, i32)],
+    ) -> (ReplyFrames, Vec<(i32, i32)>) {
         let mut frames = ReplyFrames::new();
         let mut loaded = Vec::new();
         let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(chunks) = guard.get(dimension) else {
+            return (frames, loaded);
+        };
         for &coord in coords {
-            if let Some(chunk) = guard.get(&coord) {
+            if let Some(chunk) = chunks.get(&coord) {
                 frames.push((
                     PACKET_LEVEL_CHUNK_WITH_LIGHT,
                     chunk.level_chunk_with_light_payload(),
@@ -459,34 +540,49 @@ impl PlayWorld {
         self.spawn_frames_for(&Uuid::nil(), "")
     }
 
-    /// 为指定玩家生成入服帧；若启用存档则从 `<save>/playerdata` 恢复状态。
+    /// 为指定玩家生成入服帧；若启用存档则从 `<save>/playerdata` 恢复状态
+    /// （含维度）。存档维度非主世界时先附加 `respawn` 帧切换客户端维度。
     pub fn spawn_frames_for(&self, uuid: &Uuid, username: &str) -> ReplyFrames {
+        self.spawn_frames_with(uuid, username, true)
+    }
+
+    fn spawn_frames_with(
+        &self,
+        uuid: &Uuid,
+        username: &str,
+        emit_dimension_respawn: bool,
+    ) -> ReplyFrames {
         let mut frames = ReplyFrames::new();
         frames.push((
             PACKET_SET_CHUNK_CACHE_RADIUS,
             set_chunk_cache_radius_payload(self.view_radius),
         ));
-        let spawn_y = self.spawn_y(8, 8);
-        let snap = {
+        let (fresh_unpositioned, dimension) = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            let existed = players.contains_key(uuid);
-            if !existed {
+            if let Some(session) = players.get_mut(uuid) {
+                if !username.is_empty() {
+                    session.username = username.to_string();
+                }
+                (false, session.dimension.clone())
+            } else {
                 let mut session = PlayerSession::new(username, self.registry);
                 let loaded = match &self.save_dir {
                     Some(save) => load_player_data(save, uuid, self.registry, &mut session),
                     None => false,
                 };
-                if !loaded {
-                    session.position = (8.5, spawn_y as f64, 8.5);
-                }
                 session.username = username.to_string();
+                let dimension = session.dimension.clone();
                 players.insert(*uuid, session);
-            } else if !username.is_empty() {
-                if let Some(session) = players.get_mut(uuid) {
-                    session.username = username.to_string();
-                }
+                (!loaded, dimension)
             }
+        };
+        let spawn_y = self.spawn_y_in(&dimension, 8, 8);
+        let snap = {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let session = players.get_mut(uuid).expect("session inserted");
+            if fresh_unpositioned {
+                session.position = (8.5, spawn_y as f64, 8.5);
+            }
             let cx = i32::try_from((session.position.0.floor() as i64).div_euclid(16))
                 .unwrap_or(0);
             let cz = i32::try_from((session.position.2.floor() as i64).div_euclid(16))
@@ -500,6 +596,7 @@ impl PlayWorld {
             session.last_health_sent = session.survival.snapshot();
             session.last_xp_sent = (session.xp_progress, session.xp_level, session.xp_total);
             SpawnSnapshot {
+                dimension: session.dimension.clone(),
                 cx,
                 cz,
                 position: session.position,
@@ -512,12 +609,20 @@ impl PlayWorld {
                 inventory: session.inventory.pairs(),
             }
         };
+        if emit_dimension_respawn && snap.dimension != OVERWORLD {
+            frames.push((
+                PACKET_RESPAWN,
+                respawn_payload_in(&snap.dimension, snap.mode.as_u8(), 0),
+            ));
+        }
         frames.push((
             PACKET_SET_CHUNK_CACHE_CENTER,
             set_chunk_cache_center_payload(snap.cx, snap.cz),
         ));
-        self.chunk(snap.cx, snap.cz).expect("generate spawn chunk");
-        let (chunk_frames, loaded) = self.cached_chunk_frames(&[(snap.cx, snap.cz)]);
+        self.chunk_in(&snap.dimension, snap.cx, snap.cz)
+            .expect("generate spawn chunk");
+        let (chunk_frames, loaded) =
+            self.cached_chunk_frames(&snap.dimension, &[(snap.cx, snap.cz)]);
         frames.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
         frames.extend(chunk_frames);
         frames.push((
@@ -535,8 +640,62 @@ impl PlayWorld {
             .into_iter()
             .filter(|c| !(c.0 == snap.cx && c.1 == snap.cz))
             .collect();
-        self.enqueue_for(uuid, &pending);
+        self.enqueue_for(uuid, &snap.dimension, &pending);
         frames.extend(self.join_tail_frames(&snap, spawn_y));
+        frames
+    }
+
+    /// 玩家当前维度键；未进入世界返回 `None`。
+    pub fn dimension_of(&self, uuid: &Uuid) -> Option<String> {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|session| session.dimension.clone())
+    }
+
+    /// 切换玩家维度：清空客户端区块状态、把玩家放到该维度出生点，并返回
+    /// `respawn` 帧 + 新维度初始世界帧。维度名非法或当前引擎不支持时返回空。
+    pub fn switch_dimension_for(&self, uuid: &Uuid, dimension: &str) -> ReplyFrames {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        if !self.core.supports_dimension(&normalized) && !dimension::is_vanilla(&normalized) {
+            return Vec::new();
+        }
+        let (mode, username, previous) = {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            if session.dimension == normalized {
+                return Vec::new();
+            }
+            let previous = std::mem::replace(&mut session.dimension, normalized.clone());
+            session.sent.clear();
+            session.center = (0, 0);
+            session.pending_dig = None;
+            session.survival.fall_start_y = None;
+            (session.game_mode, session.username.clone(), previous)
+        };
+        let _ = previous;
+        let spawn_y = self.spawn_y_in(&normalized, 8, 8);
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            session.position = (8.5, spawn_y as f64, 8.5);
+            session.yaw = 0.0;
+            session.pitch = 0.0;
+            session.death_notified = false;
+            session.last_health_sent = session.survival.snapshot();
+        }
+        let mut frames = vec![(
+            PACKET_RESPAWN,
+            respawn_payload_in(&normalized, mode.as_u8(), 3),
+        )];
+        frames.extend(self.spawn_frames_with(uuid, &username, false));
         frames
     }
 
@@ -545,12 +704,12 @@ impl PlayWorld {
         self.poll_ready_for(&Uuid::nil())
     }
 
-    /// 取出指定玩家后台已生成的区块并批量下发；过滤已离开视距的区块。
+    /// 取出指定玩家后台已生成的区块并批量下发；过滤已离开视距/已切换维度的区块。
     pub fn poll_ready_for(&self, uuid: &Uuid) -> ReplyFrames {
-        let center = {
+        let (center, dimension) = {
             let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             match players.get(uuid) {
-                Some(session) => session.center,
+                Some(session) => (session.center, session.dimension.clone()),
                 None => return Vec::new(),
             }
         };
@@ -564,11 +723,13 @@ impl PlayWorld {
         }
         let mut mine = Vec::new();
         let mut keep = Vec::with_capacity(ready.len());
-        for (owner, coord, payload) in ready.drain(..) {
+        for (owner, ready_dimension, coord, payload) in ready.drain(..) {
             if owner == *uuid {
-                mine.push((coord, payload));
+                if ready_dimension == dimension {
+                    mine.push((coord, payload));
+                }
             } else {
-                keep.push((owner, coord, payload));
+                keep.push((owner, ready_dimension, coord, payload));
             }
         }
         *ready = keep;
@@ -611,6 +772,7 @@ impl PlayWorld {
         if session.center == (cx, cz) {
             return Vec::new();
         }
+        let dimension = session.dimension.clone();
         let target_vec = Self::surrounding(cx, cz, self.view_radius);
         let target_set: HashSet<(i32, i32)> = target_vec.iter().copied().collect();
         let mut unload: Vec<(i32, i32)> = session.sent.difference(&target_set).copied().collect();
@@ -622,20 +784,26 @@ impl PlayWorld {
             out.push((PACKET_FORGET_LEVEL_CHUNK, forget_level_chunk_payload(x, z)));
             session.sent.remove(&(x, z));
             let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if chunks.get(&(x, z)).is_some_and(|data| !data.dirty) {
-                chunks.remove(&(x, z));
+            if let Some(map) = chunks.get_mut(&dimension) {
+                if map.get(&(x, z)).is_some_and(|data| !data.dirty) {
+                    map.remove(&(x, z));
+                }
             }
         }
 
-        // 防止区块缓存无限增长：超限时淘汰离当前中心最远的非已发送区块。
+        // 防止区块缓存无限增长：超限时淘汰该维度离当前中心最远的非已发送区块。
         {
             let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if chunks.len() > MAX_DIRTY_CHUNKS {
-                let mut keys: Vec<(i32, i32)> = chunks.keys().copied().collect();
-                keys.sort_by_key(|&(x, z)| std::cmp::Reverse((x - cx).abs().max((z - cz).abs())));
-                for key in keys.into_iter().take(chunks.len() - MAX_DIRTY_CHUNKS) {
-                    if !session.sent.contains(&key) {
-                        chunks.remove(&key);
+            if let Some(map) = chunks.get_mut(&dimension) {
+                if map.len() > MAX_DIRTY_CHUNKS {
+                    let mut keys: Vec<(i32, i32)> = map.keys().copied().collect();
+                    keys.sort_by_key(|&(x, z)| {
+                        std::cmp::Reverse((x - cx).abs().max((z - cz).abs()))
+                    });
+                    for key in keys.into_iter().take(map.len() - MAX_DIRTY_CHUNKS) {
+                        if !session.sent.contains(&key) {
+                            map.remove(&key);
+                        }
                     }
                 }
             }
@@ -649,7 +817,7 @@ impl PlayWorld {
             .into_iter()
             .filter(|coord| !session.sent.contains(coord))
             .collect();
-        let (chunk_frames, loaded) = self.cached_chunk_frames(&load);
+        let (chunk_frames, loaded) = self.cached_chunk_frames(&dimension, &load);
         if !chunk_frames.is_empty() {
             out.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
             out.extend(chunk_frames);
@@ -665,7 +833,7 @@ impl PlayWorld {
             .filter(|coord| !session.sent.contains(coord))
             .collect();
         drop(players);
-        self.enqueue_for(uuid, &still_needed);
+        self.enqueue_for(uuid, &dimension, &still_needed);
         out
     }
 
@@ -724,11 +892,14 @@ impl PlayWorld {
             }
         }
         let mut broadcast_batch: ReplyFrames = Vec::new();
+        let block_dimension: Option<String>;
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
                 return frames;
             };
+            let dimension = session.dimension.clone();
+            block_dimension = Some(dimension.clone());
             if session.game_mode.is_survival_like() {
                 if !session.survival.dead {
                     session.survival.tick(session.position.1);
@@ -738,9 +909,12 @@ impl PlayWorld {
                     if let Some(dig) = session.pending_dig {
                         if dig.can_finish(Instant::now()) {
                             session.pending_dig = None;
-                            if let Some(current) =
-                                self.get_block(dig.position.0, dig.position.1, dig.position.2)
-                            {
+                            if let Some(current) = self.get_block_in(
+                                &dimension,
+                                dig.position.0,
+                                dig.position.1,
+                                dig.position.2,
+                            ) {
                                 if current != AIR_STATE_ID as u32 && current == dig.state_id {
                                     let before = frames.len();
                                     self.apply_break(
@@ -764,12 +938,12 @@ impl PlayWorld {
                 }
             }
         }
-        // 仅把方块更新广播给其他玩家（背包/血量帧与 actor 绑定）。
+        // 仅把方块更新广播给同维度其他玩家（背包/血量帧与 actor 绑定）。
         let block_only: ReplyFrames = broadcast_batch
             .into_iter()
             .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
             .collect();
-        self.broadcast_except(uuid, &block_only);
+        self.broadcast_except_in(uuid, block_dimension.as_deref(), &block_only);
 
         // 时间同步：每 25 tick（约 1s）发送一次包含 overworld clock 的 set_time（20 tick/s）。
         if tick > 0 && tick % 25 == 0 {
@@ -791,20 +965,24 @@ impl PlayWorld {
         if let (Some(save), Some(session)) = (&self.save_dir, &session) {
             let _ = save_player_data(save, uuid, self.registry, session);
         }
-        let dirty: Vec<(i32, i32)> = {
+        let dirty: Vec<(String, (i32, i32))> = {
             let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .iter()
-                .filter(|(_, chunk)| chunk.dirty)
-                .map(|(coord, _)| *coord)
+                .flat_map(|(dimension, chunks)| {
+                    chunks
+                        .iter()
+                        .filter(|(_, chunk)| chunk.dirty)
+                        .map(|(coord, _)| (dimension.clone(), *coord))
+                })
                 .collect()
         };
-        for (cx, cz) in dirty {
-            self.persist_chunk(cx, cz);
+        for (dimension, (cx, cz)) in dirty {
+            self.persist_chunk_in(&dimension, cx, cz);
         }
         {
             let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-            ready.retain(|(owner, _, _)| owner != uuid);
+            ready.retain(|(owner, _, _, _)| owner != uuid);
         }
         if let Ok(mut map) = self.broadcasts.lock() {
             map.remove(uuid);
@@ -812,12 +990,30 @@ impl PlayWorld {
     }
 
     fn broadcast_except(&self, actor: &Uuid, frames: &[(&'static str, Vec<u8>)]) {
+        self.broadcast_except_in(actor, None, frames);
+    }
+
+    /// 广播给其他玩家；`dimension = Some(d)` 时只发给同维度玩家（方块更新），
+    /// `None` 时发给所有在线玩家（聊天）。
+    fn broadcast_except_in(
+        &self,
+        actor: &Uuid,
+        dimension: Option<&str>,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
         if frames.is_empty() {
             return;
         }
         let targets: Vec<Uuid> = {
             let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players.keys().copied().filter(|u| u != actor).collect()
+            players
+                .iter()
+                .filter(|(u, session)| {
+                    *u != actor
+                        && dimension.is_none_or(|dim| session.dimension == dim)
+                })
+                .map(|(u, _)| *u)
+                .collect()
         };
         if targets.is_empty() {
             return;
@@ -878,8 +1074,9 @@ impl PlayWorld {
         state_id: u32,
         out: &mut ReplyFrames,
     ) {
+        let dimension = session.dimension.clone();
         if self
-            .set_block(x, y, z, AIR_STATE_ID as u32)
+            .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
             .is_some()
         {
             out.push((
@@ -1011,12 +1208,13 @@ impl PlayWorld {
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
+        let dimension = session.dimension.clone();
 
         match action {
             // START_DESTROY_BLOCK
             0 => {
                 if session.game_mode.is_survival_like() && !session.survival.dead {
-                    if let Some(prev) = self.get_block(x, y, z) {
+                    if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
                         if prev != AIR_STATE_ID as u32 {
                             let name = self
                                 .registry
@@ -1043,10 +1241,10 @@ impl PlayWorld {
                         block_changed_ack_payload(sequence),
                     ));
                 } else if session.game_mode.is_creative() {
-                    if let Some(prev) = self.get_block(x, y, z) {
+                    if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
                         if prev != AIR_STATE_ID as u32
                             && self
-                                .set_block(x, y, z, AIR_STATE_ID as u32)
+                                .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
                                 .is_some()
                         {
                             out.push((
@@ -1084,10 +1282,10 @@ impl PlayWorld {
             // STOP_DESTROY_BLOCK
             3 => {
                 if session.game_mode.is_creative() {
-                    if let Some(prev) = self.get_block(x, y, z) {
+                    if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
                         if prev != AIR_STATE_ID as u32
                             && self
-                                .set_block(x, y, z, AIR_STATE_ID as u32)
+                                .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
                                 .is_some()
                         {
                             out.push((
@@ -1104,7 +1302,7 @@ impl PlayWorld {
                     let pending = session.pending_dig.take();
                     if let Some(dig) = pending {
                         if dig.position == (x, y, z) && dig.can_finish(now) {
-                            if let Some(current) = self.get_block(x, y, z) {
+                            if let Some(current) = self.get_block_in(&dimension, x, y, z) {
                                 if current != AIR_STATE_ID as u32 && current == dig.state_id {
                                     let before = out.len();
                                     self.apply_break(session, x, y, z, current, &mut out);
@@ -1153,7 +1351,7 @@ impl PlayWorld {
             _ => {}
         }
         drop(players);
-        self.broadcast_except(uuid, &block_broadcast);
+        self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
         out
     }
 
@@ -1193,6 +1391,7 @@ impl PlayWorld {
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
+        let dimension = session.dimension.clone();
         let can_place = !session.survival.dead
             && matches!(session.game_mode, GameMode::Creative | GameMode::Survival);
         if can_place {
@@ -1205,8 +1404,10 @@ impl PlayWorld {
                     .and_then(|info| u32::try_from(info.block_state_id).ok())
             };
             if let Some(state_id) = state_id {
-                if self.get_block(tx, ty, tz) == Some(AIR_STATE_ID as u32)
-                    && self.set_block(tx, ty, tz, state_id).is_some()
+                if self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
+                    && self
+                        .set_block_in(&dimension, tx, ty, tz, state_id)
+                        .is_some()
                 {
                     out.push((
                         PACKET_BLOCK_UPDATE,
@@ -1236,7 +1437,7 @@ impl PlayWorld {
             block_changed_ack_payload(sequence),
         ));
         drop(players);
-        self.broadcast_except(uuid, &block_broadcast);
+        self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
         out
     }
 
@@ -1376,7 +1577,11 @@ impl PlayWorld {
     }
 
     fn respawn_for(&self, uuid: &Uuid) -> ReplyFrames {
-        let spawn_y = self.spawn_y(8, 8);
+        let dimension = match self.dimension_of(uuid) {
+            Some(dimension) => dimension,
+            None => return Vec::new(),
+        };
+        let spawn_y = self.spawn_y_in(&dimension, 8, 8);
         let (mode, username) = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
@@ -1394,8 +1599,11 @@ impl PlayWorld {
             session.last_health_sent = session.survival.snapshot();
             (session.game_mode, session.username.clone())
         };
-        let mut frames = vec![(PACKET_RESPAWN, respawn_payload(mode.as_u8(), 3))];
-        frames.extend(self.spawn_frames_for(uuid, &username));
+        let mut frames = vec![(
+            PACKET_RESPAWN,
+            respawn_payload_in(&dimension, mode.as_u8(), 3),
+        )];
+        frames.extend(self.spawn_frames_with(uuid, &username, false));
         frames
     }
 
@@ -1473,10 +1681,45 @@ impl PlayWorld {
                 Self::system_msg(&mut out, &format!("世界种子：{}", self.seed));
             }
             Command::Spawn => {
-                let y = self.spawn_y(8, 8);
+                let dimension = self
+                    .dimension_of(uuid)
+                    .unwrap_or_else(|| OVERWORLD.to_string());
+                let y = self.spawn_y_in(&dimension, 8, 8);
                 out.extend(self.teleport_for(uuid, 8.5, y as f64, 8.5));
                 Self::system_msg(&mut out, "已传送至世界出生点");
             }
+            Command::Dimension { dimension } => match dimension {
+                Some(raw) => match dimension::normalize(&raw) {
+                    Some(target) => {
+                        let current = self.dimension_of(uuid);
+                        if current.as_deref() == Some(target.as_str()) {
+                            Self::system_msg(&mut out, &format!("当前已在维度 {target}"));
+                        } else if !self.core.supports_dimension(&target)
+                            && !dimension::is_vanilla(&target)
+                        {
+                            Self::system_msg(&mut out, &format!("当前引擎不支持维度：{target}"));
+                        } else {
+                            let frames = self.switch_dimension_for(uuid, &target);
+                            if frames.is_empty() {
+                                Self::system_msg(&mut out, "未找到玩家会话");
+                            } else {
+                                out.extend(frames);
+                                Self::system_msg(&mut out, &format!("已切换到维度 {target}"));
+                            }
+                        }
+                    }
+                    None => Self::system_msg(
+                        &mut out,
+                        "用法：/dimension <overworld|nether|end>",
+                    ),
+                },
+                None => {
+                    let current = self
+                        .dimension_of(uuid)
+                        .unwrap_or_else(|| OVERWORLD.to_string());
+                    Self::system_msg(&mut out, &format!("当前维度：{current}"));
+                }
+            },
             Command::GameMode { mode } => match mode {
                 Some(mode) => {
                     let frames = self.set_game_mode_for(uuid, mode);

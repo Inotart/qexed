@@ -438,9 +438,17 @@ pub fn set_time_payload(game_time: i64, clock: Option<(i32, i64, f32, f32)>) -> 
 ///
 /// `dataToKeep`：`KEEP_ATTRIBUTE_MODIFIERS=1`、`KEEP_ENTITY_DATA=2`、`KEEP_ALL_DATA=3`。
 pub fn respawn_payload(game_type: u8, data_to_keep: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24);
-    write_varint(&mut out, 0); // dimensionType = 0 (overworld)
-    write_string(&mut out, "minecraft:overworld");
+    respawn_payload_in(crate::dimension::OVERWORLD, game_type, data_to_keep)
+}
+
+/// 指定维度的 `ClientboundRespawnPacket`：维度类型注册表 ID 由 [`crate::dimension::type_id`]
+/// 映射（overworld=0、the_nether=1、the_end=2），随后写入维度键与其余 CommonPlayerSpawnInfo 字段。
+pub fn respawn_payload_in(dimension: &str, game_type: u8, data_to_keep: u8) -> Vec<u8> {
+    let canonical = crate::dimension::normalize(dimension)
+        .unwrap_or_else(|| dimension.trim().to_string());
+    let mut out = Vec::with_capacity(24 + canonical.len());
+    write_varint(&mut out, crate::dimension::type_id(&canonical));
+    write_string(&mut out, &canonical);
     write_varint(&mut out, game_type as i32); // gameType
     out.push(0); // previousGameType = empty
     out.push(0); // isFlat

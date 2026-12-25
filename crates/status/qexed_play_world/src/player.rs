@@ -561,6 +561,8 @@ impl PendingDig {
 #[derive(Debug, Clone)]
 pub struct PlayerSession {
     pub username: String,
+    /// 当前维度键（默认 `minecraft:overworld`）。
+    pub dimension: String,
     pub center: (i32, i32),
     pub sent: std::collections::HashSet<(i32, i32)>,
     pub inventory: Inventory,
@@ -584,6 +586,7 @@ impl PlayerSession {
         let survival = SurvivalState::full();
         Self {
             username: username.to_string(),
+            dimension: crate::dimension::OVERWORLD.to_string(),
             center: (0, 0),
             sent: std::collections::HashSet::new(),
             inventory: Inventory::default_stone(registry),
@@ -806,6 +809,7 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
     );
     compound(vec![
         ("DataVersion", Tag::Int(DATA_VERSION)),
+        ("Dimension", Tag::String(Arc::from(session.dimension.as_str()))),
         ("Pos", position),
         ("Yaw", Tag::Float(session.yaw)),
         ("Pitch", Tag::Float(session.pitch)),
@@ -826,6 +830,11 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
     let Tag::Compound(root) = tag else {
         return false;
     };
+    if let Some(Tag::String(v)) = root.get("Dimension") {
+        if let Some(normalized) = crate::dimension::normalize(v) {
+            session.dimension = normalized;
+        }
+    }
     if let Some(Tag::List(_, pos)) = root.get("Pos") {
         if pos.len() >= 3 {
             let coord = |i: usize| match &pos[i] {
@@ -1047,6 +1056,7 @@ mod tests {
         let registry = Registry::get();
         let mut session = PlayerSession::new("tester", registry);
         session.position = (12.5, 70.0, -3.25);
+        session.dimension = crate::dimension::THE_NETHER.to_string();
         session.yaw = 90.0;
         session.game_mode = GameMode::Survival;
         session.inventory.selected = 3;
@@ -1066,6 +1076,7 @@ mod tests {
         let mut restored = PlayerSession::new("tester", registry);
         assert!(apply_player_data(&tag, registry, &mut restored));
         assert_eq!(restored.position, session.position);
+        assert_eq!(restored.dimension, crate::dimension::THE_NETHER);
         assert_eq!(restored.game_mode, GameMode::Survival);
         assert_eq!(restored.inventory.selected, 3);
         assert_eq!(
