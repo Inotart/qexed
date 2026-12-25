@@ -236,6 +236,162 @@ impl ChunkData {
             registry: Registry::get(),
         })
     }
+
+    /// 编码为 26.4.1 命名 NBT 区块（可被 [`Self::from_nbt`] 重新解析，用于 `.mca` 持久化）。
+    pub fn to_nbt(&self, registry: &Registry) -> Tag {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        fn compound(entries: Vec<(&str, Tag)>) -> Tag {
+            let mut map = HashMap::new();
+            for (k, v) in entries {
+                map.insert(k.to_string(), v);
+            }
+            Tag::Compound(Arc::new(map))
+        }
+
+        fn int_list(header: u8, items: Vec<Tag>) -> Tag {
+            Tag::List(
+                qexed_nbt::ListHeader {
+                    tag_id: header,
+                    length: items.len() as i32,
+                },
+                Arc::from(items),
+            )
+        }
+
+        fn block_palette_entry(state_name: &str) -> Tag {
+            let (base, props) = match state_name.split_once('[') {
+                Some((base, rest)) => (base, Some(rest.trim_end_matches(']'))),
+                None => (state_name, None),
+            };
+            let mut entries = vec![("Name", Tag::String(Arc::from(base)))];
+            if let Some(props) = props {
+                let mut map = HashMap::new();
+                for pair in props.split(',') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        map.insert(k.to_string(), Tag::String(Arc::from(v)));
+                    }
+                }
+                if !map.is_empty() {
+                    entries.push(("Properties", Tag::Compound(Arc::new(map))));
+                }
+            }
+            compound(entries)
+        }
+
+        fn pack_indices(indices: &[u32], bits: u32) -> Vec<i64> {
+            let per_long = 64 / bits as usize;
+            let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            let mut out = Vec::with_capacity((indices.len() + per_long - 1) / per_long);
+            for chunk in indices.chunks(per_long) {
+                let mut word = 0u64;
+                for (k, &idx) in chunk.iter().enumerate() {
+                    word |= ((idx as u64) & mask) << (k as u32 * bits);
+                }
+                out.push(word as i64);
+            }
+            out
+        }
+
+        let sections_meta: Vec<(i8, usize)> = (0..(CHUNK_HEIGHT / 16))
+            .map(|i| (((MIN_Y >> 4) + i as i32) as i8, i as usize))
+            .collect();
+        let mut sections = Vec::with_capacity(sections_meta.len());
+        for (sy, sec_idx) in sections_meta {
+            let base = sec_idx * SECTION_VOLUME;
+            let block_slice = &self.blocks[base..base + SECTION_VOLUME];
+            let biome_slice = &self.biomes[base..base + SECTION_VOLUME];
+
+            let mut b_palette: Vec<u32> = Vec::new();
+            let mut b_lookup: HashMap<u32, u32> = HashMap::new();
+            let mut b_indices = Vec::with_capacity(SECTION_VOLUME);
+            for &state in block_slice {
+                let idx = *b_lookup.entry(state).or_insert_with(|| {
+                    b_palette.push(state);
+                    (b_palette.len() - 1) as u32
+                });
+                b_indices.push(idx);
+            }
+            let b_names: Vec<Tag> = b_palette
+                .iter()
+                .map(|&id| {
+                    let name = registry
+                        .block_state_name(id)
+                        .unwrap_or("minecraft:air");
+                    block_palette_entry(name)
+                })
+                .collect();
+            let mut bs_entries = vec![("palette", int_list(10, b_names))];
+            if b_palette.len() > 1 {
+                let bits = ceil_log2(b_palette.len()).max(4);
+                let packed = pack_indices(&b_indices, bits);
+                bs_entries.push(("data", Tag::LongArray(Arc::from(packed))));
+            }
+            let block_states = compound(bs_entries);
+
+            let mut biome_palette: Vec<u32> = Vec::new();
+            let mut biome_lookup: HashMap<u32, u32> = HashMap::new();
+            let mut biome_indices = Vec::with_capacity(SECTION_VOLUME);
+            for &biome in biome_slice {
+                let idx = *biome_lookup.entry(biome).or_insert_with(|| {
+                    biome_palette.push(biome);
+                    (biome_palette.len() - 1) as u32
+                });
+                biome_indices.push(idx);
+            }
+            let biome_names: Vec<Tag> = biome_palette
+                .iter()
+                .map(|&id| {
+                    let name = registry.biome_name(id).unwrap_or("minecraft:plains");
+                    Tag::String(Arc::from(name))
+                })
+                .collect();
+            let mut bio_entries = vec![("palette", int_list(8, biome_names))];
+            if biome_palette.len() > 1 {
+                let bits = ceil_log2(biome_palette.len()).max(1);
+                let packed = pack_indices(&biome_indices, bits);
+                bio_entries.push(("data", Tag::LongArray(Arc::from(packed))));
+            }
+            let biomes = compound(bio_entries);
+
+            sections.push(compound(vec![
+                ("Y", Tag::Byte(sy)),
+                ("block_states", block_states),
+                ("biomes", biomes),
+            ]));
+        }
+
+        let mut hm_entries = Vec::new();
+        for (name, ordinal) in [
+            ("WORLD_SURFACE", 1usize),
+            ("MOTION_BLOCKING", 4),
+            ("MOTION_BLOCKING_NO_LEAVES", 5),
+        ] {
+            if !self.heightmaps[ordinal].is_empty() {
+                hm_entries.push((
+                    name,
+                    Tag::LongArray(Arc::from(self.heightmaps[ordinal].clone())),
+                ));
+            }
+        }
+
+        compound(vec![
+            ("DataVersion", Tag::Int(5141)),
+            ("xPos", Tag::Int(self.x)),
+            ("zPos", Tag::Int(self.z)),
+            ("yPos", Tag::Int(MIN_Y)),
+            ("status", Tag::String(Arc::from("minecraft:full"))),
+            ("LastUpdate", Tag::Int(0)),
+            ("sections", int_list(10, sections)),
+            ("Heightmaps", compound(hm_entries)),
+        ])
+    }
+
+    /// 命名 NBT 字节（无 gzip，直接写入 `.mca` 的 zlib 载荷前）。
+    pub fn to_nbt_bytes(&self, registry: &Registry) -> Result<Vec<u8>, String> {
+        qexed_nbt::to_vec("", &self.to_nbt(registry)).map_err(|e| e.to_string())
+    }
 }
 
 fn palette_string(entry: &Tag) -> Option<String> {

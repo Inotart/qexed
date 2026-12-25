@@ -14,16 +14,21 @@ import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchFinishedPacket;
 import net.minecraft.network.protocol.game.ClientboundChunkBatchStartPacket;
 import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
+import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundGameEventPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerAbilitiesPacket;
+import net.minecraft.network.protocol.game.ClientboundPlayerCombatKillPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
 import net.minecraft.network.protocol.game.ClientboundSetChunkCacheCenterPacket;
 import net.minecraft.network.protocol.game.ClientboundSetChunkCacheRadiusPacket;
+import net.minecraft.network.protocol.game.ClientboundSetCursorItemPacket;
 import net.minecraft.network.protocol.game.ClientboundSetDefaultSpawnPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundSetExperiencePacket;
 import net.minecraft.network.protocol.game.ClientboundSetHealthPacket;
 import net.minecraft.network.protocol.game.ClientboundSetHeldSlotPacket;
+import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.server.Bootstrap;
 
 import java.nio.file.Files;
@@ -54,6 +59,11 @@ public final class VerifyPlayPacket {
         put(codecs, "set_default_spawn_position", ClientboundSetDefaultSpawnPositionPacket.STREAM_CODEC);
         put(codecs, "set_health", ClientboundSetHealthPacket.STREAM_CODEC);
         put(codecs, "set_held_slot", ClientboundSetHeldSlotPacket.STREAM_CODEC);
+        put(codecs, "container_set_slot", ClientboundContainerSetSlotPacket.STREAM_CODEC);
+        put(codecs, "set_cursor_item", ClientboundSetCursorItemPacket.STREAM_CODEC);
+        put(codecs, "set_experience", ClientboundSetExperiencePacket.STREAM_CODEC);
+        put(codecs, "system_chat", ClientboundSystemChatPacket.STREAM_CODEC);
+        put(codecs, "player_combat_kill", ClientboundPlayerCombatKillPacket.STREAM_CODEC);
         return codecs;
     }
 

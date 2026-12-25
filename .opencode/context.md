@@ -70,3 +70,19 @@
   - 启动 smoke（`install.ps1` 安装到临时 `plugins/` 后启动 `qexed_server`）：`discovered=3 enabled=3 failed=0`、`listening on 127.0.0.1:25695`、`leftover=0`。
 - M21 限制：外部进程每次 GenerateChunk 全量推进 3×3 邻域 Full 阶段，单块开销高于 qexed 默认原版优化引擎；未实现结果缓存/批量流水线/跨进程持久化；子进程日志走 stderr；当前 `runtime = "process"` 仅提供区块源能力，其他能力仍需后续扩展协议。
 - M21 提交与推送状态（2026-12-25）：qexed 本地提交 `07aaf998f`（通用 process 插件加载器、删除桥接）与 `b73485f7b`（文档证据），插件仓库本地提交 `5246ff7`（plugin/plugin.toml + install.ps1 + README）；两个仓库 `git push` 均因 SSH 连接被重置失败（`198.18.0.60:443` / `198.18.0.61:22`），待网络恢复后重试 `origin r1` 与 `origin main`。
+- M22 交付物（对比 v4 补齐 Play 基础玩法，协议 779/26.4.1，2026-12-25）：
+  - `crates/status/qexed_play_world/src/world.rs`：`PlayWorld` per-player `PlayerSession`（UUID 键），旧 API 为 nil UUID 包装；新 `*_for` API；后台队列 `(Uuid, coord)`；聊天回显/广播、命令分发、创造/生存挖掘、掉落、生存状态、死亡/重生、时间/经验、周期存盘；仅 `with_save_dir` 启用持久化。
+  - `src/player.rs`（新增）：`GameMode`/`ItemStack`/`Inventory`（36 格）/`SurvivalState`/`PendingDig`/硬度与掉落表/玩家数据命名 NBT；`src/commands.rs`（新增）：斜杠命令解析。
+  - `src/codec.rs`：779 新包编解码（system_chat/container_set_content 46 槽/container_set_slot/set_cursor_item/set_experience/set_time+world clock/respawn/player_combat_kill/set_health/player_abilities/game_event 等）与 `write_varlong`。
+  - `src/nbt_chunk.rs`：`ChunkData::to_nbt`/`to_nbt_bytes`（26.4.1 命名 NBT，DataVersion=5141，sections+palette/data+Heightmaps）；`src/registry.rs` 新增 `biome_name`。
+  - `crates/status/qexed_play/src/{lib.rs,hooks.rs}`、`crates/plugin/qexed_plugin/src/hooks.rs`、`crates/plugin/qexed_server/src/main.rs`：`on_play_exit_profile` 转发；`qexed_server` 存档目录 env 规则 `QEXED_PLAY_SAVE_DIR` → `QEXED_SAVE_DIR` → 显式 `QEXED_ROOT/world`。
+  - `crates/world/qexed_world/src/region.rs`：修复 `.mca` 头/时间戳表索引错误，新增读写往返单测。
+  - `crates/status/qexed_play_world/tests/m22_gameplay.rs`（新增）：聊天/命令/背包/创造槽位、生存计时挖掘/掉落/摔落/死亡重生、玩家数据与 `.mca` 持久化 + 真实原版区块 NBT 往返。
+  - `crates/protocol/qexed_protocol_test/headless_client/src/main/java/qexed/headless/VerifyPlayPacket.java`：新增 6 个出站包官方 `STREAM_CODEC` 校验。
+- M22 验证证据：
+  - `cargo test -p qexed_play_world`：lib 20、`chunk_streaming` 2、`play_world` 2、`m22_gameplay` 3 全 passed；`cargo test -p qexed_world --lib region_roundtrip` 1 passed。
+  - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 `test result: ok`、0 failed（`%TEMP%\opencode\qexed_test_workspace.log`；`play_break_place` 3 passed；`process_plugin.rs` 通过）。
+  - `VerifyPlayPacket`（JDK 25，官方 26.4.1 runtime-libs）解码 `QEXED_PLAY_WORLD_DUMP_DIR` 导出帧：`VERIFIED_ALL:41`；`set_time` 因官方 `STREAM_CODEC` 依赖 `world_clock` 注册表未能离线解码，以官方探针字节样本 `00000000000003e80100e8073e8000003f800000` 校准并由单测锁定。
+  - `qexed_bench all --strict`（release）8 项 `STRICT_OK`（`%TEMP%\opencode\bench_m22_final.log`）。
+- M22 关键决定/假设：默认创造模式保持即时破坏以确保现有回归零变化；`/gamemode survival` 才启用计时挖掘与生存；死亡消息使用字面量；仅放置消耗物品；`player_action` 丢弃不回 ACK；持久化默认关闭（仅显式目录），防止 `play_break_place`/`chunk_streaming` 污染工作目录。
+- M22 已知限制：无合成/熔炉/红石/实体/多世界维度/WASM 插件；`ChunkData::to_nbt` 仅覆盖地面方块与生物群系调色板，不含方块实体与光照数组重算。

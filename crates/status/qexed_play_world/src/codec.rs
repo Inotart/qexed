@@ -18,27 +18,44 @@ pub const PACKET_BLOCK_UPDATE: &str = "minecraft:block_update";
 pub const PACKET_CHUNK_BATCH_FINISHED: &str = "minecraft:chunk_batch_finished";
 pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
 pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
+pub const PACKET_CONTAINER_SET_SLOT: &str = "minecraft:container_set_slot";
 pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
 pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
 pub const PACKET_PLAYER_ABILITIES: &str = "minecraft:player_abilities";
+pub const PACKET_PLAYER_COMBAT_KILL: &str = "minecraft:player_combat_kill";
 pub const PACKET_PLAYER_INFO_UPDATE: &str = "minecraft:player_info_update";
 pub const PACKET_PLAYER_POSITION: &str = "minecraft:player_position";
+pub const PACKET_RESPAWN: &str = "minecraft:respawn";
+pub const PACKET_SET_CURSOR_ITEM: &str = "minecraft:set_cursor_item";
 pub const PACKET_SET_DEFAULT_SPAWN_POSITION: &str = "minecraft:set_default_spawn_position";
+pub const PACKET_SET_EXPERIENCE: &str = "minecraft:set_experience";
 pub const PACKET_SET_HEALTH: &str = "minecraft:set_health";
 pub const PACKET_SET_HELD_SLOT: &str = "minecraft:set_held_slot";
+pub const PACKET_SET_TIME: &str = "minecraft:set_time";
 pub const PACKET_SET_CHUNK_CACHE_CENTER: &str = "minecraft:set_chunk_cache_center";
 pub const PACKET_SET_CHUNK_CACHE_RADIUS: &str = "minecraft:set_chunk_cache_radius";
+pub const PACKET_SYSTEM_CHAT: &str = "minecraft:system_chat";
 
+pub const SERVERBOUND_CHANGE_GAME_MODE: i32 = 5;
+pub const SERVERBOUND_CHAT_COMMAND: i32 = 7;
+pub const SERVERBOUND_CHAT_COMMAND_SIGNED: i32 = 8;
+pub const SERVERBOUND_CHAT: i32 = 9;
+pub const SERVERBOUND_CHAT_ACK: i32 = 6;
 pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
+pub const SERVERBOUND_CLIENT_COMMAND: i32 = 12;
+pub const SERVERBOUND_CONTAINER_CLICK: i32 = 18;
 pub const SERVERBOUND_KEEP_ALIVE: i32 = 28;
 pub const SERVERBOUND_MOVE_PLAYER_POS: i32 = 30;
 pub const SERVERBOUND_MOVE_PLAYER_POS_ROT: i32 = 31;
 pub const SERVERBOUND_MOVE_PLAYER_ROT: i32 = 32;
 pub const SERVERBOUND_MOVE_PLAYER_STATUS_ONLY: i32 = 33;
 pub const SERVERBOUND_PLAYER_ACTION: i32 = 41;
+pub const SERVERBOUND_SET_CARRIED_ITEM: i32 = 54;
+pub const SERVERBOUND_SET_CREATIVE_MODE_SLOT: i32 = 57;
 pub const SERVERBOUND_USE_ITEM_ON: i32 = 66;
+pub const SERVERBOUND_USE_ITEM: i32 = 67;
 
 pub fn write_varint(out: &mut Vec<u8>, value: i32) {
     let mut value = value as u32;
@@ -66,6 +83,22 @@ pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<i32> {
         }
     }
     None
+}
+
+/// VarLong（64 位 LEB128，最多 10 字节）。
+pub fn write_varlong(out: &mut Vec<u8>, value: i64) {
+    let mut value = value as u64;
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
 }
 
 pub fn write_string(out: &mut Vec<u8>, text: &str) {
@@ -124,6 +157,23 @@ pub fn read_u8(bytes: &[u8], pos: &mut usize) -> Option<u8> {
     let b = *bytes.get(*pos)?;
     *pos += 1;
     Some(b)
+}
+
+pub fn read_i16_be(bytes: &[u8], pos: &mut usize) -> Option<i16> {
+    let slice = bytes.get(*pos..*pos + 2)?;
+    *pos += 2;
+    Some(i16::from_be_bytes(slice.try_into().ok()?))
+}
+
+pub fn read_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
+    let len = read_varint(bytes, pos)?;
+    if len < 0 || len > 32767 * 4 {
+        return None;
+    }
+    let end = pos.checked_add(len as usize)?;
+    let slice = bytes.get(*pos..end)?;
+    *pos = end;
+    Some(String::from_utf8_lossy(slice).into_owned())
 }
 
 pub fn read_f32_be(bytes: &[u8], pos: &mut usize) -> Option<f32> {
@@ -302,18 +352,110 @@ pub fn set_default_spawn_position_payload(x: i32, y: i32, z: i32) -> Vec<u8> {
 
 /// flags = 0x0F：invulnerable | isFlying | canFly | instabuild（创造模式）。
 pub fn player_abilities_payload() -> Vec<u8> {
+    player_abilities_payload_for(1)
+}
+
+/// 按 26.4.1 `GameType` 序号（0 survival / 1 creative / 2 adventure / 3 spectator）构造 abilities。
+pub fn player_abilities_payload_for(game_mode: u8) -> Vec<u8> {
+    let flags: u8 = match game_mode {
+        // survival / adventure：无能力标志。
+        0 | 2 => 0x00,
+        // creative：invulnerable | isFlying | allowFlying | instabuild。
+        1 => 0x0F,
+        // spectator：invulnerable | isFlying | allowFlying。
+        3 => 0x07,
+        _ => 0x0F,
+    };
     let mut out = Vec::with_capacity(9);
-    out.push(0x0F);
+    out.push(flags);
     out.extend_from_slice(&0.05_f32.to_bits().to_be_bytes());
     out.extend_from_slice(&0.1_f32.to_bits().to_be_bytes());
     out
 }
 
 pub fn set_health_payload() -> Vec<u8> {
+    set_health_payload_values(20.0, 20, 5.0)
+}
+
+/// `ClientboundSetHealthPacket`：f32 health + VarInt food + f32 saturation。
+pub fn set_health_payload_values(health: f32, food: i32, saturation: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(9);
-    out.extend_from_slice(&20.0_f32.to_bits().to_be_bytes());
-    write_varint(&mut out, 20);
-    out.extend_from_slice(&5.0_f32.to_bits().to_be_bytes());
+    out.extend_from_slice(&health.to_bits().to_be_bytes());
+    write_varint(&mut out, food);
+    out.extend_from_slice(&saturation.to_bits().to_be_bytes());
+    out
+}
+
+/// 26.4.1 网络组件 NBT：`Component.literal(text)` 编码为无根名 TAG_String
+/// （`08 + u16 BE 字节长度 + UTF-8`），与官方 `ComponentSerialization.TRUSTED_STREAM_CODEC` 一致。
+pub fn component_literal(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    let mut out = Vec::with_capacity(3 + len);
+    out.push(0x08); // TAG_String
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(&bytes[..len]);
+    out
+}
+
+/// `ClientboundSystemChatPacket`：Component NBT + overlay bool。
+pub fn system_chat_payload(text: &str, overlay: bool) -> Vec<u8> {
+    let mut out = component_literal(text);
+    out.push(overlay as u8);
+    out
+}
+
+/// `ClientboundSetExperiencePacket`：f32 progress + VarInt level + VarInt totalExperience。
+pub fn set_experience_payload(progress: f32, level: i32, total: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(&progress.to_bits().to_be_bytes());
+    write_varint(&mut out, level);
+    write_varint(&mut out, total);
+    out
+}
+
+/// `ClientboundSetTimePacket`：i64 gameTime + VarInt clockUpdates。
+///
+/// 每条 clock 更新为 `WorldClock holder VarInt + ClockNetworkState(long totalTicks,
+/// float partialTick, float rate)`；overworld clock 的注册表 ID 为 0。
+pub fn set_time_payload(game_time: i64, clock: Option<(i32, i64, f32, f32)>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&game_time.to_be_bytes());
+    match clock {
+        Some((clock_id, total_ticks, partial_tick, rate)) => {
+            write_varint(&mut out, 1);
+            write_varint(&mut out, clock_id);
+            write_varlong(&mut out, total_ticks);
+            out.extend_from_slice(&partial_tick.to_bits().to_be_bytes());
+            out.extend_from_slice(&rate.to_bits().to_be_bytes());
+        }
+        None => write_varint(&mut out, 0),
+    }
+    out
+}
+
+/// `ClientboundRespawnPacket`：CommonPlayerSpawnInfo（overworld, seaLevel 63）+ dataToKeep byte。
+///
+/// `dataToKeep`：`KEEP_ATTRIBUTE_MODIFIERS=1`、`KEEP_ENTITY_DATA=2`、`KEEP_ALL_DATA=3`。
+pub fn respawn_payload(game_type: u8, data_to_keep: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    write_varint(&mut out, 0); // dimensionType = 0 (overworld)
+    write_string(&mut out, "minecraft:overworld");
+    write_varint(&mut out, game_type as i32); // gameType
+    out.push(0); // previousGameType = empty
+    out.push(0); // isFlat
+    out.push(0); // lastDeathLocation = empty
+    write_varint(&mut out, 0); // portalCooldown
+    write_varint(&mut out, 63); // seaLevel
+    out.push(data_to_keep);
+    out
+}
+
+/// `ClientboundPlayerCombatKillPacket`：playerId VarInt + Component NBT。
+pub fn player_combat_kill_payload(player_id: i32, message: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    write_varint(&mut out, player_id);
+    out.extend_from_slice(&component_literal(message));
     out
 }
 
@@ -331,7 +473,7 @@ pub fn set_held_slot_payload(slot: u8) -> Vec<u8> {
 
 /// `ItemStack.OPTIONAL_STREAM_CODEC`：空栈写 VarInt 0；
 /// 非空栈写 VarInt count + VarInt itemId + VarInt addedComponents(0) + VarInt removedComponents(0)。
-fn write_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
+pub fn write_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
     if item_id == 0 || count <= 0 {
         write_varint(out, 0);
         return;
@@ -342,17 +484,76 @@ fn write_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
     write_varint(out, 0);
 }
 
-/// `ClientboundContainerSetContentPacket` 构造玩家 36 格主背包内容。
+/// 读取简单 `ItemStack.OPTIONAL_STREAM_CODEC`（无组件补丁）；组件非空时返回 `None`。
+pub fn read_item_stack(bytes: &[u8], pos: &mut usize) -> Option<(u32, i32)> {
+    let count = read_varint(bytes, pos)?;
+    if count <= 0 {
+        return Some((0, 0));
+    }
+    let item_id = read_varint(bytes, pos)?;
+    let added = read_varint(bytes, pos)?;
+    let removed = read_varint(bytes, pos)?;
+    if added != 0 || removed != 0 || item_id < 0 {
+        return None;
+    }
+    Some((item_id as u32, count))
+}
+
+/// `ClientboundContainerSetContentPacket`：按官方 `InventoryMenu` 46 槽顺序编码
+/// （0 合成结果、1..4 合成格、5..8 护甲、9..35 主背包、36..44 快捷栏、45 副手）。
+/// 入参 `slots` 为 36 格玩家背包（0..8 快捷栏、9..35 主背包）。
 pub fn container_set_content_payload(slots: &[(u32, i32)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + slots.len() * 4);
+    let mut menu: [(u32, i32); 46] = [(0, 0); 46];
+    for i in 0..27 {
+        menu[9 + i] = slots.get(9 + i).copied().unwrap_or((0, 0));
+    }
+    for i in 0..9 {
+        menu[36 + i] = slots.get(i).copied().unwrap_or((0, 0));
+    }
+    let mut out = Vec::with_capacity(16 + 46 * 4);
     write_varint(&mut out, 0); // containerId = inventory
     write_varint(&mut out, 0); // stateId
-    write_varint(&mut out, slots.len() as i32);
-    for &(item_id, count) in slots {
+    write_varint(&mut out, 46);
+    for &(item_id, count) in &menu {
         write_item_stack(&mut out, item_id, count);
     }
     write_item_stack(&mut out, 0, 0); // carriedItem = empty
     out
+}
+
+/// `ClientboundContainerSetSlotPacket`：containerId VarInt + stateId VarInt + slot i16 BE + ItemStack。
+pub fn container_set_slot_payload(slot: i16, item_id: u32, count: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    write_varint(&mut out, 0);
+    write_varint(&mut out, 0);
+    out.extend_from_slice(&slot.to_be_bytes());
+    write_item_stack(&mut out, item_id, count);
+    out
+}
+
+/// `ClientboundSetCursorItemPacket`：ItemStack OPTIONAL。
+pub fn set_cursor_item_payload(item_id: u32, count: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    write_item_stack(&mut out, item_id, count);
+    out
+}
+
+/// 26.4.1 `InventoryMenu` 槽位 → 玩家背包索引（0..35）；非玩家背包槽返回 `None`。
+pub fn menu_slot_to_inventory(slot: i16) -> Option<usize> {
+    match slot {
+        9..=35 => Some(slot as usize),
+        36..=44 => Some((slot - 36) as usize),
+        _ => None,
+    }
+}
+
+/// 玩家背包索引（0..35）→ `InventoryMenu` 槽位。
+pub fn inventory_to_menu_slot(index: usize) -> i16 {
+    if index < 9 {
+        36 + index as i16
+    } else {
+        index as i16
+    }
 }
 
 /// 默认背包填充：全部 36 格提供 `minecraft:stone`（26.4.1 物品 ID 1），
@@ -580,6 +781,60 @@ mod tests {
         }
         assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockUpdates
         assert_eq!(pos, data.len());
+    }
+
+    #[test]
+    fn new_779_payloads_match_official_codec_samples() {
+        let hex = |b: &[u8]| b.iter().map(|v| format!("{v:02x}")).collect::<String>();
+        assert_eq!(hex(&system_chat_payload("hi", false)), "080002686900");
+        assert_eq!(
+            hex(&set_time_payload(1000, Some((0, 1000, 0.25, 1.0)))),
+            "00000000000003e80100e8073e8000003f800000"
+        );
+        assert_eq!(hex(&set_experience_payload(0.5, 3, 100)), "3f0000000364");
+        assert_eq!(
+            hex(&container_set_slot_payload(36, 1, 5)),
+            "0000002405010000"
+        );
+        assert_eq!(hex(&set_cursor_item_payload(1, 5)), "05010000");
+        assert_eq!(
+            hex(&player_combat_kill_payload(1, "died")),
+            "0108000464696564"
+        );
+        assert_eq!(
+            hex(&respawn_payload(0, 3)),
+            "00136d696e6563726166743a6f766572776f726c6400000000003f03"
+        );
+    }
+
+    #[test]
+    fn container_content_maps_36_inventory_slots_to_46_menu_slots() {
+        let mut inv = vec![(0u32, 0i32); 36];
+        inv[0] = (1, 64); // hotbar 0 -> menu slot 36
+        inv[9] = (2, 7); // main 0 -> menu slot 9
+        let payload = container_set_content_payload(&inv);
+        let mut pos = 0;
+        assert_eq!(read_varint(&payload, &mut pos), Some(0));
+        assert_eq!(read_varint(&payload, &mut pos), Some(0));
+        assert_eq!(read_varint(&payload, &mut pos), Some(46));
+        let mut stacks = Vec::new();
+        for _ in 0..46 {
+            stacks.push(read_item_stack(&payload, &mut pos).unwrap());
+        }
+        assert_eq!(stacks[0], (0, 0));
+        assert_eq!(stacks[9], (2, 7));
+        assert_eq!(stacks[36], (1, 64));
+        assert_eq!(stacks[45], (0, 0));
+        assert_eq!(read_item_stack(&payload, &mut pos).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn menu_slot_mapping_roundtrips() {
+        for i in 0..36 {
+            assert_eq!(menu_slot_to_inventory(inventory_to_menu_slot(i)), Some(i));
+        }
+        assert_eq!(menu_slot_to_inventory(0), None);
+        assert_eq!(menu_slot_to_inventory(45), None);
     }
 
     #[test]

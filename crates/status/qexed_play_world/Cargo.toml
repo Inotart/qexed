@@ -13,8 +13,10 @@ qexed_nbt.workspace = true
 qexed_packet.workspace = true
 qexed_play.workspace = true
 qexed_sdk_core.workspace = true
+qexed_world.workspace = true
 bytes.workspace = true
 flate2.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 qexed_kernel.workspace = true

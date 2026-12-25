@@ -77,11 +77,14 @@ impl PlayHooks for PlayWorldHooks {
     fn on_play_enter(
         &self,
         protocol: i32,
-        _profile: &GameProfile,
+        profile: &GameProfile,
         baseline: &mut Vec<(&'static str, Vec<u8>)>,
     ) {
         if protocol == 779 {
-            baseline.extend(self.world.spawn_frames());
+            baseline.extend(
+                self.world
+                    .spawn_frames_for(&profile.uuid, &profile.username),
+            );
         }
     }
 
@@ -94,12 +97,12 @@ impl PlayHooks for PlayWorldHooks {
         &self,
         protocol: i32,
         tick: u64,
-        _profile: &GameProfile,
+        profile: &GameProfile,
     ) -> ReplyFrames {
         if protocol != 779 {
             return Vec::new();
         }
-        let mut out = self.world.poll_ready();
+        let mut out = self.world.on_tick_for(&profile.uuid, tick);
         // 40ms/tick：进服 5s 后首次 keepalive，之后每 15s 一次，用于存活检测与 ping 测量。
         if tick == 125 || (tick > 125 && (tick - 125) % 375 == 0) {
             let id = self.keep_alive.begin();
@@ -117,7 +120,7 @@ impl PlayHooks for PlayWorldHooks {
         if protocol != 779 {
             return Vec::new();
         }
-        let mut out = self.world.handle_inbound(frame);
+        let mut out = self.world.handle_inbound_for(&profile.uuid, frame);
         if let Some((id, payload)) = split_inbound(frame) {
             if id == SERVERBOUND_KEEP_ALIVE {
                 let mut pos = 0;
@@ -134,6 +137,12 @@ impl PlayHooks for PlayWorldHooks {
             }
         }
         out
+    }
+
+    fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
+        if protocol == 779 {
+            self.world.on_exit(&profile.uuid);
+        }
     }
 
     fn pending_work(&self) -> bool {

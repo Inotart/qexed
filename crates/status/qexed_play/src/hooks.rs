@@ -65,6 +65,9 @@ pub trait PlayHooks: Send + Sync {
         Vec::new()
     }
 
+    /// 携带玩家资料的离开钩子：在 [`Self::on_play_exit`] 前调用，用于按 UUID 保存会话状态。
+    fn on_play_exit_profile(&self, _protocol: i32, _profile: &GameProfile) {}
+
     /// 离开 Play（连接结束/超时/错误）时调用一次。
     fn on_play_exit(&self, _protocol: i32) {}
 }

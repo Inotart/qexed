@@ -232,3 +232,21 @@
 - [x] S21.2.2: 删除 qexed 仓库中的 `qexed_world_pumpkin_bridge` 及其在 workspace/`qexed_server` 的依赖与条件注册；`qexed_server` 恢复为与 `e90e570c2` 一致（零 Pumpkin 相关代码）
 - [x] S21.2.3: 插件仓库新增 `plugin/plugin.toml`（id `qexed.world.pumpkin`、`runtime = "process"`、`entry = "qexed-pumpkin-worldgen"`、依赖 `qexed.world.vanilla`）与 `install.ps1`（构建 release 并复制到 `<QEXED_ROOT>/plugins/qexed-pumpkin-worldgen/`）；README 更新为“无需环境变量、无需修改 qexed 本体”
 - [x] S21.2.4: 验证：`cargo test -p qexed_kernel -p qexed_plugin -p qexed_world_plugin` 全通过（含 `process_plugin.rs` 3 passed、真实二进制经 `plugins/` 目录切换引擎并禁用回退原版 1 passed）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed）；进程插件模式下真实 26.4.1 无头客户端 `play_break_place` 1 passed；启动 smoke（安装脚本 + `qexed_server`）`discovered=3 enabled=3 failed=0` 且 listening、无残留进程；更新 todo/context/status 与设计文档 §25
+## M22: 对比 v4 补齐 Play 基础玩法（聊天/命令、背包/物品/挖掘、生存/持久化） | status: completed
+### T22.1: 线格式与官方 codec 校验扩展 | status: completed
+- [x] S22.1.1: 按 26.4.1 官方映射补齐 779 编解码辅助（system_chat、container_set_content 46 槽、container_set_slot、set_cursor_item、set_experience、set_time+overworld clock、respawn、player_combat_kill、伤害/饥饿 set_health、游戏模式 abilities、component 网络 NBT、入站 chat/chat_command/container_click/set_creative_mode_slot/set_carried_item/client_command/move flags）及单测
+- [x] S22.1.2: 扩展 VerifyPlayPacket.java 覆盖新客户端出站包并用官方 STREAM_CODEC 逐字节验证导出帧
+### T22.2: 多玩家 PlayWorld 与聊天/命令 | status: completed
+- [x] S22.2.1: `PlayWorld` 改为按玩家 UUID 保存状态（center/sent/背包/选中槽/游戏模式/生存/位置/挖掘），保留旧 nil UUID 兼容 API；后台区块队列按玩家入队/下发
+- [x] S22.2.2: `PlayHooks` 增加 `on_play_exit_profile` 并在 `qexed_play`/`HookRegistry`/`ServerHooks` 转发；实现聊天回显/广播（system_chat）与基础命令（help/list/version/plugins/seed/spawn/gamemode/gm/tp/teleport/give/time/kill/clear/xp/experience）
+### T22.3: 背包/物品/挖掘/掉落 | status: completed
+- [x] S22.3.1: 实现 36 格背包真实同步（46 槽 InventoryMenu 映射）、set_carried_item、container_click（pickup/quick_move/swap/clone/throw 与 cursor 同步）、set_creative_mode_slot、player_action 丢弃
+- [x] S22.3.2: 生存模式计时挖掘（PendingDig/hardness/提前容差/ACK）、创造即时破坏零回归、方块掉落物入背包、use_item_on 按选中槽放置与生存消耗
+### T22.4: 生存、死亡、重生、经验与时间同步 | status: completed
+- [x] S22.4.1: 生存状态（生命/饥饿/饱和/自然回复/星饿/摔落/虚空伤害）、死亡 `player_combat_kill` 与 `client_command(0)` 重生 `respawn`、经验 `set_experience`、昼夜时间 `set_time`（含 overworld clock）
+### T22.5: 玩家数据与世界 `.mca` 持久化 | status: completed
+- [x] S22.5.1: 玩家数据按 UUID 命名 NBT 落盘 `<save>/playerdata/<uuid>.dat`（on_play_enter 恢复、tick 周期保存、on_play_exit_profile 保存），默认内存模式不污染测试
+- [x] S22.5.2: `ChunkData::to_nbt()` 产出 26.4.1 命名 NBT（可被 `from_nbt` 重解析）；脏区块经 `qexed_world::region` 写回 `<save>/region/r.x.z.mca`，`chunk()` 优先读盘
+### T22.6: 回归测试、端到端验证与文档 | status: completed
+- [x] S22.6.1: 新增单测/集成测试（背包/聊天/命令/挖掘/生存/死亡重生/玩家与区块持久化）；保持 `play_world.rs`/`chunk_streaming.rs`/`play_break_place.rs` 零回归
+- [x] S22.6.2: 运行 `cargo check --workspace --all-targets`、`cargo test --workspace`（含进程插件二进制）、`qexed_bench all --strict`、官方 codec 校验；同步 `.opencode/` 文档并提交

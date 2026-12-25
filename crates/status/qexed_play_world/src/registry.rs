@@ -156,6 +156,10 @@ impl Registry {
         self.biome_ids.get(name).copied()
     }
 
+    pub fn biome_name(&self, id: u32) -> Option<&str> {
+        self.biomes.get(id as usize).map(String::as_str)
+    }
+
     pub fn heightmap_send_to_client(&self, ordinal: usize) -> bool {
         self.heightmap_send_to_client
             .get(ordinal)

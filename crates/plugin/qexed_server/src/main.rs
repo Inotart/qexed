@@ -25,7 +25,10 @@
 //! - `QEXED_WORLD_PRESET`（默认 `minecraft:normal`；世界预设）
 //! - `QEXED_WORLD_DIMENSION`（默认 `minecraft:overworld`；维度）
 //! - `QEXED_WORLD_DATA`（可选；覆盖内嵌的官方 26.4.1 数据包根目录）
-//! - `QEXED_PLAY_SPAWN_RADIUS`（默认 `0`；出生点周围额外加载区块半径，0 表示仅出生区块）
+//! - `QEXED_PLAY_SPAWN_RADIUS` / `QEXED_PLAY_VIEW_RADIUS`（默认 `0`/`3`；779 Play 视距半径，0..=3）
+//! - `QEXED_PLAY_SAVE_DIR` / `QEXED_SAVE_DIR`（可选；779 玩家数据与 `.mca` 存档目录。
+//!   未设置时若 `QEXED_ROOT` 已显式设置则使用 `<root>/world`，否则纯内存不落盘）
+//! - `QEXED_WORLD_SEED`（默认 `12345`；原版世界种子）
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -146,6 +149,13 @@ impl PlayHooks for ServerHooks {
     ) -> Vec<(&'static str, Vec<u8>)> {
         self.play_world
             .on_serverbound_reply(protocol, profile, frame)
+    }
+
+    fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
+        if let Some(hooks) = self.plugin.play_hooks() {
+            hooks.on_play_exit_profile(protocol, profile);
+        }
+        self.play_world.on_play_exit_profile(protocol, profile);
     }
 
     fn on_play_exit(&self, protocol: i32) {

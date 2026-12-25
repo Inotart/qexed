@@ -6,12 +6,15 @@
 //! 原有基线，保证 54 协议矩阵零回归。
 
 pub mod codec;
+pub mod commands;
 pub mod hooks;
 pub mod nbt_chunk;
+pub mod player;
 pub mod registry;
 pub mod world;
 
 pub use hooks::PlayWorldHooks;
 pub use nbt_chunk::ChunkData;
+pub use player::{GameMode, Inventory, ItemStack, PlayerSession};
 pub use registry::Registry;
 pub use world::{PlayWorld, ReplyFrames};

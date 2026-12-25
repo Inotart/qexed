@@ -1,0 +1,220 @@
+//! 聊天命令解析（基础单机命令集，对齐旧版 v4 的常用命令）。
+
+use crate::player::GameMode;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    Help,
+    List,
+    Version,
+    Plugins,
+    Seed,
+    Spawn,
+    /// `None` 表示查询当前游戏模式。
+    GameMode { mode: Option<GameMode> },
+    Teleport { x: f64, y: f64, z: f64 },
+    Give { item: String, count: i32 },
+    TimeSet(i64),
+    TimeAdd(i64),
+    TimeQuery,
+    Kill,
+    Clear,
+    XpAdd(i32),
+    XpSet(i32),
+    XpQuery,
+    Unknown(String),
+}
+
+pub fn help_lines() -> Vec<String> {
+    vec![
+        "--- qexed 可用命令 ---".to_string(),
+        "/help - 显示本帮助".to_string(),
+        "/list - 列出在线玩家".to_string(),
+        "/version - 显示服务端版本".to_string(),
+        "/plugins - 列出世界引擎插件".to_string(),
+        "/seed - 显示世界种子".to_string(),
+        "/spawn - 回到世界出生点".to_string(),
+        "/gamemode <survival|creative|adventure|spectator> 或 /gm".to_string(),
+        "/tp <x> <y> <z> 或 /teleport".to_string(),
+        "/give [player] <item> [count]".to_string(),
+        "/time set <day|noon|night|midnight|ticks> | add <n> | query".to_string(),
+        "/kill - 自杀".to_string(),
+        "/clear - 清空背包".to_string(),
+        "/xp add <n> | set <level> | query".to_string(),
+    ]
+}
+
+pub fn parse(input: &str) -> Command {
+    let trimmed = input.trim().trim_start_matches('/');
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(&raw_name) = tokens.first() else {
+        return Command::Unknown(String::new());
+    };
+    let name = raw_name.to_ascii_lowercase();
+    let args = &tokens[1..];
+    match name.as_str() {
+        "help" | "?" => Command::Help,
+        "list" => Command::List,
+        "version" | "ver" => Command::Version,
+        "plugins" | "pl" => Command::Plugins,
+        "seed" => Command::Seed,
+        "spawn" => Command::Spawn,
+        "gamemode" | "gm" => {
+            let mode = args.first().and_then(|raw| GameMode::from_name(raw));
+            Command::GameMode { mode }
+        }
+        "tp" | "teleport" => {
+            let coords: Vec<f64> = args
+                .iter()
+                .filter_map(|raw| raw.parse::<f64>().ok())
+                .collect();
+            if coords.len() >= 3 {
+                let n = coords.len();
+                Command::Teleport {
+                    x: coords[n - 3],
+                    y: coords[n - 2],
+                    z: coords[n - 1],
+                }
+            } else {
+                Command::Unknown("用法：/tp <x> <y> <z>".to_string())
+            }
+        }
+        "give" => {
+            let item = |raw: &str| raw.to_string();
+            match args.len() {
+                0 => Command::Unknown("用法：/give <item> [count]".to_string()),
+                1 => Command::Give {
+                    item: item(args[0]),
+                    count: 1,
+                },
+                2 => match args[1].parse::<i32>() {
+                    Ok(count) => Command::Give {
+                        item: item(args[0]),
+                        count: count.clamp(1, 6400),
+                    },
+                    Err(_) => Command::Give {
+                        item: item(args[1]),
+                        count: 1,
+                    },
+                },
+                _ => {
+                    let count = args
+                        .last()
+                        .and_then(|raw| raw.parse::<i32>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 6400);
+                    let item_arg = if args.len() >= 3 && args[2] != count.to_string() {
+                        args[1]
+                    } else {
+                        args[1]
+                    };
+                    Command::Give {
+                        item: item(item_arg),
+                        count,
+                    }
+                }
+            }
+        }
+        "time" => match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("set") => {
+                let value = match args.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+                    Some("day") | Some("morning") => Some(1000),
+                    Some("noon") => Some(6000),
+                    Some("night") | Some("sunset") => Some(13000),
+                    Some("midnight") => Some(18000),
+                    Some("sunrise") => Some(23000),
+                    Some(raw) => raw.parse::<i64>().ok(),
+                    None => None,
+                };
+                match value {
+                    Some(ticks) => Command::TimeSet(ticks.rem_euclid(24000)),
+                    None => Command::Unknown("用法：/time set <day|noon|night|midnight|ticks>".to_string()),
+                }
+            }
+            Some("add") => match args.get(1).and_then(|raw| raw.parse::<i64>().ok()) {
+                Some(delta) => Command::TimeAdd(delta),
+                None => Command::Unknown("用法：/time add <ticks>".to_string()),
+            },
+            Some("query") => Command::TimeQuery,
+            _ => Command::TimeQuery,
+        },
+        "kill" => Command::Kill,
+        "clear" => Command::Clear,
+        "xp" | "experience" => match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("add") => match args.get(1).and_then(|raw| raw.parse::<i32>().ok()) {
+                Some(n) => Command::XpAdd(n.clamp(-100_000, 100_000)),
+                None => Command::Unknown("用法：/xp add <amount>".to_string()),
+            },
+            Some("set") => match args.get(1).and_then(|raw| raw.parse::<i32>().ok()) {
+                Some(level) => Command::XpSet(level.clamp(0, 1000)),
+                None => Command::Unknown("用法：/xp set <level>".to_string()),
+            },
+            Some("query") => Command::XpQuery,
+            _ => Command::XpQuery,
+        },
+        other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
+    }
+}
+
+/// 规范化物品名：缺省补 `minecraft:` 前缀。
+pub fn normalize_item_name(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.contains(':') {
+        lowered
+    } else {
+        format!("minecraft:{lowered}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_core_commands() {
+        assert_eq!(parse("/help"), Command::Help);
+        assert_eq!(parse("version"), Command::Version);
+        assert_eq!(
+            parse("/gamemode survival"),
+            Command::GameMode {
+                mode: Some(GameMode::Survival)
+            }
+        );
+        assert_eq!(parse("/gm"), Command::GameMode { mode: None });
+        assert_eq!(
+            parse("/tp 1 64 -3"),
+            Command::Teleport {
+                x: 1.0,
+                y: 64.0,
+                z: -3.0
+            }
+        );
+        assert_eq!(
+            parse("/give stone 32"),
+            Command::Give {
+                item: "stone".into(),
+                count: 32
+            }
+        );
+        assert_eq!(
+            parse("/give QexedProbe minecraft:stone"),
+            Command::Give {
+                item: "minecraft:stone".into(),
+                count: 1
+            }
+        );
+        assert_eq!(parse("/time set noon"), Command::TimeSet(6000));
+        assert_eq!(parse("/time add 100"), Command::TimeAdd(100));
+        assert_eq!(parse("/xp add 10"), Command::XpAdd(10));
+        assert_eq!(parse("/xp set 5"), Command::XpSet(5));
+        assert_eq!(parse("/kill"), Command::Kill);
+        assert_eq!(parse("/clear"), Command::Clear);
+        assert!(matches!(parse("/nope"), Command::Unknown(_)));
+    }
+
+    #[test]
+    fn normalizes_item_names() {
+        assert_eq!(normalize_item_name("stone"), "minecraft:stone");
+        assert_eq!(normalize_item_name("Minecraft:DIRT"), "minecraft:dirt");
+    }
+}

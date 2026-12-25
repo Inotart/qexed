@@ -453,6 +453,12 @@ impl PlayHooks for HookRegistry {
         frames
     }
 
+    fn on_play_exit_profile(&self, protocol: i32, profile: &GameProfile) {
+        for hook in self.play_snapshot() {
+            hook.on_play_exit_profile(protocol, profile);
+        }
+    }
+
     fn on_play_exit(&self, protocol: i32) {
         for hook in self.play_snapshot() {
             hook.on_play_exit(protocol);

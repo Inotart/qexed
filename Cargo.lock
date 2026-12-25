@@ -1117,6 +1117,7 @@ dependencies = [
  "qexed_plugin",
  "qexed_sdk_core",
  "qexed_status",
+ "qexed_world",
  "qexed_world_plugin",
  "tokio",
  "uuid",

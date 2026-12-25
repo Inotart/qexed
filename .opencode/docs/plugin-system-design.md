@@ -1270,3 +1270,56 @@ pub trait RedstoneMiddleware: Send + Sync {
 - 外部进程为受信任插件（与 T0 同级信任假设），崩溃/超时不拖垮宿主；单请求串行，当前仅支持区块源能力，后续能力需扩展协议版本。
 - 进程插件无法绕过内核清单校验与依赖拓扑（如 `qexed.world.vanilla`）；禁用/清理会回滚引擎并回收子进程。
 - 验证：`qexed_kernel`/`qexed_plugin`/`qexed_world_plugin` 测试全通过（含真实外部二进制经插件目录切换与回退）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed）；进程插件模式下真实 26.4.1 无头客户端 `play_break_place` 1 passed（18.94s）；`install.ps1` + `qexed_server` smoke `discovered=3 enabled=3 failed=0`、listening、无残留进程。
+
+---
+
+## 26. Play 基础玩法补齐（M22，2026-12-25）
+
+对照旧版 v4（协议 775/26.1.2）补齐 r1（协议 779/26.4.1）缺失的 Play 基础玩法，落在 `crates/status/qexed_play_world`，默认原版行为与现有测试零回归。
+
+### 26.1 多玩家会话与网络入口
+
+- `PlayWorld` 由单玩家改为按 UUID 保存的 `PlayerSession`（center/sent/背包 36 格含 hotbar 0..8/选中槽/游戏模式/生命/饥饿/饱和/经验/位置/挖掘状态）；旧无 profile API 作为 nil UUID 默认玩家的包装，现有 `tests/play_world.rs` 与 `tests/chunk_streaming.rs` 全部经 nil UUID 走通。
+- 新接口 `spawn_frames_for`/`poll_ready_for`/`handle_inbound_for`/`on_tick_for`/`update_center_for`/`on_exit`/`with_save_dir`；后台区块生成队列改为 `(Uuid, coord)` 按玩家入队/下发，多玩家互不消费对方的 ready 帧。
+- `PlayHooks` 增加默认空实现 `on_play_exit_profile(&self, protocol, profile)`，在 `qexed_play::handle_play_with_hooks` 的 exit 点先于 `on_play_exit` 调用；`HookRegistry`、`ServerHooks`、`PlayWorldHooks` 逐层转发到 `world.on_exit(&profile.uuid)`。
+- 默认游戏模式仍为创造（与 `minimal_login_payload` gameType=1 一致），创造模式下 `player_action` 0/3 立即破坏方块，保证既有 `play_world.rs`/`chunk_streaming.rs`/真实客户端 `play_break_place` 零回归；`/gamemode survival` 后才进入计时挖掘、掉落与生存逻辑。
+
+### 26.2 线格式（779 / 26.4.1）
+
+- 出站：`system_chat`、`container_set_content`（46 槽，空槽前缀 `00002e`）、`container_set_slot`（containerId VarInt + stateId VarInt + slot i16 BE + ItemStack OPTIONAL）、`set_cursor_item`、`set_experience`（f32 progress + VarInt level + VarInt total）、`set_time`（i64 gameTime + VarInt clockUpdates count + clock id VarInt + `ClockNetworkState`：VarLong totalTicks + f32 partialTick + f32 rate）、`respawn`、`player_combat_kill`、`set_health`（伤害/饥饿/自然回复）、`player_abilities`、`game_event`（3 切换游戏模式 / 13 升级提示）、`set_held_slot`（保持为入服帧最后一帧）。
+- 入站映射：`change_game_mode=5, chat_ack=6, chat_command=7, chat_command_signed=8, chat=9, client_command=12, container_click=18, keep_alive=28, move_pos=30, move_pos_rot=31, move_rot=32, move_status=33, player_action=41, set_carried_item=54, set_creative_mode_slot=57, use_item_on=66, use_item=67`。
+- 官方 codec 校验：`crates/protocol/qexed_protocol_test/headless_client/src/main/java/qexed/headless/VerifyPlayPacket.java` 扩展覆盖 `container_set_slot`/`set_cursor_item`/`set_experience`/`system_chat`/`player_combat_kill`/`set_health`/`set_held_slot` 等 41 帧全部 `VERIFIED_ALL:41`；`set_time` 因 `ClientboundSetTimePacket.STREAM_CODEC` 需 `world_clock` 注册表无法在无注册表环境解码，改用官方探针基准样本 `00000000000003e80100e8073e8000003f800000` 校准并由单测逐字节锁定。
+
+### 26.3 聊天、命令、背包与挖掘
+
+- 聊天：`system_chat` 回显给发送者并把 `<name> text` 放入其他玩家广播队列，`on_tick_for` 下发；发送者不重复接收。
+- 命令（去 `/`、大小写不敏感、回复走 `system_chat`）：`/help`、`/list`、`/version`、`/plugins`、`/seed`、`/spawn`、`/gamemode|/gm`、`/tp|/teleport`、`/give`（可选玩家名）、`/time`、`/kill`、`/clear`、`/xp|/experience`。
+- 背包：36 格内部索引 ↔ 46 槽 `InventoryMenu` 映射（hotbar 0..8 ↔ 菜单 36..44，main 9..35 ↔ 9..35）；`set_carried_item`、`set_creative_mode_slot`（仅创造模式生效）、`container_click` 支持 pickup/quick_move/swap/clone/throw 并同步 cursor；`player_action` 4/5 丢弃。
+- 挖掘：创造模式即时破坏；生存模式 `PendingDig` 按硬度计时（提前释放仅 ACK 不破坏），START 持久化、ABORT 取消、超时后 STOP 或 tick 路径完成破坏并掉落物品进背包（泥土 0.5s），`use_item_on` 按选中槽放置并在生存模式消耗。
+
+### 26.4 生存、死亡、重生、经验与时间
+
+- `SurvivalState`：生命/饥饿/饱和/自然回复/星饿/摔落伤害（落差 −3，按 `set_health` 下发）/虚空伤害（y < −64）。
+- 死亡后 `player_combat_kill`（字面量 `"<name> died"`），`client_command(0)` 重生发送 `respawn` + 入服帧子集并满血回到出生点。
+- `/xp add` 与经验表按 `7` 起点累计升级（10 → 等级 1，剩余 3；16 → 等级 2），`set_experience` 同步。
+- `set_time` 同步 worldTime 与 overworld clock，`on_tick_for` 每 25 tick（20 t/s）推进 20 tick。
+
+### 26.5 持久化
+
+- 仅在显式提供存档目录时启用：`PlayWorld::with_save_dir(core, radius, Option<PathBuf>)`；`qexed_server` 规则为 `QEXED_PLAY_SAVE_DIR` → `QEXED_SAVE_DIR` → 显式 `QEXED_ROOT/world`，否则纯内存（`with_view_radius` 恒为 `None`），避免 `play_break_place`/`chunk_streaming` 污染工作目录。
+- 玩家数据：`qexed_nbt` 命名 NBT 写 `<save>/playerdata/<uuid>.dat`；`on_play_enter` 恢复位置/模式/背包/经验/生命等，tick 周期保存，`on_play_exit_profile` 退出保存；读档重置 `dead=false`/`death_notified=false`。
+- 区块：`ChunkData::to_nbt(registry)`/`to_nbt_bytes` 产出 26.4.1 命名 NBT（DataVersion=5141、xPos/zPos/yPos、status="minecraft:full"、sections（Y/block_states(palette+data)/biomes(palette+data)）、Heightmaps WORLD_SURFACE/MOTION_BLOCKING/MOTION_BLOCKING_NO_LEAVES；palette 名带 `[k=v,...]` 时拆出 Properties；单元素调色板不写 data）；脏区块经 `qexed_world::region::{region_path,write_chunk}` 写回 `<save>/region/r.x.z.mca`，`chunk()` 在内存缺失时先 `read_chunk` 再回退 `core.generate_chunk`。
+- 修复 `qexed_world::region`：旧实现把位置、扇区数与时间戳表索引写错（`data[i]`/`data[HEADER+i]`/`data[SECTOR+i]`），导致区块头部损坏；现按 Anvil 规范读取 4B 位置项（3B 扇区号 + 1B 扇区数）、2 KiB 头、时间戳表 4B 对齐，并新增 `region_roundtrip_returns_original_nbt_bytes` 单测覆盖同区域多区块与覆盖写。
+
+### 26.6 已知简化
+
+- 仅 `GameMode::Survival` 放置消耗物品；`player_action` 4/5 丢弃不回 `block_changed_ack`；死亡消息为字面量；放置仅允许空气目标；仅 `/kill` 或坠落/虚空伤害触发死亡。
+- 未实现合成、熔炉、红石、实体/怪物、WASM 插件与多世界维度切换（留待后续里程碑）。
+
+### 26.7 验证
+
+- `cargo test -p qexed_play_world`：lib 20 单测、`chunk_streaming` 2 passed、`play_world` 2 passed、`m22_gameplay` 3 passed（聊天/命令/背包/创造槽位、生存计时挖掘与掉落/摔倒伤害/死亡重生、玩家数据与 `.mca` 持久化及真实原版区块 NBT 往返）。
+- `cargo test -p qexed_world --lib region_roundtrip` 1 passed。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace` 132 个 `test result: ok`、0 failed（含进程插件二进制环境、`play_break_place` 3 passed、`qexed_server` 启动、54 协议回归；日志 `%TEMP%\opencode\qexed_test_workspace.log`）。
+- `VerifyPlayPacket` 对 `QEXED_PLAY_WORLD_DUMP_DIR` 导出的 M22 帧逐一解码：`VERIFIED_ALL:41`（含 `system_chat` 文本内容、`set_cursor_item` 0/12 diamond、`set_experience`、`set_health` 等）。
+- `qexed_bench all --strict`（release）8 项全 `STRICT_OK`（日志 `%TEMP%\opencode\bench_m22_final.log`）。

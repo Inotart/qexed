@@ -256,6 +256,7 @@ where
     sink.flush().await?;
 
     let result = play_loop(packets, sink, profile, protocol, settings, hooks).await;
+    hooks.on_play_exit_profile(protocol, profile);
     hooks.on_play_exit(protocol);
     result
 }
