@@ -308,3 +308,16 @@
 ### T28.3: 测试、文档与全量验证 | status: completed
 - [x] S28.3.1: 新增/更新测试（版本目录合法/非法、主版本设置与回滚、Status 覆盖、`ServerVersion` 服务共享、插件注册/未注册退化、禁用/退出清理回滚）
 - [x] S28.3.2: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace`（带进程插件二进制）139 套件 0 failed（`%TEMP%\opencode\m28_workspace_tests.log`）、`qexed_bench all --strict` 11 项 STRICT_OK（`%TEMP%\opencode\m28_bench.log`）；设计文档 §32 与 `.opencode/` 状态同步并提交推送
+
+## M29: 浅屿闲游 Paper 26.3 兼容底座（qexed_server / 插件 API） | status: completed
+### T29.1: 26.3（777）原生 Play 世界启用与协议回归 | status: completed
+- [x] S29.1.1: `qexed_play_world::supports_native_world`（764..=779）放宽 `PlayWorldHooks` 门控，`qexed_play_plugin` 门控同步为转译家族；单测 + 真实 26.3 无头客户端 `PlayReady` E2E（`qexed_server --test play_26_3` 1 passed）与 26.4.1 break/place 3 passed
+- [x] S29.1.2: `cargo test -p qexed_play -p qexed_play_world -p qexed_play_plugin -p qexed_translate -p qexed_door -p qexed_protocol` 全绿（含 610 protocol 布局、25+ translate 跳测试、qexed_play_plugin 6 passed），无回归（`%TEMP%\opencode\m29_related_tests.log`）
+### T29.2: Paper 风格配置与 RCON | status: completed
+- [x] S29.2.1: `qexed_properties`（Java properties 解析，5 passed）+ `qexed_server::server_config` 从 `QEXED_ROOT/server.properties` 读取 `server-ip`/`server-port`/`motd`/`online-mode`/`network-compression-threshold`/`max-players`/`enable-rcon`/`rcon.port`/`rcon.password`/`level-name`（env 优先），`qexed_play_world` 默认存档目录支持 `level-name`；启动输出 `Done (Xs)! For help, type "help"`；`--test paper_config_rcon` 2 passed
+- [x] S29.2.2: 新增 `qexed_rcon`（Source RCON 单包认证兼容 `mc_rcon.py`、失败 id=-1 断开、单包响应截断；TCP 集成 3 passed）；`qexed_sdk_core` 插件命令注册表 + `HookRegistry` 在线玩家表；`qexed_server` 启动 RCON（`QEXED_RCON_*` 可选覆盖）与 `list`/`version`/`plugins`/`tps`/插件命令；真实进程 + `E:\浅屿闲游` 的 `mc_rcon.py` 实测冒烟命令与错误密码均符合预期
+### T29.3: Velocity modern forwarding、插件消息与 `/server` | status: completed
+- [x] S29.3.1: Login 阶段 `LoginPluginRequest/Response` 与 Velocity modern forwarding 验签（`forwarding.secret`），透传 UUID/地址/属性；`paper-global.yml` `proxies.velocity.*` + env 配置；`qexed_login` `velocity.rs`/三流程接线/单测+4 集成测试 + `qexed_server` 真实 26.3 子进程 E2E（合法转发档案、无转发统一断开文案、日志不泄露 secret）
+- [x] S29.3.2: Play 插件消息（`bungeecord:main`）与 `/server <name>` 跨服切换；779 `custom_payload` codec/命令/世界回复与推送、`ProtocolStep340`/`ProtocolStepLegacyPlay` 旧协议通道投影与 1.7 `ShortByteArray` 前缀、`ProtocolStepLegacy` 777 包 ID 重映射透传测试
+- [x] S29.3.3: 全量验证与设计文档 §33 同步；`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 148 套件 0 failed（`%TEMP%\opencode\m29_workspace_tests.log`）、`qexed_bench all --strict` 11 项 STRICT_OK（`%TEMP%\opencode\m29_bench.log`）；代码/文档分别提交并推送 `origin/r1`
+

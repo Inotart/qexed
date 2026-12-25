@@ -220,3 +220,14 @@
 - 新 T0 插件 `crates/plugin/qexed_play_plugin`（`qexed.play.26_4_1`）：包装 `qexed_play_world::{PlayWorld,PlayWorldHooks}`，`PrimaryProtocolGate` 仅在主版本 779 激活；`on_cleanup` 移除钩子并回滚主版本。`qexed_server` 移除 `ServerHooks` 硬绑定与 `qexed_play_world` 依赖，改为内建注册并直接用 `manager.hooks()`；缺失时退化到 `qexed_play` 最小 Play 基线。
 - 验证：`qexed_protocol` lib 5 passed；`qexed_sdk_core` 11+6 passed；`qexed_status` `status_hooks` 4 passed；`qexed_play_plugin` 6 passed；`qexed_server` `play_break_place` 3 + `live_tick` 2 passed；`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）139 套件 0 failed（`%TEMP%\opencode\m28_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\m28_bench.log`）。
 - 状态：M28 完成；无未完成 TODO、无阻塞；PR #37 仍 OPEN/MERGEABLE，后续推送 `origin/r1` 自动包含。
+
+## M29（进行中：浅屿闲游 Paper 26.3 兼容底座，2026-12-26）
+
+- 目标：替换 `E:\浅屿闲游` 的 `lobby`/`dungeon`/`rpg1`/`contract`/`bossgame` 为 qexed，保留 `proxy`（Velocity + Geyser）与 `sv1`/`sv2`；测试对齐 Paper 26.3（protocol 777）。
+- 已确认：Paper 26.3=777；`joined-26.3.jar` 已存在可用于真实 26.3 无头客户端；5 服端口/RCON/level-name、Velocity modern forwarding/`bungee-plugin-message-channel=true` 已核对。
+- 方案：复用 777↔779 转译链；M29 顺序为（1）`PlayWorldHooks` 对 777 家族启用 + 26.3 端到端测试；（2）`server.properties` 加载 + `Done (xs)!` 日志 + RCON；（3）Velocity modern forwarding 与插件消息 `/server`。确认底座后再改浅屿闲游部署并保留 Paper 回滚副本。
+- 状态：M29 全部完成（T29.1/T29.2/T29.3）。T29.1：`supports_native_world(764..=779)` 门控 + 真实官方映射 26.3 无头客户端 `PlayReady` E2E（`play_26_3` 1 passed）。T29.2：`qexed_properties` 5 passed、`qexed_rcon` 3 lib + 3 TCP、`qexed_sdk_core` 命令注册表 + `qexed_plugin` 在线玩家表、`qexed_server` bin 11 + `paper_config_rcon` 2 passed；真实进程 + `mc_rcon.py`（version/plugins/tps/list/错误密码）冒烟符合预期。T29.3：`qexed_login::velocity`（version 1/4 解析 + HMAC-SHA256 验签 + 属性上限）+ 登录三流程无损接入 + 4 集成测试；`qexed_server` `config/paper-global.yml` `proxies.velocity.*` 解析与环境变量覆盖（不记录 secret）；真实 26.3 子进程 E2E `velocity_forwarding` 1 passed（合法转发档案透传 + 无转发统一断开文案）；`qexed_play_world` 779 `custom_payload` codec/`/server` 命令/世界回复；`qexed_translate` 对 777 透传与 `ProtocolStep340`/`ProtocolStepLegacyPlay` 旧协议通道投影测试。
+- 全量验证：`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）148 套件 0 failed（`%TEMP%\opencode\m29_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\m29_bench.log`）；设计文档 §33 已同步。
+- 未验证/推断：`velocity:player_info` 登录期查询时机与 `message_id=0` 基于 Paper/Velocity 语义推断，尚未与真实 Velocity 代理联调（留待 M30）；`E:\浅屿闲游` 部署尚未修改。
+- 提交：代码提交与文档提交分别推送 `origin/r1`（不 force push），PR #37 自动包含。
+

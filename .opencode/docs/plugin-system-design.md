@@ -1554,3 +1554,60 @@ core.delete_world("acme:arena");                                 // 注销并丢
 - `cargo test -p qexed_play_plugin`：6 passed（清单 id、注册/门控/非法版本/归属、未注册退化、`ServerVersion` 服务共享、禁用与退出清理回滚）；`qexed_status` `status_hooks` 4 passed（新增主版本覆盖与默认回显）。
 - `cargo test -p qexed_server`：`play_break_place` 3 passed、`live_tick` 2 passed（真实子进程内建 `qexed.play.26_4_1` 生效）。
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）139 套件 0 failed（日志 `%TEMP%\opencode\m28_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（日志 `%TEMP%\opencode\m28_bench.log`）。
+
+## 33. 浅屿闲游 Paper 26.3 兼容底座（M29，2026-12-26）
+
+把 `qexed_server` 从「仅 26.4.1 可玩」扩展为可承载 Paper 26.3（协议 777）子服：26.3 经 `qexed_translate` 投影到 779 权威 Play 层，新增 Paper 风格配置/`Done (Xs)!` 日志/Source RCON、Velocity modern forwarding 与 `bungeecord:main` `/server` 插件消息。未修改 `E:\浅屿闲游` 现有部署，Paper 生产栈保留可回滚。
+
+### 33.1 26.3（777）原生 Play 世界启用与协议回归
+
+- `qexed_play_world::supports_native_world(protocol)` 定义支持原生世界层的转译家族 `764..=779`（含 26.3/777、26.4.1/779）；`PlayWorldHooks` 与 `qexed_play_plugin::PrimaryProtocolGate` 的门控从 `protocol == 779` 放宽为该家族，主版本仍由 `CoreSdk` 控制，非法值仍被 `qexed_protocol` 拒绝。
+- `qexed_protocol_test` 新增 `HeadlessMode::PlayReady`（真实原版客户端在收到 `handleLevelChunkWithLight` 后判定就绪）；`qexed_server/tests/play_26_3.rs` 以官方映射 26.3 无头客户端验证：进服 `outcome=Play`、`vanilla_protocol=777`、收到并解码 `level_chunk_with_light` 及中心/移动帧。
+- 零回退：779 行为不变；764..=777 主版本也可启用原生 Play 世界。
+
+### 33.2 Paper 风格配置、日志与 Source RCON
+
+- 新增 `crates/config/qexed_properties`：Java `.properties` 解析（逻辑行拼接、`\:`/`\\` 等转义、`#`/`!` 注释、空白键值）；无外部依赖。
+- `qexed_server::server_config`：`<QEXED_ROOT>/server.properties` 为默认值，`QEXED_*` 环境变量优先：
+  - `server-ip` + `server-port` → `QEXED_BIND`（缺省仍 `0.0.0.0:25565`）
+  - `motd` → `QEXED_MOTD`（默认 `A Qexed Server`）
+  - `online-mode` → `QEXED_ONLINE_MODE`
+  - `network-compression-threshold` → `QEXED_COMPRESSION_THRESHOLD`
+  - `max-players` → `QEXED_MAX_PLAYERS`
+  - `enable-rcon` / `rcon.port` / `rcon.password` → `QEXED_RCON_ENABLED` / `QEXED_RCON_PORT` / `QEXED_RCON_PASSWORD`（RCON host 取 `server-ip`，空为 `0.0.0.0`；`enable-rcon=true` 但密码为空时仅警告不启动）
+  - `level-name` → 默认存档目录 `<root>/<level-name 或 world>`（显式 `QEXED_PLAY_SAVE_DIR`/`QEXED_SAVE_DIR` 优先）
+  - 不映射 `view-distance`/`simulation-distance`/`level-type`/`gamemode`（受 PlayWorld 能力限制，保留环境变量入口）。
+- 启动日志：保留 `qexed_server plugins: ...` / `qexed_server listening on ...`，新增 `qexed_server level-name: ...`、`qexed_server rcon listening on ...`、`qexed_server velocity forwarding: modern`（不输出 secret），并在监听就绪后输出 `Done ({:.3}s)! For help, type "help"`（兼容 `stack_ctl.py` 的 `Done \([0-9.,]+s\)!` 就绪判定）。
+- 新增 `crates/status/qexed_rcon`：Source RCON TCP 服务。认证包成功只回单个 `type=2` 空包（兼容 `mc_rcon.py` 只读一包的实现）；认证失败回 `id=-1` 并断开；每个命令回复单个 `type=0` 响应，超长响应按 UTF-8 字符边界截断至 4000 字节。
+- `qexed_sdk_core::server_command`：`ServerCommandRegistry`（插件注册/移除/列出命令，名称统一去 `/` 小写，冲突/空名校验）与 `CoreSdk::{register_server_command,unregister_server_command,server_commands,run_server_command}`；`remove_plugin`/`clear_runtime` 按归属清理。
+- `qexed_plugin::HookRegistry`：维护在线玩家表（`OnlinePlayer { uuid, name, protocol }`，进入/离开 Play 由 `PlayHooks` 钩子维护，`online_players`/`online_player_count` 快照，清理时清空），供 RCON 查询。
+- `qexed_server::rcon_commands` 内置命令：`list`（在线玩家+`max-players`）、`version`（qexed 与主版本）、`plugins`（启动快照：id/version/enabled）、`tps`（基于 tick 计数的估算值，封顶 20.0），其余分发到插件命令。
+- 已知限制：RCON `plugins` 为启动时快照；`tps` 为估算值；`server.properties` 中未映射的 Paper 键不生效。
+
+### 33.3 Velocity modern forwarding（`qexed_login` / `qexed_status` / `qexed_server`）
+
+- `qexed_status::VelocityForwarding { secret }` 与 `ServerSettings.velocity_forwarding: Option<VelocityForwarding>`（默认 `None`，未启用时登录流程零变化）。
+- `qexed_login::velocity`：只接受 forwarding version 1（本服务端请求版本，亦为 Paper `SUPPORTED_FORWARDING_VERSION`）与基础字段同形的 version 4（`MODERN_LAZY_SESSION`），拒绝 0/2/3/5；解析 `HmacSHA256(secret, payload)` 32 字节签名前缀（`hmac::Mac::verify_slice` 常量时间验签）+ `payload`（version VarInt、address String、uuid 16B、username String、properties VarInt count 每项 name/value/可选 signature）；限制属性 ≤16，拒绝尾随字节、空 secret、空用户名、负属性数；不强制 forwarded username 与 hello username 一致（对齐 Paper `VelocityProxy`）。
+- 登录流程：启用 forwarding 后跳过本地 RSA/X25519 认证与加密（`should_authenticate=false`），在 Login 阶段 hello 之后立即发送 `minecraft:custom_query`（`message_id=0`、`channel="velocity:player_info"`、`data=[1]`），等待 `minecraft:custom_query_answer` 并验签，采用转发档案（UUID/用户名/属性）后照常执行 `hooks.on_profile`；direct-play/configuration/26.4 三流程一致。协议 <393（无 `custom_query`）直接失败。
+- 错误：`LoginError::VelocityForwarding(String)`；`disconnect_text()` 统一为 `"This server requires you to connect with Velocity."`，不泄露验签细节。
+- 配置：`qexed_server::server_config` 解析 `<root>/config/paper-global.yml` 的 `proxies.velocity.{enabled,forwarding-mode,secret}`（简单缩进映射，支持引号与行尾注释；实际服务器配置里 `enabled/online-mode/secret/forwarding-mode` 顺序已覆盖）；`QEXED_VELOCITY_ENABLED`/`QEXED_VELOCITY_SECRET`/`QEXED_VELOCITY_SECRET_FILE` 优先（secret 文件相对 root 并去尾部换行）。`enabled=true` 时只接受 `forwarding-mode: modern` 且 secret 非空，否则启动报错；`enabled=true` 后与 `server.properties` 的 `online-mode` 取值无关。
+- 推断边界：`custom_query` 时机与 `message_id=0` 基于 Paper/Velocity 登录期插件查询语义，尚未与真实 Velocity 代理联调（真实代理部署验证留待 M30）。
+
+### 33.4 Play 插件消息（`bungeecord:main`）与 `/server <name>`
+
+- `qexed_play_world::codec`：新增 779 常量 `PACKET_CUSTOM_PAYLOAD="minecraft:custom_payload"`、`SERVERBOUND_CUSTOM_PAYLOAD=22`、`BUNGEECORD_CHANNEL_MODERN="bungeecord:main"`；`write_java_utf`（Modified UTF-8 + u16 大端长度，NUL→`C0 80`、BMP 3 字节、补充字符 UTF-16 代理对 6 字节）、`bungeecord_connect_payload(server)`（Java `writeUTF("Connect") + writeUTF(server)`）、`custom_payload_payload(channel,data)`（VarInt 长度 String + RestBuffer）、`parse_custom_payload`。
+- `qexed_play_world::commands`：新增 `Command::Server { name: Option<String> }`（`/server` 与 `/help` 行）；`validate_server_name` 要求非空、≤128 字节、不含空白/控制字符。
+- `qexed_play_world::world`：`execute_command_for` 处理 `/server`：无参回 `用法：/server <name>`；非法名回错误提示；合法名先回 `正在发送你到 <name>...`，再推送 779 `minecraft:custom_payload`（通道 `bungeecord:main`，载荷为 Connect）；不主动断开连接，跨服由代理执行（对齐 Velocity `BungeeCordMessageResponder`）。
+- 转译：
+  - `ProtocolStepLegacy`（764..=777，含 26.3）：`custom_payload` 无需特殊处理，779→目标仅重映射 Play CB 包 ID（779=25，777=24），`channel:String + data:RestBuffer` 原样透传。
+  - `ProtocolStep340`：新增 `bungeecord:main` → `BungeeCord` 映射（`minecraft:brand` → `MC|Brand` 既有；其余合法 `|` 通道透传，含 `:` 的通道丢弃）。
+  - `ProtocolStepLegacyPlay`（37 协议）：出站白名单加入 `minecraft:custom_payload`（2→3 帧，drop 143→142）；`project_custom_payload` 对 1.13+ 原样透传、1.12.2 及更早映射 `minecraft:brand`→`MC|Brand`、`bungeecord:main`→`BungeeCord` 并丢弃其它含 `:` 通道、1.7.x（4/5）追加 `ShortByteArray` u16 大端长度前缀。
+- 已知限制：`/server` 目标名为客户端提供的字符串，未知服务器由代理处理；仅 764..=779 原生世界流程会执行该命令。
+
+### 33.5 验证
+
+- `cargo test -p qexed_play_world -p qexed_translate -p qexed_login`：全绿，0 failed；其中 `qexed_login` lib 9 + `login_direct` 1 + `login_hooks` 3 + `state_hardening` 6 + `velocity_forwarding` 4；`qexed_play_world` lib 27 + `chunk_streaming` 2 + `m22_gameplay` 3 + `multiworld` 2 + `play_world` 2；`qexed_translate` lib 3 + `chain` 9 + `context` 5 + `infra_hooks` 4 + `mappings` 6 + `network_translator` 7 + `packet_roundtrip` 5 + `protocol_340` 8 + `protocol_772` 9 + `protocol_legacy` 10 + `protocol_legacy_play` 11（日志 `%TEMP%\opencode\m29_t293_world_translate_login.log`）。
+- `qexed_server`：`--bin qexed_server` 11 passed；`paper_config_rcon` 2 passed；`play_26_3` 1 passed（真实官方映射 26.3 无头客户端 `PlayReady`）；`velocity_forwarding` 1 passed（真实 26.3 服务端子进程：`paper-global.yml` 启用 modern forwarding、登录期 `custom_query`、合法签名档案透传、无转发数据统一断开文案、启动日志不泄露 secret）；`play_break_place` 3 passed 零回归。
+- `qexed_properties` 5 passed；`qexed_rcon` lib 3 + TCP 3 passed；`qexed_sdk_core` 命令注册表测试与 `qexed_plugin` 在线玩家表测试全绿。
+- 真实跨 crate：`cargo check --workspace --all-targets` 无 error（日志 `%TEMP%\opencode\m29_workspace_check.log`）；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）148 套件 0 failed（日志 `%TEMP%\opencode\m29_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（日志 `%TEMP%\opencode\m29_bench.log`）。
+- 证据级别：单元/集成/真实 26.3 无头客户端与真实子进程均为**实测**；与真实 Velocity 代理的端到端联调、真实 Paper 客户端双屏测试与 `E:\浅屿闲游` 切换尚未执行（留待 M30）。

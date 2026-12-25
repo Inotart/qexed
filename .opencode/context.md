@@ -161,9 +161,40 @@
 - 新增 `crates/plugin/qexed_play_plugin`（`qexed.play.26_4_1`）承载 26.4.1（779）Play 世界逻辑，主版本非 779 时门控停用；`qexed_server` 不再直接依赖/硬绑定 `qexed_play_world`，未启用插件时退化为最小 Play 基线。
 - 验证证据：workspace 139 套件 0 failed（带真实 v1 外部进程插件二进制）、bench 11 项 STRICT_OK；设计文档 §32 已同步。限制：`qexed_translate` 权威目标仍为 779，主版本设置当前作用于 Status 报告与 26.4.1 Play 插件启停。
 
+## M29（已完成）：浅屿闲游 Paper 26.3 兼容底座（2026-12-26）
+
+- 范围：目标 5 服 `lobby`、`dungeon`、`rpg1`、`contract`、`bossgame`；保留 `proxy`（Velocity + Geyser 19132）、`sv1`/`sv2`（Paper 生存服）；Paper 版本 26.3（protocol 777）。
+- 已核实：`joined-26.3.jar` 在 `crates/protocol/qexed_protocol_test/headless_client/build/runtime-libs/26.3/`，可直接用 `run_headless_client_for_version("26.3", ...)` 做真实原版 26.3 无头客户端验证；各目标服 `server.properties` 端口/RCON/level-name 已记录；Velocity modern forwarding + `bungee-plugin-message-channel=true`。
+- 设计方向：
+  1. 不重写 777 业务层，复用 `qexed_translate` 的 777 ↔ 779 投影；`PlayWorldHooks` 门控从 `protocol == 779` 放宽到转译家族 `764..=779`（具体以测试确认），保持 779 零回退。
+  2. `qexed_server` 增加 Paper 风格 `server.properties`（最保守键集；环境变量优先），并输出 `stack_ctl.py` 可识别的 `Done (Xs)!`。
+  3. RCON 采用 Source RCON 协议（TCP，password 鉴权），内置 `list`/`version`/`plugins`/`tps`，并为插件提供命令分发注册点。
+  4. Velocity modern forwarding：在 Login 阶段发起/处理 `LoginPluginRequest`/`LoginPluginResponse` 的 `velocity:player_info`，HMAC-SHA256 校验 `forwarding.secret`，提取 UUID/地址/properties；本地直连保持现状。
+  5. Play 插件消息：支持 `bungeecord:main` 的 `Connect`（`/server`）及必要代理通道；先保证 777 转译链可用。
+- 验收：真实 26.3 无头客户端可进入 Play 世界并完成基础交互；RCON 冒烟命令有稳定输出；现有 workspace/bench 零回归；Paper 切换脚本保留可回滚路径（尚未改 `E:\浅屿闲游`，待底座验证通过后再动）。
+
+
 ## 会话检查点（2026-12-26，M28 收尾）
 
 - 目标：M28「插件可修改服务端主 MC 版本（仅限 `qexed_protocol` 支持版本）+ 26.4.1 Play 逻辑迁为第三方 T0 插件」已全部完成并推送 `origin/r1`（PR #37 自动包含）。
 - 代码提交：`2d13b42bd`（feat）、`77bbc47be`（docs）；工作树干净，`r1` 与 `origin/r1` 同步，未 force push。
 - 未完成/阻塞：无。下一步：等待 PR #37 合并或用户新指令；仍保持「代码提交 + 文档提交」路径与免费模型优先策略。
 - 关键证据：`cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（`QEXED_TEST_PROCESS_CHUNK_BIN=E:\code\qexed-pumpkin-worldgen\target\release\qexed-pumpkin-worldgen.exe`）139 套件 0 failed（`C:\Users\12198\AppData\Local\Temp\opencode\m28_workspace_tests.log`）；`cargo run --quiet --release -p qexed_bench_plugins --bin qexed_bench -- all --strict` 11 项 `STRICT_OK`（`...\m28_bench.log`）。设计文档见 `.opencode/docs/plugin-system-design.md` §32。
+
+## M29 进展与假设（2026-12-26）
+
+- T29.1 完成：`PlayWorldHooks`/`PrimaryProtocolGate` 转为 `supports_native_world(764..=779)` 门控；真实 26.3 无头客户端 `PlayReady`（收到 `handleLevelChunkWithLight` 后完成）E2E 通过。
+- T29.2 完成：新增 `qexed_properties`（Java `.properties` 解析）与 `qexed_rcon`（Source RCON）；`qexed_server` 优先读 `QEXED_*` 环境变量，其次 `QEXED_ROOT/server.properties` 的 `server-ip`/`server-port`/`motd`/`online-mode`/`network-compression-threshold`/`max-players`/`enable-rcon`/`rcon.port`/`rcon.password`/`level-name`；就绪输出 `Done (Xs)! For help, type "help"`；`qexed_play_world` 默认存档目录取 `level-name`。
+- RCON 兼容决策：认证成功只回单个 `type=2` 空包（不回标准空 `type=0`），因为 `mc_rcon.py` 认证后只读一包；失败回 `id=-1` 并断开；单条命令单个 `type=0` 响应，超长按字符边界截断至 4000 字节。内置命令 `list`/`version`/`plugins`/`tps`，其余经 `CoreSdk::register_server_command` 插件命令钩子分发。
+- 未映射的 Paper 配置：`view-distance`/`simulation-distance`/`level-type`/`gamemode`（受 PlayWorld 能力与超平坦生成缺失限制）；`enable-rcon=true` 但 `rcon.password` 为空时只警告不启动；映射未改动 `E:\浅屿闲游` 部署。
+- T29.3 完成（2026-12-26）：
+  - Velocity forwarding：`qexed_status::VelocityForwarding`/`ServerSettings.velocity_forwarding`（默认 `None`）；`qexed_login::velocity` 只接受 forwarding version 1 与同形 version 4，HMAC-SHA256 32B 签名前缀常量时间验签，属性上限 16，拒绝尾随字节/空 secret/空用户名/负属性数；启用后跳过本地认证与加密，hello 后立即发送 `custom_query`（`message_id=0`、`velocity:player_info`、data `[1]`），三登录流程一致；统一断开文案 `"This server requires you to connect with Velocity."`；<393 直接失败。`qexed_server` 解析 `<root>/config/paper-global.yml` `proxies.velocity.*`，`QEXED_VELOCITY_*` 优先，`enabled=true` 仅接受 `modern` 且 secret 非空，不输出 secret。
+  - Play 插件消息与 `/server`：779 `custom_payload`（channel `bungeecord:main`，payload 为 Java Modified UTF-8 `writeUTF("Connect")+writeUTF(server)`）；`/server` 无参提示用法、非法名（空/空白/控制字符/>128B）拒绝、合法先提示再推送 custom_payload 不断开；`ProtocolStepLegacy` 对 777 仅重映射包 ID（25→24）透传；`ProtocolStep340` 与 `ProtocolStepLegacyPlay` 将 `bungeecord:main`→`BungeeCord`、`minecraft:brand`→`MC|Brand`，1.7.x 数据补 u16 大端长度前缀，其余含 `:` 通道在 ≤1.12.2 丢弃；`LEGACY_PLAY_CLIENTBOUND_PROJECTORS` 3 帧，drop 142。
+  - 验证：`qexed_login` 23 passed（含 velocity_forwarding 4）、`qexed_play_world` 36 passed（lib 27 + m22_gameplay 3 等）、`qexed_translate` 77 passed（含 protocol_legacy_play 11 / protocol_legacy 10 / protocol_340 8）、`qexed_server` bin 11 + `paper_config_rcon` 2 + `play_26_3` 1 + `velocity_forwarding` 1 + `play_break_place` 3、`qexed_properties` 5 + `qexed_rcon` 3+3；workspace 148 套件 0 failed；bench 11 项 STRICT_OK。
+  - 假设与限制：真实 Velocity 代理联调、真实 Paper 客户端双屏与 `E:\浅屿闲游` 切换尚未执行（M30）；`custom_query` 时机与 `message_id=0` 为 Paper/Velocity 语义推断；RCON `plugins` 为启动快照、`tps` 为估算封顶 20.0；`paper-global.yml` 使用简单缩进映射解析（覆盖现状配置）。
+
+## 会话检查点（2026-12-26，M29 收尾）
+
+- 目标：M29「浅屿闲游 Paper 26.3 兼容底座」已全部完成（T29.1/T29.2/T29.3），设计文档 §33 与 todo/context/status 同步；代码提交与文档提交分别推送 origin/r1（不 force push），PR #37 自动包含。
+- 未修改 E:\浅屿闲游 部署；下一步候选 M30：以回滚副本方式在临时端口/隔离目录验证真实 Velocity modern forwarding 与 26.3 客户端进入 qexed 子服，再切换 5 个目标子服（lobby/dungeon/rpg1/contract/bossgame）并回归测试。
+- 关键证据：cargo check --workspace --all-targets EXIT=0；cargo test --workspace（带 QEXED_TEST_PROCESS_CHUNK_BIN）148 套件 0 failed（%TEMP%\opencode\m29_workspace_tests.log）；qexed_bench all --strict 11 项 STRICT_OK（%TEMP%\opencode\m29_bench.log）；真实官方映射 26.3 无头客户端 E2E play_26_3 与真实服务端 Velocity 登录 E2E elocity_forwarding 均 passed。
