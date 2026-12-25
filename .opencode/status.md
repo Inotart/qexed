@@ -201,3 +201,9 @@
 - 进程插件：`STATUS_PUSH=255` 主动推送帧 + `ProcessChunkSource::set_event_handler`（释放锁分发）/`ProcessPluginEvent` 转发内核总线；请求超时默认 30s（`with_timeout`/`QEXED_PROCESS_TIMEOUT_MS`），超时杀进程重启并清方法缓存；fixture `pid`/`hang`/`emit_push`；`process_call` 6 passed；真实 v1 外部进程 `qexed_world_plugin` 5 passed。
 - 验证：`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 135 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK。代码提交 `5367da564` 已推送 `origin/r1`。
 - 状态：M26 完成；继续 M27 Play 层多世界（进行中）。
+
+## M27（Play 层多世界，2026-12-25）
+
+- `qexed_play_world`：`dimension` 模块（别名/类型 ID/原版目录）；会话维度 + NBT `Dimension`；按维度区块缓存/后台队列/就绪流/`chunk_in`、`get_block_in`、`set_block_in`、`spawn_y_in`；`respawn_payload_in`；`spawn_frames_for` 保存维度附加 respawn；`switch_dimension_for`；`/dimension` 命令；同维度广播隔离。
+- 测试：lib 22 + `multiworld` 2 + 既有 7 全绿；workspace 136 套件 0 failed；`qexed_bench all --strict` 11 项 STRICT_OK。代码提交 `799e0cfd3`。
+- 状态：M27 完成；M25–M27 全部验证通过，无阻塞、无未完成 TODO。

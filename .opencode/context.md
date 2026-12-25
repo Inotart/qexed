@@ -138,3 +138,11 @@
 - `qexed_plugin::process`：读线程 + 通道；主动推送帧 `STATUS_PUSH=255`（`encode_push_event`/`decode_push_event`），`set_event_handler` 在释放状态锁后分发、`ProcessPluginEvent` 经 `ProcessChunkPlugin` 注册的处理器发布到内核冷事件总线；请求超时默认 30s（`with_timeout` / `QEXED_PROCESS_TIMEOUT_MS`），超时/退出杀进程、清方法缓存并沿用自动重启重试一次语义。fixture 新增 `pid`/`hang`/`emit_push`。
 - 验证：kernel 22 passed、`qexed_plugin` unit 3 + live_tick 1 + process_call 6、plugin_example 2、`qexed_server --test live_tick` 2（真实服务端 tick 推进与 =0 关闭）、world_plugin 5（真实 v1 外部进程）；`cargo check --workspace --all-targets` 无 error、workspace 135 套件 0 failed、bench 11 项 STRICT_OK。代码 `5367da564`。
 - 代码提交 `5367da564`，文档随后提交并推送 `origin/r1`。未完成：Play 层多世界（M27）。
+
+## M27（Play 层多世界，2026-12-25）
+
+- `qexed_play_world` 新增 `dimension` 模块：`OVERWORLD`/`THE_NETHER`/`THE_END`、别名规范化、26.4.1 维度类型 ID（0/1/2）、原版目录布局（`region`、`DIM-1/region`、`DIM1/region`、`dimensions/<ns>/<path>/region`）。
+- `PlayerSession.dimension`（默认 overworld）+ NBT `Dimension` 读写；`PlayWorld` 区块缓存/后台队列/就绪流按维度隔离，`chunk_in`/`get_block_in`/`set_block_in`/`spawn_y_in`/`persist_chunk_in`；原 API 委托主世界零回退。
+- `respawn_payload_in`（维度类型 ID + 维度键）；`spawn_frames_for` 保存维度非主世界时附加 respawn；`switch_dimension_for` 切维度重发初始帧；`/dimension [overworld|nether|end]` 命令；方块更新按维度广播隔离，聊天全服；`/spawn`、死亡重生使用当前维度。
+- 限制：客户端可见维度以三原版维度为准，自定义维度类型映射回退 0；时间仍为 overworld clock；无传送门/重力差异。
+- 验证：`qexed_play_world` lib 22 + multiworld 2 + 既有 7 全绿；`cargo check --workspace --all-targets` 无 error；workspace 136 套件 0 failed；bench 11 项 STRICT_OK。代码提交 `799e0cfd3`。

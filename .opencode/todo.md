@@ -288,3 +288,11 @@
 - [x] S26.2.2: fixture 增加 `pid`/`hang`/`emit_push`；`process_call` 6 passed 覆盖推送分发、超时重启、经 CoreSdk 总线事件；真实 v1 外部进程 `qexed_world_plugin` 5 passed 零回归
 ### T26.3: 文档与全量验证 | status: completed
 - [x] S26.3.1: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 135 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK；设计文档 §30 与 `.opencode/` 状态同步并推送
+
+## M27: Play 层多世界 | status: completed
+### T27.1: 维度模型与维度化世界状态 | status: completed
+- [x] S27.1.1: `qexed_play_world::dimension`（常量/别名规范化/类型 ID/原版目录布局）；`PlayerSession.dimension` 与 NBT `Dimension` 读写；`PlayWorld` 区块缓存/后台队列/就绪流按维度隔离，`chunk_in`/`get_block_in`/`set_block_in`/`spawn_y_in` 经 `generate_chunk_in` 与维度 `.mca` 存取
+- [x] S27.1.2: `respawn_payload_in` + `spawn_frames_for` 保存维度非主世界时附加 respawn；`switch_dimension_for` 切维度重发初始世界帧；方块更新按维度广播隔离；`/dimension [overworld|nether|end]` 命令与 `/spawn`/`respawn` 使用当前维度
+### T27.2: 测试与全量验证 | status: completed
+- [x] S27.2.1: `qexed_play_world` 新增 `dimension` 单测、NBT 维度往返、`tests/multiworld.rs` 2 passed（切维度/respawn/持久化 DIM-1/重载/广播隔离）；既有测试全绿
+- [x] S27.2.2: `cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 136 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK；设计文档 §31 与 `.opencode/` 状态同步并推送

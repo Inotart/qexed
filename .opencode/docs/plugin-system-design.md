@@ -1501,3 +1501,32 @@ core.delete_world("acme:arena");                                 // 注销并丢
 - `cargo test -p qexed_server --test live_tick`：2 passed（真实 `qexed_server` 子进程 `QEXED_TICK_INTERVAL_MS=20` 下 Status `server_ticks` 随时间增长；`=0` 保持 0）。
 - `cargo test -p qexed_world_plugin`（带真实 v1 外部进程）：5 passed；`cargo test -p qexed_plugin_example` 2 passed；`cargo test -p qexed_sdk_core` 11+6 passed。
 - `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）135 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m26.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\bench_m26.log`）。
+
+## 31. Play 层多世界（M27，2026-12-25）
+
+让 `qexed_play_world` 从单主世界扩展为按玩家保存维度的多世界：区块缓存/后台流式加载/存档目录/广播均按维度隔离，切换维度通过 `respawn` 下发并重新流式加载新维度区块。
+
+### 31.1 维度模型（`qexed_play_world`）
+
+- 新增 `dimension` 模块：常量 `OVERWORLD`/`THE_NETHER`/`THE_END`；`normalize` 支持别名（`overworld`/`nether`/`end` 及 `minecraft:` 前缀）与 `ns:path` 自定义维度；`type_id` 映射 26.4.1 维度类型注册表 ID（overworld=0、the_nether=1、the_end=2，自定义回退 0）；`region_dir` 采用原版目录布局：主世界 `<save>/region`、下界 `<save>/DIM-1/region`、末地 `<save>/DIM1/region`、自定义 `<save>/dimensions/<ns>/<path>/region`（过滤 `.`/`..` 防路径穿越）。
+- `PlayerSession` 新增 `dimension`（默认 `minecraft:overworld`）；玩家 NBT 写入/读取 `Dimension` 字符串，旧存档缺字段保持主世界零回退。
+- `PlayWorld`：
+  - 区块缓存改为按维度嵌套（`dimension -> (cx,cz) -> ChunkData`），后台队列与就绪列表携带维度，`build_chunk_frame` / `poll_ready_for` 跳过已切换维度的过期任务；缓存上限按维度分别淘汰。
+  - `chunk_in` / `get_block_in` / `set_block_in` / `spawn_y_in` / `persist_chunk_in` 按维度读写 `.mca` 并经 `CoreSdk::generate_chunk_in` 路由到插件/自定义世界；原有无维度 API 全部委托主世界，零回退。
+  - `switch_dimension_for(uuid, dimension)`：校验名称与引擎支持（`CoreSdk::supports_dimension` 或原版维度），清空客户端区块发送集、把玩家放到新维度出生点，先返回 `respawn` 帧（`respawn_payload_in`，`dataToKeep=3`）再重新下发视距/中心/出生区块/位置/属性/背包/时间等初始帧并排队后台区块。
+  - `spawn_frames_for`：存档维度非主世界时，在标准初始帧前附加 `respawn` 帧切换客户端维度（登录基线仍是 overworld，随后 respawn 到保存维度）。
+  - 方块破坏/放置/挖掘完成/反馈均作用于玩家当前维度；方块更新广播按维度过滤（`broadcast_except_in`），聊天保持全服广播。
+  - `/spawn` 使用当前维度出生点；`respawn_for` 也使用当前维度。
+- `codec::respawn_payload_in(dimension, game_type, data_to_keep)`；原 `respawn_payload` 保留为 overworld 包装（字节不变）。
+- 新命令 `/dimension [overworld|nether|end]`（别名 `/dim`、`/world`）：无参数查询当前维度，带参数切换并提示；不支持/非法维度给出系统提示且不改变会话。
+
+### 31.2 限制与边界
+
+- 客户端可见维度以 26.4.1 内置的三大原版维度为准（类型 ID 0/1/2）；插件自定义维度可通过 `PlayWorld::switch_dimension_for` / `chunk_in` 等服务端 API 或已注册世界使用，但现代客户端若未在登录注册表中声明自定义维度键/类型可能拒绝 respawn，当前映射回退为类型 0。
+- 世界时间仍为全局 overworld clock（`set_time` 使用 clock id 0）；`set_default_spawn_position` 仍指向主世界出生点（与原版世界出生点语义一致）。
+- 未实现传送门/维度重力/流体差异等世界规则；跨维度实体与区块跨维度保存不在本层范围。
+
+### 31.3 验证
+
+- `cargo test -p qexed_play_world`：lib 22 passed（新增 `dimension` 规范化/路径测试、玩家 NBT 维度往返）、`multiworld` 2 passed（`/dimension nether/end/overworld` 的 respawn 类型 ID/名称/重新区块下发/重复切换、不支持维度与非法输入拒绝；下界方块写入 `DIM-1/region`、重载后仍在且主世界同坐标不受影响、退出保存维度后重新入服自动附加下界 respawn、同维度广播与跨维度隔离）、既有 `play_world` 3 + `m22_gameplay` 2 + `chunk_streaming` 2 全绿。
+- `cargo check --workspace --all-targets` 无 error；`cargo test --workspace`（带进程插件二进制）136 套件 0 failed（`%TEMP%\opencode\qexed_test_workspace_m27.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\bench_m27.log`）。
