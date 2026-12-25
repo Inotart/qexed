@@ -1269,4 +1269,4 @@ pub trait RedstoneMiddleware: Send + Sync {
 
 - 外部进程为受信任插件（与 T0 同级信任假设），崩溃/超时不拖垮宿主；单请求串行，当前仅支持区块源能力，后续能力需扩展协议版本。
 - 进程插件无法绕过内核清单校验与依赖拓扑（如 `qexed.world.vanilla`）；禁用/清理会回滚引擎并回收子进程。
-- 验证：`qexed_kernel`/`qexed_plugin`/`qexed_world_plugin` 测试全通过（含真实外部二进制经插件目录切换与回退）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed）；`install.ps1` + `qexed_server` smoke `discovered=3 enabled=3 failed=0`、listening、无残留进程。
+- 验证：`qexed_kernel`/`qexed_plugin`/`qexed_world_plugin` 测试全通过（含真实外部二进制经插件目录切换与回退）；`cargo check --workspace --all-targets`=0；`cargo test --workspace`=0（131 套件 0 failed）；进程插件模式下真实 26.4.1 无头客户端 `play_break_place` 1 passed（18.94s）；`install.ps1` + `qexed_server` smoke `discovered=3 enabled=3 failed=0`、listening、无残留进程。
