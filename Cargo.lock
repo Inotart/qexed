@@ -1222,6 +1222,7 @@ dependencies = [
  "qexed_protocol_test",
  "qexed_status",
  "qexed_world_plugin",
+ "qexed_world_pumpkin_bridge",
  "serde_json",
  "tokio",
 ]
@@ -1291,6 +1292,17 @@ dependencies = [
  "qexed_plugin",
  "qexed_sdk_core",
  "qexed_world",
+]
+
+[[package]]
+name = "qexed_world_pumpkin_bridge"
+version = "0.0.1"
+dependencies = [
+ "qexed_kernel",
+ "qexed_play_world",
+ "qexed_plugin",
+ "qexed_sdk_core",
+ "qexed_world_plugin",
 ]
 
 [[package]]

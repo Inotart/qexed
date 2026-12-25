@@ -148,3 +148,10 @@
 - 外部凭据阻塞：无。
 - 1.7.2–1.14.3 无 Mojang 官方映射，已按用户要求使用社区 Yarn 映射无头原版客户端覆盖并明确标注 `community-yarn`；1.9/1.9.1/1.9.2 无精确 Yarn 映射，使用 1.9.4 回退 + 结构发现 + 服务端 G4 边界修正，仍为真实原版混淆客户端解码。
 - 离线测试跳过 Mojang 外网会话校验，在线分支由 `MockVerifier` 覆盖。
+
+## M21（可选世界生成插件：GPL 独立进程 + MIT 桥接器）
+
+- 插件仓库 E:\code\qexed-pumpkin-worldgen 提交  5fe291 已推送 origin/main（git@github.com:qexed/qexed-pumpkin-worldgen.git）。
+- 桥接 crate crates/plugin/qexed_world_pumpkin_bridge 6 passed；qexed_server 可选注册（仅 QEXED_PUMPKIN_WORLDGEN_BIN 设置时），默认插件数 2、桥接模式 3，smoke 均 listening 且无残留子进程。
+- 桥接模式下真实 26.4.1 无头客户端 play_break_place 1 passed；默认环境全量 cargo test --workspace EXIT=0（133 套件 0 failed，workspace_test_m21_bridge.log）。
+- 已知限制：Full 阶段 3×3 生成单块开销高于默认原版优化引擎；未做区块缓存/批量流水线；HTTPS 推送重置，已改用 SSH remote 推送成功。

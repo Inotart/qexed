@@ -59,3 +59,13 @@
   - 54 协议全量测试无回退（全量 workspace 第一次运行时 `compression_disabled_all_54_protocols` 出现一次 flaky 失败，单独重跑与第二次全量均通过）。
 - 已知限制：仓库无 Play tick/ECS/世界模拟循环，Core SDK 通过独立数据切片 + `Scheduler` 验证；场景 2（Bukkit API 转译层）与 T1/T2 加载器未实现。
 - 关键约束：始终简体中文回复；代码/命令/路径原文；无人值守禁交互等待；热路径不做动态字符串/哈希查表、不做逐实体 FFI。
+- M21 交付物（可选世界生成插件，GPL 独立进程 + MIT 桥接器）：
+  - GPL 侧 E:\code\qexed-pumpkin-worldgen（https://github.com/qexed/qexed-pumpkin-worldgen，GPL-3.0-only，fork 基线 Pumpkin-MC/Pumpkin 731287dd6026db5f6c08bdb7b02aa05897bc4307 /  .3.0+26.4.1-26.70）：保留 9 个上游 crate、LICENSE/NOTICE.md/ssets/NOTICE.md/README.md，从官方 26.4.1 server jar 提取完整 ssets/datapack/data（10,811 文件，含 conventional c: tags）；新增 crates/qexed-pumpkin-worldgen 调用 get_world_gen + generate_single_chunk(..., Full) + ChunkData::to_bytes() 输出 26.4.1 命名 NBT，stdin/stdout 长度前缀帧协议 v1（Ping=1 / GenerateChunk=2 / Shutdown=3，帧上限 64 MiB，status 0/1）。提交  5fe291 已推送 origin/main。
+  - MIT 侧 crates/plugin/qexed_world_pumpkin_bridge（插件 id qexed.world.pumpkin_bridge，清单依赖 qexed.world.vanilla）：仅协议客户端与 ChunkSource，子进程 Mutex 串行、异常后下次调用自动重启、shutdown() 2s 内优雅退出；on_register 调 CoreSdk::switch_chunk(&id, source, EngineMode::Optimized)，on_cleanup 调 CoreSdk::remove_plugin(&id) 回退原版并关闭子进程；不调用 install_chunk、不重复 provide。
+  - 启用方式：qexed_server 仅在 QEXED_PUMPKIN_WORLDGEN_BIN 非空时 egister_builtin(PumpkinWorldgenBridgePlugin::manifest(), ...)；种子/维度可用 QEXED_PUMPKIN_WORLDGEN_SEED/_DIMENSION 覆盖，其次沿用 QEXED_WORLD_SEED/_DIMENSION，默认 12345/minecraft:overworld。
+- M21 验证证据：
+  - 插件仓库 cargo test -p qexed-pumpkin-worldgen --lib 5 passed（含真实 (0,0) overworld 区块 65,144 B）；cargo check --workspace --all-targets=0；cargo build --release -p qexed-pumpkin-worldgen=0（	arget/release/qexed-pumpkin-worldgen.exe 17,435,136 B）。
+  - qexed cargo test -p qexed_world_pumpkin_bridge 6 passed（协议/帧/清单/禁用回退/真实 release 二进制经 ChunkData::from_nbt 解析 + 24 section 高度图 + level_chunk_with_light_payload/PluginManager 切换与回退）；QEXED_PUMPKIN_WORLDGEN_BIN 下 cargo test -p qexed_server --test play_break_place vanilla_26_4_1_client_play_break_place_and_chunk_streaming 1 passed（19.40 s）。
+  - 启动 smoke：默认 discovered=2 enabled=2 failed=0 / 桥接 discovered=3 enabled=3 failed=0，均正常 listening；无残留 qexed-pumpkin-worldgen 进程。
+  - 默认环境 cargo test --workspace EXIT=0（133 套件 0 failed，日志 %TEMP%\opencode\workspace_test_m21_bridge.log）；cargo fmt -p qexed_world_pumpkin_bridge --check=0。
+- M21 限制：桥接器每次 GenerateChunk 全量推进 3×3 邻域 Full 阶段，性能低于 qexed 默认原版优化引擎；未实现结果缓存/批量流水线/跨进程持久化；子进程日志走 stderr。

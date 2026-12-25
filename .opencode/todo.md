@@ -221,3 +221,14 @@
 - [x] S20.1.3: 验证同工作量吞吐达到原版及真实客户端冷跑（三轮交替 Rust 16.828–17.599 ms vs Java 35.084–38.171 ms，heights=16105；隔离 25581 冷跑 144 采样满载 49 块、0 真实错误）
 - [x] S20.1.4: 构建、全量测试、基准及记录（`cargo check --workspace --all-targets`=0、`cargo test --workspace`=0（130 套件）、`qexed_bench all --strict` 8 项 `STRICT_OK`；§24.9/context/status 同步，临时探针清理）
 
+
+## M21: 可选世界生成插件（GPL 独立进程 + MIT 桥接器） | status: completed
+### T21.1: GPL 侧 qexed-pumpkin-worldgen 服务 | status: completed
+- [x] S21.1.1: 插件仓库 fork 9 个 Pumpkin crate（GPL-3.0-only，基线 731287dd），裁剪 workspace/profile，补齐官方 26.4.1 数据包与资源，保留 LICENSE/NOTICE 与修改说明
+- [x] S21.1.2: 实现 stdin/stdout 长度前缀帧 IPC（Ping/GenerateChunk/Shutdown）与 generate_single_chunk + ChunkData::to_bytes() 26.4.1 命名 NBT 输出；cargo test -p qexed-pumpkin-worldgen --lib 5 passed（含真实 (0,0) overworld 区块 65,144 B）
+- [x] S21.1.3: cargo check --workspace --all-targets=0、cargo build --release -p qexed-pumpkin-worldgen=0（target/release 约 17.4 MB）；提交  5fe291（推送待网络恢复）
+### T21.2: MIT 侧桥接器与 qexed 可选注册 | status: completed
+- [x] S21.2.1: 新增 crates/plugin/qexed_world_pumpkin_bridge（不含 Pumpkin 源码）：帧协议客户端、PumpkinBridgeChunkSource（ChunkSource）、PumpkinWorldgenBridgePlugin（switch_chunk + on_cleanup emove_plugin + 关闭子进程）、内嵌 plugin.toml 依赖 qexed.world.vanilla；cargo fmt --check=0
+- [x] S21.2.2: qexed_server 仅在 QEXED_PUMPKIN_WORLDGEN_BIN 非空时注册桥接插件；默认 smoke discovered=2/enabled=2，桥接 smoke discovered=3/enabled=3，均 listening；未设置时默认原版行为不变
+- [x] S21.2.3: 桥接测试 6 passed（协议、帧、清单、禁用回退原版、真实 release 二进制经 ChunkData::from_nbt 解析与 24 section 高度图校验、PluginManager 真实切换/回退）；play_break_place 桥接模式真实 26.4.1 客户端 1 passed
+- [x] S21.2.4: 默认环境全量 cargo test --workspace EXIT=0（133 套件 0 failed，日志 workspace_test_m21_bridge.log）；更新 README/NOTICE 与 todo/context/status
