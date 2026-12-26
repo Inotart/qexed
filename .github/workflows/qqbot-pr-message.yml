@@ -3,7 +3,7 @@ name: QQ 群通知 · PR 合并
 on:
   pull_request_target:
     types: [closed]
-    branches: [main]
+    branches: [r1]
 
 permissions:
   contents: read
