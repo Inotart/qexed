@@ -41,9 +41,15 @@ fn is_release_version(s: &str) -> bool {
     !DEV_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+fn rerun_if_changed(path: impl std::fmt::Display) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "cargo:rerun-if-changed={path}");
+}
+
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=version.json");
+    rerun_if_changed("build.rs");
+    rerun_if_changed("version.json");
 
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),

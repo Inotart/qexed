@@ -22,9 +22,15 @@ fn lit(s: &str) -> String {
     format!("{:?}", s)
 }
 
+fn rerun_if_changed(path: impl std::fmt::Display) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "cargo:rerun-if-changed={path}");
+}
+
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=data");
+    rerun_if_changed("build.rs");
+    rerun_if_changed("data");
 
     let manifest_dir = PathBuf::from(
         env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set"),
@@ -45,7 +51,7 @@ fn main() {
         BTreeMap::new();
 
     for path in &paths {
-        println!("cargo:rerun-if-changed={}", path.display());
+        rerun_if_changed(path.display());
         let text = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
         let json: Value = serde_json::from_str(&text)

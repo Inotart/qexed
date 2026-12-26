@@ -69,24 +69,24 @@ fn generate_output_path(input_path: &Path, output_arg: Option<&String>) -> PathB
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== Qexed NBT 重写测试工具 ===\n");
-    println!("功能：读取NBT文件并重新写入，测试读写一致性\n");
+    qexed_log::stdout_line("=== Qexed NBT 重写测试工具 ===\n");
+    qexed_log::stdout_line("功能：读取NBT文件并重新写入，测试读写一致性\n");
 
     // 获取命令行参数
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        println!("用法：");
-        println!("  cargo run --example rewrite_test -- <输入文件> [输出文件]");
-        println!();
-        println!("参数说明：");
-        println!("  <输入文件>  要读取的NBT文件（如 .dat 文件）");
-        println!("  [输出文件]  可选，输出文件路径（默认：输入文件_rewritten）");
-        println!();
-        println!("示例：");
-        println!("  cargo run --example rewrite_test -- player.dat");
-        println!("  cargo run --example rewrite_test -- level.dat level_modified.dat");
-        println!("  cargo run --example rewrite_test -- test.dat --verify  # 额外验证");
+        qexed_log::stdout_line("用法：");
+        qexed_log::stdout_line("  cargo run --example rewrite_test -- <输入文件> [输出文件]");
+        qexed_log::stdout_line("");
+        qexed_log::stdout_line("参数说明：");
+        qexed_log::stdout_line("  <输入文件>  要读取的NBT文件（如 .dat 文件）");
+        qexed_log::stdout_line("  [输出文件]  可选，输出文件路径（默认：输入文件_rewritten）");
+        qexed_log::stdout_line("");
+        qexed_log::stdout_line("示例：");
+        qexed_log::stdout_line("  cargo run --example rewrite_test -- player.dat");
+        qexed_log::stdout_line("  cargo run --example rewrite_test -- level.dat level_modified.dat");
+        qexed_log::stdout_line("  cargo run --example rewrite_test -- test.dat --verify  # 额外验证");
         return Ok(());
     }
 
@@ -104,21 +104,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let input_metadata = fs::metadata(input_path)?;
     let input_size = input_metadata.len();
 
-    println!("输入文件: {}", input_path.display());
-    println!("文件大小: {} 字节", input_size);
-    println!("输出文件: {}", output_path.display());
+    qexed_log::stdout_line(&format!("输入文件: {}", input_path.display()));
+    qexed_log::stdout_line(&format!("文件大小: {} 字节", input_size));
+    qexed_log::stdout_line(&format!("输出文件: {}", output_path.display()));
     if verify {
-        println!("验证模式: 启用");
+        qexed_log::stdout_line("验证模式: 启用");
     }
-    println!();
+    qexed_log::stdout_line("");
 
     // 步骤1：读取原始文件
-    println!("1. 读取原始文件...");
+    qexed_log::stdout_line("1. 读取原始文件...");
     let (root_name, original_tag) = match from_file(input_path) {
         Ok(result) => {
-            println!("   ✓ 读取成功");
-            println!("   根标签名: '{}'", result.0);
-            println!("   根标签类型: {:?}", result.1.tag_id());
+            qexed_log::stdout_line("   ✓ 读取成功");
+            qexed_log::stdout_line(&format!("   根标签名: '{}'", result.0));
+            qexed_log::stdout_line(&format!("   根标签类型: {:?}", result.1.tag_id()));
             result
         }
         Err(e) => {
@@ -149,11 +149,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     count_tags(&original_tag, &mut tag_count, &mut max_depth, 1);
-    println!("   标签总数: {}", tag_count);
-    println!("   最大深度: {}", max_depth);
+    qexed_log::stdout_line(&format!("   标签总数: {}", tag_count));
+    qexed_log::stdout_line(&format!("   最大深度: {}", max_depth));
 
     // 步骤2：写入新文件
-    println!("\n2. 写入新文件...");
+    qexed_log::stdout_line("\n2. 写入新文件...");
     let compress = input_path
         .extension()
         .map(|ext| ext.to_string_lossy().to_lowercase() == "dat")
@@ -163,8 +163,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(()) => {
             let output_metadata = fs::metadata(&output_path)?;
             let output_size = output_metadata.len();
-            println!("   ✓ 写入成功");
-            println!("   输出大小: {} 字节", output_size);
+            qexed_log::stdout_line("   ✓ 写入成功");
+            qexed_log::stdout_line(&format!("   输出大小: {} 字节", output_size));
 
             // 大小变化分析
             let size_diff = output_size as i64 - input_size as i64;
@@ -174,16 +174,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 1.0
             };
 
-            println!(
-                "   大小变化: {}{} ({:.1}%)",
+            qexed_log::stdout_line(&format!("   大小变化: {}{} ({:.1}%)",
                 if size_diff >= 0 { "+" } else { "" },
                 size_diff,
-                (size_ratio - 1.0) * 100.0
-            );
+                (size_ratio - 1.0) * 100.0));
 
             // 压缩建议
             if !compress && output_size > input_size * 2 {
-                println!("   提示：输出文件比输入大很多，考虑启用压缩");
+                qexed_log::stdout_line("   提示：输出文件比输入大很多，考虑启用压缩");
             }
         }
         Err(e) => {
@@ -194,33 +192,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 步骤3：验证（可选）
     if verify {
-        println!("\n3. 验证数据一致性...");
+        qexed_log::stdout_line("\n3. 验证数据一致性...");
 
-        println!("   重新读取输出文件...");
+        qexed_log::stdout_line("   重新读取输出文件...");
         match from_file(&output_path) {
             Ok((readback_name, readback_tag)) => {
-                println!("   ✓ 重新读取成功");
+                qexed_log::stdout_line("   ✓ 重新读取成功");
 
                 // 比较根标签名
                 if root_name == readback_name {
-                    println!("   ✓ 根标签名一致");
+                    qexed_log::stdout_line("   ✓ 根标签名一致");
                 } else {
-                    println!("   ✗ 根标签名不一致");
-                    println!("     原始: '{}'", root_name);
-                    println!("     回读: '{}'", readback_name);
+                    qexed_log::stdout_line("   ✗ 根标签名不一致");
+                    qexed_log::stdout_line(&format!("     原始: '{}'", root_name));
+                    qexed_log::stdout_line(&format!("     回读: '{}'", readback_name));
                 }
 
                 // 比较标签内容
-                println!("   比较NBT结构...");
+                qexed_log::stdout_line("   比较NBT结构...");
                 if tags_equal(&original_tag, &readback_tag, 0) {
-                    println!("   ✓ 数据完全一致！");
+                    qexed_log::stdout_line("   ✓ 数据完全一致！");
                 } else {
-                    println!("   ✗ 数据不一致！");
+                    qexed_log::stdout_line("   ✗ 数据不一致！");
 
                     // 提供一些调试信息
-                    println!("\n调试信息：");
-                    println!("   原始标签类型: {:?}", original_tag.tag_id());
-                    println!("   回读标签类型: {:?}", readback_tag.tag_id());
+                    qexed_log::stdout_line("\n调试信息：");
+                    qexed_log::stdout_line(&format!("   原始标签类型: {:?}", original_tag.tag_id()));
+                    qexed_log::stdout_line(&format!("   回读标签类型: {:?}", readback_tag.tag_id()));
 
                     // 如果是Compound，比较键集合
                     if let (Tag::Compound(map1), Tag::Compound(map2)) =
@@ -230,7 +228,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let keys2: Vec<_> = map2.keys().collect();
 
                         if keys1.len() != keys2.len() {
-                            println!("   键数量不同: {} vs {}", keys1.len(), keys2.len());
+                            qexed_log::stdout_line(&format!("   键数量不同: {} vs {}", keys1.len(), keys2.len()));
                         }
 
                         // 找出缺失的键
@@ -240,51 +238,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             keys2.iter().filter(|k| !map1.contains_key(**k)).collect();
 
                         if !missing_in_2.is_empty() {
-                            println!("   输出文件缺少的键: {:?}", missing_in_2);
+                            qexed_log::stdout_line(&format!("   输出文件缺少的键: {:?}", missing_in_2));
                         }
                         if !missing_in_1.is_empty() {
-                            println!("   输出文件多余的键: {:?}", missing_in_1);
+                            qexed_log::stdout_line(&format!("   输出文件多余的键: {:?}", missing_in_1));
                         }
                     }
                 }
             }
             Err(e) => {
                 eprintln!("   ✗ 重新读取失败: {}", e);
-                println!("   验证失败：无法读取刚刚写入的文件");
+                qexed_log::stdout_line("   验证失败：无法读取刚刚写入的文件");
             }
         }
     }
 
     // 步骤4：完整性检查
-    println!("\n4. 完整性检查...");
+    qexed_log::stdout_line("\n4. 完整性检查...");
 
     // 检查输出文件是否可读
-    println!("   测试输出文件可读性...");
+    qexed_log::stdout_line("   测试输出文件可读性...");
     match from_file(&output_path) {
-        Ok(_) => println!("   ✓ 输出文件可正常读取"),
+        Ok(_) => qexed_log::stdout_line("   ✓ 输出文件可正常读取"),
         Err(e) => eprintln!("   ✗ 输出文件读取失败: {}", e),
     }
 
     // 文件属性对比
-    println!("\n=== 测试完成 ===");
-    println!("输入文件: {}", input_path.display());
-    println!("输出文件: {}", output_path.display());
+    qexed_log::stdout_line("\n=== 测试完成 ===");
+    qexed_log::stdout_line(&format!("输入文件: {}", input_path.display()));
+    qexed_log::stdout_line(&format!("输出文件: {}", output_path.display()));
 
     if verify {
-        println!(
-            "验证结果: {}",
+        qexed_log::stdout_line(&format!("验证结果: {}",
             if tags_equal(&original_tag, &original_tag, 0) {
                 "通过"
             } else {
                 "失败"
-            }
-        );
+            }));
     }
 
-    println!("\n提示：");
-    println!("  1. 可以使用NBTExplorer等工具可视化检查两个文件");
-    println!("  2. 使用 --verify 参数启用自动验证");
-    println!("  3. 差异可能来自HashMap的遍历顺序（这是正常的）");
+    qexed_log::stdout_line("\n提示：");
+    qexed_log::stdout_line("  1. 可以使用NBTExplorer等工具可视化检查两个文件");
+    qexed_log::stdout_line("  2. 使用 --verify 参数启用自动验证");
+    qexed_log::stdout_line("  3. 差异可能来自HashMap的遍历顺序（这是正常的）");
 
     Ok(())
 }

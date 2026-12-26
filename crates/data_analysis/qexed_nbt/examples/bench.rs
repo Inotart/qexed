@@ -58,17 +58,15 @@ fn bench<F: FnMut()>(name: &str, size: usize, iters: u32, mut f: F) {
     }
     let per = t.elapsed() / iters;
     let mib_s = (size as f64 / (1024.0 * 1024.0)) / per.as_secs_f64();
-    println!(
-        "{name:40} {:>10.2} ms   {:>8.1} MiB/s",
+    qexed_log::stdout_line(&format!("{name:40} {:>10.2} ms   {:>8.1} MiB/s",
         per.as_secs_f64() * 1000.0,
-        mib_s
-    );
+        mib_s));
 }
 
 fn main() {
     let chunk = chunk_like();
     let chunk_bytes = to_vec("", &chunk).unwrap();
-    println!("chunk-like payload: {} bytes", chunk_bytes.len());
+    qexed_log::stdout_line(&format!("chunk-like payload: {} bytes", chunk_bytes.len()));
     bench("named encode (to_vec)", chunk_bytes.len(), 50, || {
         black_box(to_vec("", black_box(&chunk)).unwrap());
     });
@@ -90,7 +88,7 @@ fn main() {
 
     let heavy = compound_heavy();
     let heavy_bytes = to_vec("", &heavy).unwrap();
-    println!("\ncompound-heavy payload: {} bytes", heavy_bytes.len());
+    qexed_log::stdout_line(&format!("\ncompound-heavy payload: {} bytes", heavy_bytes.len()));
     bench("named encode (to_vec)", heavy_bytes.len(), 10, || {
         black_box(to_vec("", black_box(&heavy)).unwrap());
     });
@@ -109,7 +107,7 @@ fn main() {
     let mut wrapper = HashMap::new();
     wrapper.insert("entities".to_string(), entity_tag.clone());
     let entity_bytes = to_vec("", &Tag::Compound(Arc::new(wrapper))).unwrap();
-    println!("\nserde entities payload: {} bytes", entity_bytes.len());
+    qexed_log::stdout_line(&format!("\nserde entities payload: {} bytes", entity_bytes.len()));
     bench("serde to_tag", entity_bytes.len(), 20, || {
         black_box(to_tag(black_box(&entities)).unwrap());
     });

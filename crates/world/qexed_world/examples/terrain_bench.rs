@@ -32,12 +32,12 @@ fn main() {
             if fingerprints {
                 let tag = chunk_to_nbt(&data, &chunk);
                 let bytes = qexed_nbt::to_vec_canonical("", &tag).unwrap();
-                println!("{cx} {cz} {:x}", Sha256::digest(bytes));
+                qexed_log::stdout_line(&format!("{cx} {cz} {:x}", Sha256::digest(bytes)));
             }
         }
     }
     elapsed.sort_by(f64::total_cmp);
     let mean = elapsed.iter().sum::<f64>() / elapsed.len() as f64;
-    println!("Rust n={count} mean={mean:.3}ms p50={:.3}ms p95={:.3}ms chunks/s={:.2} heights={heights}",
-        elapsed[elapsed.len()/2], elapsed[elapsed.len()*95/100], 1000.0/mean);
+    qexed_log::stdout_line(&format!("Rust n={count} mean={mean:.3}ms p50={:.3}ms p95={:.3}ms chunks/s={:.2} heights={heights}",
+        elapsed[elapsed.len()/2], elapsed[elapsed.len()*95/100], 1000.0/mean));
 }

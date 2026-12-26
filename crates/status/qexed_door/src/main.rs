@@ -47,6 +47,7 @@ fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    qexed_log::init().await?;
     let defaults = ServerSettings::default();
     let bind = env_string("QEXED_BIND", "0.0.0.0:25565");
     let motd = env_string("QEXED_MOTD", &defaults.motd);
@@ -70,7 +71,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
     let door = Door::bind(&bind, settings, authenticator).await?;
     let local_addr = door.local_addr()?;
-    println!("qexed_door listening on {local_addr}");
+    log::info!("qexed_door listening on {local_addr}");
 
     // 发送端保持存活：服务一直运行直到进程被终止。
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -7,35 +7,33 @@ fn print_tag(tag: &Tag, indent: usize, name: &str) {
     let indent_str = "  ".repeat(indent);
 
     match tag {
-        Tag::Byte(v) => println!("{}{}: Byte({})", indent_str, name, v),
-        Tag::Short(v) => println!("{}{}: Short({})", indent_str, name, v),
-        Tag::Int(v) => println!("{}{}: Int({})", indent_str, name, v),
-        Tag::Long(v) => println!("{}{}: Long({})", indent_str, name, v),
-        Tag::Float(v) => println!("{}{}: Float({})", indent_str, name, v),
-        Tag::Double(v) => println!("{}{}: Double({})", indent_str, name, v),
-        Tag::String(v) => println!("{}{}: String(\"{}\")", indent_str, name, v),
-        Tag::ByteArray(v) => println!("{}{}: ByteArray[{} bytes]", indent_str, name, v.len()),
-        Tag::IntArray(v) => println!("{}{}: IntArray[{} ints]", indent_str, name, v.len()),
-        Tag::LongArray(v) => println!("{}{}: LongArray[{} longs]", indent_str, name, v.len()),
+        Tag::Byte(v) => qexed_log::stdout_line(&format!("{}{}: Byte({})", indent_str, name, v)),
+        Tag::Short(v) => qexed_log::stdout_line(&format!("{}{}: Short({})", indent_str, name, v)),
+        Tag::Int(v) => qexed_log::stdout_line(&format!("{}{}: Int({})", indent_str, name, v)),
+        Tag::Long(v) => qexed_log::stdout_line(&format!("{}{}: Long({})", indent_str, name, v)),
+        Tag::Float(v) => qexed_log::stdout_line(&format!("{}{}: Float({})", indent_str, name, v)),
+        Tag::Double(v) => qexed_log::stdout_line(&format!("{}{}: Double({})", indent_str, name, v)),
+        Tag::String(v) => qexed_log::stdout_line(&format!("{}{}: String(\"{}\")", indent_str, name, v)),
+        Tag::ByteArray(v) => qexed_log::stdout_line(&format!("{}{}: ByteArray[{} bytes]", indent_str, name, v.len())),
+        Tag::IntArray(v) => qexed_log::stdout_line(&format!("{}{}: IntArray[{} ints]", indent_str, name, v.len())),
+        Tag::LongArray(v) => qexed_log::stdout_line(&format!("{}{}: LongArray[{} longs]", indent_str, name, v.len())),
         Tag::List(header, items) => {
-            println!(
-                "{}{}: List(id={}, len={})",
+            qexed_log::stdout_line(&format!("{}{}: List(id={}, len={})",
                 indent_str,
                 name,
                 header.tag_id,
-                items.len()
-            );
+                items.len()));
             for (i, item) in items.iter().enumerate() {
                 print_tag(item, indent + 1, &format!("[{}]", i));
             }
         }
         Tag::Compound(map) => {
-            println!("{}{}: Compound({} entries)", indent_str, name, map.len());
+            qexed_log::stdout_line(&format!("{}{}: Compound({} entries)", indent_str, name, map.len()));
             for (key, value) in map.iter() {
                 print_tag(value, indent + 1, key);
             }
         }
-        Tag::End => println!("{}{}: End", indent_str, name),
+        Tag::End => qexed_log::stdout_line(&format!("{}{}: End", indent_str, name)),
     }
 }
 
@@ -105,21 +103,21 @@ struct NbtStats {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("=== Qexed NBT .dat 文件读取测试 ===\n");
+    qexed_log::stdout_line("=== Qexed NBT .dat 文件读取测试 ===\n");
 
     // 获取命令行参数
     let args: Vec<String> = env::args().collect();
     let file_path = if args.len() > 1 {
         &args[1]
     } else {
-        println!("用法: cargo run --example read_dat -- <路径到.dat文件>");
-        println!("示例: cargo run --example read_dat -- ../test_data/level.dat");
-        println!("       cargo run --example read_dat -- world/level.dat");
-        println!("\n提示: 你可以从Minecraft世界存档中复制 level.dat 文件进行测试");
+        qexed_log::stdout_line("用法: cargo run --example read_dat -- <路径到.dat文件>");
+        qexed_log::stdout_line("示例: cargo run --example read_dat -- ../test_data/level.dat");
+        qexed_log::stdout_line("       cargo run --example read_dat -- world/level.dat");
+        qexed_log::stdout_line("\n提示: 你可以从Minecraft世界存档中复制 level.dat 文件进行测试");
         return Ok(());
     };
 
-    println!("读取文件: {}", file_path);
+    qexed_log::stdout_line(&format!("读取文件: {}", file_path));
 
     // 检查文件是否存在
     if !Path::new(file_path).exists() {
@@ -135,22 +133,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 使用库函数读取文件
     match from_file(file_path) {
         Ok((root_name, root_tag)) => {
-            println!("\n=== 解析成功 ===");
-            println!(
-                "根标签名: '{}'",
+            qexed_log::stdout_line("\n=== 解析成功 ===");
+            qexed_log::stdout_line(&format!("根标签名: '{}'",
                 if root_name.is_empty() {
                     "(空)"
                 } else {
                     &root_name
-                }
-            );
-            println!("根标签类型: Compound (0x0A)");
+                }));
+            qexed_log::stdout_line("根标签类型: Compound (0x0A)");
 
             // 收集统计信息
             let mut stats = NbtStats::default();
             collect_stats(&root_tag, &mut stats, 1);
 
-            println!("\n内容结构:");
+            qexed_log::stdout_line("\n内容结构:");
             print_tag(
                 &root_tag,
                 0,
@@ -162,55 +158,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             // 显示统计信息
-            println!("\n=== 统计信息 ===");
-            println!("总标签数: {}", stats.total_tags);
-            println!("最大深度: {}", stats.max_depth);
-            println!("\n按类型统计:");
+            qexed_log::stdout_line("\n=== 统计信息 ===");
+            qexed_log::stdout_line(&format!("总标签数: {}", stats.total_tags));
+            qexed_log::stdout_line(&format!("最大深度: {}", stats.max_depth));
+            qexed_log::stdout_line("\n按类型统计:");
             if stats.byte_count > 0 {
-                println!("  Byte: {}", stats.byte_count);
+                qexed_log::stdout_line(&format!("  Byte: {}", stats.byte_count));
             }
             if stats.short_count > 0 {
-                println!("  Short: {}", stats.short_count);
+                qexed_log::stdout_line(&format!("  Short: {}", stats.short_count));
             }
             if stats.int_count > 0 {
-                println!("  Int: {}", stats.int_count);
+                qexed_log::stdout_line(&format!("  Int: {}", stats.int_count));
             }
             if stats.long_count > 0 {
-                println!("  Long: {}", stats.long_count);
+                qexed_log::stdout_line(&format!("  Long: {}", stats.long_count));
             }
             if stats.float_count > 0 {
-                println!("  Float: {}", stats.float_count);
+                qexed_log::stdout_line(&format!("  Float: {}", stats.float_count));
             }
             if stats.double_count > 0 {
-                println!("  Double: {}", stats.double_count);
+                qexed_log::stdout_line(&format!("  Double: {}", stats.double_count));
             }
             if stats.string_count > 0 {
-                println!(
-                    "  String: {} (共{}字节)",
-                    stats.string_count, stats.total_string_bytes
-                );
+                qexed_log::stdout_line(&format!("  String: {} (共{}字节)",
+                    stats.string_count, stats.total_string_bytes));
             }
             if stats.byte_array_count > 0 {
-                println!("  ByteArray: {}", stats.byte_array_count);
+                qexed_log::stdout_line(&format!("  ByteArray: {}", stats.byte_array_count));
             }
             if stats.int_array_count > 0 {
-                println!("  IntArray: {}", stats.int_array_count);
+                qexed_log::stdout_line(&format!("  IntArray: {}", stats.int_array_count));
             }
             if stats.long_array_count > 0 {
-                println!("  LongArray: {}", stats.long_array_count);
+                qexed_log::stdout_line(&format!("  LongArray: {}", stats.long_array_count));
             }
             if stats.list_count > 0 {
-                println!("  List: {}", stats.list_count);
+                qexed_log::stdout_line(&format!("  List: {}", stats.list_count));
             }
             if stats.compound_count > 0 {
-                println!("  Compound: {}", stats.compound_count);
+                qexed_log::stdout_line(&format!("  Compound: {}", stats.compound_count));
             }
             if stats.end_count > 0 {
-                println!("  End: {}", stats.end_count);
+                qexed_log::stdout_line(&format!("  End: {}", stats.end_count));
             }
 
             if stats.total_array_elements > 0 {
-                println!("\n数组元素总数: {}", stats.total_array_elements);
+                qexed_log::stdout_line(&format!("\n数组元素总数: {}", stats.total_array_elements));
             }
 
             // 显示文件大小信息
@@ -223,7 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     String::new()
                 };
-                println!("\n文件大小: {} 字节{}", file_size, compression_ratio);
+                qexed_log::stdout_line(&format!("\n文件大小: {} 字节{}", file_size, compression_ratio));
             }
         }
         Err(e) => {
@@ -237,15 +231,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 尝试显示文件基本信息
             if let Ok(metadata) = std::fs::metadata(file_path) {
-                println!("\n文件基本信息:");
-                println!("  大小: {} 字节", metadata.len());
+                qexed_log::stdout_line("\n文件基本信息:");
+                qexed_log::stdout_line(&format!("  大小: {} 字节", metadata.len()));
 
                 // 检查是否为Gzip压缩
                 let mut buffer = [0u8; 2];
                 if let Ok(mut file) = std::fs::File::open(file_path) {
                     if file.read_exact(&mut buffer).is_ok() {
                         let is_gzip = buffer == [0x1F, 0x8B];
-                        println!("  Gzip压缩: {}", if is_gzip { "是" } else { "否" });
+                        qexed_log::stdout_line(&format!("  Gzip压缩: {}", if is_gzip { "是" } else { "否" }));
                     }
                 }
             }

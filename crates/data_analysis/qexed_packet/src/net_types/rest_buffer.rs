@@ -5,8 +5,8 @@ mod test {
     use crate::net_types::rest_buffer::RestBuffer;
 
     #[test]
-    fn test_print() {
-        println!("{:?}", RestBuffer(vec![1, 2, 3]));
-        println!("{:?}", vec![1, 2, 3]);
+    fn test_display_and_debug() {
+        assert_eq!(format!("{:?}", RestBuffer(vec![1, 2, 3])), "RestBuffer([1, 2, 3])");
+        assert_eq!(format!("{:?}", vec![1, 2, 3]), "[1, 2, 3]");
     }
 }

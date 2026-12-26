@@ -27,7 +27,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(msg) => {
-            println!("{msg}");
+            qexed_log::stdout_line(&format!("{msg}"));
             ExitCode::SUCCESS
         }
         Err(e) => {

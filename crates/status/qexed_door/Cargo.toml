@@ -12,6 +12,7 @@ edition.workspace = true
 qexed_auth.workspace = true
 qexed_configuration.workspace = true
 qexed_login.workspace = true
+qexed_log.workspace = true
 qexed_network.workspace = true
 qexed_packet.workspace = true
 qexed_play.workspace = true
@@ -20,6 +21,7 @@ qexed_packet_id_table.workspace = true
 qexed_protocol.workspace = true
 qexed_status.workspace = true
 bytes.workspace = true
+log.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

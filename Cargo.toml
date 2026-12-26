@@ -6,6 +6,7 @@ members = [
     "crates/data_analysis/*",
     "crates/network/*",
     "crates/language/*",
+    "crates/log/*",
     "crates/protocol/*",
     "crates/status/*",
     "crates/world/*",
@@ -40,6 +41,7 @@ qexed_doc.path = "crates/doc/qexed_doc"
 qexed_doc_macros.path = "crates/doc/qexed_doc_macros"
 
 qexed_language.path = "crates/language/qexed_language"
+qexed_log.path = "crates/log/qexed_log"
 
 qexed_protocol.path = "crates/protocol/qexed_protocol"
 qexed_network.path = "crates/network/qexed_network"
@@ -76,6 +78,8 @@ uuid = { version = "1", features = ["v4"] }
 tokio-stream = "0.1"
 async-stream = "0.3"
 log = "0.4"
+chrono = "0.4"
+colored = "2"
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",

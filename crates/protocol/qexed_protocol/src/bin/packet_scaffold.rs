@@ -222,34 +222,34 @@ fn main() {
 
     let _ = data_dir();
 
-    println!("=== packet scaffold {} ===", if check_only { "check" } else { "run" });
-    println!("JSON union combinations: {}", union.len());
-    println!("packet modules: {}", by_module.len());
+    qexed_log::stdout_line(&format!("=== packet scaffold {} ===", if check_only { "check" } else { "run" }));
+    qexed_log::stdout_line(&format!("JSON union combinations: {}", union.len()));
+    qexed_log::stdout_line(&format!("packet modules: {}", by_module.len()));
     if !missing_files.is_empty() {
-        println!("\n[1] JSON 有但文件缺（可自动创建）：{}", missing_files.len());
+        qexed_log::stdout_line(&format!("\n[1] JSON 有但文件缺（可自动创建）：{}", missing_files.len()));
         for m in &missing_files {
-            println!("    - {}", m);
+            qexed_log::stdout_line(&format!("    - {}", m));
         }
     }
     if !missing_structs.is_empty() {
-        println!("\n[2] JSON 新增了组合但已有文件里没有对应 struct（只报）：{}", missing_structs.len());
+        qexed_log::stdout_line(&format!("\n[2] JSON 新增了组合但已有文件里没有对应 struct（只报）：{}", missing_structs.len()));
         for m in &missing_structs {
-            println!("    - {}", m);
+            qexed_log::stdout_line(&format!("    - {}", m));
         }
     }
     if !stale_files.is_empty() {
-        println!("\n[3] 文件在 JSON 并集里已不存在（只报，不删）：{}", stale_files.len());
+        qexed_log::stdout_line(&format!("\n[3] 文件在 JSON 并集里已不存在（只报，不删）：{}", stale_files.len()));
         for m in &stale_files {
-            println!("    - {}", m);
+            qexed_log::stdout_line(&format!("    - {}", m));
         }
     }
     if !created.is_empty() {
-        println!("\n已创建 {} 个缺失文件（未覆盖任何已有文件）：", created.len());
+        qexed_log::stdout_line(&format!("\n已创建 {} 个缺失文件（未覆盖任何已有文件）：", created.len()));
         for c in &created {
-            println!("    + {}", c);
+            qexed_log::stdout_line(&format!("    + {}", c));
         }
     }
     if missing_files.is_empty() && missing_structs.is_empty() && stale_files.is_empty() {
-        println!("\n无漂移。");
+        qexed_log::stdout_line("\n无漂移。");
     }
 }

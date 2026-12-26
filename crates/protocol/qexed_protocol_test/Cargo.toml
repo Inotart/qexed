@@ -11,6 +11,7 @@ edition.workspace = true
 [dependencies]
 qexed_auth.workspace = true
 qexed_door.workspace = true
+qexed_log.workspace = true
 qexed_nbt.workspace = true
 qexed_network.workspace = true
 qexed_packet.workspace = true

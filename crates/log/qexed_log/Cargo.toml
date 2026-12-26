@@ -1,0 +1,20 @@
+[package]
+name = "qexed_log"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+qexed_config.workspace = true
+qexed_config_macros.workspace = true
+qexed_doc.workspace = true
+qexed_doc_macros.workspace = true
+qexed_language.workspace = true
+
+chrono.workspace = true
+colored.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tklog.workspace = true

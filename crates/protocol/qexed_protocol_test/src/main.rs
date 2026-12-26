@@ -100,11 +100,11 @@ async fn verify_with_oracle(reports: &[ClientReport], json: bool) -> bool {
         );
     } else {
         for line in &lines {
-            println!("{}", oracle_line_display(line));
+            qexed_log::stdout_line(&format!("{}", oracle_line_display(line)));
         }
     }
     let passed = lines.iter().filter(|l| l.ok).count();
-    println!("vanilla-oracle: {}/{} protocols decoded by official vanilla clients", passed, lines.len());
+    qexed_log::stdout_line(&format!("vanilla-oracle: {}/{} protocols decoded by official vanilla clients", passed, lines.len()));
     if lines.is_empty() || passed != lines.len() {
         for line in lines.iter().filter(|l| !l.ok) {
             eprintln!("[ORACLE FAIL] {}", oracle_line_display(line));
@@ -343,7 +343,7 @@ async fn main() {
         }
     };
     if args.help {
-        print!("{}", usage());
+        qexed_log::stdout_write(&format!("{}", usage()));
         return;
     }
 
@@ -411,7 +411,7 @@ async fn main() {
                 }
             };
             if !args.quiet && !args.json {
-                println!("{}", report.summary());
+                qexed_log::stdout_line(&format!("{}", report.summary()));
             }
             reports.push(report);
         }
@@ -419,10 +419,8 @@ async fn main() {
             server.stop().await;
         }
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&reports).expect("serialize headless reports")
-            );
+            qexed_log::stdout_line(&format!("{}",
+                serde_json::to_string_pretty(&reports).expect("serialize headless reports")));
         }
         if !reports.iter().all(|report| report.ok) {
             std::process::exit(1);
@@ -433,7 +431,7 @@ async fn main() {
     let log: Option<Arc<dyn Fn(&str) + Send + Sync>> = if args.quiet || args.json {
         None
     } else {
-        Some(Arc::new(|line: &str| println!("{line}")))
+        Some(Arc::new(|line: &str| qexed_log::stdout_line(&format!("{line}"))))
     };
 
     if args.all_versions_parallel {
@@ -460,13 +458,11 @@ async fn main() {
             }
         };
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report).expect("serialize matrix report")
-            );
+            qexed_log::stdout_line(&format!("{}",
+                serde_json::to_string_pretty(&report).expect("serialize matrix report")));
         } else {
             for row in &report.rows {
-                println!("{}", row.display());
+                qexed_log::stdout_line(&format!("{}", row.display()));
             }
             let mapped_play = report.rows.iter().filter(|r| r.headless_ok == Some(true)).count();
             let official_play = report
@@ -476,8 +472,7 @@ async fn main() {
                 .count();
             let community_play = mapped_play - official_play;
             let no_headless = report.rows.iter().filter(|r| r.headless_ok.is_none()).count();
-            println!(
-                "parallel-matrix: {}/{} passed (jobs={}, elapsed={}ms, mapped-headless={}, official={}, community={}, no-headless={})",
+            qexed_log::stdout_line(&format!("parallel-matrix: {}/{} passed (jobs={}, elapsed={}ms, mapped-headless={}, official={}, community={}, no-headless={})",
                 report.passed,
                 report.total,
                 report.jobs,
@@ -485,8 +480,7 @@ async fn main() {
                 mapped_play,
                 official_play,
                 community_play,
-                no_headless
-            );
+                no_headless));
         }
         if !report.is_success() {
             std::process::exit(1);
@@ -530,22 +524,18 @@ async fn main() {
         let report = run_suite(suite).await;
         server.stop().await;
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report.reports).expect("serialize suite reports")
-            );
+            qexed_log::stdout_line(&format!("{}",
+                serde_json::to_string_pretty(&report.reports).expect("serialize suite reports")));
         } else if args.quiet {
             for (protocol, err) in &report.failed {
                 eprintln!("[FAIL] {}: {err}", protocol_label(*protocol));
             }
         }
-        println!(
-            "self-test: {}/{} passed (online={}, compression={})",
+        qexed_log::stdout_line(&format!("self-test: {}/{} passed (online={}, compression={})",
             report.passed,
             report.total,
             args.online,
-            args.compression_threshold
-        );
+            args.compression_threshold));
         let oracle_ok = if args.vanilla_oracle {
             verify_with_oracle(&report.reports, args.json).await
         } else {
@@ -576,16 +566,14 @@ async fn main() {
         suite.log = log;
         let report = run_suite(suite).await;
         if args.json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&report.reports).expect("serialize suite reports")
-            );
+            qexed_log::stdout_line(&format!("{}",
+                serde_json::to_string_pretty(&report.reports).expect("serialize suite reports")));
         } else if args.quiet {
             for (protocol, err) in &report.failed {
                 eprintln!("[FAIL] {}: {err}", protocol_label(*protocol));
             }
         }
-        println!("suite: {}/{} passed", report.passed, report.total);
+        qexed_log::stdout_line(&format!("suite: {}/{} passed", report.passed, report.total));
         let oracle_ok = if args.vanilla_oracle {
             verify_with_oracle(&report.reports, args.json).await
         } else {
@@ -613,7 +601,7 @@ async fn main() {
         true
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&reports).expect("serialize report"));
+        qexed_log::stdout_line(&format!("{}", serde_json::to_string_pretty(&reports).expect("serialize report")));
     } else if args.quiet {
         for report in &reports {
             eprintln!("{}", report.summary());

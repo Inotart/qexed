@@ -16,9 +16,9 @@ impl std::fmt::Display for VarInt {
 mod test {
     use crate::net_types::var_int::VarInt;
     #[test]
-    fn test_print() {
-        println!("{}", VarInt(123));
-        println!("{:?}", VarInt(123));
-        println!("{}", 123);
+    fn test_display_and_debug() {
+        assert_eq!(format!("{}", VarInt(123)), "123");
+        assert_eq!(format!("{:?}", VarInt(123)), "VarInt(123)");
+        assert_eq!(format!("{}", 123), "123");
     }
 }

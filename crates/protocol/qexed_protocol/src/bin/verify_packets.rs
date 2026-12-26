@@ -25,81 +25,67 @@ fn main() {
     let union = verify::scan_json_union();
     let cov = verify::field_coverage();
 
-    println!(
-        "=== packet coverage verification{} ===",
-        if strict { " (strict)" } else { "" }
-    );
-    println!("JSON union combinations scanned : {}", union.len());
-    println!("Rust side combinations          : {}", qexed_protocol::PACKET_COMBOS.len());
-    println!("compile-time type proofs        : {}", verify::proven_combos().len());
-    println!();
-    println!("--- field implementation coverage ---");
-    println!("  declared (fields implemented) : {}", cov.declared);
-    println!("  placeholder (empty struct)    : {}", cov.placeholder);
-    println!("  total                         : {}", cov.total);
-    println!("  ratio                         : {:.2}%", cov.ratio() * 100.0);
-    println!("  --- layout tiers (packets_manifest::PACKET_TIERS) ---");
-    println!("  typed  (real fields)          : {}", cov.typed);
-    println!("  empty  (vacuous packets)      : {}", cov.empty);
-    println!("  opaque (payload: RestBuffer)  : {}", cov.opaque);
-    println!(
-        "  partial opaque (typed + RestBuffer tail): {}",
-        verify::partial_opaque_fields().len()
-    );
+    qexed_log::stdout_line(&format!("=== packet coverage verification{} ===",
+        if strict { " (strict)" } else { "" }));
+    qexed_log::stdout_line(&format!("JSON union combinations scanned : {}", union.len()));
+    qexed_log::stdout_line(&format!("Rust side combinations          : {}", qexed_protocol::PACKET_COMBOS.len()));
+    qexed_log::stdout_line(&format!("compile-time type proofs        : {}", verify::proven_combos().len()));
+    qexed_log::stdout_line("");
+    qexed_log::stdout_line("--- field implementation coverage ---");
+    qexed_log::stdout_line(&format!("  declared (fields implemented) : {}", cov.declared));
+    qexed_log::stdout_line(&format!("  placeholder (empty struct)    : {}", cov.placeholder));
+    qexed_log::stdout_line(&format!("  total                         : {}", cov.total));
+    qexed_log::stdout_line(&format!("  ratio                         : {:.2}%", cov.ratio() * 100.0));
+    qexed_log::stdout_line("  --- layout tiers (packets_manifest::PACKET_TIERS) ---");
+    qexed_log::stdout_line(&format!("  typed  (real fields)          : {}", cov.typed));
+    qexed_log::stdout_line(&format!("  empty  (vacuous packets)      : {}", cov.empty));
+    qexed_log::stdout_line(&format!("  opaque (payload: RestBuffer)  : {}", cov.opaque));
+    qexed_log::stdout_line(&format!("  partial opaque (typed + RestBuffer tail): {}",
+        verify::partial_opaque_fields().len()));
     for (n, s, d, f) in verify::partial_opaque_fields() {
-        println!("    - {} ({}/{}) 尾字段 `{}`", n, s, d, f);
+        qexed_log::stdout_line(&format!("    - {} ({}/{}) 尾字段 `{}`", n, s, d, f));
     }
 
     if !report.is_clean() {
         if !report.missing.is_empty() {
-            println!(
-                "\nFAIL: {} combination(s) exist in JSON but have no Rust type:",
-                report.missing.len()
-            );
+            qexed_log::stdout_line(&format!("\nFAIL: {} combination(s) exist in JSON but have no Rust type:",
+                report.missing.len()));
             for (n, s, d) in &report.missing {
-                println!("  - {} ({}/{})", n, s, d);
+                qexed_log::stdout_line(&format!("  - {} ({}/{})", n, s, d));
             }
         }
         if !report.extra.is_empty() {
-            println!(
-                "\nFAIL: {} combination(s) exist on the Rust side but not in any JSON:",
-                report.extra.len()
-            );
+            qexed_log::stdout_line(&format!("\nFAIL: {} combination(s) exist on the Rust side but not in any JSON:",
+                report.extra.len()));
             for (n, s, d) in &report.extra {
-                println!("  - {} ({}/{})", n, s, d);
+                qexed_log::stdout_line(&format!("  - {} ({}/{})", n, s, d));
             }
         }
         std::process::exit(1);
     }
 
-    println!("\nOK: every JSON combination has a Rust type; no extra combinations.");
+    qexed_log::stdout_line("\nOK: every JSON combination has a Rust type; no extra combinations.");
 
     if !strict {
-        println!(
-            "note: {} combination(s) are placeholders (fields not yet declared); \
+        qexed_log::stdout_line(&format!("note: {} combination(s) are placeholders (fields not yet declared); \
              run with --strict to require full field implementation.",
-            cov.placeholder
-        );
+            cov.placeholder));
         return;
     }
 
     // strict：字段实现覆盖率低于阈值即失败，并列出全部未声明组合。
     if cov.ratio() + f64::EPSILON < STRICT_MIN_RATIO {
         let undeclared = verify::undeclared_combos();
-        println!(
-            "\nFAIL (strict): field implementation coverage {:.2}% < required {:.2}%",
+        qexed_log::stdout_line(&format!("\nFAIL (strict): field implementation coverage {:.2}% < required {:.2}%",
             cov.ratio() * 100.0,
-            STRICT_MIN_RATIO * 100.0
-        );
-        println!("  {} combination(s) have no declared fields:", undeclared.len());
+            STRICT_MIN_RATIO * 100.0));
+        qexed_log::stdout_line(&format!("  {} combination(s) have no declared fields:", undeclared.len()));
         for (n, s, d) in &undeclared {
-            println!("    - {} ({}/{})", n, s, d);
+            qexed_log::stdout_line(&format!("    - {} ({}/{})", n, s, d));
         }
         std::process::exit(1);
     }
 
-    println!(
-        "OK (strict): every combination has declared fields ({} typed / {} empty / {} opaque).",
-        cov.typed, cov.empty, cov.opaque
-    );
+    qexed_log::stdout_line(&format!("OK (strict): every combination has declared fields ({} typed / {} empty / {} opaque).",
+        cov.typed, cov.empty, cov.opaque));
 }

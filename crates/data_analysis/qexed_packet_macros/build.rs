@@ -60,14 +60,20 @@ fn lit(s: &str) -> String {
     format!("{:?}", s)
 }
 
+fn rerun_if_changed(path: impl std::fmt::Display) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "cargo:rerun-if-changed={path}");
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let version_json = manifest.join("../qexed_version/version.json");
     let data_dir = manifest.join("../qexed_packet_id_table/data");
 
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={}", version_json.display());
-    println!("cargo:rerun-if-changed={}", data_dir.display());
+    rerun_if_changed("build.rs");
+    rerun_if_changed(version_json.display());
+    rerun_if_changed(data_dir.display());
 
     let text = fs::read_to_string(&version_json)
         .unwrap_or_else(|e| panic!("cannot read {}: {}", version_json.display(), e));
@@ -119,7 +125,7 @@ fn main() {
     // 全量并集：(name, stage, direction)。
     let mut union: BTreeSet<(String, String, String)> = BTreeSet::new();
     for path in &paths {
-        println!("cargo:rerun-if-changed={}", path.display());
+        rerun_if_changed(path.display());
         let t = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
         let j: Value = serde_json::from_str(&t).expect("invalid packet id json");

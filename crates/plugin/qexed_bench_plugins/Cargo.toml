@@ -10,6 +10,7 @@ edition.workspace = true
 
 [dependencies]
 qexed_kernel.workspace = true
+qexed_log.workspace = true
 qexed_plugin.workspace = true
 qexed_sdk_core.workspace = true
 

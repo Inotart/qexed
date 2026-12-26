@@ -63,6 +63,9 @@ use tokio::sync::watch;
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
+    // 全局日志服务：配置来自 <QEXED_CONFIG_ROOT>/log.toml（默认当前目录），
+    // 同时输出到控制台与轮转文件；项目内禁用 println!/print!。
+    qexed_log::init().await?;
     let env = |key: &str| std::env::var(key).ok();
     let root_hint = env("QEXED_ROOT").unwrap_or_else(|| ".".to_string());
     let properties = load_server_properties(std::path::Path::new(&root_hint))?;
@@ -71,10 +74,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config = resolve(env, properties.as_ref(), paper_global.as_deref())
         .map_err(|err| -> Box<dyn Error> { err.into() })?;
     if let Some(level) = &config.level_name {
-        println!("qexed_server level-name: {level}");
+        log::info!("qexed_server level-name: {level}");
     }
     if config.velocity.is_some() {
-        println!("qexed_server velocity forwarding: modern");
+        log::info!("qexed_server velocity forwarding: modern");
     }
 
     // ── 插件运行时：发现 / 加载 / 启用 ──
@@ -104,9 +107,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let report = manager.load_all(&config.plugins_dir).clone();
     for failure in &report.failures {
-        eprintln!("qexed_server plugin error: {failure}");
+        log::error!("qexed_server plugin error: {failure}");
     }
-    println!(
+    log::info!(
         "qexed_server plugins: discovered={} enabled={} failed={}",
         report.discovered.len(),
         report.enabled.len(),
@@ -121,7 +124,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
     let door = Door::bind_with_hooks(&config.bind, settings.clone(), authenticator, hooks).await?;
     let local_addr = door.local_addr()?;
-    println!("qexed_server listening on {local_addr}");
+    log::info!("qexed_server listening on {local_addr}");
 
     // ── Source RCON（Paper `enable-rcon` 语义） ──
     let rcon_task = if config.rcon.is_usable() {
@@ -149,11 +152,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             started,
         };
         let server = RconServer::bind(&config.rcon, rcon_commands::handler(ctx)).await?;
-        println!("qexed_server rcon listening on {}", server.local_addr());
+        log::info!("qexed_server rcon listening on {}", server.local_addr());
         Some(tokio::spawn(server.serve()))
     } else {
         if config.rcon.enabled && config.rcon.password.is_empty() {
-            eprintln!("qexed_server rcon enabled but rcon.password is empty; RCON not started");
+            log::warn!("qexed_server rcon enabled but rcon.password is empty; RCON not started");
         }
         None
     };
@@ -178,7 +181,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     // Paper / stack_ctl.py 就绪判定日志（`Done (Xs)!`）。
-    println!(
+    log::info!(
         "Done ({:.3}s)! For help, type \"help\"",
         started.elapsed().as_secs_f64()
     );
@@ -195,7 +198,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // 退出清理：逆依赖顺序卸载插件并清理钩子。
     for (id, err) in manager.shutdown() {
-        eprintln!("qexed_server plugin shutdown error: {id}: {err}");
+        log::error!("qexed_server plugin shutdown error: {id}: {err}");
     }
     result?;
     Ok(())

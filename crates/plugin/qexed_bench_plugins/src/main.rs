@@ -144,8 +144,7 @@ impl ScenarioResult {
             .strict_limit_ms
             .is_none_or(|limit| self.p99_ms <= limit);
         if json {
-            println!(
-                "{{\"scenario\":\"{}\",\"elements\":{},\"ticks\":{},\"total_ms\":{:.3},\"avg_ms\":{:.4},\"p99_ms\":{:.4},\"strict_limit_ms\":{},\"pass\":{},\"detail\":\"{}\"}}",
+            qexed_log::stdout_line(&format!("{{\"scenario\":\"{}\",\"elements\":{},\"ticks\":{},\"total_ms\":{:.3},\"avg_ms\":{:.4},\"p99_ms\":{:.4},\"strict_limit_ms\":{},\"pass\":{},\"detail\":\"{}\"}}",
                 self.name,
                 self.elements,
                 self.ticks,
@@ -156,11 +155,9 @@ impl ScenarioResult {
                     .map(|limit| format!("{limit:.3}"))
                     .unwrap_or_else(|| "null".to_string()),
                 pass,
-                self.detail
-            );
+                self.detail));
         } else {
-            println!(
-                "[{}] elements={} ticks={} total={:.2}ms avg={:.4}ms/tick p99={:.4}ms/tick {} {}",
+            qexed_log::stdout_line(&format!("[{}] elements={} ticks={} total={:.2}ms avg={:.4}ms/tick p99={:.4}ms/tick {} {}",
                 self.name,
                 self.elements,
                 self.ticks,
@@ -172,8 +169,7 @@ impl ScenarioResult {
                     if pass { "STRICT_OK" } else { "STRICT_FAIL" }
                 } else {
                     ""
-                }
-            );
+                }));
         }
         pass
     }

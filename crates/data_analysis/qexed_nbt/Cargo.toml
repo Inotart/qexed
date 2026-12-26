@@ -16,4 +16,5 @@ serde = { workspace = true, features = ["derive"] }
 flate2.workspace = true
 
 [dev-dependencies]
+qexed_log.workspace = true
 serde_json.workspace = true

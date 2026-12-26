@@ -226,7 +226,7 @@ async fn server_properties_configure_listener_status_rcon_and_done_log() {
     let stdout = wait_for_done(&stdout_path, Duration::from_secs(20));
     let done_line = stdout
         .lines()
-        .find(|line| line.starts_with("Done (") && line.contains("s)!"))
+        .find(|line| line.contains("Done (") && line.contains("s)!"))
         .expect("Done (Xs)! line")
         .to_string();
     assert!(done_line.contains("For help, type \"help\""), "{done_line}");

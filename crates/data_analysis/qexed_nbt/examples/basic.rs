@@ -19,18 +19,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compound = Tag::Compound(std::sync::Arc::new(player_data));
 
     // 4. 使用 serde_json 来观察序列化结果（仅用于调试，实际使用二进制格式）
-    println!("Compound as JSON (debug view):");
-    println!("{}", serde_json::to_string_pretty(&compound)?);
+    qexed_log::stdout_line("Compound as JSON (debug view):");
+    qexed_log::stdout_line(&format!("{}", serde_json::to_string_pretty(&compound)?));
 
     // 5. 创建同质List
     let pos_list = Tag::new_list(
         tag_id::DOUBLE,
         vec![Tag::Double(100.5), Tag::Double(64.0), Tag::Double(300.0)],
     )?;
-    println!(
-        "\nPosition list created successfully: {:?}",
-        pos_list.tag_id()
-    );
+    qexed_log::stdout_line(&format!("\nPosition list created successfully: {:?}",
+        pos_list.tag_id()));
 
     Ok(())
 }

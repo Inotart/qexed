@@ -52,14 +52,20 @@ fn lit(s: &str) -> String {
     format!("{:?}", s)
 }
 
+fn rerun_if_changed(path: impl std::fmt::Display) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "cargo:rerun-if-changed={path}");
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let data_dir = manifest.join("../../data_analysis/qexed_packet_id_table/data");
     let packets_dir = manifest.join("src").join("packets");
 
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed={}", data_dir.display());
-    println!("cargo:rerun-if-changed={}", packets_dir.display());
+    rerun_if_changed("build.rs");
+    rerun_if_changed(data_dir.display());
+    rerun_if_changed(packets_dir.display());
 
     let mut paths: Vec<PathBuf> = fs::read_dir(&data_dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {}", data_dir.display(), e))
@@ -72,7 +78,7 @@ fn main() {
     // (name, stage, direction) -> 该组合真实存在的规范化版本集合。
     let mut combos: BTreeMap<(String, String, String), BTreeSet<String>> = BTreeMap::new();
     for path in &paths {
-        println!("cargo:rerun-if-changed={}", path.display());
+        rerun_if_changed(path.display());
         let text = fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read {}: {}", path.display(), e));
         let j: Value = serde_json::from_str(&text).expect("invalid packet id json");

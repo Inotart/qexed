@@ -12,6 +12,7 @@ edition.workspace = true
 qexed_auth.workspace = true
 qexed_door.workspace = true
 qexed_kernel.workspace = true
+qexed_log.workspace = true
 qexed_play_plugin.workspace = true
 qexed_plugin.workspace = true
 qexed_plugin_example.workspace = true
@@ -20,6 +21,7 @@ qexed_rcon.workspace = true
 qexed_sdk_core.workspace = true
 qexed_status.workspace = true
 qexed_world_plugin.workspace = true
+log.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
