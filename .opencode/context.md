@@ -205,4 +205,14 @@
 - T30.1 已完成并推送（代码提交 `9b1327500`）：真实 Velocity 3.5 代理 E2E `crates/plugin/qexed_server/tests/velocity_proxy.rs` 1 passed；`project_light_data_masks` 对 ≤776 投影 4 个 light mask 为 long[]；`cargo test -p qexed_translate --test protocol_legacy` 13 passed。
 - T30.2 进行中：dense 映射缓存 + 完整 `level_chunk_with_light` 重写 + `block_update`/item/clock/set_time/respawn/default_spawn_position/player_info_update/system_chat/player_combat_kill 投影。
 - 已确认线格式（javap + 779 `codec.rs`）：见对话记录 Decisions 段；764..769 heightmaps 匿名 NBT；≤774 无 fluidCount；≤776 mask long[]；764 system_chat JSON；765+ system_chat Component NBT；764/765 login 平铺；set_time 775+ clockUpdates。
-- 注意：`.opencode/todo.md` 已补 M30 条目（T30.1 完成，T30.2/T30.3/T30.4 待做）。
+- 注意：`.opencode/todo.md` 已补 M30 条目（T30.1/T30.2/T30.3 完成，T30.4 待做）。
+
+## M30 T30.2/T30.3 检查点（2026-12-26）
+
+- 权威输入恒为 779 Play 帧；`qexed_translate` 本地实现 779 线格式解析/重编码，热路径只查 `OnceLock` 稠密 `Vec<i32>` 下标（无动态字符串/哈希查表、无逐实体跨 FFI）。
+- 调色板策略：biomes 0→SINGLE、distinct 2..8→bits=ceil_log2(distinct) LINEAR、>8→GLOBAL bits=6（764..768）/7（769..777）；blocks 1→SINGLE、2..16→bits=4 LINEAR、17..256→bits=ceil_log2(distinct) HASHMAP、>256→GLOBAL bits=15（764..776）/16（777）。
+- 确定性 fallback：blockstate→air(0)、biome→目标 plains、item→0、blockentity→-1 丢弃；每连接覆盖层优先于静态缓存。
+- 流体判定基于权威源 779 方块状态 ID（`is_fluid_key`），禁止用目标 ID 下标索引源表；此 bug 已由全 14 协议 chunk 字节级回归捕获并修复。
+- NBT 匿名网络组件 TAG_String 长度为 u16 BE；764 `player_combat_kill` playerId 为 VarInt（非固定 4B）。
+- 验证：`cargo test -p qexed_translate`（18+11+lib）、`cargo check --workspace --all-targets`=0、`cargo test --workspace` 149 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK。
+- 下一步：T30.4 备份 `E:\浅屿闲游` 5 服 Paper 配置/世界/插件为回滚副本，扩展 `stack_ctl.py` 启动 qexed，按 `plugin_inventory.json` 与 `源码` 分批迁移插件。

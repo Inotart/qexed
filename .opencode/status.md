@@ -235,4 +235,13 @@
 ## M30（进行中：764..777 协议投影 + 浅屿闲游切换，2026-12-26）
 
 - T30.1 完成：`crates/plugin/qexed_server/tests/velocity_proxy.rs`（真实 Velocity 3.5 + 临时 qexed 后端 + 775 无头客户端 + RCON `list`）1 passed；`project_light_data_masks`（≤776 4 masks long[] 投影）与 `protocol_legacy` 13 passed。代码提交 `9b1327500` 已推送 `origin/r1`。
-- 下一步：T30.2 dense 映射缓存与完整 `level_chunk_with_light`/`block_update`/item/clock/respawn/player_info/system_chat/player_combat_kill 投影；T30.3 测试；T30.4 浅屿闲游备份/切换。
+- 下一步：T30.2/T30.3 已完成并推送；T30.4 浅屿闲游备份/切换与插件迁移（尚未开始）。
+
+## M30 T30.2/T30.3（2026-12-26）
+
+- 新增 `src/steps/legacy_mappings.rs`（`OnceLock` 稠密映射缓存：blockstate/items/biomes/blockentities/is_fluid，按 778→目标相邻 diff 链预建 `Vec<i32>`，连接覆盖层优先，确定性 fallback）；`src/steps/legacy_play.rs`（779 Play Clientbound 字段语义投影）。
+- `level_chunk_with_light`：x/z + heightmaps（≤769 匿名 NBT Compound，770+ map codec）+ 24 sections（biome 4096→64 降采样 `target[y*16+z*4+x]=src[(y*4)*256+(z*4)*16+x*4]`；≤774 无 fluidCount，775+ 由源 779 流体判定重算；764..=769 long 数组 VarInt 长度前缀；blocks/biomes 按目标调色板策略重编码）+ block entities（未知 kind 丢弃）+ 4 光照掩码（≤776 long[]，777 byte-array 透传）+ sky/block updates 尾段。
+- 其余投影：`block_update` state ID；`container_set_content`/`container_set_slot`/`set_cursor_item` ItemStack（764/765 旧 `writeItem` + u8 containerId，766+ 新 codec，768..777 有 cursor item）；`set_time`（764..767 gameTime/dayTime，768..774 加 tickDayTime，775+ 同形）；`set_default_spawn_position`（764..=774 packed i64 + angle f32）；`respawn`（补 seed/isDebug，764/765 维度名，≤774 gameType u8/previousGameType 0xff）；764 `system_chat`/`player_combat_kill` 组件转 JSON 字符串。
+- 集成测试发现并修复两处真实缺陷：`component_literal_to_json` 将 NBT TAG_String 的 u16 BE 长度读成小端；764 `player_combat_kill` 的 playerId 为 VarInt 而非固定 4 字节前缀。
+- 验证：`cargo test -p qexed_translate` 18 + 11 + lib 5 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）149 套件 0 failed（`%TEMP%\opencode\m30_t30_2_workspace.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\m30_t30_2_bench.log`）。
+- 阻塞（沿用）：真实 26.3/777 客户端直连 Velocity 受 Velocity/ViaVersion 最高协议 775 限制；实际链路 Bedrock→Geyser→Velocity→775→Paper/qexed 后端，须按真实链路验证。
