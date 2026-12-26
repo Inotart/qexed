@@ -13,4 +13,4 @@
 /.devcontainer/codelldb-linux-x64.vsix
 # 真实客户端测试在 cwd 解压的 LWJGL 原生库
 .lwjgl/
-
+.opencode/
