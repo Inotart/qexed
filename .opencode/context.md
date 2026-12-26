@@ -1,4 +1,4 @@
-# 当前 M20：优化区块生成，至少达到原版（历史 M1–M19 见下）
+﻿# 当前 M20：优化区块生成，至少达到原版（历史 M1–M19 见下）
 
 - `ses_d5ddd44d6ffdqs7EFAbRyutnXC` / `r1` / 基线 `4dae2f4e4`（M20 尚未提交）。目标：默认原版地形 `qexed.world.vanilla` 单在途吞吐至少达到打包 26.4.1 原版；保留行为与 54 协议零回退，不以降质量/缩视距/热缓存冒充。
 - M20 优化（两轮，均已写入）：① `chunk/mod.rs` quart 网格 + 每列 runtime、`biome.rs` fill_quarts/Voronoi、`climate.rs` BVH、`sampler.rs`/`upscale.rs` 密度快路径与 LinearLattice、`material/mod.rs` 扁平规则、`carver.rs` 缓存、`nbt.rs` 稠密调色板；② `noise/perlin.rs` 梯度表共享 + `add_with_y_samples`/`add_column` 复用 + Y/XZ/XY 栈缓冲去堆分配；`OreVeinDensity` 快路径、`linear_484_cell_volume` + `FinalDensityFused`/`NoodleFused` `write_fused`、`OldBlendedNoiseSampler` 复用 scratch；`PositionalRandomFactory::next_float_at`/`at_after_one_float`；`GlobalFluidPicker` 枚举与 `is_obviously_air_above`；`OreDensity` 枚举、`apply_ore` 先 roll 早退、`fill_chunk` biome 直索引与 `CarvingMask::column_base/is_carved_at`。
@@ -198,3 +198,11 @@
 - 目标：M29「浅屿闲游 Paper 26.3 兼容底座」已全部完成（T29.1/T29.2/T29.3），设计文档 §33 与 todo/context/status 同步；代码提交与文档提交分别推送 origin/r1（不 force push），PR #37 自动包含。
 - 未修改 E:\浅屿闲游 部署；下一步候选 M30：以回滚副本方式在临时端口/隔离目录验证真实 Velocity modern forwarding 与 26.3 客户端进入 qexed 子服，再切换 5 个目标子服（lobby/dungeon/rpg1/contract/bossgame）并回归测试。
 - 关键证据：cargo check --workspace --all-targets EXIT=0；cargo test --workspace（带 QEXED_TEST_PROCESS_CHUNK_BIN）148 套件 0 failed（%TEMP%\opencode\m29_workspace_tests.log）；qexed_bench all --strict 11 项 STRICT_OK（%TEMP%\opencode\m29_bench.log）；真实官方映射 26.3 无头客户端 E2E play_26_3 与真实服务端 Velocity 登录 E2E elocity_forwarding 均 passed。
+
+## M30 检查点（2026-12-26，进行中：764..777 协议投影 + 浅屿闲游切换）
+
+- 目标：补齐 764..777 协议投影以对齐 qexed 26.4.1 Play 输出；将 `E:\浅屿闲游` 的 `lobby`/`dungeon`/`rpg1`/`contract`/`bossgame` 替换为 qexed（保留 proxy/Geyser/sv1/sv2），补齐所需插件。
+- T30.1 已完成并推送（代码提交 `9b1327500`）：真实 Velocity 3.5 代理 E2E `crates/plugin/qexed_server/tests/velocity_proxy.rs` 1 passed；`project_light_data_masks` 对 ≤776 投影 4 个 light mask 为 long[]；`cargo test -p qexed_translate --test protocol_legacy` 13 passed。
+- T30.2 进行中：dense 映射缓存 + 完整 `level_chunk_with_light` 重写 + `block_update`/item/clock/set_time/respawn/default_spawn_position/player_info_update/system_chat/player_combat_kill 投影。
+- 已确认线格式（javap + 779 `codec.rs`）：见对话记录 Decisions 段；764..769 heightmaps 匿名 NBT；≤774 无 fluidCount；≤776 mask long[]；764 system_chat JSON；765+ system_chat Component NBT；764/765 login 平铺；set_time 775+ clockUpdates。
+- 注意：`.opencode/todo.md` 已补 M30 条目（T30.1 完成，T30.2/T30.3/T30.4 待做）。

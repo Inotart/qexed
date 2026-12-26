@@ -321,3 +321,16 @@
 - [x] S29.3.2: Play 插件消息（`bungeecord:main`）与 `/server <name>` 跨服切换；779 `custom_payload` codec/命令/世界回复与推送、`ProtocolStep340`/`ProtocolStepLegacyPlay` 旧协议通道投影与 1.7 `ShortByteArray` 前缀、`ProtocolStepLegacy` 777 包 ID 重映射透传测试
 - [x] S29.3.3: 全量验证与设计文档 §33 同步；`cargo check --workspace --all-targets` 无 error、`cargo test --workspace` 148 套件 0 failed（`%TEMP%\opencode\m29_workspace_tests.log`）、`qexed_bench all --strict` 11 项 STRICT_OK（`%TEMP%\opencode\m29_bench.log`）；代码/文档分别提交并推送 `origin/r1`
 
+
+## M30: 764..777 协议投影补齐（对齐 qexed 26.4.1 Play 输出）与浅屿闲游切换 | status: in_progress
+### T30.1: 真实 Velocity 代理 E2E 与旧协议光照掩码投影 | status: completed
+- [x] S30.1.1: 新增 `crates/plugin/qexed_server/tests/velocity_proxy.rs`（真实 Velocity 3.5 + 临时 qexed 后端 + 775 无头客户端 + RCON `list`）；`cargo test -p qexed_server --test velocity_proxy -- --nocapture` 1 passed
+- [x] S30.1.2: `ProtocolStepLegacy::project_light_data_masks` 对 `client_protocol <= 776` 将 779 byte-array BitSet 4 masks 投影为 long[]（`level_chunk_with_light`/`light_update`）；`cargo test -p qexed_translate --test protocol_legacy` 13 passed；代码提交 `9b1327500` 已推送 `origin/r1`
+### T30.2: 764..777 区块内容与 ID 投影 | status: pending
+- [ ] S30.2.1: `OnceLock` dense 映射缓存（blockstate/item/biome/blockentity，按 hop 预建 `Vec<i32>`，覆盖层优先，确定性 fallback）
+- [ ] S30.2.2: 完整重写 `level_chunk_with_light`（chunkData 解析/重编码 24 sections、biome 4096→64 降采样、764..=769 heightmaps 匿名 NBT、≤776 mask 单次重写）
+- [ ] S30.2.3: `block_update` state ID 重写 + item/clock/set_time/respawn/default_spawn_position/player_info_update/system_chat/player_combat_kill 投影
+### T30.3: 回归测试 | status: pending
+- [ ] S30.3.1: 替换占位 chunk fixture，补 single/linear/hashmap/global、775/776/777、764..=769 heightmaps NBT、缺失 biome fallback、block_update、掩码+内容组合、fluidCount 有无、long 数组长度前缀测试
+### T30.4: 浅屿闲游 5 服备份/切换与插件迁移 | status: pending
+- [ ] S30.4.1: 备份 5 服 Paper 配置/世界/插件回滚副本；扩展 `stack_ctl.py` 启动 qexed；按 `plugin_inventory.json` 分批迁移插件

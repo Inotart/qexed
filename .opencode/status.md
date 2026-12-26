@@ -231,3 +231,8 @@
 - 未验证/推断：`velocity:player_info` 登录期查询时机与 `message_id=0` 基于 Paper/Velocity 语义推断，尚未与真实 Velocity 代理联调（留待 M30）；`E:\浅屿闲游` 部署尚未修改。
 - 提交：代码提交与文档提交分别推送 `origin/r1`（不 force push），PR #37 自动包含。
 
+
+## M30（进行中：764..777 协议投影 + 浅屿闲游切换，2026-12-26）
+
+- T30.1 完成：`crates/plugin/qexed_server/tests/velocity_proxy.rs`（真实 Velocity 3.5 + 临时 qexed 后端 + 775 无头客户端 + RCON `list`）1 passed；`project_light_data_masks`（≤776 4 masks long[] 投影）与 `protocol_legacy` 13 passed。代码提交 `9b1327500` 已推送 `origin/r1`。
+- 下一步：T30.2 dense 映射缓存与完整 `level_chunk_with_light`/`block_update`/item/clock/respawn/player_info/system_chat/player_combat_kill 投影；T30.3 测试；T30.4 浅屿闲游备份/切换。
