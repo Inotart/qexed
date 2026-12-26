@@ -13,6 +13,8 @@ members = [
     "crates/kernel/*",
     "crates/plugin/*",
 ]
+# 独立 GPL 插件工作区（plugins/v4、plugins/v4-compat）不纳入本体 workspace，
+# 避免 mongodb/wasmtime 等插件依赖进入服务端本体构建图。
 [workspace.package]
 version = "0.0.1"
 authors = ["InotArt"]
@@ -60,6 +62,7 @@ qexed_kernel.path = "crates/kernel/qexed_kernel"
 qexed_plugin.path = "crates/plugin/qexed_plugin"
 qexed_plugin_example.path = "crates/plugin/qexed_plugin_example"
 qexed_sdk_core.path = "crates/plugin/qexed_sdk_core"
+qexed_plugin_api.path = "crates/plugin/qexed_plugin_api"
 qexed_play_plugin.path = "crates/plugin/qexed_play_plugin"
 qexed_world_plugin.path = "crates/plugin/qexed_world_plugin"
 

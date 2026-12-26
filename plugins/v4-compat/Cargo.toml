@@ -1,0 +1,43 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_v4_compat"
+version = "0.0.1"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Standalone process plugin running v4 WASM minigames for qexed"
+
+[[bin]]
+name = "qexed_v4_compat"
+path = "src/bin/qexed_v4_compat.rs"
+
+[dependencies]
+qexed_plugin_api = { path = "../../crates/plugin/qexed_plugin_api" }
+qexed_plugin = { path = "../../crates/plugin/qexed_plugin" }
+qexed_packet = { path = "../../crates/data_analysis/qexed_packet" }
+qexed_language = { path = "../../crates/language/qexed_language" }
+anyhow = "1"
+async-trait = "0.1.88"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+humantime-serde = "1.1.1"
+tokio = { version = "1", features = ["full"] }
+rand = "0.8.5"
+wasmtime = "41.0.4"
+postcard = { version = "1.1.3", features = ["alloc", "use-std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+mysql_async = "0.36.2"
+mongodb = "3.7.0"
+redis = { version = "1.2.2", features = ["tokio-comp", "r2d2", "tokio-rustls-comp"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

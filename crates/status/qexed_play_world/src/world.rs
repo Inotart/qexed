@@ -47,6 +47,7 @@ use crate::player::{
     xp_state_for_total,
 };
 use crate::registry::{AIR_STATE_ID, Registry};
+use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
 
 pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
 
@@ -455,6 +456,25 @@ impl PlayWorld {
         prev
     }
 
+    /// 将 v4 WASM 插件的世界编辑广播给当前维度在线玩家（不回环给插件）。
+    pub fn broadcast_external_block_update(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) {
+        let Some(dimension) = crate::dimension::normalize(dimension) else {
+            return;
+        };
+        let frame = (
+            PACKET_BLOCK_UPDATE,
+            crate::codec::block_update_payload((x, y, z), state_id),
+        );
+        self.broadcast_except_in(&Uuid::nil(), Some(&dimension), &[frame]);
+    }
+
     /// 主世界出生点地面高度。
     pub fn spawn_y(&self, x: i32, z: i32) -> i32 {
         self.spawn_y_in(OVERWORLD, x, z)
@@ -663,6 +683,12 @@ impl PlayWorld {
             .collect();
         self.enqueue_for(uuid, &snap.dimension, &pending);
         frames.extend(self.join_tail_frames(&snap, spawn_y));
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerJoin { player });
+                frames.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
         frames
     }
 
@@ -974,11 +1000,18 @@ impl PlayWorld {
                 set_time_payload(time, Some((0, time, 0.0, 1.0))),
             ));
         }
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerTick { tick, player });
+                frames.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
         frames
     }
 
     /// 玩家退出：保存玩家数据与脏区块，并清理会话与广播队列。
     pub fn on_exit(&self, uuid: &Uuid) {
+        let v4_leave = self.external_player(uuid);
         let session = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             players.remove(uuid)
@@ -1007,6 +1040,9 @@ impl PlayWorld {
         }
         if let Ok(mut map) = self.broadcasts.lock() {
             map.remove(uuid);
+        }
+        if let Some(player) = v4_leave {
+            let _ = external_bridge::dispatch(ExternalEvent::PlayerLeave { player });
         }
     }
 
@@ -1151,10 +1187,19 @@ impl PlayWorld {
             Err(_) => return Vec::new(),
         };
         let mut out = ReplyFrames::new();
+        let previous: ExternalPose;
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
+            };
+            previous = ExternalPose {
+                x: session.position.0,
+                y: session.position.1,
+                z: session.position.2,
+                yaw: session.yaw,
+                pitch: session.pitch,
+                on_ground,
             };
             session.position = (x, y, z);
             if let Some(yaw) = yaw {
@@ -1175,6 +1220,20 @@ impl PlayWorld {
             }
         }
         out.extend(self.update_center_for(uuid, cx, cz));
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let block_name = self
+                    .get_block_in(&player.dimension, player.x.floor() as i32, player.y.floor() as i32, player.z.floor() as i32)
+                    .and_then(|state| self.registry.block_state_name(state).map(str::to_string))
+                    .unwrap_or_default();
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerMove {
+                    player,
+                    previous,
+                    block_name,
+                });
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
         out
     }
 
@@ -1459,6 +1518,27 @@ impl PlayWorld {
         ));
         drop(players);
         self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
+        if !block_broadcast.is_empty() && external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let state = self
+                    .get_block_in(&dimension, tx, ty, tz)
+                    .unwrap_or(u32::from(AIR_STATE_ID));
+                let block_name = self
+                    .registry
+                    .block_state_name(state)
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let actions = external_bridge::dispatch(ExternalEvent::BlockPlace {
+                    player,
+                    x: tx,
+                    y: ty,
+                    z: tz,
+                    block_state: state,
+                    block_name,
+                });
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
         out
     }
 
@@ -1508,7 +1588,19 @@ impl PlayWorld {
         if !session.inventory.click(slot, button as i8, input, creative) {
             return Vec::new();
         }
-        Self::inventory_frames(&session.inventory)
+        let mut out = Self::inventory_frames(&session.inventory);
+        drop(players);
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::ContainerClick {
+                    player,
+                    slot,
+                    button: button as i8,
+                });
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
+        out
     }
 
     /// `ServerboundSetCreativeModeSlotPacket`：slot i16 BE + ItemStack（count VarInt...）。
@@ -1578,6 +1670,21 @@ impl PlayWorld {
         } else {
             username.as_str()
         };
+        let actions = if external_bridge::has_sink() {
+            self.external_player(uuid)
+                .map(|player| {
+                    external_bridge::dispatch(ExternalEvent::Chat {
+                        player,
+                        message: text.to_string(),
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !actions.is_empty() {
+            return self.apply_external_actions(uuid, actions);
+        }
         let line = format!("<{display}> {text}");
         let frame = (PACKET_SYSTEM_CHAT, system_chat_payload(&line, false));
         self.broadcast_except(uuid, &[frame.clone()]);
@@ -1657,11 +1764,134 @@ impl PlayWorld {
         ]
     }
 
+    /// 当前玩家快照（供 v4 WASM 插件事件载荷使用）。
+    fn external_player(&self, uuid: &Uuid) -> Option<ExternalPlayer> {
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let session = players.get(uuid)?;
+        Some(ExternalPlayer {
+            uuid: uuid.to_string(),
+            username: session.username.clone(),
+            entity_id: (uuid.as_u128().wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64) as i32,
+            dimension: session.dimension.clone(),
+            language: "zh-CN".to_string(),
+            game_mode: session.game_mode.as_u8() as i32,
+            x: session.position.0,
+            y: session.position.1,
+            z: session.position.2,
+            yaw: session.yaw,
+            pitch: session.pitch,
+            on_ground: false,
+        })
+    }
+
+    /// 将外部事件插件返回的动作在 r1 PlayWorld 中落地。
+    fn apply_external_actions(&self, uuid: &Uuid, actions: Vec<ExternalAction>) -> ReplyFrames {
+        let mut out = ReplyFrames::new();
+        for action in actions {
+            match action {
+                ExternalAction::SystemMessage(text) => Self::system_msg(&mut out, &text),
+                ExternalAction::Teleport {
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    pitch,
+                } => {
+                    out.extend(self.teleport_for(uuid, x, y, z));
+                    if yaw.is_some() || pitch.is_some() {
+                        if let Ok(mut players) = self.players.lock() {
+                            if let Some(session) = players.get_mut(uuid) {
+                                if let Some(yaw) = yaw {
+                                    session.yaw = yaw;
+                                }
+                                if let Some(pitch) = pitch {
+                                    session.pitch = pitch;
+                                }
+                            }
+                        }
+                    }
+                }
+                ExternalAction::GiveItem { item, count } => {
+                    let name = commands::normalize_item_name(&item);
+                    if let Some(id) = self.registry.item_id(&name) {
+                        if let Ok(mut players) = self.players.lock() {
+                            if let Some(session) = players.get_mut(uuid) {
+                                session.inventory.add_item(id, count.max(1));
+                                out.extend(Self::inventory_frames(&session.inventory));
+                            }
+                        }
+                    }
+                }
+                ExternalAction::ResetInventory => {
+                    if let Ok(mut players) = self.players.lock() {
+                        if let Some(session) = players.get_mut(uuid) {
+                            session.inventory.clear();
+                            out.extend(Self::inventory_frames(&session.inventory));
+                        }
+                    }
+                }
+                ExternalAction::Velocity { x, y, z, additive } => {
+                    let base = self
+                        .external_player(uuid)
+                        .map(|p| (p.x, p.y, p.z))
+                        .unwrap_or((8.5, 64.0, 8.5));
+                    let (nx, ny, nz) = if additive {
+                        (base.0 + x, base.1 + y, base.2 + z)
+                    } else {
+                        (x, y, z)
+                    };
+                    out.extend(self.teleport_for(uuid, nx, ny, nz));
+                }
+                ExternalAction::DamagePlayer(amount) => {
+                    if let Ok(mut players) = self.players.lock() {
+                        if let Some(session) = players.get_mut(uuid) {
+                            if session.survival.damage(amount) {
+                                Self::system_msg(&mut out, &format!("{} died", session.username));
+                                out.extend(Self::prepare_survival_sync(session));
+                            }
+                        }
+                    }
+                }
+                ExternalAction::SetTitle(text) => Self::system_msg(&mut out, &text),
+                ExternalAction::OpenMenu(menu) => {
+                    Self::system_msg(&mut out, &format!("打开菜单: {menu}"));
+                }
+                ExternalAction::SetBlock { dimension, x, y, z, block } => {
+                    let state = self
+                        .registry
+                        .block_state_id(&block)
+                        .unwrap_or(u32::from(AIR_STATE_ID));
+                    if self.set_block_in(&dimension, x, y, z, state).is_some() {
+                        self.broadcast_external_block_update(&dimension, x, y, z, state);
+                    }
+                }
+                ExternalAction::BreakBlock { dimension, x, y, z } => {
+                    let state = u32::from(AIR_STATE_ID);
+                    if self.set_block_in(&dimension, x, y, z, state).is_some() {
+                        self.broadcast_external_block_update(&dimension, x, y, z, state);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn system_msg(out: &mut ReplyFrames, text: &str) {
         out.push((PACKET_SYSTEM_CHAT, system_chat_payload(text, false)));
     }
 
     fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::Command {
+                    player,
+                    command: command.to_string(),
+                });
+                if !actions.is_empty() {
+                    return self.apply_external_actions(uuid, actions);
+                }
+            }
+        }
         let parsed = commands::parse(command);
         let mut out = ReplyFrames::new();
         match parsed {

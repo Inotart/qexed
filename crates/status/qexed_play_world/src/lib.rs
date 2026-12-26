@@ -15,6 +15,7 @@ pub mod hooks;
 pub mod nbt_chunk;
 pub mod player;
 pub mod registry;
+pub mod external_bridge;
 pub mod world;
 
 pub use dimension::{OVERWORLD, THE_END, THE_NETHER};
