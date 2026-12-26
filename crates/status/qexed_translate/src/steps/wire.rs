@@ -28,6 +28,10 @@ impl<'a> WireCursor<'a> {
         self.bytes.len().saturating_sub(self.pos)
     }
 
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
     pub fn read_varint(&mut self) -> Result<i32, TranslateError> {
         let (value, len) = qexed_network::split_packet_id(&self.bytes[self.pos..])
             .map_err(|e| TranslateError::FrameDecode(format!("VarInt: {e}")))?;

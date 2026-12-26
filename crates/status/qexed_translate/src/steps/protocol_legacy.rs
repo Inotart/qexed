@@ -53,6 +53,163 @@ pub const DROP_PLAY_CLIENTBOUND: &[&str] = &[
 /// Play Serverbound 中旧协议无法忠实升级到 779 的包。
 pub const DROP_PLAY_SERVERBOUND: &[&str] = &["minecraft:swing"];
 
+/// 779 `level_chunk_with_light` 的 `chunkData` 字节数组上限（与客户端
+/// `ClientboundLevelChunkPacketData` 的 2 MiB 限制一致）。
+const MAX_CHUNK_DATA_LEN: i32 = 2_097_152;
+/// 单层光照数据字节数上限（`ClientboundLightUpdatePacketData` 固定 2048）。
+const MAX_LIGHT_DATA_LEN: i32 = 2_048;
+/// NBT 载荷最大嵌套深度，防止畸形帧递归过深。
+const MAX_NBT_DEPTH: u32 = 512;
+
+fn read_byte_array<'a>(
+    reader: &mut WireCursor<'a>,
+    max_len: i32,
+    what: &str,
+) -> Result<&'a [u8], TranslateError> {
+    let len = reader.read_varint()?;
+    if !(0..=max_len).contains(&len) {
+        return Err(TranslateError::FrameDecode(format!(
+            "{what} 长度非法: {len}"
+        )));
+    }
+    reader.read_bytes(len as usize)
+}
+
+fn skip_byte_array(
+    reader: &mut WireCursor<'_>,
+    max_len: i32,
+    what: &str,
+) -> Result<(), TranslateError> {
+    read_byte_array(reader, max_len, what).map(|_| ())
+}
+
+fn skip_nbt_string(reader: &mut WireCursor<'_>) -> Result<(), TranslateError> {
+    let len = reader.read_bytes(2)?;
+    let len = u16::from_be_bytes([len[0], len[1]]) as usize;
+    reader.read_bytes(len)?;
+    Ok(())
+}
+
+fn skip_nbt_compound(reader: &mut WireCursor<'_>, depth: u32) -> Result<(), TranslateError> {
+    loop {
+        let tag = reader.read_u8()?;
+        if tag == 0 {
+            return Ok(());
+        }
+        skip_nbt_string(reader)?; // 字段名
+        skip_nbt_payload(reader, tag, depth + 1)?;
+    }
+}
+
+fn skip_nbt_payload(
+    reader: &mut WireCursor<'_>,
+    tag: u8,
+    depth: u32,
+) -> Result<(), TranslateError> {
+    if depth > MAX_NBT_DEPTH {
+        return Err(TranslateError::FrameDecode("NBT 嵌套过深".into()));
+    }
+    match tag {
+        0 => Ok(()),
+        1 | 5 => {
+            reader.read_bytes(1)?;
+            Ok(())
+        }
+        2 => {
+            reader.read_bytes(2)?;
+            Ok(())
+        }
+        3 => {
+            reader.read_bytes(4)?;
+            Ok(())
+        }
+        4 | 6 => {
+            reader.read_bytes(8)?;
+            Ok(())
+        }
+        7 => {
+            let len = reader.read_i32()?;
+            if len < 0 {
+                return Err(TranslateError::FrameDecode(format!("NBT ByteArray 长度非法: {len}")));
+            }
+            reader.read_bytes(len as usize)?;
+            Ok(())
+        }
+        8 => skip_nbt_string(reader),
+        9 => {
+            let element = reader.read_u8()?;
+            let len = reader.read_i32()?;
+            if !(0..=1_048_576).contains(&len) {
+                return Err(TranslateError::FrameDecode(format!("NBT List 长度非法: {len}")));
+            }
+            for _ in 0..len {
+                skip_nbt_payload(reader, element, depth + 1)?;
+            }
+            Ok(())
+        }
+        10 => skip_nbt_compound(reader, depth),
+        11 => {
+            let len = reader.read_i32()?;
+            if len < 0 {
+                return Err(TranslateError::FrameDecode(format!("NBT IntArray 长度非法: {len}")));
+            }
+            reader.read_bytes(len as usize * 4)?;
+            Ok(())
+        }
+        12 => {
+            let len = reader.read_i32()?;
+            if len < 0 {
+                return Err(TranslateError::FrameDecode(format!("NBT LongArray 长度非法: {len}")));
+            }
+            reader.read_bytes(len as usize * 8)?;
+            Ok(())
+        }
+        other => Err(TranslateError::FrameDecode(format!(
+            "未知 NBT 标签类型: {other:#04x}"
+        ))),
+    }
+}
+
+/// 区块 `BlockEntityInfo` 末尾的可选 NBT（`FriendlyByteBuf.readNbt`）：
+/// 首字节 0 表示空，否则为无根名 compound。
+fn skip_optional_block_entity_nbt(reader: &mut WireCursor<'_>) -> Result<(), TranslateError> {
+    let tag = reader.read_u8()?;
+    if tag == 0 {
+        return Ok(());
+    }
+    if tag != 0x0a {
+        return Err(TranslateError::FrameDecode(format!(
+            "block entity 根 NBT 非 compound: {tag:#04x}"
+        )));
+    }
+    skip_nbt_compound(reader, 1)
+}
+
+/// 779 `ByteBufCodecs.BIT_SET`（VarInt 字节数 + 小端 `BitSet.toByteArray()`）→
+/// 26.1/26.2 `FriendlyByteBuf.readBitSet` 能读的 `long[]`（`BitSet.valueOf(long[])`：
+/// VarInt long 数 + 每个 long 大端 8 字节，按 `toLongArray()` 去掉尾部零 word）。
+fn write_light_bit_set_as_long_array(
+    reader: &mut WireCursor<'_>,
+    out: &mut BytesMut,
+    what: &str,
+) -> Result<(), TranslateError> {
+    let bytes = read_byte_array(reader, 1_024, what)?;
+    let mut words = Vec::with_capacity((bytes.len() + 7) / 8);
+    for chunk in bytes.chunks(8) {
+        let mut raw = [0_u8; 8];
+        raw[..chunk.len()].copy_from_slice(chunk);
+        words.push(u64::from_le_bytes(raw));
+    }
+    while words.last() == Some(&0) {
+        words.pop();
+    }
+    write_varint(out, words.len() as i32);
+    for word in words {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    Ok(())
+}
+
 const PACK_VERSION_779: &str = "26.4.1";
 const DEBUG_SUBSCRIPTION_REQUEST_779: &str = "minecraft:debug_subscription_request";
 const REGISTRY_DIMENSION: &str = "minecraft:dimension";
@@ -775,6 +932,90 @@ impl ProtocolStepLegacy {
         Ok(())
     }
 
+    /// Play `minecraft:level_chunk_with_light` / `minecraft:light_update` 光照掩码投影。
+    ///
+    /// 779 起 `ClientboundLightUpdatePacketData` 的 4 个 `BitSet` 掩码用
+    /// `ByteBufCodecs.BIT_SET`（VarInt 字节数 + 小端字节数组）；26.1/26.2（≤776）
+    /// 客户端按 `FriendlyByteBuf.readBitSet` → `readLongArray`（VarInt long 数 +
+    /// 大端 i64）读取。其余字段（区块数据、heightmaps、blockEntities、光照数组
+    /// 列表）在 775..=779 同形，解析校验后原样保留。
+    fn project_light_data_masks(
+        &self,
+        packet: &mut TranslatedPacket,
+    ) -> Result<(), TranslateError> {
+        let mut reader = WireCursor::new(&packet.payload);
+        match packet.name.as_str() {
+            "minecraft:level_chunk_with_light" => {
+                let _x = reader.read_i32()?;
+                let _z = reader.read_i32()?;
+                let heightmaps = reader.read_varint()?;
+                if !(0..=64).contains(&heightmaps) {
+                    return Err(TranslateError::FrameDecode(format!(
+                        "level_chunk_with_light heightmaps 数量非法: {heightmaps}"
+                    )));
+                }
+                for _ in 0..heightmaps {
+                    let _kind = reader.read_varint()?;
+                    let long_count = reader.read_varint()?;
+                    if !(0..=4_096).contains(&long_count) {
+                        return Err(TranslateError::FrameDecode(format!(
+                            "level_chunk_with_light heightmap 长度非法: {long_count}"
+                        )));
+                    }
+                    reader.read_bytes(long_count as usize * 8)?;
+                }
+                skip_byte_array(
+                    &mut reader,
+                    MAX_CHUNK_DATA_LEN,
+                    "level_chunk_with_light chunkData",
+                )?;
+                let block_entities = reader.read_varint()?;
+                if !(0..=65_536).contains(&block_entities) {
+                    return Err(TranslateError::FrameDecode(format!(
+                        "level_chunk_with_light blockEntities 数量非法: {block_entities}"
+                    )));
+                }
+                for _ in 0..block_entities {
+                    let _packed_xz = reader.read_u8()?;
+                    let _y = reader.read_bytes(2)?;
+                    let _kind = reader.read_varint()?;
+                    skip_optional_block_entity_nbt(&mut reader)?;
+                }
+            }
+            "minecraft:light_update" => {
+                let _chunk_x = reader.read_varint()?;
+                let _chunk_z = reader.read_varint()?;
+            }
+            other => {
+                return Err(TranslateError::FrameDecode(format!(
+                    "非光照包不应进入掩码投影: {other}"
+                )));
+            }
+        }
+        let prefix_len = reader.position();
+        let mut out = BytesMut::with_capacity(packet.payload.len());
+        out.extend_from_slice(&packet.payload[..prefix_len]);
+        for what in ["skyYMask", "blockYMask", "emptySkyYMask", "emptyBlockYMask"] {
+            write_light_bit_set_as_long_array(&mut reader, &mut out, what)?;
+        }
+        let tail_start = reader.position();
+        for what in ["skyUpdates", "blockUpdates"] {
+            let count = reader.read_varint()?;
+            if !(0..=4_096).contains(&count) {
+                return Err(TranslateError::FrameDecode(format!(
+                    "{what} 数量非法: {count}"
+                )));
+            }
+            for _ in 0..count {
+                skip_byte_array(&mut reader, MAX_LIGHT_DATA_LEN, what)?;
+            }
+        }
+        reader.ensure_consumed()?;
+        out.extend_from_slice(&packet.payload[tail_start..]);
+        packet.payload = out;
+        Ok(())
+    }
+
     fn should_drop_clientbound(&self, stage: Stage, name: &str) -> bool {
         match stage {
             Stage::Configuration if DROP_CONFIGURATION_CLIENTBOUND.contains(&name) => true,
@@ -822,6 +1063,11 @@ impl ProtocolStep for ProtocolStepLegacy {
                 return self.project_update_tags(packet, ctx);
             }
             (Stage::Play, "minecraft:login") => return self.project_login(packet),
+            (Stage::Play, "minecraft:level_chunk_with_light" | "minecraft:light_update")
+                if self.client_protocol <= 776 =>
+            {
+                return self.project_light_data_masks(packet);
+            }
             _ => {}
         }
         if self.should_drop_clientbound(packet.stage, name) {

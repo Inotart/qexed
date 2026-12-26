@@ -895,3 +895,236 @@ fn drop_packets_by_name_and_missing_target_id() {
     assert_eq!(play.translate_outbound(frame_of(id_779, b"x")).unwrap(), None);
     assert_eq!(play.context().stats.packets_rejected, 0);
 }
+
+// ── 775/776（26.1/26.2）light mask long[] 投影 ──
+
+fn write_long_array_775(buf: &mut Vec<u8>, words: &[u64]) {
+    write_varint(buf, words.len() as i32);
+    for word in words {
+        buf.extend_from_slice(&word.to_be_bytes());
+    }
+}
+
+fn write_bit_set_bytes_779(buf: &mut Vec<u8>, bytes: &[u8]) {
+    write_varint(buf, bytes.len() as i32);
+    buf.extend_from_slice(bytes);
+}
+
+/// 779 `level_chunk_with_light` 前缀（x/z + heightmaps + chunkData + blockEntities）。
+fn level_chunk_prefix_779(block_entity_nbt: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&1_i32.to_be_bytes()); // x
+    out.extend_from_slice(&(-2_i32).to_be_bytes()); // z
+    write_varint(&mut out, 1); // heightmaps count
+    write_varint(&mut out, 1); // heightmap ordinal
+    write_varint(&mut out, 2); // long count
+    out.extend_from_slice(&0x0102_0304_0506_0708_i64.to_be_bytes());
+    out.extend_from_slice(&0x1112_1314_1516_1718_i64.to_be_bytes());
+    write_varint(&mut out, 3); // chunkData len
+    out.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
+    match block_entity_nbt {
+        None => write_varint(&mut out, 0),
+        Some(nbt) => {
+            write_varint(&mut out, 1);
+            out.push(0x12); // packedXZ byte
+            out.extend_from_slice(&0x0040_i16.to_be_bytes()); // y short
+            write_varint(&mut out, 5); // block entity type registry id
+            out.extend_from_slice(nbt);
+        }
+    }
+    out
+}
+
+/// `0x0a` 根 compound，字段 `id: "test"`，以 `0x00` 结束。
+fn sample_block_entity_nbt() -> Vec<u8> {
+    vec![
+        0x0a, 0x08, 0x00, 0x02, b'i', b'd', 0x00, 0x04, b't', b'e', b's', b't', 0x00,
+    ]
+}
+
+/// 从 779 光照数据游标位置生成目标 long[] 布局期望字节。
+fn expected_long_array_masks_and_tail(
+    masks_779: [(u64, &[u8]); 4],
+    tail: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (_, bytes) in masks_779 {
+        let mut words = Vec::new();
+        for chunk in bytes.chunks(8) {
+            let mut raw = [0_u8; 8];
+            raw[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_le_bytes(raw));
+        }
+        while words.last() == Some(&0) {
+            words.pop();
+        }
+        write_long_array_775(&mut out, &words);
+    }
+    out.extend_from_slice(tail);
+    out
+}
+
+#[test]
+fn level_chunk_with_light_light_masks_project_to_long_arrays_for_26_1_and_26_2() {
+    let id_779 = protocol_id_of_packet(
+        779,
+        Stage::Play,
+        Direction::Clientbound,
+        "minecraft:level_chunk_with_light",
+    )
+    .unwrap();
+    let nbt = sample_block_entity_nbt();
+    let prefix = level_chunk_prefix_779(Some(&nbt));
+
+    let sky = [0xff_u8, 0xff, 0xff];
+    let block: &[u8] = &[];
+    let empty_sky = [0x01_u8];
+    let empty_block = [0xff_u8, 0xff, 0x00];
+
+    let mut tail = Vec::new();
+    write_varint(&mut tail, 1); // skyUpdates
+    write_bit_set_bytes_779(&mut tail, &[1, 2, 3]);
+    write_varint(&mut tail, 2); // blockUpdates
+    write_bit_set_bytes_779(&mut tail, &[4, 5]);
+    write_bit_set_bytes_779(&mut tail, &[]);
+
+    let mut payload = prefix.clone();
+    write_bit_set_bytes_779(&mut payload, &sky);
+    write_bit_set_bytes_779(&mut payload, block);
+    write_bit_set_bytes_779(&mut payload, &empty_sky);
+    write_bit_set_bytes_779(&mut payload, &empty_block);
+    payload.extend_from_slice(&tail);
+
+    // 独立期望：BitSet.valueOf(byte[]) 的 long word 去掉尾部零 word 后按 writeLongArray 大端写出。
+    let mut expected_body = prefix.clone();
+    expected_body.extend_from_slice(&expected_long_array_masks_and_tail(
+        [
+            (0, &sky),
+            (0, block),
+            (0, &empty_sky),
+            (0, &empty_block),
+        ],
+        &tail,
+    ));
+    // 逐字段字面量：sky=[0x00ff_ffff]、block=[]、emptySky=[1]、emptyBlock=[0xffff]。
+    let mut literal = prefix;
+    write_long_array_775(&mut literal, &[0x00ff_ffff]);
+    write_long_array_775(&mut literal, &[]);
+    write_long_array_775(&mut literal, &[1]);
+    write_long_array_775(&mut literal, &[0xffff]);
+    literal.extend_from_slice(&tail);
+    assert_eq!(expected_body, literal);
+
+    for &protocol in LEGACY_PROTOCOLS.iter().filter(|&&p| p <= 776) {
+        let id_target = id_of(
+            protocol,
+            Stage::Play,
+            Direction::Clientbound,
+            "minecraft:level_chunk_with_light",
+        )
+        .unwrap();
+        let translator = translator_for(protocol, Stage::Play);
+        let out = translator
+            .translate_outbound(frame_of(id_779, &payload))
+            .unwrap()
+            .unwrap_or_else(|| panic!("protocol {protocol} chunk packet must not be dropped"));
+        assert_eq!(out[0] as i32, id_target, "protocol {protocol} chunk id");
+        assert_eq!(&out[1..], &expected_body[..], "protocol {protocol} chunk bytes");
+    }
+}
+
+#[test]
+fn level_chunk_with_light_multiword_mask_projection_and_777_passthrough() {
+    let id_779 = protocol_id_of_packet(
+        779,
+        Stage::Play,
+        Direction::Clientbound,
+        "minecraft:level_chunk_with_light",
+    )
+    .unwrap();
+    let prefix = level_chunk_prefix_779(None);
+    let sky = [0x00_u8, 0, 0, 0, 0, 0, 0, 0x80, 0x01]; // 2 个非零 long word
+    let mut tail = Vec::new();
+    write_varint(&mut tail, 0);
+    write_varint(&mut tail, 0);
+
+    let mut payload = prefix.clone();
+    write_bit_set_bytes_779(&mut payload, &sky);
+    write_bit_set_bytes_779(&mut payload, &[]);
+    write_bit_set_bytes_779(&mut payload, &[]);
+    write_bit_set_bytes_779(&mut payload, &[]);
+    payload.extend_from_slice(&tail);
+
+    let mut expected = prefix;
+    write_long_array_775(&mut expected, &[0x8000_0000_0000_0000, 1]);
+    write_long_array_775(&mut expected, &[]);
+    write_long_array_775(&mut expected, &[]);
+    write_long_array_775(&mut expected, &[]);
+    expected.extend_from_slice(&tail);
+
+    for &protocol in &[775, 776] {
+        let translator = translator_for(protocol, Stage::Play);
+        let out = translator
+            .translate_outbound(frame_of(id_779, &payload))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&out[1..], &expected[..], "protocol {protocol} multiword mask");
+    }
+
+    // 777（26.3）起与 779 同为 byte-array BitSet，必须原样透传。
+    let translator = translator_for(777, Stage::Play);
+    let out = translator
+        .translate_outbound(frame_of(id_779, &payload))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&out[1..], &payload[..], "777 chunk bytes must stay byte-array BitSet");
+}
+
+#[test]
+fn light_update_masks_project_for_26_1_and_passthrough_for_777() {
+    let id_779 = protocol_id_of_packet(
+        779,
+        Stage::Play,
+        Direction::Clientbound,
+        "minecraft:light_update",
+    )
+    .unwrap();
+    let mut prefix = Vec::new();
+    write_varint(&mut prefix, 3); // chunkX
+    write_varint(&mut prefix, -5); // chunkZ
+    let sky = [0xff_u8, 0xff, 0xff];
+    let mut tail = Vec::new();
+    write_varint(&mut tail, 1);
+    write_bit_set_bytes_779(&mut tail, &[9, 8]);
+    write_varint(&mut tail, 0);
+
+    let mut payload = prefix.clone();
+    write_bit_set_bytes_779(&mut payload, &sky);
+    write_bit_set_bytes_779(&mut payload, &[]);
+    write_bit_set_bytes_779(&mut payload, &[]);
+    write_bit_set_bytes_779(&mut payload, &sky);
+    payload.extend_from_slice(&tail);
+
+    let mut expected = prefix;
+    write_long_array_775(&mut expected, &[0x00ff_ffff]);
+    write_long_array_775(&mut expected, &[]);
+    write_long_array_775(&mut expected, &[]);
+    write_long_array_775(&mut expected, &[0x00ff_ffff]);
+    expected.extend_from_slice(&tail);
+
+    for &protocol in &[775, 776] {
+        let translator = translator_for(protocol, Stage::Play);
+        let out = translator
+            .translate_outbound(frame_of(id_779, &payload))
+            .unwrap()
+            .unwrap();
+        assert_eq!(&out[1..], &expected[..], "protocol {protocol} light_update");
+    }
+
+    let translator = translator_for(777, Stage::Play);
+    let out = translator
+        .translate_outbound(frame_of(id_779, &payload))
+        .unwrap()
+        .unwrap();
+    assert_eq!(&out[1..], &payload[..], "777 light_update must pass through unchanged");
+}
