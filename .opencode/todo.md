@@ -333,5 +333,6 @@
 ### T30.3: 回归测试 | status: completed
 - [x] S30.3.1: 替换占位 chunk fixture（SINGLE/LINEAR/HASHMAP/GLOBAL、fluidCount、779 独有 biome/blockstate fallback、NBT heightmaps、long 数组前缀、block entity NBT）；补 block_update、set_time、default_spawn_position、container/cursor、respawn、764 chat/kill、掩码+内容联合投影断言；`protocol_legacy` 18 passed
 - [x] S30.3.2: `cargo check --workspace --all-targets`=0、`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）149 套件 0 failed（`%TEMP%\opencode\m30_t30_2_workspace.log`）、`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\m30_t30_2_bench.log`）；代码提交与文档提交分别推送 `origin/r1`
-### T30.4: 浅屿闲游 5 服备份/切换与插件迁移 | status: pending
-- [ ] S30.4.1: 备份 5 服 Paper 配置/世界/插件回滚副本；扩展 `stack_ctl.py` 启动 qexed；按 `plugin_inventory.json` 分批迁移插件
+### T30.4: 浅屿闲游 5 服备份/切换与插件迁移 | status: in_progress
+- [x] S30.4.1: 备份 5 服 Paper 配置/世界/插件回滚副本（`.qexed-rollback-20261226-222903`）；扩展 `stack_ctl.py` 支持 `--engine qexed` 并修复 PID 误判；重建 `qexed_server.exe`；5 服安装 `qexed.world.pumpkin` 并实测启动 + Velocity/Geyser 联调 + 26.1 客户端 E2E
+- [ ] S30.4.2: 按 `plugin_inventory.json` 迁移 5 服 144 个 Paper 插件 jar（57 个插件名，B1/B2/B3 三批）——受阻：qexed 尚未实现 Bukkit/Paper JVM 桥，详见 `.opencode/sync-issues.md`

@@ -215,4 +215,11 @@
 - 流体判定基于权威源 779 方块状态 ID（`is_fluid_key`），禁止用目标 ID 下标索引源表；此 bug 已由全 14 协议 chunk 字节级回归捕获并修复。
 - NBT 匿名网络组件 TAG_String 长度为 u16 BE；764 `player_combat_kill` playerId 为 VarInt（非固定 4B）。
 - 验证：`cargo test -p qexed_translate`（18+11+lib）、`cargo check --workspace --all-targets`=0、`cargo test --workspace` 149 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK。
-- 下一步：T30.4 备份 `E:\浅屿闲游` 5 服 Paper 配置/世界/插件为回滚副本，扩展 `stack_ctl.py` 启动 qexed，按 `plugin_inventory.json` 与 `源码` 分批迁移插件。
+- 下一步按真实链路验证（Bedrock→Geyser→Velocity→775→qexed）；S30.4.2 缺 Bukkit/Paper JVM 桥，阻断 144 个 Paper 插件迁移（见 `.opencode/sync-issues.md`）。
+
+## M30 T30.4 检查点（2026-12-26）
+
+- 回滚副本 `E:\浅屿闲游\.qexed-rollback-20261226-222903` 完整保留原 Paper 配置/世界/插件；`stack_ctl.py --engine qexed` 使用独立 PID 文件，不触碰 `sv1`/`sv2`/`proxy` 的 Paper 进程管理。
+- `qexed_server` 读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml`；`PluginManager::new` 默认注册 `ProcessLoader`，故放入 `plugins/qexed-pumpkin-worldgen/{plugin.toml,qexed-pumpkin-worldgen.exe}` 即可启用。
+- 实测 5 服全部就绪、RCON 与 Velocity/Geyser 就绪、26.1（775）客户端经 Velocity → qexed lobby 成功进入 Play；未出现转译错误。
+- 关键限制：qexed 运行时目前无 JVM/Bukkit 桥，Paper 的 `org.bukkit.*` / `plugin.yml` jar 无法加载；5 服 RPG 玩法尚不可用，生产开放前须完成移植/桥接或按报告回滚。

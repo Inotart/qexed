@@ -245,3 +245,13 @@
 - 集成测试发现并修复两处真实缺陷：`component_literal_to_json` 将 NBT TAG_String 的 u16 BE 长度读成小端；764 `player_combat_kill` 的 playerId 为 VarInt 而非固定 4 字节前缀。
 - 验证：`cargo test -p qexed_translate` 18 + 11 + lib 5 passed；`cargo check --workspace --all-targets`=0；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）149 套件 0 failed（`%TEMP%\opencode\m30_t30_2_workspace.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（`%TEMP%\opencode\m30_t30_2_bench.log`）。
 - 阻塞（沿用）：真实 26.3/777 客户端直连 Velocity 受 Velocity/ViaVersion 最高协议 775 限制；实际链路 Bedrock→Geyser→Velocity→775→Paper/qexed 后端，须按真实链路验证。
+
+## M30 T30.4（2026-12-26，浅屿闲游 5 服切换）
+
+- 完整回滚副本：`E:\浅屿闲游\.qexed-rollback-20261226-222903`（5 服 3398 文件 / 1.68 GB + `manifest.json` 关键文件 sha256）。
+- `stack_ctl.py` 已扩展 `--engine paper|qexed`（PID 文件 `pids.qexed.json`），修复 `alive()` 子串误判（explorer.exe PID 40000 曾被误认为 proxy 存活），`stop` 增加终止轮询/二次 taskkill；仍为唯一启停入口。
+- 发现旧 `target/release/qexed_server.exe`（12-25 构建）不识别 `server.properties` 与 `runtime = "process"`；已重建当前源码 release 二进制。
+- 5 服 `plugins/qexed-pumpkin-worldgen/` 安装 GPL 世界生成进程插件（无需环境变量、删目录即回退）；5 服全部 `Done (0.6s)!`、`discovered=4 enabled=4 failed=0`，Velocity modern forwarding 启用，端口/RCON 与原 Paper 一致，RCON `plugins` 可见 `qexed.world.pumpkin`。
+- 真实链路 E2E：26.1 无头客户端（775）→ Velocity 25566（modern forwarding）→ qexed lobby 20000（777→779 投影）进入 Play，RCON `list` 显示 `QexedProbe26`；Velocity + Geyser 19132（146 custom items）同时就绪。
+- 插件迁移报告：`E:\浅屿闲游\test_reports\2026-11-27\qexed_migration_report.md`（144 jar / 57 插件名，B1/B2/B3 分批清单与回滚步骤）。
+- 阻塞：144 个 Paper 插件 jar 已迁移 0 个——qexed 无 Bukkit/Paper JVM 桥，当前仅支持 T0 静态 Rust 插件与 `runtime = "process"` 进程插件，详见 `.opencode/sync-issues.md`。
