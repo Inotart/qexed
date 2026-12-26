@@ -223,3 +223,11 @@
 - `qexed_server` 读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml`；`PluginManager::new` 默认注册 `ProcessLoader`，故放入 `plugins/qexed-pumpkin-worldgen/{plugin.toml,qexed-pumpkin-worldgen.exe}` 即可启用。
 - 实测 5 服全部就绪、RCON 与 Velocity/Geyser 就绪、26.1（775）客户端经 Velocity → qexed lobby 成功进入 Play；未出现转译错误。
 - 关键限制：qexed 运行时目前无 JVM/Bukkit 桥，Paper 的 `org.bukkit.*` / `plugin.yml` jar 无法加载；5 服 RPG 玩法尚不可用，生产开放前须完成移植/桥接或按报告回滚。
+
+## 上下文压缩检查点（ses_d5ddd44d6ffdqs7EFAbRyutnXC）
+
+- 目标：M30 交付 764..777 协议投影 + 浅屿闲游 5 服（lobby/dungeon/rpg1/contract/bossgame）Paper→qexed；保留 54 协议/原版默认行为、可回滚副本、仅 `stack_ctl.py` 启停、代码/文档提交分离、不 force push。
+- 已完成：T30.1/T30.2/T30.3 全绿并推送（代码 `88ac708c4`、文档 `55a453c9c`）；T30.4 S30.4.1 完成（备份 `.qexed-rollback-20261226-222903`、`stack_ctl.py --engine qexed`、重建 `qexed_server.exe`、5 服启用 `qexed.world.pumpkin`、26.1 775 客户端经 Velocity→qexed lobby Play E2E）；文档 `93b0cf443` 已推送。
+- 未完成：S30.4.2（144 Paper jar / 57 插件名迁移 0 个），SI-1 受阻于 qexed 无 Bukkit/Paper JVM 桥；SI-2 网易基岩客户端直连未实机验证。M30 仍 `in_progress`，`.opencode/sync-issues.md` 未清空。
+- 关键证据：`E:\浅屿闲游\test_reports\2026-11-27\qexed_migration_report.md`；5 服 `Done (0.6s)!` + `discovered=4 enabled=4 failed=0`；RCON `list` 见 `QexedProbe26`；workspace 149 套件 0 failed、bench 11 STRICT_OK。
+- 现场状态：5 服 qexed + proxy(Velocity/Geyser) 正由 `stack_ctl.py --engine qexed` 运行；回滚见报告第 1 节。下一步待用户决策：实现 T3 JVM 桥 / Rust 分批重写 / 回滚 Paper。
