@@ -265,3 +265,16 @@
 - 新增 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫（扫描 `crates/**/*.rs`，排除注释，拒绝 `println!`/`print!`），随 `cargo test --workspace` 执行；`readme.md` 增加日志规范与目录行；`.gitignore` 忽略 `log.toml`。
 - 验证：`cargo check --workspace --all-targets`=0；`cargo test --workspace` 152 套件 0 failed（含守卫，日志 `%TEMP%\opencode\qexed_log_workspace_tests2.log`）；`cargo clippy -p qexed_log --all-targets` 无本 crate 警告；`qexed_bench all --strict` 11 项 STRICT_OK（`%TEMP%\opencode\qexed_log_bench.log`）；release 构建 + 冒烟输出 `[INFO] [qexed_server] Done (0.059s)!` 与 `log/qexed.log` 文件均正常。
 - 注意：浅屿闲游 5 服当前运行的是旧 release `qexed_server.exe`（运行中文件被占用，未覆盖）；需 `stack_ctl.py stop --engine qexed` 后重建并重启才会启用 qexed_log 文件日志。
+
+## M31 T31.1.3 / M32 并行委派（2026-12-27）
+- 已按用户新要求将 T31.1.3 宿主能力实现委派给 Worker 子 Agent（session ses_d4c3dcebdffeoe2jnjPnGf5BEs）：工作树已含 Commander 先前部分修改（bridge.rs/qexed_plugin_api、v4-compat bridge+state、codec 新载荷与探针单测、menus.rs、registry entity_types、world_plugin 自定义维度回退），Worker 继续完成 world.rs 菜单/维度/NPC/实体/BlockStep/UseItemOn/批量方块编辑等及测试，禁止 Commander 再编写代码。
+- 已新建并行任务 M32 并委派 general 子 Agent（session ses_d4c3dcebcffeZruZIHrm7ZKmyo）：拉取 https://github.com/Almamu/gtasa-windows-matching（GPL-3.0 仅参考思路）克隆至 E:\code\gtasa-windows-matching，对照分析 qexed 区块/实体引擎并输出 .opencode/docs/gtasa-windows-matching-analysis.md。
+- 同时修正本机 OpenCode workbuddy 供应商模型上限：按 http://127.0.0.1:7864/v1/models 实报上限补齐全部 workbuddy models 的 limit（如 deepseek-v4.1-flash 1000000/128000，global:deepseek-v4.1-flash 1000000/393216；备份 opencode.json.bak-20261227）。
+
+## M31 T31.1/T31.4 完成结果与证据（2026-12-27）
+- 宿主能力（T31.1.3）：qexed_play_world 新增配置驱动菜单（qexed_menus.toml 窗口 2 开窗/点击/动作）、自定义维度切换与实体/方块批量同步、NpcInteract/UseItemOn/BlockStep/Attack 路由、BossBar/SetPlayersVisible/Transfer/ProxyConnect 等动作；qexed_translate 修复 779 ItemStack 数据组件补丁投影（0/9/11 组件按目标协议映射、旧协议丢弃组件）；qexed_world_plugin 与独立 qexed-pumpkin-worldgen 进程插件对合法 
+s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 panic。
+- 实机证据：26.1 GUI 客户端经 Velocity（后端协议 777）完成中国象棋（菜单→点击槽位→棋盘/32 棋子实体/BossBar→走子与 AI 回走吃子→右键棋子实体选中→/xiangqi leave 回中国象棋大厅→右键 NPC 重开菜单）与井字棋（菜单→开局→3×3 棋盘/BossBar→/tictactoe move→右键棋盘格落子 + AI 回应）；截图/视频见 E:\浅屿闲游\test_reports\2026-11-27\shots\mc_xiangqi_*.png、mc_tictactoe_*.png、mc_xiangqi_demo.mp4；5 服部署新 qexed_server.exe、qexed_v4_compat.exe（29 wasm）与新 qexed-pumpkin-worldgen.exe。
+- 全量验证：cargo test --workspace -j 4（带 QEXED_TEST_PROCESS_CHUNK_BIN 与 QEXED_V4_WASM_DIR）155 套件 0 failed（%TEMP%\opencode\m31_workspace_test3.log）；qexed_bench all --strict 11 项 STRICT_OK（%TEMP%\opencode\m31_bench.log）；cargo check --workspace --all-targets 0 error；plugins/v4-compat lib 14 passed/5 ignored、wasm_plugins 2 passed（带 env）且缺 wasm 优雅跳过（无 env）。首次全量测试因 rustc LLVM OOM 损坏 rlib，已 cargo clean -p ... 后重跑通过。
+- T31.4 示例仓库：https://github.com/qexed/qexed-example-demo-plugins main  406b97 已推送（31 成员 workspace，29 wasm，根 MITNC 保留，qexed_plugin_sdk/qexed_plugin_api 独立 MIT LICENSE + Cargo license=MIT）；qexed_r1 移除 plugins/v4 并更新引用；qexed-pumpkin-worldgen 源码自定义维度回退修改与 release exe 见其仓库（待同步提交）。
+- 遗留风险（不阻断本阶段）：多插件 on-join 各自 Teleport/OpenMenu 导致连续切维度并最终落 PVP 大厅；tictactoe 场景位于 y=-52 地下偏暗（自定义维度回退 overworld 地形）；skyblock 插件 Commands 解码 WARN；Velocity server 名为 lobby 而插件配置 lobby_server="lobby_1"；未实测全部 20 个游戏玩法；T31.2/T31.3（PR）与 S30.4.2（Paper 插件 JVM 桥）仍未完成。
