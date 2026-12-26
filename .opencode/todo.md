@@ -340,3 +340,15 @@
 - [x] S30.5.1: 从 `f5c2f8993^` 恢复 `qexed_log`（`crates/log/qexed_log`，tklog + `log` 门面 + `log.toml` 配置 + CLI stdout 通道），接入 `qexed_server` / `qexed_door` 入口
 - [x] S30.5.2: 清零全仓库 194 处 `println!`/`print!`（服务端改 `log::*`，CLI 改 `qexed_log::stdout_line`/`stdout_write`，build.rs 用 `stdout().lock()`，单测改断言），新增 `tests/no_print_macros.rs` 守卫随 `cargo test --workspace` 强制执行
 - [x] S30.5.3: `cargo check --workspace --all-targets`=0、`cargo test --workspace` 152 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK、release 二进制与控制台/文件日志冒烟通过
+## M31: 把 v4 已有全部功能还原到 r1（含小游戏） | status: in_progress
+### T31.0: 5 服 release 更新、合并上游与 PR | status: completed
+- [x] S31.0.1: `stack_ctl.py stop --engine qexed` 停 5 服释放 `target/release/qexed_server.exe`，重建 release 并重启 5 服全部 ready，`log.toml`/`log/qexed.log` 与 `[INFO] Done (Xs)!` 生效
+- [x] S31.0.2: `git fetch upstream` + `git merge upstream/r1` 合并上游 PR #39–#41，推送 `origin/r1` 与 `upstream/r1`（82babe0f1）；直推导致 PR 无差异，待新功能提交后创建 PR
+### T31.1: 移植 v4 WASM 插件 API/SDK 与 29 个示例插件（含小游戏） | status: in_progress
+- [x] S31.1.1: 复制 `qexed_plugin_api`（不含 server feature，仅 serde）与 `plugins/v4`（SDK + 29 个示例插件，含 xiangqi/tictactoe），全部编译为 `wasm32-unknown-unknown` 并验证
+- [x] S31.1.2: 以独立 GPL 进程插件 `plugins/v4-compat` 承载 v4 WASM 宿主运行时（wasmtime、事件派发、宿主 API、经济/存储/服务、15 字段实体/NPC 控制），经 process v1 帧协议与宿主通信；宿主 `qexed_plugin_api::bridge` + `qexed_play_world::external_bridge` 中性批量协议，`qexed_server` 零 v4 依赖（`cargo tree -p qexed_server` 无 mongodb/wasmtime/mysql_async/redis/rusqlite）
+- [ ] S31.1.3: 接入 `qexed_server` / `qexed_play_world` 事件与命令路由，实测小游戏插件加载与运行（5 服部署 `qexed.play.events` 已加载 29 个 wasm、`/xiangqi` 命令返回菜单；待补宿主菜单/维度/NPC/实体能力后完成小游戏实机游玩）
+### T31.2: v4 服务端功能对照还原与矩阵 | status: pending
+- [ ] S31.2.1: 输出 v4 vs r1 功能矩阵，还原缺失的服务端功能（命令/权限/经济/占位符/NPC/实体/背包/合成熔炉附魔/世界编辑/红石等）
+### T31.3: 全量验证与 PR | status: pending
+- [ ] S31.3.1: `cargo check/test --workspace`、`qexed_bench all --strict`、5 服实测、代码/文档分离提交并创建 PR
