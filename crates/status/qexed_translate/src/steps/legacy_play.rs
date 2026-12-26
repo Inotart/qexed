@@ -1,0 +1,944 @@
+//! 764..=777 Play Clientbound 内容与数值 ID 投影。
+//!
+//! 权威输入恒为 779（26.4.1）Play 帧。所有改写按字段语义解析/重编码，
+//! 热路径只查 [`super::legacy_mappings::LegacyMappings`] 预建稠密表，
+//! 不在逐方块/逐实体循环中查字符串或哈希。
+
+use bytes::BytesMut;
+
+use crate::context::TranslationContext;
+use crate::error::TranslateError;
+use crate::packet::TranslatedPacket;
+
+use super::legacy_mappings::{mappings_for, LegacyMappings};
+use super::protocol_legacy::{
+    read_byte_array, skip_optional_block_entity_nbt, write_light_bit_set_as_long_array,
+    MAX_CHUNK_DATA_LEN, MAX_LIGHT_DATA_LEN,
+};
+use super::wire::{
+    write_bool, write_i32, write_i64, write_string, write_u8, write_varint, WireCursor,
+};
+
+const SECTION_COUNT: usize = 24;
+const SECTION_VOLUME: usize = 4096;
+const BIOME_VOLUME: usize = 64;
+const MAX_PALETTE_LEN: i32 = 4096;
+const MAX_ENTRIES: i32 = 65_536;
+
+const HEIGHTMAP_NAMES: [&str; 6] = [
+    "WORLD_SURFACE_WG",
+    "WORLD_SURFACE",
+    "OCEAN_FLOOR_WG",
+    "OCEAN_FLOOR",
+    "MOTION_BLOCKING",
+    "MOTION_BLOCKING_NO_LEAVES",
+];
+
+pub(crate) fn ceil_log2(value: usize) -> u32 {
+    if value <= 1 {
+        0
+    } else {
+        usize::BITS - (value - 1).leading_zeros()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerKind {
+    Blocks,
+    Biomes,
+}
+
+fn write_packed_longs(out: &mut BytesMut, entries: &[u32], bits: u32) {
+    if bits == 0 {
+        return;
+    }
+    let per_long = (64 / bits) as usize;
+    let mask = (1u64 << bits) - 1;
+    for start in (0..entries.len()).step_by(per_long) {
+        let mut word = 0_u64;
+        for k in 0..per_long {
+            if let Some(&value) = entries.get(start + k) {
+                word |= ((value as u64) & mask) << (k * bits as usize);
+            }
+        }
+        out.extend_from_slice(&(word as i64).to_be_bytes());
+    }
+}
+
+fn expected_long_count(entries_len: usize, bits: u32) -> usize {
+    // SimpleBitStorage.valuesPerLong = 64 / bits，long 数 = ceil(size / valuesPerLong)。
+    let per_long = (64 / bits) as usize;
+    (entries_len + per_long - 1) / per_long
+}
+
+/// 读取 779 `PalettedContainer$Data`（bits + palette + packed longs，无长度前缀）。
+fn read_paletted_container(
+    reader: &mut WireCursor<'_>,
+    kind: ContainerKind,
+    entries_len: usize,
+    long_array_prefix: bool,
+    out: &mut Vec<u32>,
+) -> Result<(), TranslateError> {
+    let bits = reader.read_u8()?;
+    out.clear();
+    if bits == 0 {
+        let single = reader.read_varint()?;
+        if single < 0 {
+            return Err(TranslateError::FrameDecode("SINGLE 调色板 ID 为负".into()));
+        }
+        if long_array_prefix {
+            let len = reader.read_varint()?;
+            if len != 0 {
+                return Err(TranslateError::FrameDecode(format!(
+                    "SINGLE 调色板 long 数组长度非法: {len}"
+                )));
+            }
+        }
+        out.resize(entries_len, single as u32);
+        return Ok(());
+    }
+    if bits > 16 {
+        return Err(TranslateError::FrameDecode(format!("调色板位数非法: {bits}")));
+    }
+    let global = match kind {
+        ContainerKind::Blocks => bits == 16,
+        // 779 源生物群系 GlobalPalette 线格式位数为 7，非全局容器仅 0..=3 位。
+        ContainerKind::Biomes => bits == 7,
+    };
+    let palette: Vec<u32> = if global {
+        Vec::new()
+    } else {
+        let len = reader.read_varint()?;
+        if !(1..=MAX_PALETTE_LEN).contains(&len) {
+            return Err(TranslateError::FrameDecode(format!(
+                "调色板长度非法: {len}"
+            )));
+        }
+        let mut ids = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let id = reader.read_varint()?;
+            if id < 0 {
+                return Err(TranslateError::FrameDecode("调色板全局 ID 为负".into()));
+            }
+            ids.push(id as u32);
+        }
+        ids
+    };
+    out.resize(entries_len, 0);
+    let longs = expected_long_count(entries_len, bits as u32);
+    if long_array_prefix {
+        let len = reader.read_varint()?;
+        if len as usize != longs {
+            return Err(TranslateError::FrameDecode(format!(
+                "packed longs 长度前缀不匹配: 期望 {longs}，实际 {len}"
+            )));
+        }
+    }
+    let per_long = (64 / bits) as usize;
+    let mask = (1u64 << bits) - 1;
+    let mut idx = 0;
+    for _ in 0..longs {
+        let word = reader.read_i64()? as u64;
+        for k in 0..per_long {
+            if idx >= entries_len {
+                break;
+            }
+            let value = ((word >> (k * bits as usize)) & mask) as usize;
+            let id = if global {
+                value as u32
+            } else {
+                *palette.get(value).ok_or_else(|| {
+                    TranslateError::FrameDecode(format!("调色板索引越界: {value}"))
+                })?
+            };
+            out[idx] = id;
+            idx += 1;
+        }
+    }
+    if idx != entries_len {
+        return Err(TranslateError::FrameDecode("调色板 packed longs 不足".into()));
+    }
+    Ok(())
+}
+
+/// 写入目标协议 `PalettedContainer$Data`（`long_array_prefix` 对 764..=769 为 true）。
+fn write_paletted_container(
+    out: &mut BytesMut,
+    entries: &[u32],
+    bits: u8,
+    global: bool,
+    global_ids: &[u32],
+    long_array_prefix: bool,
+) {
+    out.extend_from_slice(&[bits]);
+    if bits == 0 {
+        write_varint(out, global_ids.first().copied().unwrap_or(0) as i32);
+        if long_array_prefix {
+            write_varint(out, 0);
+        }
+        return;
+    }
+    if !global {
+        write_varint(out, global_ids.len() as i32);
+        for &id in global_ids {
+            write_varint(out, id as i32);
+        }
+    }
+    let longs = expected_long_count(entries.len(), bits as u32);
+    if long_array_prefix {
+        write_varint(out, longs as i32);
+    }
+    if global {
+        write_packed_longs(out, entries, bits as u32);
+    } else {
+        let index_of = |id: u32| -> u32 {
+            global_ids
+                .iter()
+                .position(|&v| v == id)
+                .unwrap_or(0) as u32
+        };
+        let local: Vec<u32> = entries.iter().map(|&id| index_of(id)).collect();
+        write_packed_longs(out, &local, bits as u32);
+    }
+}
+
+fn distinct_values(entries: &[u32], out: &mut Vec<u32>) {
+    out.clear();
+    for &value in entries {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+}
+
+fn block_palette_bits(distinct: usize, protocol: i32) -> (u8, bool) {
+    match distinct {
+        0..=1 => (0, false),
+        2..=16 => (4, false),
+        17..=256 => (ceil_log2(distinct) as u8, false),
+        _ => (if protocol <= 776 { 15 } else { 16 }, true),
+    }
+}
+
+fn biome_palette_bits(distinct: usize, protocol: i32) -> (u8, bool) {
+    let bits = ceil_log2(distinct) as u8;
+    if bits <= 3 {
+        (bits, false)
+    } else {
+        (if protocol <= 768 { 6 } else { 7 }, true)
+    }
+}
+
+fn mapped_block(ctx: &TranslationContext, map: &LegacyMappings, id: u32) -> i32 {
+    ctx.mappings
+        .get(crate::context::MappingKind::Block, id as i32)
+        .unwrap_or_else(|| map.blockstate(id as i32))
+}
+
+fn mapped_item(ctx: &TranslationContext, map: &LegacyMappings, id: u32) -> i32 {
+    ctx.mappings
+        .get(crate::context::MappingKind::Item, id as i32)
+        .unwrap_or_else(|| map.item(id as i32))
+}
+
+fn mapped_blockentity(ctx: &TranslationContext, map: &LegacyMappings, id: i32) -> i32 {
+    ctx.mappings
+        .get(crate::context::MappingKind::Registry, id)
+        .unwrap_or_else(|| map.blockentity(id))
+}
+
+/// 779 heightmaps map codec → 目标 heightmaps（≤769 为匿名 NBT CompoundTag）。
+fn project_heightmaps(
+    reader: &mut WireCursor<'_>,
+    out: &mut BytesMut,
+    nbt: bool,
+) -> Result<(), TranslateError> {
+    let count = reader.read_varint()?;
+    if !(0..=6).contains(&count) {
+        return Err(TranslateError::FrameDecode(format!(
+            "heightmaps 数量非法: {count}"
+        )));
+    }
+    if nbt {
+        out.extend_from_slice(&[0x0a]); // TAG_Compound 匿名根
+    } else {
+        write_varint(out, count);
+    }
+    for _ in 0..count {
+        let ordinal = reader.read_varint()?;
+        if !(0..6).contains(&ordinal) {
+            return Err(TranslateError::FrameDecode(format!(
+                "heightmap ordinal 非法: {ordinal}"
+            )));
+        }
+        let long_count = reader.read_varint()?;
+        if !(0..=4_096).contains(&long_count) {
+            return Err(TranslateError::FrameDecode(format!(
+                "heightmap long 数非法: {long_count}"
+            )));
+        }
+        let words = reader.read_bytes(long_count as usize * 8)?;
+        if nbt {
+            out.extend_from_slice(&[0x0c]); // TAG_LongArray
+            let name = HEIGHTMAP_NAMES[ordinal as usize].as_bytes();
+            out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&long_count.to_be_bytes());
+        } else {
+            write_varint(out, ordinal);
+            write_varint(out, long_count);
+        }
+        out.extend_from_slice(words);
+    }
+    if nbt {
+        out.extend_from_slice(&[0x00]);
+    }
+    Ok(())
+}
+
+fn project_chunk_sections(
+    reader: &mut WireCursor<'_>,
+    out: &mut BytesMut,
+    map: &LegacyMappings,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let sections_len = reader.read_varint()?;
+    if !(0..MAX_CHUNK_DATA_LEN).contains(&sections_len) {
+        return Err(TranslateError::FrameDecode(format!(
+            "sections 长度非法: {sections_len}"
+        )));
+    }
+    let bytes = reader.read_bytes(sections_len as usize)?;
+    let mut sec_reader = WireCursor::new(bytes);
+    let mut sections_out = BytesMut::with_capacity(bytes.len());
+    let mut blocks = Vec::with_capacity(SECTION_VOLUME);
+    let mut target_blocks = Vec::with_capacity(SECTION_VOLUME);
+    let mut distinct_blocks = Vec::with_capacity(256);
+    let mut biomes = Vec::with_capacity(SECTION_VOLUME);
+    let mut target_biomes = Vec::with_capacity(BIOME_VOLUME);
+    let mut distinct_biomes = Vec::with_capacity(BIOME_VOLUME);
+
+    for sy in 0..SECTION_COUNT {
+        let non_air_src = sec_reader.read_i16()?;
+        if !(0..=4096).contains(&non_air_src) {
+            return Err(TranslateError::FrameDecode(format!(
+                "section {sy} nonEmptyBlockCount 非法: {non_air_src}"
+            )));
+        }
+        // 权威源 779 的所有 section 均含 fluidCount；目标 ≤774 丢弃该字段。
+        let fluid_src = sec_reader.read_i16()?;
+        if !(0..=4096).contains(&fluid_src) {
+            return Err(TranslateError::FrameDecode(format!(
+                "section {sy} fluidCount 非法: {fluid_src}"
+            )));
+        }
+        let _ = fluid_src;
+        read_paletted_container(&mut sec_reader, ContainerKind::Blocks, SECTION_VOLUME, false, &mut blocks)?;
+        read_paletted_container(&mut sec_reader, ContainerKind::Biomes, SECTION_VOLUME, false, &mut biomes)?;
+
+        target_blocks.clear();
+        let mut non_air = 0_u16;
+        let mut fluid = 0_u16;
+        for &id in &blocks {
+            let mapped = mapped_block(ctx, map, id);
+            let mapped = mapped.max(0) as u32;
+            if mapped != 0 {
+                non_air += 1;
+            }
+            // 流体判定基于权威源 779 的方块状态 ID，避免目标 ID 重编号后错位。
+            if map.fluid(id as i32) {
+                fluid += 1;
+            }
+            target_blocks.push(mapped);
+        }
+
+        // 779 16×16×16 quart biome 容器 → 目标 4×4×4（y*16 + z*4 + x）。
+        target_biomes.clear();
+        for by in 0..4 {
+            for bz in 0..4 {
+                for bx in 0..4 {
+                    let src_idx = (by * 4) * 256 + (bz * 4) * 16 + (bx * 4);
+                    let biome = biomes[src_idx];
+                    let mapped = ctx
+                        .mappings
+                        .get(crate::context::MappingKind::Registry, biome as i32)
+                        .unwrap_or_else(|| map.biome(biome as i32))
+                        .max(0) as u32;
+                    target_biomes.push(mapped);
+                }
+            }
+        }
+
+        sections_out.extend_from_slice(&non_air.to_be_bytes());
+        if map.fluid_count {
+            sections_out.extend_from_slice(&fluid.to_be_bytes());
+        }
+
+        distinct_values(&target_blocks, &mut distinct_blocks);
+        let (bbits, bglobal) = block_palette_bits(distinct_blocks.len(), map.protocol);
+        let b_ids = if bglobal {
+            target_blocks.clone()
+        } else {
+            distinct_blocks.clone()
+        };
+        write_paletted_container(
+            &mut sections_out,
+            &target_blocks,
+            bbits,
+            bglobal,
+            &b_ids,
+            map.long_array_prefix,
+        );
+
+        distinct_values(&target_biomes, &mut distinct_biomes);
+        let (nbits, nglobal) = biome_palette_bits(distinct_biomes.len(), map.protocol);
+        let n_ids = if nglobal {
+            target_biomes.clone()
+        } else {
+            distinct_biomes.clone()
+        };
+        write_paletted_container(
+            &mut sections_out,
+            &target_biomes,
+            nbits,
+            nglobal,
+            &n_ids,
+            map.long_array_prefix,
+        );
+    }
+    sec_reader.ensure_consumed()?;
+    write_varint(out, sections_out.len() as i32);
+    out.extend_from_slice(&sections_out);
+    Ok(())
+}
+
+fn project_block_entities(
+    reader: &mut WireCursor<'_>,
+    out: &mut BytesMut,
+    map: &LegacyMappings,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let count = reader.read_varint()?;
+    if !(0..=MAX_ENTRIES).contains(&count) {
+        return Err(TranslateError::FrameDecode(format!(
+            "blockEntities 数量非法: {count}"
+        )));
+    }
+    let mut kept = 0_i32;
+    let mut entries = BytesMut::new();
+    for _ in 0..count {
+        let packed_xz = reader.read_u8()?;
+        let y = reader.read_i16()?;
+        let kind = reader.read_varint()?;
+        let nbt_start = reader.position();
+        skip_optional_block_entity_nbt(reader)?;
+        let nbt = &reader_nbt_slice(reader, nbt_start);
+        let mapped = mapped_blockentity(ctx, map, kind);
+        if mapped < 0 {
+            continue;
+        }
+        kept += 1;
+        entries.extend_from_slice(&[packed_xz]);
+        entries.extend_from_slice(&y.to_be_bytes());
+        write_varint(&mut entries, mapped);
+        entries.extend_from_slice(nbt);
+    }
+    write_varint(out, kept);
+    out.extend_from_slice(&entries);
+    Ok(())
+}
+
+/// 读取游标从 `start` 到当前位置之间的已消费字节（用于原样复制可选 NBT）。
+/// 借自 `WireCursor` 的不可变切片，避免重新拷贝 NBT。
+fn reader_nbt_slice<'a>(reader: &WireCursor<'a>, start: usize) -> &'a [u8] {
+    reader.slice_from(start)
+}
+
+fn project_light_tail(
+    reader: &mut WireCursor<'_>,
+    out: &mut BytesMut,
+    to_long_array: bool,
+) -> Result<(), TranslateError> {
+    if to_long_array {
+        for what in ["skyYMask", "blockYMask", "emptySkyYMask", "emptyBlockYMask"] {
+            write_light_bit_set_as_long_array(reader, out, what)?;
+        }
+    } else {
+        // 777/779 同为 byte-array BitSet：校验长度后原样透传四个掩码。
+        let masks_start = reader.position();
+        for what in ["skyYMask", "blockYMask", "emptySkyYMask", "emptyBlockYMask"] {
+            skip_byte_array(reader, 1_024, what)?;
+        }
+        out.extend_from_slice(reader.slice_from(masks_start));
+    }
+    let tail_start = reader.position();
+    for what in ["skyUpdates", "blockUpdates"] {
+        let count = reader.read_varint()?;
+        if !(0..=4_096).contains(&count) {
+            return Err(TranslateError::FrameDecode(format!(
+                "{what} 数量非法: {count}"
+            )));
+        }
+        for _ in 0..count {
+            skip_byte_array(reader, MAX_LIGHT_DATA_LEN, what)?;
+        }
+    }
+    reader.ensure_consumed()?;
+    out.extend_from_slice(&reader.full_slice()[tail_start..]);
+    Ok(())
+}
+
+fn skip_byte_array(
+    reader: &mut WireCursor<'_>,
+    max_len: i32,
+    what: &str,
+) -> Result<(), TranslateError> {
+    read_byte_array(reader, max_len, what).map(|_| ())
+}
+
+/// 779 Play `level_chunk_with_light` → 目标协议完整区块内容 + 光照投影。
+pub(crate) fn project_level_chunk_with_light(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let map = mappings_for(ctx.client_protocol);
+    let mut reader = WireCursor::new(&packet.payload);
+    let chunk_x = reader.read_i32()?;
+    let chunk_z = reader.read_i32()?;
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    write_i32(&mut out, chunk_x);
+    write_i32(&mut out, chunk_z);
+
+    project_heightmaps(&mut reader, &mut out, map.nbt_heightmaps)?;
+
+    // 779 `ClientboundLevelChunkWithLightPacket`：x/z + heightmaps map +
+    // VarInt sections_len + sections + VarInt blockEntities count + 光照尾段。
+    project_chunk_sections(&mut reader, &mut out, map, ctx)?;
+    project_block_entities(&mut reader, &mut out, map, ctx)?;
+
+    project_light_tail(&mut reader, &mut out, ctx.client_protocol <= 776)?;
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `block_update`：i64 BE packed pos + VarInt state id。
+pub(crate) fn project_block_update(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let map = mappings_for(ctx.client_protocol);
+    let mut reader = WireCursor::new(&packet.payload);
+    let packed = reader.read_i64()?;
+    let state = reader.read_varint()?;
+    if !(0..37_840).contains(&state) {
+        return Err(TranslateError::FrameDecode(format!(
+            "block_update state id 越界: {state}"
+        )));
+    }
+    reader.ensure_consumed()?;
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    write_i64(&mut out, packed);
+    write_varint(&mut out, mapped_block(ctx, map, state as u32));
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `ItemStack.OPTIONAL_STREAM_CODEC`（空栈 VarInt 0；非空 count + item + added + removed）。
+fn read_item_stack_779(reader: &mut WireCursor<'_>) -> Result<Option<(i32, i32)>, TranslateError> {
+    let count = reader.read_varint()?;
+    if count <= 0 {
+        return Ok(None);
+    }
+    if count > 64 {
+        return Err(TranslateError::FrameDecode(format!("ItemStack 数量非法: {count}")));
+    }
+    let item = reader.read_varint()?;
+    if !(0..=1_686).contains(&item) {
+        return Err(TranslateError::FrameDecode(format!("ItemStack 物品 ID 越界: {item}")));
+    }
+    let added = reader.read_varint()?;
+    let removed = reader.read_varint()?;
+    if added != 0 || removed != 0 {
+        return Err(TranslateError::FrameDecode(
+            "不支持带数据组件补丁的 ItemStack 投影".into(),
+        ));
+    }
+    Ok(Some((item, count)))
+}
+
+fn write_item_stack_target(
+    out: &mut BytesMut,
+    stack: Option<(i32, i32)>,
+    map: &LegacyMappings,
+    ctx: &TranslationContext,
+) {
+    match stack {
+        None => {
+            if map.old_item_stack {
+                out.extend_from_slice(&[0]);
+            } else {
+                write_varint(out, 0);
+            }
+        }
+        Some((item, count)) => {
+            let mapped = mapped_item(ctx, map, item as u32);
+            if map.old_item_stack {
+                out.extend_from_slice(&[1]);
+                write_varint(out, mapped);
+                out.extend_from_slice(&[count as u8, 0x00]); // count + TAG_End（无 NBT）
+            } else {
+                write_varint(out, count);
+                write_varint(out, mapped);
+                write_varint(out, 0); // added components
+                write_varint(out, 0); // removed components
+            }
+        }
+    }
+}
+
+fn project_item_stack_payload(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+    old_prefix_bytes: usize,
+) -> Result<(), TranslateError> {
+    let map = mappings_for(ctx.client_protocol);
+    let mut reader = WireCursor::new(&packet.payload);
+    let prefix = if old_prefix_bytes > 0 {
+        reader.read_bytes(old_prefix_bytes)?
+    } else {
+        &[]
+    };
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    out.extend_from_slice(prefix);
+    let stack = read_item_stack_779(&mut reader)?;
+    reader.ensure_consumed()?;
+    write_item_stack_target(&mut out, stack, map, ctx);
+    packet.payload = out;
+    Ok(())
+}
+
+fn project_container_content(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let map = mappings_for(ctx.client_protocol);
+    let mut reader = WireCursor::new(&packet.payload);
+    let container_id = if map.old_item_stack { reader.read_u8()? as i32 } else { reader.read_varint()? };
+    let state_id = reader.read_varint()?;
+    let slots = reader.read_varint()?;
+    if !(0..=MAX_ENTRIES).contains(&slots) {
+        return Err(TranslateError::FrameDecode(format!("container 槽位数非法: {slots}")));
+    }
+    let mut stacks = Vec::with_capacity(slots as usize);
+    for _ in 0..slots {
+        stacks.push(read_item_stack_779(&mut reader)?);
+    }
+    let carried = read_item_stack_779(&mut reader)?;
+    reader.ensure_consumed()?;
+
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    if map.old_item_stack {
+        write_u8(&mut out, container_id as u8);
+    } else {
+        write_varint(&mut out, container_id);
+    }
+    write_varint(&mut out, state_id);
+    write_varint(&mut out, slots);
+    for stack in &stacks {
+        write_item_stack_target(&mut out, *stack, map, ctx);
+    }
+    write_item_stack_target(&mut out, carried, map, ctx);
+    packet.payload = out;
+    Ok(())
+}
+
+fn project_container_slot(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let map = mappings_for(ctx.client_protocol);
+    let mut reader = WireCursor::new(&packet.payload);
+    let container_id = if map.old_item_stack { reader.read_u8()? as i32 } else { reader.read_varint()? };
+    let state_id = reader.read_varint()?;
+    let slot = reader.read_i16()?;
+    let stack = read_item_stack_779(&mut reader)?;
+    reader.ensure_consumed()?;
+
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    if map.old_item_stack {
+        write_u8(&mut out, container_id as u8);
+    } else {
+        write_varint(&mut out, container_id);
+    }
+    write_varint(&mut out, state_id);
+    out.extend_from_slice(&slot.to_be_bytes());
+    write_item_stack_target(&mut out, stack, map, ctx);
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `set_time`：i64 gameTime + VarInt clockUpdates + [VarInt id + VarLong totalTicks
+/// + f32 partialTick + f32 rate] → 旧版 dayTime / tickDayTime 布局。
+fn project_set_time(packet: &mut TranslatedPacket, ctx: &TranslationContext) -> Result<(), TranslateError> {
+    let p = ctx.client_protocol;
+    if p >= 775 {
+        return Ok(()); // 775..=777 与 779 同形
+    }
+    let mut reader = WireCursor::new(&packet.payload);
+    let game_time = reader.read_i64()?;
+    let clock_count = reader.read_varint()?;
+    if !(0..=64).contains(&clock_count) {
+        return Err(TranslateError::FrameDecode(format!("clockUpdates 数量非法: {clock_count}")));
+    }
+    let mut total_ticks = game_time;
+    for _ in 0..clock_count {
+        let _clock_id = reader.read_varint()?;
+        let ticks = reader.read_varlong()?;
+        let _partial = reader.read_f32()?;
+        let _rate = reader.read_f32()?;
+        if clock_count == 1 || _clock_id == 0 {
+            total_ticks = ticks;
+        }
+    }
+    reader.ensure_consumed()?;
+    let mut out = BytesMut::with_capacity(17);
+    write_i64(&mut out, game_time);
+    write_i64(&mut out, total_ticks);
+    if p >= 768 {
+        write_bool(&mut out, clock_count > 0);
+    }
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `set_default_spawn_position`：string dimension + packed i64 + yaw f32 + pitch f32。
+/// 764..=774 仅 packed i64 + angle f32。
+fn project_default_spawn_position(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    if ctx.client_protocol >= 775 {
+        return Ok(());
+    }
+    let mut reader = WireCursor::new(&packet.payload);
+    let _dimension = reader.read_string()?;
+    let packed = reader.read_i64()?;
+    let yaw = reader.read_f32()?;
+    let _pitch = reader.read_f32()?;
+    reader.ensure_consumed()?;
+    let mut out = BytesMut::with_capacity(12);
+    write_i64(&mut out, packed);
+    out.extend_from_slice(&yaw.to_bits().to_be_bytes());
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `respawn` → 764..=777（补回 779 移除的 `seed` 与 `isDebug`，按版本处理 gameType/维度类型）。
+fn project_respawn(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let p = ctx.client_protocol;
+    let map = mappings_for(p);
+    let mut reader = WireCursor::new(&packet.payload);
+    let dim_type = reader.read_varint()?;
+    let dimension = reader.read_string()?;
+    let game_type = reader.read_varint()?;
+    let previous_game_type = reader.read_varint()?; // 0 = empty
+    let is_flat = reader.read_bool()?;
+    let has_last_death = reader.read_bool()?;
+    let last_death = if has_last_death {
+        Some((reader.read_string()?, reader.read_i64()?))
+    } else {
+        None
+    };
+    let portal_cooldown = reader.read_varint()?;
+    let sea_level = reader.read_varint()?;
+    let data_to_keep = reader.read_u8()?;
+    reader.ensure_consumed()?;
+
+    let mut out = BytesMut::with_capacity(packet.payload.len() + 10);
+    if p <= 765 {
+        let name = map
+            .dimension_type_names
+            .get(dim_type as usize)
+            .cloned()
+            .unwrap_or_else(|| "minecraft:overworld".to_string());
+        write_string(&mut out, &format!("minecraft:{name}"));
+    } else {
+        write_varint(&mut out, dim_type);
+    }
+    write_string(&mut out, &dimension);
+    write_i64(&mut out, 0); // 目标独有 seed
+    if p <= 774 {
+        write_u8(&mut out, game_type as u8);
+        write_u8(&mut out, if previous_game_type == 0 { 0xff } else { previous_game_type as u8 });
+    } else {
+        write_varint(&mut out, game_type);
+        write_varint(&mut out, previous_game_type);
+    }
+    write_bool(&mut out, false); // 目标独有 isDebug
+    write_bool(&mut out, is_flat);
+    write_bool(&mut out, last_death.is_some());
+    if let Some((death_dim, death_pos)) = last_death {
+        write_string(&mut out, &death_dim);
+        write_i64(&mut out, death_pos);
+    }
+    write_varint(&mut out, portal_cooldown);
+    if p >= 768 {
+        write_varint(&mut out, sea_level);
+    }
+    write_u8(&mut out, data_to_keep);
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 匿名网络组件 `TAG_String(0x08 + u16 BE len + UTF-8)` → 764 JSON 字符串分量。
+fn component_literal_to_json(reader: &mut WireCursor<'_>) -> Result<String, TranslateError> {
+    let tag = reader.read_u8()?;
+    if tag != 0x08 {
+        return Err(TranslateError::FrameDecode(format!(
+            "仅支持字面量 TAG_String 分量投影，实际 tag={tag:#04x}"
+        )));
+    }
+    let len_hi = reader.read_u8()? as usize;
+    let len_lo = reader.read_u8()? as usize;
+    let bytes = reader.read_bytes((len_hi << 8) | len_lo)?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| TranslateError::FrameDecode(format!("组件文本非 UTF-8: {e}")))?;
+    Ok(format!(
+        "{{\"text\":{}}}",
+        serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+    ))
+}
+
+/// 764 `system_chat` / `player_combat_kill` 走 JSON 字符串分量（765+ 与 779 NBT 同形）。
+fn project_json_component_packet(
+    packet: &mut TranslatedPacket,
+    player_combat_kill: bool,
+) -> Result<(), TranslateError> {
+    let mut reader = WireCursor::new(&packet.payload);
+    let mut prefix = BytesMut::new();
+    if player_combat_kill {
+        write_varint(&mut prefix, reader.read_varint()?); // playerId VarInt
+    }
+    let json = component_literal_to_json(&mut reader)?;
+    let overlay = reader.read_bool()?;
+    reader.ensure_consumed()?;
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    out.extend_from_slice(&prefix);
+    write_string(&mut out, &json);
+    write_bool(&mut out, overlay);
+    packet.payload = out;
+    Ok(())
+}
+
+/// 统一 Play Clientbound 投影入口；返回是否由本模块接管。
+pub(crate) fn project_play_clientbound(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<bool, TranslateError> {
+    match packet.name.as_str() {
+        "minecraft:level_chunk_with_light" => {
+            project_level_chunk_with_light(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:block_update" => {
+            project_block_update(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:container_set_content" => {
+            project_container_content(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:container_set_slot" => {
+            project_container_slot(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:set_cursor_item" => {
+            project_item_stack_payload(packet, ctx, 0)?;
+            Ok(true)
+        }
+        "minecraft:set_time" => {
+            project_set_time(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:set_default_spawn_position" => {
+            project_default_spawn_position(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:respawn" => {
+            project_respawn(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:system_chat" if ctx.client_protocol == 764 => {
+            project_json_component_packet(packet, false)?;
+            Ok(true)
+        }
+        "minecraft:player_combat_kill" if ctx.client_protocol == 764 => {
+            project_json_component_packet(packet, true)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steps::legacy_mappings::assert_source_table_sizes;
+
+    #[test]
+    fn dense_tables_and_palette_boundaries_are_consistent() {
+        assert_source_table_sizes();
+        assert_eq!(mappings_for(777).blockstate(0), 0); // air
+        assert_eq!(mappings_for(777).blockstate(1), 1); // stone
+        assert_eq!(mappings_for(777).biome(42), 41); // 779 plains(42) → 777 plains(41)
+        assert_eq!(mappings_for(764).biome(42), 39); // → 764 plains(39)
+        assert_eq!(mappings_for(777).plains_biome_id, 41);
+        assert_eq!(mappings_for(777).block_global_bits, 16);
+        assert_eq!(mappings_for(776).block_global_bits, 15);
+        assert_eq!(mappings_for(768).biome_global_bits, 6);
+        assert_eq!(mappings_for(769).biome_global_bits, 7);
+        assert!(mappings_for(775).fluid_count);
+        assert!(!mappings_for(774).fluid_count);
+        assert!(mappings_for(769).long_array_prefix);
+        assert!(!mappings_for(770).long_array_prefix);
+        assert_eq!(block_palette_bits(1, 777), (0, false));
+        assert_eq!(block_palette_bits(16, 777), (4, false));
+        assert_eq!(block_palette_bits(257, 776), (15, true));
+        assert_eq!(block_palette_bits(257, 777), (16, true));
+        assert_eq!(biome_palette_bits(8, 777), (3, false));
+        assert_eq!(biome_palette_bits(9, 768), (6, true));
+        assert_eq!(biome_palette_bits(9, 777), (7, true));
+    }
+
+    #[test]
+    fn paletted_container_roundtrips_single_linear_and_global() {
+        for long_prefix in [false, true] {
+            for (bits, global, entries, palette) in [
+                (0_u8, false, vec![7_u32; 64], vec![7_u32]),
+                (
+                    4,
+                    false,
+                    (0..64).map(|i| [1_u32, 5, 7][i % 3]).collect(),
+                    vec![1, 5, 7],
+                ),
+                (7, true, (0..64).map(|i| (i % 68) as u32).collect(), vec![]),
+            ] {
+                let mut out = BytesMut::new();
+                write_paletted_container(&mut out, &entries, bits, global, &palette, long_prefix);
+                let mut reader = WireCursor::new(&out);
+                let mut decoded = Vec::new();
+                let kind = if bits == 16 {
+                    ContainerKind::Blocks
+                } else {
+                    ContainerKind::Biomes
+                };
+                read_paletted_container(&mut reader, kind, entries.len(), long_prefix, &mut decoded).unwrap();
+                reader.ensure_consumed().unwrap();
+                assert_eq!(decoded, entries);
+            }
+        }
+    }
+}

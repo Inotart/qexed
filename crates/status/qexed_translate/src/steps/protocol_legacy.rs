@@ -55,13 +55,13 @@ pub const DROP_PLAY_SERVERBOUND: &[&str] = &["minecraft:swing"];
 
 /// 779 `level_chunk_with_light` 的 `chunkData` 字节数组上限（与客户端
 /// `ClientboundLevelChunkPacketData` 的 2 MiB 限制一致）。
-const MAX_CHUNK_DATA_LEN: i32 = 2_097_152;
+pub(crate) const MAX_CHUNK_DATA_LEN: i32 = 2_097_152;
 /// 单层光照数据字节数上限（`ClientboundLightUpdatePacketData` 固定 2048）。
-const MAX_LIGHT_DATA_LEN: i32 = 2_048;
+pub(crate) const MAX_LIGHT_DATA_LEN: i32 = 2_048;
 /// NBT 载荷最大嵌套深度，防止畸形帧递归过深。
 const MAX_NBT_DEPTH: u32 = 512;
 
-fn read_byte_array<'a>(
+pub(crate) fn read_byte_array<'a>(
     reader: &mut WireCursor<'a>,
     max_len: i32,
     what: &str,
@@ -75,7 +75,7 @@ fn read_byte_array<'a>(
     reader.read_bytes(len as usize)
 }
 
-fn skip_byte_array(
+pub(crate) fn skip_byte_array(
     reader: &mut WireCursor<'_>,
     max_len: i32,
     what: &str,
@@ -172,7 +172,7 @@ fn skip_nbt_payload(
 
 /// 区块 `BlockEntityInfo` 末尾的可选 NBT（`FriendlyByteBuf.readNbt`）：
 /// 首字节 0 表示空，否则为无根名 compound。
-fn skip_optional_block_entity_nbt(reader: &mut WireCursor<'_>) -> Result<(), TranslateError> {
+pub(crate) fn skip_optional_block_entity_nbt(reader: &mut WireCursor<'_>) -> Result<(), TranslateError> {
     let tag = reader.read_u8()?;
     if tag == 0 {
         return Ok(());
@@ -188,7 +188,7 @@ fn skip_optional_block_entity_nbt(reader: &mut WireCursor<'_>) -> Result<(), Tra
 /// 779 `ByteBufCodecs.BIT_SET`（VarInt 字节数 + 小端 `BitSet.toByteArray()`）→
 /// 26.1/26.2 `FriendlyByteBuf.readBitSet` 能读的 `long[]`（`BitSet.valueOf(long[])`：
 /// VarInt long 数 + 每个 long 大端 8 字节，按 `toLongArray()` 去掉尾部零 word）。
-fn write_light_bit_set_as_long_array(
+pub(crate) fn write_light_bit_set_as_long_array(
     reader: &mut WireCursor<'_>,
     out: &mut BytesMut,
     what: &str,
@@ -1063,15 +1063,19 @@ impl ProtocolStep for ProtocolStepLegacy {
                 return self.project_update_tags(packet, ctx);
             }
             (Stage::Play, "minecraft:login") => return self.project_login(packet),
-            (Stage::Play, "minecraft:level_chunk_with_light" | "minecraft:light_update")
-                if self.client_protocol <= 776 =>
-            {
-                return self.project_light_data_masks(packet);
-            }
             _ => {}
         }
         if self.should_drop_clientbound(packet.stage, name) {
             Self::drop_packet(packet, ctx);
+            return Ok(());
+        }
+        if packet.stage == Stage::Play {
+            if name == "minecraft:light_update" && self.client_protocol <= 776 {
+                return self.project_light_data_masks(packet);
+            }
+            if super::legacy_play::project_play_clientbound(packet, ctx)? {
+                return Ok(());
+            }
         }
         Ok(())
     }

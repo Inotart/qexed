@@ -1,5 +1,7 @@
 //! 真实 `ProtocolStep` 实现集合。
 
+mod legacy_mappings;
+mod legacy_play;
 mod protocol_340;
 mod protocol_772;
 mod protocol_legacy;

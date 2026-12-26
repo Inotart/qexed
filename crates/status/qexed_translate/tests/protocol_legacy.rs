@@ -910,29 +910,400 @@ fn write_bit_set_bytes_779(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-/// 779 `level_chunk_with_light` 前缀（x/z + heightmaps + chunkData + blockEntities）。
-fn level_chunk_prefix_779(block_entity_nbt: Option<&[u8]>) -> Vec<u8> {
+const SECTION_COUNT: usize = 24;
+const SECTION_VOLUME: usize = 4096;
+const HEIGHTMAP_NAMES: [&str; 6] = [
+    "WORLD_SURFACE_WG",
+    "WORLD_SURFACE",
+    "OCEAN_FLOOR_WG",
+    "OCEAN_FLOOR",
+    "MOTION_BLOCKING",
+    "MOTION_BLOCKING_NO_LEAVES",
+];
+
+/// 独立静态表查询：源 779 方块状态是否为流体（与 `qexed_play_world::registry::is_fluid_state` 一致）。
+fn source_is_fluid(src: u32) -> bool {
+    use qexed_translate::mappings_generated::id_to_identifier;
+    let Some(name) = id_to_identifier(779, "blockstates", src as i32) else {
+        return false;
+    };
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    let (base, props) = name.split_once('[').unwrap_or((name, ""));
+    matches!(
+        base,
+        "water" | "lava" | "bubble_column" | "kelp" | "kelp_plant" | "seagrass" | "tall_seagrass"
+    ) || props.contains("waterlogged=true")
+}
+/// 独立静态表查询（直接读 `REGISTRY_TABLES` / `DIFF_ENTRIES`，不调用稠密映射缓存）。
+fn static_block_id(p: i32, src: u32) -> u32 {
+    use qexed_translate::mappings_generated::{diff_entry, identifier_to_id, id_to_identifier};
+    if src == 0 {
+        return 0;
+    }
+    let Some(name) = id_to_identifier(779, "blockstates", src as i32) else {
+        return 0;
+    };
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    let mut bridged = name.to_string();
+    let mut cursor = 778;
+    while cursor > p {
+        if let Some(next) = diff_entry(cursor, cursor - 1, "blockstates", &bridged) {
+            bridged = next.to_string();
+        } else if let Some((base, props)) = bridged.split_once('[') {
+            if let Some(next) = diff_entry(cursor, cursor - 1, "blockstates", base) {
+                bridged = format!("{next}{props}");
+            }
+        }
+        cursor -= 1;
+    }
+    let canonical = match bridged.split_once('[') {
+        Some((base, props)) => {
+            let mut parts: Vec<&str> = props.trim_end_matches(']').split(',').collect();
+            parts.sort_unstable();
+            format!("{base}[{}]", parts.join(","))
+        }
+        None => bridged.clone(),
+    };
+    identifier_to_id(p, "blockstates", &canonical)
+        .or_else(|| identifier_to_id(p, "blockstates", bridged.split('[').next().unwrap()))
+        .unwrap_or(0) as u32
+}
+
+/// 独立静态表查询（直接读两份原始 registries.json 快照，不调用 diff 链 / 稠密映射缓存）。
+fn static_biome_id(p: i32, src: u32) -> u32 {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static SOURCE_BIOMES: OnceLock<Vec<String>> = OnceLock::new();
+    let src_names = SOURCE_BIOMES.get_or_init(|| {
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../qexed_configuration/data/779/registries.json"
+        ))
+        .unwrap();
+        doc["registries"]["minecraft:worldgen/biome"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e[0].as_str().unwrap().to_string())
+            .collect()
+    });
+    static TARGETS: OnceLock<HashMap<i32, HashMap<String, u32>>> = OnceLock::new();
+    let targets = TARGETS.get_or_init(|| {
+        let entries: [(i32, &str); 14] = [
+            (764, include_str!("../data/764/registries.json")),
+            (765, include_str!("../data/765/registries.json")),
+            (766, include_str!("../data/766/registries.json")),
+            (767, include_str!("../data/767/registries.json")),
+            (768, include_str!("../data/768/registries.json")),
+            (769, include_str!("../data/769/registries.json")),
+            (770, include_str!("../data/770/registries.json")),
+            (771, include_str!("../data/771/registries.json")),
+            (772, include_str!("../data/772/registries.json")),
+            (773, include_str!("../data/773/registries.json")),
+            (774, include_str!("../data/774/registries.json")),
+            (775, include_str!("../data/775/registries.json")),
+            (776, include_str!("../data/776/registries.json")),
+            (777, include_str!("../data/777/registries.json")),
+        ];
+        let mut all = HashMap::new();
+        for (proto, json) in entries {
+            let doc: serde_json::Value = serde_json::from_str(json).unwrap();
+            let mut m = HashMap::new();
+            for (id, e) in doc["registries"]["minecraft:worldgen/biome"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                m.insert(e[0].as_str().unwrap().to_string(), id as u32);
+            }
+            all.insert(proto, m);
+        }
+        all
+    });
+    let map = &targets[&p];
+    let fallback = map["minecraft:plains"];
+    let key = &src_names[src as usize];
+    map.get(key).copied().unwrap_or(fallback)
+}
+
+fn ceil_log2(value: usize) -> u32 {
+    if value <= 1 {
+        0
+    } else {
+        usize::BITS - (value - 1).leading_zeros()
+    }
+}
+
+fn distinct_values(entries: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
-    out.extend_from_slice(&1_i32.to_be_bytes()); // x
-    out.extend_from_slice(&(-2_i32).to_be_bytes()); // z
-    write_varint(&mut out, 1); // heightmaps count
-    write_varint(&mut out, 1); // heightmap ordinal
-    write_varint(&mut out, 2); // long count
-    out.extend_from_slice(&0x0102_0304_0506_0708_i64.to_be_bytes());
-    out.extend_from_slice(&0x1112_1314_1516_1718_i64.to_be_bytes());
-    write_varint(&mut out, 3); // chunkData len
-    out.extend_from_slice(&[0xaa, 0xbb, 0xcc]);
-    match block_entity_nbt {
-        None => write_varint(&mut out, 0),
-        Some(nbt) => {
-            write_varint(&mut out, 1);
-            out.push(0x12); // packedXZ byte
-            out.extend_from_slice(&0x0040_i16.to_be_bytes()); // y short
-            write_varint(&mut out, 5); // block entity type registry id
-            out.extend_from_slice(nbt);
+    for &value in entries {
+        if !out.contains(&value) {
+            out.push(value);
         }
     }
     out
+}
+
+fn write_packed_longs(out: &mut Vec<u8>, entries: &[u32], bits: u32) {
+    if bits == 0 {
+        return;
+    }
+    let per_long = (64 / bits) as usize;
+    let mask = (1u64 << bits) - 1;
+    for start in (0..entries.len()).step_by(per_long) {
+        let mut word = 0_u64;
+        for k in 0..per_long {
+            if let Some(&value) = entries.get(start + k) {
+                word |= ((value as u64) & mask) << (k * bits as usize);
+            }
+        }
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+}
+
+fn write_paletted_container(
+    out: &mut Vec<u8>,
+    entries: &[u32],
+    bits: u8,
+    global: bool,
+    palette: &[u32],
+    long_prefix: bool,
+) {
+    out.push(bits);
+    if bits == 0 {
+        write_varint(out, palette[0] as i32);
+        if long_prefix {
+            write_varint(out, 0);
+        }
+        return;
+    }
+    if !global {
+        write_varint(out, palette.len() as i32);
+        for &id in palette {
+            write_varint(out, id as i32);
+        }
+    }
+    let per_long = (64 / bits) as usize;
+    let longs = (entries.len() + per_long - 1) / per_long;
+    if long_prefix {
+        write_varint(out, longs as i32);
+    }
+    let local: Vec<u32> = if global {
+        entries.to_vec()
+    } else {
+        entries
+            .iter()
+            .map(|id| palette.iter().position(|&p| p == *id).unwrap() as u32)
+            .collect()
+    };
+    write_packed_longs(out, &local, bits as u32);
+}
+
+fn source_block_layout(entries: &[u32]) -> (u8, bool, Vec<u32>) {
+    let distinct = distinct_values(entries);
+    match distinct.len() {
+        0..=1 => (0, false, distinct),
+        2..=16 => (4, false, distinct),
+        17..=32 => (5, false, distinct),
+        33..=64 => (6, false, distinct),
+        65..=128 => (7, false, distinct),
+        129..=256 => (8, false, distinct),
+        _ => (16, true, entries.to_vec()),
+    }
+}
+
+fn source_biome_layout(entries: &[u32]) -> (u8, bool, Vec<u32>) {
+    let distinct = distinct_values(entries);
+    let bits = ceil_log2(distinct.len()) as u8;
+    if bits == 0 {
+        (0, false, distinct)
+    } else if bits <= 3 {
+        (bits, false, distinct)
+    } else {
+        (7, true, entries.to_vec())
+    }
+}
+
+fn target_block_layout(entries: &[u32], p: i32) -> (u8, bool, Vec<u32>) {
+    let distinct = distinct_values(entries);
+    match distinct.len() {
+        0..=1 => (0, false, distinct),
+        2..=16 => (4, false, distinct),
+        17..=256 => (ceil_log2(distinct.len()) as u8, false, distinct),
+        _ => (if p <= 776 { 15 } else { 16 }, true, entries.to_vec()),
+    }
+}
+
+fn target_biome_layout(entries: &[u32], p: i32) -> (u8, bool, Vec<u32>) {
+    let distinct = distinct_values(entries);
+    let bits = ceil_log2(distinct.len()) as u8;
+    if bits <= 3 {
+        (bits, false, distinct)
+    } else {
+        (if p <= 768 { 6 } else { 7 }, true, entries.to_vec())
+    }
+}
+
+struct ChunkFixture {
+    sections: Vec<(Vec<u32>, Vec<u32>)>,
+    heightmaps: Vec<(i32, Vec<i64>)>,
+    block_entities: Vec<(u8, i16, i32, Option<Vec<u8>>)>,
+    masks: [(u64, Vec<u8>); 4],
+    tail: Vec<u8>,
+}
+
+impl ChunkFixture {
+    fn empty() -> Self {
+        Self {
+            sections: (0..SECTION_COUNT)
+                .map(|_| (vec![0; SECTION_VOLUME], vec![42; SECTION_VOLUME]))
+                .collect(),
+            heightmaps: vec![(1, vec![0x0102_0304_0506_0708, 0x1112_1314_1516_1718])],
+            block_entities: Vec::new(),
+            masks: std::array::from_fn(|_| (0, Vec::new())),
+            tail: Vec::new(),
+        }
+    }
+
+    fn with_light(
+        mut self,
+        masks: [(u64, Vec<u8>); 4],
+        tail: Vec<u8>,
+    ) -> Self {
+        self.masks = masks;
+        self.tail = tail;
+        self
+    }
+
+    /// 仅编码 x/z + heightmaps + sections + blockEntities（不含光照掩码与尾段）。
+    fn encode_content(&self, target: Option<i32>) -> Vec<u8> {
+        let long_prefix = target.is_some_and(|p| p <= 769);
+        let nbt_heightmaps = target.is_some_and(|p| p <= 769);
+        let fluid_count = target.is_none() || target.is_some_and(|p| p >= 775);
+        let map_block = |id: u32| target.map_or(id, |p| static_block_id(p, id));
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&1_i32.to_be_bytes()); // x
+        out.extend_from_slice(&(-2_i32).to_be_bytes()); // z
+
+        if nbt_heightmaps {
+            out.push(0x0a); // 匿名根 compound
+            for (ordinal, longs) in &self.heightmaps {
+                let name = HEIGHTMAP_NAMES[*ordinal as usize];
+                out.extend_from_slice(&[0x0c]); // TAG_LongArray
+                out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&(longs.len() as i32).to_be_bytes());
+                for &word in longs {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            }
+            out.push(0x00);
+        } else {
+            write_varint(&mut out, self.heightmaps.len() as i32);
+            for (ordinal, longs) in &self.heightmaps {
+                write_varint(&mut out, *ordinal);
+                write_varint(&mut out, longs.len() as i32);
+                for &word in longs {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            }
+        }
+
+        let mut sections_out = Vec::new();
+        for (src_blocks, src_biomes) in &self.sections {
+            let blocks: Vec<u32> = src_blocks.iter().copied().map(&map_block).collect();
+            // 目标 764..=777 生物群系容器为 4×4×4=64 项，由源 779 的 16×16×16 quart 降采样。
+            let biomes: Vec<u32> = match target {
+                None => src_biomes.clone(),
+                Some(_) => (0..64)
+                    .map(|i| {
+                        let y = i / 16;
+                        let z = (i % 16) / 4;
+                        let x = i % 4;
+                        let src_idx = (y * 4) * 256 + (z * 4) * 16 + x * 4;
+                        static_biome_id(target.unwrap(), src_biomes[src_idx])
+                    })
+                    .collect(),
+            };
+            let non_air = blocks.iter().filter(|&&id| id != 0).count() as u16;
+            let fluid = src_blocks
+                .iter()
+                .filter(|&&id| source_is_fluid(id))
+                .count() as u16;
+            sections_out.extend_from_slice(&non_air.to_be_bytes());
+            if fluid_count {
+                sections_out.extend_from_slice(&fluid.to_be_bytes());
+            }
+            let (bbits, bglobal, bp) = match target {
+                None => source_block_layout(src_blocks),
+                Some(p) => target_block_layout(&blocks, p),
+            };
+            write_paletted_container(
+                &mut sections_out,
+                if target.is_none() { src_blocks } else { &blocks },
+                bbits,
+                bglobal,
+                &bp,
+                long_prefix,
+            );
+            let (nbits, nglobal, np) = match target {
+                None => source_biome_layout(src_biomes),
+                Some(p) => target_biome_layout(&biomes, p),
+            };
+            write_paletted_container(
+                &mut sections_out,
+                if target.is_none() { src_biomes } else { &biomes },
+                nbits,
+                nglobal,
+                &np,
+                long_prefix,
+            );
+        }
+        write_varint(&mut out, sections_out.len() as i32);
+        out.extend_from_slice(&sections_out);
+
+        write_varint(&mut out, self.block_entities.len() as i32);
+        for (packed_xz, y, kind, nbt) in &self.block_entities {
+            out.push(*packed_xz);
+            out.extend_from_slice(&y.to_be_bytes());
+            write_varint(&mut out, *kind);
+            if let Some(nbt) = nbt {
+                out.extend_from_slice(nbt);
+            } else {
+                out.push(0x00);
+            }
+        }
+        out
+    }
+
+    /// `target = None` 编码 779 权威帧；`target = Some(p)` 按独立期望布局编码目标帧。
+    fn encode(&self, target: Option<i32>) -> Vec<u8> {
+        let long_array_masks = target.is_some_and(|p| p <= 776);
+        let mut out = self.encode_content(target);
+        for (_, bytes) in &self.masks {
+            if long_array_masks {
+                let mut words = Vec::new();
+                for chunk in bytes.chunks(8) {
+                    let mut raw = [0_u8; 8];
+                    raw[..chunk.len()].copy_from_slice(chunk);
+                    words.push(u64::from_le_bytes(raw));
+                }
+                while words.last() == Some(&0) {
+                    words.pop();
+                }
+                write_varint(&mut out, words.len() as i32);
+                for word in words {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            } else {
+                write_varint(&mut out, bytes.len() as i32);
+                out.extend_from_slice(bytes);
+            }
+        }
+        out.extend_from_slice(&self.tail);
+        out
+    }
 }
 
 /// `0x0a` 根 compound，字段 `id: "test"`，以 `0x00` 结束。
@@ -942,26 +1313,107 @@ fn sample_block_entity_nbt() -> Vec<u8> {
     ]
 }
 
-/// 从 779 光照数据游标位置生成目标 long[] 布局期望字节。
-fn expected_long_array_masks_and_tail(
-    masks_779: [(u64, &[u8]); 4],
-    tail: &[u8],
-) -> Vec<u8> {
+fn light_tail(sky_updates: &[&[u8]], block_updates: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();
-    for (_, bytes) in masks_779 {
-        let mut words = Vec::new();
-        for chunk in bytes.chunks(8) {
-            let mut raw = [0_u8; 8];
-            raw[..chunk.len()].copy_from_slice(chunk);
-            words.push(u64::from_le_bytes(raw));
-        }
-        while words.last() == Some(&0) {
-            words.pop();
-        }
-        write_long_array_775(&mut out, &words);
+    write_varint(&mut out, sky_updates.len() as i32);
+    for bytes in sky_updates {
+        write_varint(&mut out, bytes.len() as i32);
+        out.extend_from_slice(bytes);
     }
-    out.extend_from_slice(tail);
+    write_varint(&mut out, block_updates.len() as i32);
+    for bytes in block_updates {
+        write_varint(&mut out, bytes.len() as i32);
+        out.extend_from_slice(bytes);
+    }
     out
+}
+
+/// 构造覆盖 24 section 的复杂区块：SINGLE / LINEAR / HASHMAP / GLOBAL 调色板、
+/// 流体计数、779 独有生物群系 fallback、779 独有方块状态重映射、方块实体与 NBT 高度图。
+fn rich_chunk_fixture() -> ChunkFixture {
+    let mut fixture = ChunkFixture::empty();
+    // section 0：全空气 + 全 plains（SINGLE / SINGLE）
+    // section 1：3 种方块（air / stone / water[level=0]）+ 3 种生物群系（LINEAR / LINEAR）
+    fixture.sections[1].0 = (0..SECTION_VOLUME).map(|i| [0_u32, 1, 89][i % 3]).collect();
+    fixture.sections[1].1 = (0..SECTION_VOLUME).map(|i| [42_u32, 0, 1][i % 3]).collect();
+    // section 2：17 种方块（HASHMAP 5 bits）+ 8 种生物群系（3 bits）
+    fixture.sections[2].0 = (0..SECTION_VOLUME)
+        .map(|i| ((i % 17) + 1) as u32)
+        .collect();
+    fixture.sections[2].1 = (0..SECTION_VOLUME)
+        .map(|i| if i % 17 == 0 { 42 } else { (i % 8) as u32 })
+        .collect();
+    // section 3：300 种方块（GLOBAL 16 bits）+ 10 种生物群系（GLOBAL 7 bits）
+    fixture.sections[3].0 = (0..SECTION_VOLUME)
+        .map(|i| ((i % 300) + 1) as u32)
+        .collect();
+    fixture.sections[3].1 = (0..SECTION_VOLUME)
+        .map(|i| if i % 11 == 0 { 42 } else { (i % 10) as u32 })
+        .collect();
+    // section 4：ice_caves(27) 与 firefly_bush(37839) 的确定性 fallback
+    fixture.sections[4].0 = (0..SECTION_VOLUME)
+        .map(|i| if i % 2 == 0 { 37839 } else { 89 })
+        .collect();
+    fixture.sections[4].1 = (0..SECTION_VOLUME)
+        .map(|i| if i % 2 == 0 { 27 } else { 42 })
+        .collect();
+    fixture.heightmaps = vec![
+        (1, vec![0x0102_0304_0506_0708, 0x1112_1314_1516_1718]),
+        (4, vec![0x2223_2425_2627_2829]),
+        (5, vec![]),
+    ];
+    fixture.block_entities = vec![
+        (0x12, 0x0040, 5, Some(sample_block_entity_nbt())),
+        (0x34, -1, 2, None),
+    ];
+    fixture.tail = light_tail(&[], &[]);
+    fixture
+}
+
+fn assert_payload_eq(actual: &[u8], expected: &[u8], label: &str) {
+    if actual == expected {
+        return;
+    }
+    let len = actual.len().min(expected.len());
+    let first = (0..len).find(|&i| actual[i] != expected[i]).unwrap_or(len);
+    let lo = first.saturating_sub(8);
+    let hi_a = (first + 16).min(actual.len());
+    let hi_e = (first + 16).min(expected.len());
+    panic!(
+        "{label}: len actual={} expected={} first_diff={first}\n  actual[{}..{}]={:02x?}\n  expect[{}..{}]={:02x?}",
+        actual.len(), expected.len(), lo, hi_a, &actual[lo..hi_a], lo, hi_e, &expected[lo..hi_e]
+    );
+}
+
+#[test]
+fn level_chunk_with_light_projects_full_content_for_all_legacy_protocols() {
+    let id_779 = protocol_id_of_packet(
+        779,
+        Stage::Play,
+        Direction::Clientbound,
+        "minecraft:level_chunk_with_light",
+    )
+    .unwrap();
+    let fixture = rich_chunk_fixture();
+    let payload = fixture.encode(None);
+
+    for &protocol in LEGACY_PROTOCOLS {
+        let id_target = id_of(
+            protocol,
+            Stage::Play,
+            Direction::Clientbound,
+            "minecraft:level_chunk_with_light",
+        )
+        .unwrap();
+        let translator = translator_for(protocol, Stage::Play);
+        let translated = translator.translate_outbound(frame_of(id_779, &payload));
+        if let Err(e) = &translated {
+            panic!("protocol {protocol} chunk translate error: {e}");
+        }
+        let out = translated.unwrap().unwrap_or_else(|| panic!("protocol {protocol} chunk packet must not be dropped"));
+        assert_eq!(out[0] as i32, id_target, "protocol {protocol} chunk id");
+        assert_payload_eq(&out[1..], &fixture.encode(Some(protocol))[..], &format!("protocol {protocol} chunk bytes"));
+    }
 }
 
 #[test]
@@ -973,63 +1425,37 @@ fn level_chunk_with_light_light_masks_project_to_long_arrays_for_26_1_and_26_2()
         "minecraft:level_chunk_with_light",
     )
     .unwrap();
-    let nbt = sample_block_entity_nbt();
-    let prefix = level_chunk_prefix_779(Some(&nbt));
-
-    let sky = [0xff_u8, 0xff, 0xff];
-    let block: &[u8] = &[];
-    let empty_sky = [0x01_u8];
-    let empty_block = [0xff_u8, 0xff, 0x00];
-
-    let mut tail = Vec::new();
-    write_varint(&mut tail, 1); // skyUpdates
-    write_bit_set_bytes_779(&mut tail, &[1, 2, 3]);
-    write_varint(&mut tail, 2); // blockUpdates
-    write_bit_set_bytes_779(&mut tail, &[4, 5]);
-    write_bit_set_bytes_779(&mut tail, &[]);
-
-    let mut payload = prefix.clone();
-    write_bit_set_bytes_779(&mut payload, &sky);
-    write_bit_set_bytes_779(&mut payload, block);
-    write_bit_set_bytes_779(&mut payload, &empty_sky);
-    write_bit_set_bytes_779(&mut payload, &empty_block);
-    payload.extend_from_slice(&tail);
+    let fixture = ChunkFixture::empty().with_light(
+        [
+            (0, vec![0xff, 0xff, 0xff]),
+            (0, vec![]),
+            (0, vec![0x01]),
+            (0, vec![0xff, 0xff, 0x00]),
+        ],
+        light_tail(&[&[1, 2, 3]], &[&[4, 5], &[]]),
+    );
+    let payload = fixture.encode(None);
 
     // 独立期望：BitSet.valueOf(byte[]) 的 long word 去掉尾部零 word 后按 writeLongArray 大端写出。
-    let mut expected_body = prefix.clone();
-    expected_body.extend_from_slice(&expected_long_array_masks_and_tail(
-        [
-            (0, &sky),
-            (0, block),
-            (0, &empty_sky),
-            (0, &empty_block),
-        ],
-        &tail,
-    ));
-    // 逐字段字面量：sky=[0x00ff_ffff]、block=[]、emptySky=[1]、emptyBlock=[0xffff]。
-    let mut literal = prefix;
-    write_long_array_775(&mut literal, &[0x00ff_ffff]);
-    write_long_array_775(&mut literal, &[]);
-    write_long_array_775(&mut literal, &[1]);
-    write_long_array_775(&mut literal, &[0xffff]);
-    literal.extend_from_slice(&tail);
-    assert_eq!(expected_body, literal);
+    let mut expected_775 = fixture.encode_content(Some(775));
+    write_long_array_775(&mut expected_775, &[0x00ff_ffff]);
+    write_long_array_775(&mut expected_775, &[]);
+    write_long_array_775(&mut expected_775, &[1]);
+    write_long_array_775(&mut expected_775, &[0xffff]);
+    expected_775.extend_from_slice(&light_tail(&[&[1, 2, 3]], &[&[4, 5], &[]]));
+    assert_eq!(expected_775, fixture.encode(Some(775)));
 
     for &protocol in LEGACY_PROTOCOLS.iter().filter(|&&p| p <= 776) {
-        let id_target = id_of(
-            protocol,
-            Stage::Play,
-            Direction::Clientbound,
-            "minecraft:level_chunk_with_light",
-        )
-        .unwrap();
         let translator = translator_for(protocol, Stage::Play);
         let out = translator
             .translate_outbound(frame_of(id_779, &payload))
             .unwrap()
-            .unwrap_or_else(|| panic!("protocol {protocol} chunk packet must not be dropped"));
-        assert_eq!(out[0] as i32, id_target, "protocol {protocol} chunk id");
-        assert_eq!(&out[1..], &expected_body[..], "protocol {protocol} chunk bytes");
+            .unwrap();
+        assert_eq!(
+            &out[1..],
+            &fixture.encode(Some(protocol))[..],
+            "protocol {protocol} chunk masks and content"
+        );
     }
 }
 
@@ -1042,42 +1468,360 @@ fn level_chunk_with_light_multiword_mask_projection_and_777_passthrough() {
         "minecraft:level_chunk_with_light",
     )
     .unwrap();
-    let prefix = level_chunk_prefix_779(None);
     let sky = [0x00_u8, 0, 0, 0, 0, 0, 0, 0x80, 0x01]; // 2 个非零 long word
-    let mut tail = Vec::new();
-    write_varint(&mut tail, 0);
-    write_varint(&mut tail, 0);
+    let fixture = ChunkFixture::empty().with_light(
+        [(0, sky.to_vec()), (0, vec![]), (0, vec![]), (0, vec![])],
+        light_tail(&[], &[]),
+    );
+    let payload = fixture.encode(None);
 
-    let mut payload = prefix.clone();
-    write_bit_set_bytes_779(&mut payload, &sky);
-    write_bit_set_bytes_779(&mut payload, &[]);
-    write_bit_set_bytes_779(&mut payload, &[]);
-    write_bit_set_bytes_779(&mut payload, &[]);
-    payload.extend_from_slice(&tail);
-
-    let mut expected = prefix;
-    write_long_array_775(&mut expected, &[0x8000_0000_0000_0000, 1]);
-    write_long_array_775(&mut expected, &[]);
-    write_long_array_775(&mut expected, &[]);
-    write_long_array_775(&mut expected, &[]);
-    expected.extend_from_slice(&tail);
-
+    // 775/776 的光照掩码为 long[]；同时区块内容按目标协议布局投影。
     for &protocol in &[775, 776] {
         let translator = translator_for(protocol, Stage::Play);
         let out = translator
             .translate_outbound(frame_of(id_779, &payload))
             .unwrap()
             .unwrap();
+        let mut expected = fixture.encode_content(Some(protocol));
+        write_long_array_775(&mut expected, &[0x8000_0000_0000_0000, 1]);
+        write_long_array_775(&mut expected, &[]);
+        write_long_array_775(&mut expected, &[]);
+        write_long_array_775(&mut expected, &[]);
+        expected.extend_from_slice(&light_tail(&[], &[]));
         assert_eq!(&out[1..], &expected[..], "protocol {protocol} multiword mask");
     }
 
-    // 777（26.3）起与 779 同为 byte-array BitSet，必须原样透传。
+    // 777（26.3）仅区块内容与 ID 投影（fluidCount 与 ≤776 Global 位宽差异），掩码维持 byte-array。
     let translator = translator_for(777, Stage::Play);
     let out = translator
         .translate_outbound(frame_of(id_779, &payload))
         .unwrap()
         .unwrap();
-    assert_eq!(&out[1..], &payload[..], "777 chunk bytes must stay byte-array BitSet");
+    assert_eq!(
+        &out[1..],
+        &fixture.encode(Some(777))[..],
+        "777 chunk content projection"
+    );
+}
+
+#[test]
+fn block_update_projects_state_id_for_all_legacy_protocols() {
+    let id_779 = protocol_id_of_packet(
+        779, Stage::Play, Direction::Clientbound, "minecraft:block_update",
+    )
+    .unwrap();
+    let packed = 0x0003_0005_0007_i64;
+    for src in [0_u32, 1, 89, 37839] {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&packed.to_be_bytes());
+        write_varint(&mut payload, src as i32);
+        for &protocol in LEGACY_PROTOCOLS {
+            let out = translator_for(protocol, Stage::Play)
+                .translate_outbound(frame_of(id_779, &payload))
+                .unwrap()
+                .unwrap();
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&packed.to_be_bytes());
+            write_varint(&mut expected, static_block_id(protocol, src) as i32);
+            assert_eq!(
+                out[0] as i32,
+                id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:block_update").unwrap()
+            );
+            assert_eq!(&out[1..], &expected[..], "protocol {protocol} block_update src={src}");
+        }
+    }
+}
+
+#[test]
+fn set_time_and_default_spawn_position_project_for_legacy_protocols() {
+    let time_id = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, "minecraft:set_time").unwrap();
+    let mut time_payload = Vec::new();
+    time_payload.extend_from_slice(&123_456_i64.to_be_bytes());
+    write_varint(&mut time_payload, 1); // clockUpdates
+    write_varint(&mut time_payload, 0); // clock id
+    let mut varlong = 987_654_u64;
+    loop {
+        let mut byte = (varlong & 0x7f) as u8;
+        varlong >>= 7;
+        if varlong != 0 {
+            byte |= 0x80;
+        }
+        time_payload.push(byte);
+        if varlong == 0 {
+            break;
+        }
+    }
+    time_payload.extend_from_slice(&0.5_f32.to_be_bytes());
+    time_payload.extend_from_slice(&1.0_f32.to_be_bytes());
+
+    let spawn_id = protocol_id_of_packet(
+        779, Stage::Play, Direction::Clientbound, "minecraft:set_default_spawn_position",
+    )
+    .unwrap();
+    let mut spawn_payload = Vec::new();
+    write_string(&mut spawn_payload, "minecraft:overworld");
+    spawn_payload.extend_from_slice(&0x0001_0002_0003_i64.to_be_bytes());
+    spawn_payload.extend_from_slice(&90.0_f32.to_be_bytes());
+    spawn_payload.extend_from_slice(&(-15.0_f32).to_be_bytes());
+
+    for &protocol in LEGACY_PROTOCOLS {
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(time_id, &time_payload))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0] as i32,
+            id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:set_time").unwrap()
+        );
+        let expected = if protocol <= 774 {
+            let mut e = Vec::new();
+            e.extend_from_slice(&123_456_i64.to_be_bytes());
+            e.extend_from_slice(&987_654_i64.to_be_bytes());
+            if protocol >= 768 {
+                e.push(1); // tickDayTime
+            }
+            e
+        } else {
+            time_payload.clone()
+        };
+        assert_eq!(&out[1..], &expected[..], "protocol {protocol} set_time");
+
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(spawn_id, &spawn_payload))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            out[0] as i32,
+            id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:set_default_spawn_position").unwrap()
+        );
+        let expected = if protocol <= 774 {
+            let mut e = Vec::new();
+            e.extend_from_slice(&0x0001_0002_0003_i64.to_be_bytes());
+            e.extend_from_slice(&90.0_f32.to_be_bytes());
+            e
+        } else {
+            spawn_payload.clone()
+        };
+        assert_eq!(&out[1..], &expected[..], "protocol {protocol} set_default_spawn_position");
+    }
+}
+
+fn static_item_id(p: i32, src: u32) -> u32 {
+    use qexed_translate::mappings_generated::{diff_entry, identifier_to_id, id_to_identifier};
+    let Some(name) = id_to_identifier(779, "items", src as i32) else {
+        return 0;
+    };
+    let name = name.strip_prefix("minecraft:").unwrap_or(name);
+    let mut current = name.to_string();
+    let mut cursor = 778;
+    while cursor > p {
+        if let Some(next) = diff_entry(cursor, cursor - 1, "items", &current) {
+            current = next.to_string();
+        }
+        cursor -= 1;
+    }
+    identifier_to_id(p, "items", &current).unwrap_or(0).max(0) as u32
+}
+
+fn write_item_stack_779(buf: &mut Vec<u8>, stack: Option<(u32, u8)>) {
+    match stack {
+        None => write_varint(buf, 0),
+        Some((item, count)) => {
+            write_varint(buf, count as i32);
+            write_varint(buf, item as i32);
+            write_varint(buf, 0);
+            write_varint(buf, 0);
+        }
+    }
+}
+
+fn write_item_stack_target(buf: &mut Vec<u8>, stack: Option<(u32, u8)>, p: i32) {
+    match stack {
+        None => {
+            if p <= 765 {
+                buf.push(0);
+            } else {
+                write_varint(buf, 0);
+            }
+        }
+        Some((item, count)) => {
+            let id = static_item_id(p, item);
+            if p <= 765 {
+                buf.push(1);
+                write_varint(buf, id as i32);
+                buf.push(count);
+                buf.push(0); // TAG_End
+            } else {
+                write_varint(buf, count as i32);
+                write_varint(buf, id as i32);
+                write_varint(buf, 0);
+                write_varint(buf, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn container_packets_and_cursor_item_project_item_ids_for_all_protocols() {
+    let stacks: [Option<(u32, u8)>; 2] = [Some((1, 16)), None];
+    let carried = Some((2_u32, 5_u8));
+
+    let mut content = Vec::new();
+    write_varint(&mut content, 3); // containerId
+    write_varint(&mut content, 7); // stateId
+    write_varint(&mut content, stacks.len() as i32);
+    for stack in stacks {
+        write_item_stack_779(&mut content, stack);
+    }
+    write_item_stack_779(&mut content, carried);
+
+    let mut slot = Vec::new();
+    write_varint(&mut slot, 4); // containerId
+    write_varint(&mut slot, 9); // stateId
+    slot.extend_from_slice(&12_i16.to_be_bytes());
+    write_item_stack_779(&mut slot, carried);
+
+    let mut cursor = Vec::new();
+    write_item_stack_779(&mut cursor, Some((1685, 1)));
+
+    for &protocol in LEGACY_PROTOCOLS {
+        let old_item = protocol <= 765;
+        let mut expected_content = Vec::new();
+        if old_item {
+            expected_content.push(3);
+        } else {
+            write_varint(&mut expected_content, 3);
+        }
+        write_varint(&mut expected_content, 7);
+        write_varint(&mut expected_content, stacks.len() as i32);
+        for stack in stacks {
+            write_item_stack_target(&mut expected_content, stack, protocol);
+        }
+        write_item_stack_target(&mut expected_content, carried, protocol);
+
+        let mut expected_slot = Vec::new();
+        if old_item {
+            expected_slot.push(4);
+        } else {
+            write_varint(&mut expected_slot, 4);
+        }
+        write_varint(&mut expected_slot, 9);
+        expected_slot.extend_from_slice(&12_i16.to_be_bytes());
+        write_item_stack_target(&mut expected_slot, carried, protocol);
+
+        for (name, payload, expected) in [
+            ("minecraft:container_set_content", &content, &expected_content),
+            ("minecraft:container_set_slot", &slot, &expected_slot),
+        ] {
+            let id_779 = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, name).unwrap();
+            let out = translator_for(protocol, Stage::Play)
+                .translate_outbound(frame_of(id_779, payload))
+                .unwrap_or_else(|e| panic!("protocol {protocol} {name} translate error: {e}"))
+                .unwrap();
+            assert_eq!(out[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, name).unwrap());
+            assert_eq!(&out[1..], &expected[..], "protocol {protocol} {name}");
+        }
+
+        let cursor_name = "minecraft:set_cursor_item";
+        let id_779 = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, cursor_name).unwrap();
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(id_779, &cursor))
+            .unwrap();
+        if protocol <= 767 {
+            assert!(out.is_none(), "protocol {protocol} must drop {cursor_name}");
+        } else {
+            let out = out.unwrap();
+            assert_eq!(out[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, cursor_name).unwrap());
+            let mut expected_cursor = Vec::new();
+            write_item_stack_target(&mut expected_cursor, Some((1685, 1)), protocol);
+            assert_eq!(&out[1..], &expected_cursor[..], "protocol {protocol} {cursor_name}");
+        }
+    }
+}
+
+#[test]
+fn respawn_and_chat_component_project_for_legacy_protocols() {
+    let mut respawn = Vec::new();
+    write_varint(&mut respawn, 0); // dimension type
+    write_string(&mut respawn, "minecraft:overworld");
+    write_varint(&mut respawn, 1); // gameType
+    write_varint(&mut respawn, 0); // previousGameType = empty
+    respawn.push(0); // isFlat
+    respawn.push(1); // hasLastDeath
+    write_string(&mut respawn, "minecraft:overworld");
+    respawn.extend_from_slice(&42_i64.to_be_bytes());
+    write_varint(&mut respawn, 10); // portalCooldown
+    write_varint(&mut respawn, -64); // seaLevel
+    respawn.push(3); // dataToKeep
+
+    let mut chat = Vec::new();
+    chat.extend_from_slice(&[0x08, 0x00, 0x05]); // TAG_String(u16 BE len)
+    chat.extend_from_slice(b"hello");
+    chat.push(1); // overlay
+
+    let mut kill = vec![0x07]; // playerId VarInt
+    kill.extend_from_slice(&chat);
+
+    for &protocol in LEGACY_PROTOCOLS {
+        let mut expected = Vec::new();
+        if protocol <= 765 {
+            let doc: serde_json::Value = serde_json::from_str(match protocol {
+                764 => include_str!("../data/764/registries.json"),
+                _ => include_str!("../data/765/registries.json"),
+            })
+            .unwrap();
+            let name = doc["registries"]["minecraft:dimension_type"][0][0].as_str().unwrap();
+            write_string(&mut expected, name);
+        } else {
+            write_varint(&mut expected, 0);
+        }
+        write_string(&mut expected, "minecraft:overworld");
+        expected.extend_from_slice(&0_i64.to_be_bytes()); // seed
+        if protocol <= 774 {
+            expected.push(1);
+            expected.push(0xff);
+        } else {
+            write_varint(&mut expected, 1);
+            write_varint(&mut expected, 0);
+        }
+        expected.extend_from_slice(&[0, 0, 1]); // isDebug, isFlat, hasLastDeath
+        write_string(&mut expected, "minecraft:overworld");
+        expected.extend_from_slice(&42_i64.to_be_bytes());
+        write_varint(&mut expected, 10);
+        if protocol >= 768 {
+            write_varint(&mut expected, -64);
+        }
+        expected.push(3);
+
+        let id_779 = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, "minecraft:respawn").unwrap();
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(id_779, &respawn))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:respawn").unwrap());
+        assert_eq!(&out[1..], &expected[..], "protocol {protocol} respawn");
+
+        for (name, payload, prefix_len) in [
+            ("minecraft:system_chat", &chat, 0_usize),
+            ("minecraft:player_combat_kill", &kill, 1_usize),
+        ] {
+            let id_779 = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, name).unwrap();
+            let out = translator_for(protocol, Stage::Play)
+                .translate_outbound(frame_of(id_779, payload))
+                .unwrap_or_else(|e| panic!("protocol {protocol} {name} translate error: {e}"))
+                .unwrap();
+            assert_eq!(out[0] as i32, id_of(protocol, Stage::Play, Direction::Clientbound, name).unwrap());
+            let expected_msg = if protocol == 764 {
+                let mut e = payload[..prefix_len].to_vec();
+                write_string(&mut e, "{\"text\":\"hello\"}");
+                e.push(1);
+                e
+            } else {
+                payload.clone()
+            };
+            assert_eq!(&out[1..], &expected_msg[..], "protocol {protocol} {name}");
+        }
+    }
 }
 
 #[test]

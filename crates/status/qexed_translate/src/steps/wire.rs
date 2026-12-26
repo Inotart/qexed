@@ -32,6 +32,15 @@ impl<'a> WireCursor<'a> {
         self.pos
     }
 
+    pub fn full_slice(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// 返回从 `start` 到当前游标位置之间的已消费字节切片。
+    pub fn slice_from(&self, start: usize) -> &'a [u8] {
+        &self.bytes[start..self.pos]
+    }
+
     pub fn read_varint(&mut self) -> Result<i32, TranslateError> {
         let (value, len) = qexed_network::split_packet_id(&self.bytes[self.pos..])
             .map_err(|e| TranslateError::FrameDecode(format!("VarInt: {e}")))?;
@@ -85,6 +94,24 @@ impl<'a> WireCursor<'a> {
         Ok(i64::from_be_bytes(arr))
     }
 
+    pub fn read_i16(&mut self) -> Result<i16, TranslateError> {
+        let slice = self.read_bytes(2)?;
+        Ok(i16::from_be_bytes([slice[0], slice[1]]))
+    }
+
+    /// VarLong（64 位 LEB128，最多 10 字节）。
+    pub fn read_varlong(&mut self) -> Result<i64, TranslateError> {
+        let mut value: u64 = 0;
+        for i in 0..10 {
+            let byte = self.read_u8()?;
+            value |= ((byte & 0x7f) as u64) << (i * 7);
+            if byte & 0x80 == 0 {
+                return Ok(value as i64);
+            }
+        }
+        Err(TranslateError::FrameDecode("VarLong 超过 10 字节".into()))
+    }
+
     pub fn read_string(&mut self) -> Result<String, TranslateError> {
         let len = self.read_varint()?;
         if !(0..=MAX_STRING_LEN).contains(&len) {
@@ -126,6 +153,10 @@ impl<'a> WireCursor<'a> {
 
 pub(crate) fn write_varint(buf: &mut BytesMut, value: i32) {
     qexed_network::write_varint(value, buf);
+}
+
+pub(crate) fn write_u8(buf: &mut BytesMut, value: u8) {
+    buf.extend_from_slice(&[value]);
 }
 
 pub(crate) fn write_bool(buf: &mut BytesMut, value: bool) {
