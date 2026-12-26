@@ -2,6 +2,7 @@
 基于Rust的一个MC服务端
 
 > 目前的版本命名规划是根据重做次数的，R1是V6的下一次重做版本，V1是第7个版本。
+> 旧版本 Qexed 在归档仓库里面 [qexed/qexed-archive](https://github.com/qexed/qexed-archive)
 
 Qexed 是一个 Rust Cargo workspace（`edition = 2024`，version `0.0.1`，MIT，作者 InotArt），
 以「协议 779（26.4.1）为权威语义层 + 多版本网络协议测试/转译」为主要方向，
