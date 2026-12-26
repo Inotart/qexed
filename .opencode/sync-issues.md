@@ -16,3 +16,10 @@
 
 - 状态：unverified（环境限制）
 - 原因：Velocity/ViaVersion 最高协议 775；实际链路 Bedrock→Geyser→Velocity→775→qexed 后端，本轮已用 26.1（775）原版无头客户端经真实 Velocity 代理验证 775→779 投影与 modern forwarding，但未启动网易基岩客户端做画面级回归。
+
+## SI-3：PR 创建身份 Qexed Doc Bot 凭据缺失（M31 T31.3）
+
+- 状态：blocked（需要用户提供 GitHub App 凭据）
+- 现象：本机已创建 PR #42（https://github.com/qexed/qexed/pull/42），但作者为 Inotart 账号；已搜索环境变量、~/.config、~/.ssh、仓库与临时目录，未找到 App ID 6401059 / Client ID Iv23livUMdLeFqFEixg9 对应的 App 私钥或安装令牌（gh auth status 仅登录 Inotart；无 App 凭据）。
+- 已做：PR 标题/正文/验证证据/兼容性图片与游戏视频链接均已附上；示例仓库 qexed-example-demo-plugins（0406b97）与 qexed-pumpkin-worldgen（09b9427/8ab89cd）已由 Inotart 推送；origin/r1 代码/文档分离提交已推送。
+- 下一步：用户提供 Qexed Doc Bot App 私钥（PEM）后，可用 App JWT 获取 installation token 并由机器人重建/接管 PR；或接受现有 PR。

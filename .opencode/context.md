@@ -298,3 +298,11 @@
 - 已通过验证：qexed_bench all --strict 11 STRICT_OK（%TEMP%\opencode\m31_bench.log）；qexed_play_world 45 tests；qexed_world_plugin 5；qexed_translate lib+protocol_legacy 21 等全绿；workspace check 0；v4-compat lib 14 + wasm_plugins 2（带 QEXED_V4_WASM_DIR）；新仓库 cargo check + release wasm 29；真实 26.1 GUI 联调证据在 E:\浅屿闲游\test_reports\2026-11-27\shots\（mc_xiangqi_menu.png、mc_xiangqi_game_start.png、mc_xiangqi_game_move.png、mc_xiangqi_lobby.png、mc_tictactoe_menu.png、mc_tictactoe_game2.png、mc_xiangqi_demo.mp4 1,546,667B）。
 - 工作树清单（未提交）：.opencode/{context,status,todo}.md、Cargo.lock、Cargo.toml、crates/plugin/qexed_plugin_api/src/bridge.rs、qexed_server/tests/process_events.rs、qexed_world_plugin/src/lib.rs+tests、qexed_play_world/{Cargo.toml,src/{codec,external_bridge,lib,nbt_chunk,registry,world,menus.rs},tests/multiworld.rs}、qexed_translate/{steps/legacy_play.rs,tests/protocol_legacy.rs}、plugins/v4-compat/{src/bridge.rs,src/lib.rs,src/plugins/mod.rs,tests/wasm_plugins.rs}、删除 plugins/v4（66 文件）；未跟踪 .opencode/docs/gtasa-windows-matching-analysis.md、crates/status/qexed_play_world/src/menus.rs（已跟踪？检查 git status）。
 - 下一步：等全量测试结果；审阅 diff；提交代码提交（T31.1.3+T31.4+M32 代码/测试/示例仓库文档引用）+ 文档提交（.opencode 状态 + M32 报告 + todo 勾选）；推送 origin/r1（不 force push）；重启 5 服；用 Qexed Doc Bot（App ID 6401059 / Client ID Iv23livUMdLeFqFEixg9，需找凭据）创建 PR 附兼容性图片与视频；可选遗留：多插件 join 并发传送、tictactoe 地下偏暗(改 void/flat)、velocity server 名 lobby vs lobby_1、skyblock Commands WARN。
+
+## 上下文检查点 #7（2026-12-27 05:59，交付完成）
+- 已提交并推送 origin/r1：代码 242166ad5（T31.1.3 宿主能力 + 翻译组件投影 + T31.4 删除 plugins/v4/测试文档引用）、文档 71900d9cb（.opencode 状态 + M32 分析报告 + readme）；随后本次 docs 更新（todo T31.3/PR #42、sync-issues SI-3）再提交文档提交。
+- 新仓库：qexed/qexed-example-demo-plugins main 0406b97（29 wasm，SDK/API MIT，根 MITNC 保留）；qexed-pumpkin-worldgen main 09b9427（代码）与 8ab89cd（README），已推送；qexed_r1 已删 plugins/v4。
+- 验证：cargo test --workspace -j 4 155 套件 0 failed；bench 11 STRICT_OK；5 服重启 ready；证据分支 Inotart/qexed m31-evidence 含 6 张截图 + mc_xiangqi_demo.mp4。
+- PR #42 已创建 https://github.com/qexed/qexed/pull/42（正文含概述/验证/图片视频链接/已知限制）；作者 Inotart（Qexed Doc Bot App 私钥未在本机找到，记 SI-3）。
+- 未完成/阻塞：T31.2 v4 服务端功能矩阵还原 pending；SI-1 Paper 插件 JVM 桥 blocked（S30.4.2 需用户决策）；SI-2 网易基岩直连 unverified；SI-3 Doc Bot PR 身份 blocked（需私钥）。
+- 可选遗留：多插件 join 并发传送最终落 PVP 大厅；tictactoe 负 y 地下偏暗（改 void/flat）；velocity 服务器名 lobby vs 插件配置 lobby_1；skyblock Commands WARN；M32 P0 引擎优化待启动。

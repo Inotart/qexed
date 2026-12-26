@@ -350,8 +350,8 @@
 - [x] S31.1.3: 接入 `qexed_server` / `qexed_play_world` 事件与命令路由，实测小游戏插件加载与运行（29 个 wasm 加载；`qexed_play_world` 45 tests、`qexed_world_plugin` 5、`qexed_translate` 全绿；26.1 真实 GUI 经 Velocity 实测中国象棋菜单/NPC/开局/棋盘/棋子/BossBar/走子 AI/右键实体选中/离开大厅，井字棋菜单/开局/棋盘/命令与右键棋盘落子；pumpkin 插件支持自定义维度回退，截图与游戏视频在 `E:\浅屿闲游\test_reports\2026-11-27\shots\`）
 ### T31.2: v4 服务端功能对照还原与矩阵 | status: pending
 - [ ] S31.2.1: 输出 v4 vs r1 功能矩阵，还原缺失的服务端功能（命令/权限/经济/占位符/NPC/实体/背包/合成熔炉附魔/世界编辑/红石等）
-### T31.3: 全量验证与 PR | status: pending
-- [ ] S31.3.1: `cargo check/test --workspace`、`qexed_bench all --strict`、5 服实测、代码/文档分离提交并创建 PR
+### T31.3: 全量验证与 PR | status: completed
+- [x] S31.3.1: `cargo check/test --workspace`、`qexed_bench all --strict`、5 服实测、代码/文档分离提交并创建 PR #42（https://github.com/qexed/qexed/pull/42，含截图与游戏视频链接；注：本机未找到 Qexed Doc Bot App 私钥，PR 由 Inotart 账号创建，见 `.opencode/sync-issues.md` SI-3）
 
 ### T31.4: 示例/玩法插件独立仓库与 SDK MIT 许可 | status: completed
 - [x] S31.4.1: 将 `qexed_r1/plugins/v4`（`qexed_plugin_sdk` + 29 个示例/玩法教学插件）整理迁出到 `qexed/qexed-example-demo-plugins`（commit `0406b97`，已推送 main，29 个 wasm 构建通过），随仓库 vendored `qexed_plugin_api` 并给 SDK/API 独立 MIT `LICENSE` 与 Cargo `license = "MIT"`（仓库根既有 MITNC 许可保持不变）

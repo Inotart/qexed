@@ -278,3 +278,7 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - 全量验证：cargo test --workspace -j 4（带 QEXED_TEST_PROCESS_CHUNK_BIN 与 QEXED_V4_WASM_DIR）155 套件 0 failed（%TEMP%\opencode\m31_workspace_test3.log）；qexed_bench all --strict 11 项 STRICT_OK（%TEMP%\opencode\m31_bench.log）；cargo check --workspace --all-targets 0 error；plugins/v4-compat lib 14 passed/5 ignored、wasm_plugins 2 passed（带 env）且缺 wasm 优雅跳过（无 env）。首次全量测试因 rustc LLVM OOM 损坏 rlib，已 cargo clean -p ... 后重跑通过。
 - T31.4 示例仓库：https://github.com/qexed/qexed-example-demo-plugins main  406b97 已推送（31 成员 workspace，29 wasm，根 MITNC 保留，qexed_plugin_sdk/qexed_plugin_api 独立 MIT LICENSE + Cargo license=MIT）；qexed_r1 移除 plugins/v4 并更新引用；qexed-pumpkin-worldgen 源码自定义维度回退修改与 release exe 见其仓库（待同步提交）。
 - 遗留风险（不阻断本阶段）：多插件 on-join 各自 Teleport/OpenMenu 导致连续切维度并最终落 PVP 大厅；tictactoe 场景位于 y=-52 地下偏暗（自定义维度回退 overworld 地形）；skyblock 插件 Commands 解码 WARN；Velocity server 名为 lobby 而插件配置 lobby_server="lobby_1"；未实测全部 20 个游戏玩法；T31.2/T31.3（PR）与 S30.4.2（Paper 插件 JVM 桥）仍未完成。
+
+## 最终交付状态（2026-12-27 05:59）
+- PR #42: https://github.com/qexed/qexed/pull/42（Inotart 账号创建；Qexed Doc Bot 私钥缺失见 SI-3）；origin/r1 代码 242166ad5 + 文档 71900d9cb（随后文档补充提交）。
+- 示例仓库 qexed/qexed-example-demo-plugins 0406b97；qexed/qexed-pumpkin-worldgen 09b9427 + 8ab89cd；5 服 stack_ctl.py start --engine qexed 全部 ready。
