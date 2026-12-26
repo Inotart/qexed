@@ -1,0 +1,40 @@
+name: QQ 群通知 · PR 合并
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [r1]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qq-notify-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: qqbot-pr-message
+      deployment: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+
+      - name: 发送 Markdown 主动消息到 QQ 群
+        env:
+          QQ_APP_ID: ${{ secrets.QQ_APP_ID }}
+          QQ_CLIENT_SECRET: ${{ secrets.QQ_CLIENT_SECRET }}
+          QQ_GROUP_OPENID: ${{ secrets.QQ_GROUP_OPENID }}
+          # 订阅源 + 条目：标题即订阅的仓库，正文只描述这条变更，不带动作宣告
+          QQ_MD_CONTENT: |
+            ## ${{ github.repository }}
+            - ${{ github.event.pull_request.title }}
+            - #${{ github.event.pull_request.number }} · ${{ github.event.pull_request.user.login }} · ${{ github.event.pull_request.base.ref }}
+            - [查看详情](${{ github.event.pull_request.html_url }})
+        run: sh scripts/qq_group_md.sh
