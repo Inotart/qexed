@@ -175,6 +175,22 @@ impl VanillaChunkSource {
         *self.hook.write().unwrap_or_else(|err| err.into_inner()) = None;
     }
 
+    /// 已惰性创建的维度生成器键（只读诊断，供测试验证按维度隔离缓存）。
+    pub fn cached_dimensions(&self) -> Vec<String> {
+        let Ok(state) = self.state() else {
+            return Vec::new();
+        };
+        let mut dims: Vec<String> = state
+            .worlds
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        dims.sort();
+        dims
+    }
+
     /// 解码 `ChunkSource` 输出的 26.4.1 命名 NBT 载荷。
     pub fn decode_chunk_nbt(bytes: &[u8]) -> Result<Tag, String> {
         let (_, tag) = qexed_nbt::from_slice(bytes).map_err(|err| format!("decode chunk NBT: {err}"))?;
@@ -216,6 +232,10 @@ impl VanillaChunkSource {
     }
 
     /// 按维度取（或惰性创建）世界生成器并在同一把锁内执行生成。
+    ///
+    /// 未在原版数据包中注册的自定义维度（如 `qexed:xiangqi_lobby`）回退使用
+    /// `minecraft:overworld` 生成器，但缓存仍按请求维度键隔离，使不同自定义维度
+    /// 的插件方块编辑互不串扰。
     fn with_world<R>(
         &self,
         dimension: &str,
@@ -225,14 +245,26 @@ impl VanillaChunkSource {
         let dimension = Self::normalize_dimension(dimension);
         let mut worlds = state.worlds.lock().unwrap_or_else(|err| err.into_inner());
         if !worlds.contains_key(&dimension) {
-            let world = World::new(
+            let world = match World::new(
                 state.data,
                 &state.parsed,
                 self.config.seed,
                 &self.config.preset,
                 &dimension,
-            )
-            .map_err(|err| format!("init vanilla world `{dimension}`: {err}"))?;
+            ) {
+                Ok(world) => world,
+                Err(err) if Self::is_custom_dimension(&dimension) => World::new(
+                    state.data,
+                    &state.parsed,
+                    self.config.seed,
+                    &self.config.preset,
+                    DEFAULT_DIMENSION,
+                )
+                .map_err(|fallback| {
+                    format!("init vanilla world `{dimension}`: {err}; fallback overworld: {fallback}")
+                })?,
+                Err(err) => return Err(format!("init vanilla world `{dimension}`: {err}")),
+            };
             worlds.insert(dimension.clone(), world);
         }
         let world = worlds
@@ -240,6 +272,13 @@ impl VanillaChunkSource {
             .expect("world was inserted immediately above");
         self.apply_hook(world);
         f(world, state.data)
+    }
+
+    fn is_custom_dimension(dimension: &str) -> bool {
+        !matches!(
+            dimension,
+            "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
+        )
     }
 
     fn apply_hook(&self, world: &mut World<'_>) {
@@ -307,13 +346,30 @@ impl ChunkSource for VanillaChunkSource {
         worlds
     }
 
-    /// 是否支持指定维度（短名按 `minecraft:` 规范化）。
+    /// 是否支持指定维度：原版三维度/配置默认维度，或合法 `namespace:path` 自定义维度。
     fn supports_dimension(&self, dimension: &str) -> bool {
-        let dimension = Self::normalize_dimension(dimension);
-        self.worlds()
-            .iter()
-            .any(|world| world.dimension == dimension)
+        let raw = dimension.trim();
+        let normalized = Self::normalize_dimension(raw);
+        if self.worlds().iter().any(|world| world.dimension == normalized) {
+            return true;
+        }
+        // 短名仅允许原版维度；自定义维度必须显式给出 `namespace:path`。
+        raw.contains(':') && is_valid_dimension_key(&normalized)
     }
+}
+
+/// 合法资源位置键 `namespace:path`（小写字母/数字/`_`/`-`/`.`/`/`）。
+fn is_valid_dimension_key(dimension: &str) -> bool {
+    let Some((namespace, path)) = dimension.split_once(':') else {
+        return false;
+    };
+    if namespace.is_empty() || path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    let valid = |ch: char| {
+        ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-' | '.' | '/')
+    };
+    namespace.chars().all(valid) && path.chars().all(valid)
 }
 
 /// 默认原版世界生成插件（`qexed.world.vanilla`）。

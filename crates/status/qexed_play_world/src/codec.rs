@@ -30,6 +30,7 @@ pub const PACKET_PLAYER_INFO_UPDATE: &str = "minecraft:player_info_update";
 pub const PACKET_PLAYER_POSITION: &str = "minecraft:player_position";
 pub const PACKET_RESPAWN: &str = "minecraft:respawn";
 pub const PACKET_SET_CURSOR_ITEM: &str = "minecraft:set_cursor_item";
+pub const PACKET_SET_ACTION_BAR_TEXT: &str = "minecraft:set_action_bar_text";
 pub const PACKET_SET_DEFAULT_SPAWN_POSITION: &str = "minecraft:set_default_spawn_position";
 pub const PACKET_SET_EXPERIENCE: &str = "minecraft:set_experience";
 pub const PACKET_SET_HEALTH: &str = "minecraft:set_health";
@@ -38,8 +39,18 @@ pub const PACKET_SET_TIME: &str = "minecraft:set_time";
 pub const PACKET_SET_CHUNK_CACHE_CENTER: &str = "minecraft:set_chunk_cache_center";
 pub const PACKET_SET_CHUNK_CACHE_RADIUS: &str = "minecraft:set_chunk_cache_radius";
 pub const PACKET_SYSTEM_CHAT: &str = "minecraft:system_chat";
+pub const PACKET_ADD_ENTITY: &str = "minecraft:add_entity";
+pub const PACKET_BOSS_EVENT: &str = "minecraft:boss_event";
+pub const PACKET_CONTAINER_CLOSE: &str = "minecraft:container_close";
+pub const PACKET_OPEN_SCREEN: &str = "minecraft:open_screen";
+pub const PACKET_PLAYER_INFO_REMOVE: &str = "minecraft:player_info_remove";
+pub const PACKET_REMOVE_ENTITIES: &str = "minecraft:remove_entities";
+pub const PACKET_SET_ENTITY_DATA: &str = "minecraft:set_entity_data";
+pub const PACKET_TELEPORT_ENTITY: &str = "minecraft:teleport_entity";
+pub const PACKET_TRANSFER: &str = "minecraft:transfer";
 
 pub const SERVERBOUND_CHANGE_GAME_MODE: i32 = 5;
+pub const SERVERBOUND_ATTACK: i32 = 1;
 pub const SERVERBOUND_CHAT_COMMAND: i32 = 7;
 pub const SERVERBOUND_CHAT_COMMAND_SIGNED: i32 = 8;
 pub const SERVERBOUND_CHAT: i32 = 9;
@@ -47,8 +58,10 @@ pub const SERVERBOUND_CHAT_ACK: i32 = 6;
 pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
 pub const SERVERBOUND_CLIENT_COMMAND: i32 = 12;
 pub const SERVERBOUND_CONTAINER_CLICK: i32 = 18;
+pub const SERVERBOUND_CONTAINER_CLOSE: i32 = 19;
 /// 779 Play Serverbound `minecraft:custom_payload` 的包 ID（1.20.2+ 为 22）。
 pub const SERVERBOUND_CUSTOM_PAYLOAD: i32 = 22;
+pub const SERVERBOUND_INTERACT: i32 = 26;
 pub const SERVERBOUND_KEEP_ALIVE: i32 = 28;
 pub const SERVERBOUND_MOVE_PLAYER_POS: i32 = 30;
 pub const SERVERBOUND_MOVE_PLAYER_POS_ROT: i32 = 31;
@@ -777,6 +790,427 @@ pub fn split_inbound(frame: &BytesMut) -> Option<(i32, &[u8])> {
     Some((id, &frame[pos..]))
 }
 
+// ── 26.4.1 菜单 / 实体 / BossBar / 跨服 载荷（均以官方 STREAM_CODEC 探针为基准）──
+
+fn write_nbt_string(out: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(u16::MAX as usize);
+    out.extend_from_slice(&(len as u16).to_be_bytes());
+    out.extend_from_slice(&bytes[..len]);
+}
+
+fn write_nbt_tag_string(out: &mut Vec<u8>, name: &str, value: &str) {
+    out.push(0x08);
+    write_nbt_string(out, name);
+    write_nbt_string(out, value);
+}
+
+fn write_nbt_tag_byte(out: &mut Vec<u8>, name: &str, value: bool) {
+    out.push(0x01);
+    write_nbt_string(out, name);
+    out.push(u8::from(value));
+}
+
+/// 把 JSON 文本组件（插件 `display_name`，如 `{"text":"入口","color":"gold","bold":true}`）
+/// 转为 26.4.1 网络组件 NBT；非 JSON 文本按字面量 TAG_String 编码（同 `Component.literal`）。
+pub fn component_from_display_name(text: &str) -> Vec<u8> {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return component_literal(text);
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return component_literal(text);
+    };
+    match value {
+        serde_json::Value::String(s) => component_literal(&s),
+        serde_json::Value::Object(_) => {
+            let mut out = Vec::new();
+            write_component_compound(&mut out, &value);
+            out
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::new();
+            out.push(0x0a); // 根复合标签：extra = [...]
+            out.push(0x09);
+            write_nbt_string(&mut out, "extra");
+            out.push(0x0a);
+            out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+            for item in &items {
+                write_component_compound_body(&mut out, item);
+            }
+            out.push(0x00);
+            out
+        }
+        _ => component_literal(text),
+    }
+}
+
+fn write_component_compound(out: &mut Vec<u8>, value: &serde_json::Value) {
+    out.push(0x0a);
+    write_component_compound_body(out, value);
+    out.push(0x00);
+}
+
+fn write_component_compound_body(out: &mut Vec<u8>, value: &serde_json::Value) {
+    let serde_json::Value::Object(map) = value else {
+        write_nbt_tag_string(out, "text", &json_scalar_text(value));
+        return;
+    };
+    for key in [
+        "color",
+        "text",
+        "translate",
+        "bold",
+        "italic",
+        "underlined",
+        "strikethrough",
+        "obfuscated",
+    ] {
+        let Some(field) = map.get(key) else {
+            continue;
+        };
+        match key {
+            "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated" => {
+                if let Some(flag) = field.as_bool() {
+                    write_nbt_tag_byte(out, key, flag);
+                }
+            }
+            _ => {
+                if let Some(text) = field.as_str() {
+                    write_nbt_tag_string(out, key, text);
+                } else if field.is_number() || field.is_boolean() {
+                    write_nbt_tag_string(out, key, &json_scalar_text(field));
+                }
+            }
+        }
+    }
+    if let Some(serde_json::Value::Array(extra)) = map.get("extra") {
+        if !extra.is_empty() {
+            out.push(0x09);
+            write_nbt_string(out, "extra");
+            out.push(0x0a);
+            out.extend_from_slice(&(extra.len() as i32).to_be_bytes());
+            for item in extra {
+                write_component_compound_body(out, item);
+            }
+        }
+    }
+}
+
+fn json_scalar_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 26.4.1 `SynchedEntityData.DataValue` 序列化器 ID（`EntityDataSerializers` 注册顺序）。
+pub const ENTITY_DATA_BYTE: i32 = 0;
+pub const ENTITY_DATA_INT: i32 = 1;
+pub const ENTITY_DATA_STRING: i32 = 4;
+pub const ENTITY_DATA_COMPONENT: i32 = 5;
+pub const ENTITY_DATA_OPTIONAL_COMPONENT: i32 = 6;
+pub const ENTITY_DATA_BOOLEAN: i32 = 8;
+
+/// `ClientboundSetEntityDataPacket`：entityId VarInt + 若干 `(index u8, serializer VarInt, value)` + 0xff。
+pub fn set_entity_data_payload(entity_id: i32, values: &[(u8, i32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    write_varint(&mut out, entity_id);
+    for (index, serializer, value) in values {
+        out.push(*index);
+        write_varint(&mut out, *serializer);
+        out.extend_from_slice(value);
+    }
+    out.push(0xff);
+    out
+}
+
+/// 实体自定义名称（index=2 OPTIONAL_COMPONENT）+ 可见（index=3 BOOLEAN）+ 终止符。
+pub fn entity_custom_name_payload(entity_id: i32, display_name: &str) -> Vec<u8> {
+    let mut optional = Vec::with_capacity(1 + display_name.len() + 8);
+    optional.push(0x01); // Optional.present
+    optional.extend_from_slice(&component_from_display_name(display_name));
+    set_entity_data_payload(
+        entity_id,
+        &[
+            (2, ENTITY_DATA_OPTIONAL_COMPONENT, optional),
+            (3, ENTITY_DATA_BOOLEAN, vec![0x01]),
+        ],
+    )
+}
+
+/// `Mth.packDegrees`：`(int)(deg * 256 / 360)` 取低 8 位。
+pub fn pack_degrees(degrees: f32) -> u8 {
+    (degrees * 256.0 / 360.0) as i32 as u8
+}
+
+/// `ClientboundAddEntityPacket`（26.4.1）：
+/// id VarInt + uuid 16 + type VarInt + x/y/z 3×f64 + movement LP Vec3(0 单字节) +
+/// xRot u8 + yRot u8 + yHeadRot u8 + data VarInt。
+#[allow(clippy::too_many_arguments)]
+pub fn add_entity_payload(
+    entity_id: i32,
+    uuid: &[u8; 16],
+    type_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    head_yaw: f32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    write_varint(&mut out, entity_id);
+    out.extend_from_slice(uuid);
+    write_varint(&mut out, type_id);
+    out.extend_from_slice(&x.to_bits().to_be_bytes());
+    out.extend_from_slice(&y.to_bits().to_be_bytes());
+    out.extend_from_slice(&z.to_bits().to_be_bytes());
+    out.push(0x00); // movement Vec3(0,0,0) 的 LP_STREAM_CODEC（单字节回退）
+    out.push(pack_degrees(pitch));
+    out.push(pack_degrees(yaw));
+    out.push(pack_degrees(head_yaw));
+    write_varint(&mut out, 0); // data
+    out
+}
+
+/// `ClientboundRemoveEntitiesPacket`：VarInt count + 每个 entityId VarInt。
+pub fn remove_entities_payload(entity_ids: &[i32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + entity_ids.len() * 2);
+    write_varint(&mut out, entity_ids.len() as i32);
+    for &id in entity_ids {
+        write_varint(&mut out, id);
+    }
+    out
+}
+
+/// `ClientboundTeleportEntityPacket`（26.4.1）：
+/// entityId VarInt + PositionMoveRotation(3×f64 pos + 3×f64 delta + f32 yRot + f32 xRot) +
+/// Relative 位集 int32 BE(0) + onGround bool。
+#[allow(clippy::too_many_arguments)]
+pub fn teleport_entity_payload(
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(62);
+    write_varint(&mut out, entity_id);
+    for value in [x, y, z, 0.0, 0.0, 0.0] {
+        out.extend_from_slice(&value.to_bits().to_be_bytes());
+    }
+    out.extend_from_slice(&yaw.to_bits().to_be_bytes());
+    out.extend_from_slice(&pitch.to_bits().to_be_bytes());
+    out.extend_from_slice(&0_u32.to_be_bytes()); // Relative.SET_STREAM_CODEC(空集)
+    out.push(u8::from(on_ground));
+    out
+}
+
+/// 字符串键 → 稳定的 16 字节 UUID（两个 FNV-1a 64 位哈希）。
+pub fn stable_uuid_bytes(key: &str) -> [u8; 16] {
+    fn fnv1a(seed: u64, bytes: &[u8]) -> u64 {
+        let mut hash = seed;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let high = fnv1a(0xcbf2_9ce4_8422_2325, key.as_bytes());
+    let low = fnv1a(0x8422_2325_cbf2_9ce4, key.as_bytes());
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&high.to_be_bytes());
+    out[8..].copy_from_slice(&low.to_be_bytes());
+    out
+}
+
+/// BossBar 颜色名称 → 26.4.1 `BossBarColor` 序号
+/// （PINK, BLUE, RED, GREEN, YELLOW, PURPLE, WHITE）。
+pub fn boss_bar_color_id(color: &str) -> i32 {
+    match color.trim().to_ascii_lowercase().as_str() {
+        "pink" => 0,
+        "blue" => 1,
+        "green" => 3,
+        "yellow" => 4,
+        "purple" => 5,
+        "white" => 6,
+        _ => 2, // red 为 v4 默认
+    }
+}
+
+/// BossBar 样式名称 → `BossBarOverlay` 序号（PROGRESS, NOTCHED_6, NOTCHED_10, NOTCHED_12, NOTCHED_20）。
+pub fn boss_bar_overlay_id(overlay: &str) -> i32 {
+    match overlay.trim().to_ascii_lowercase().as_str() {
+        "notched_6" => 1,
+        "notched_10" => 2,
+        "notched_12" => 3,
+        "notched_20" => 4,
+        _ => 0, // progress
+    }
+}
+
+/// `ClientboundBossEventPacket` ADD：uuid + action VarInt(0) + title Component +
+/// progress f32 BE + color VarInt + overlay VarInt + flags u8(0)。
+pub fn boss_event_add_payload(
+    uuid: &[u8; 16],
+    title: &str,
+    progress: f32,
+    color: &str,
+    overlay: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40);
+    out.extend_from_slice(uuid);
+    write_varint(&mut out, 0); // ADD
+    out.extend_from_slice(&component_literal(title));
+    out.extend_from_slice(&progress.clamp(0.0, 1.0).to_bits().to_be_bytes());
+    write_varint(&mut out, boss_bar_color_id(color));
+    write_varint(&mut out, boss_bar_overlay_id(overlay));
+    out.push(0); // flags: darken=false, play_boss_music=false, create_world_fog=false
+    out
+}
+
+/// `ClientboundBossEventPacket` REMOVE：uuid + action VarInt(1)。
+pub fn boss_event_remove_payload(uuid: &[u8; 16]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.extend_from_slice(uuid);
+    write_varint(&mut out, 1); // REMOVE
+    out
+}
+
+/// `ClientboundPlayerInfoRemovePacket`：VarInt count + N×16B UUID。
+pub fn player_info_remove_payload(uuids: &[[u8; 16]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + uuids.len() * 16);
+    write_varint(&mut out, uuids.len() as i32);
+    for uuid in uuids {
+        out.extend_from_slice(uuid);
+    }
+    out
+}
+
+/// `ClientboundTransferPacket`：host String + port VarInt（1.20.5+ 跨服重定向）。
+pub fn transfer_payload(host: &str, port: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(host.len() + 8);
+    write_string(&mut out, host);
+    write_varint(&mut out, i32::from(port));
+    out
+}
+
+/// 动作栏文本 `ClientboundSetActionBarTextPacket`：Component NBT。
+pub fn set_action_bar_text_payload(text: &str) -> Vec<u8> {
+    component_literal(text)
+}
+
+/// `ClientboundOpenScreenPacket`：window_id VarInt + menu_type VarInt + title Component。
+pub fn open_screen_payload(window_id: i32, menu_type: i32, title: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10 + title.len());
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, menu_type);
+    out.extend_from_slice(&component_literal(title));
+    out
+}
+
+/// `ClientboundContainerClosePacket`：window_id VarInt。
+pub fn container_close_payload(window_id: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    write_varint(&mut out, window_id);
+    out
+}
+
+/// 菜单槽位物品：带 `qexed_menu_item` CustomData、可选 ItemName 与 Lore 组件补丁。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MenuItemStack {
+    pub item_id: u32,
+    pub count: i32,
+    pub custom_id: String,
+    pub name: String,
+    pub lore: Vec<String>,
+}
+
+impl MenuItemStack {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.item_id == 0 || self.count <= 0
+    }
+}
+
+/// 写 `ItemStack.OPTIONAL_STREAM_CODEC`（组件补丁按 ID 升序：custom_data=0、item_name=9、lore=11）。
+pub fn write_menu_item_stack(out: &mut Vec<u8>, stack: &MenuItemStack) {
+    if stack.is_empty() {
+        write_varint(out, 0);
+        return;
+    }
+    write_varint(out, stack.count);
+    write_varint(out, stack.item_id as i32);
+    let mut components = Vec::new();
+    let mut count = 0i32;
+    if !stack.custom_id.trim().is_empty() {
+        components.push(0x00); // CustomData 组件 ID 0
+        components.push(0x0a); // TAG_Compound（26.4.1 writeAnyTag 单字节标签类型）
+        write_nbt_tag_string(&mut components, "qexed_menu_item", stack.custom_id.trim());
+        components.push(0x00); // TAG_End
+        count += 1;
+    }
+    let name = stack.name.trim();
+    if !name.is_empty() {
+        components.push(0x09); // ItemName 组件 ID 9
+        components.extend_from_slice(&component_literal(name));
+        count += 1;
+    }
+    if !stack.lore.is_empty() {
+        components.push(0x0b); // Lore 组件 ID 11
+        write_varint(&mut components, stack.lore.len() as i32);
+        for line in &stack.lore {
+            components.extend_from_slice(&component_literal(line));
+        }
+        count += 1;
+    }
+    // DataComponentPatch：present_count VarInt + removed_count VarInt + 各组件条目。
+    write_varint(out, count);
+    write_varint(out, 0);
+    out.extend_from_slice(&components);
+}
+
+/// 通用窗口 `ClientboundContainerSetContentPacket`：window_id + state_id + VarInt count + 槽位栈 + carried。
+pub fn container_set_content_menu_payload(
+    window_id: i32,
+    state_id: i32,
+    slots: &[MenuItemStack],
+    carried: &MenuItemStack,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + slots.len() * 16);
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, state_id);
+    write_varint(&mut out, slots.len() as i32);
+    for slot in slots {
+        write_menu_item_stack(&mut out, slot);
+    }
+    write_menu_item_stack(&mut out, carried);
+    out
+}
+
+/// 任意窗口 `ClientboundContainerSetSlotPacket`：window_id + state_id + slot i16 BE + ItemStack。
+pub fn container_set_slot_payload_for(
+    window_id: i32,
+    state_id: i32,
+    slot: i16,
+    stack: &MenuItemStack,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, state_id);
+    out.extend_from_slice(&slot.to_be_bytes());
+    write_menu_item_stack(&mut out, stack);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,5 +1381,127 @@ mod tests {
         assert_eq!(rest, data.as_slice());
         assert_eq!(payload[0], BUNGEECORD_CHANNEL_MODERN.len() as u8); // 15 单字节 VarInt
         assert_eq!(&payload[1..16], BUNGEECORD_CHANNEL_MODERN.as_bytes());
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|v| format!("{v:02x}")).collect()
+    }
+
+    #[test]
+    fn menu_and_entity_payloads_match_official_26_4_1_codec_probes() {
+        // Probe3/6: OpenScreen(window 2, generic_9x1, Component.literal("Xiangqi"))
+        assert_eq!(
+            hex(&open_screen_payload(2, 0, "Xiangqi")),
+            "02000800075869616e677169"
+        );
+        assert_eq!(hex(&container_close_payload(2)), "02");
+        // Probe3: ContainerSetSlot(-1, 0, -1, EMPTY)
+        assert_eq!(
+            hex(&container_set_slot_payload_for(-1, 0, -1, &MenuItemStack::empty())),
+            "ffffffff0f00ffff00"
+        );
+        // Probe6 stack_all: CustomData(qexed_menu_item=minecraft:paper) + ItemName("Hello") + Lore(["L1"])
+        let named = MenuItemStack {
+            item_id: 1169,
+            count: 1,
+            custom_id: "minecraft:paper".to_string(),
+            name: "Hello".to_string(),
+            lore: vec!["L1".to_string()],
+        };
+        let mut stack = Vec::new();
+        write_menu_item_stack(&mut stack, &named);
+        assert_eq!(
+            hex(&stack),
+            "0191090300000a08000f71657865645f6d656e755f6974656d000f6d696e6563726166743a7061706572000908000548656c6c6f0b010800024c31"
+        );
+        // Probe: ContainerSetContent(window 2, state 0, 9 slots 首槽 named、其余空、carried 空)
+        let mut slots = vec![MenuItemStack::empty(); 9];
+        slots[0] = named.clone();
+        let content = container_set_content_menu_payload(2, 0, &slots, &MenuItemStack::empty());
+        let mut expected = String::from("020009");
+        expected.push_str(&hex(&stack));
+        for _ in 1..9 {
+            expected.push_str("00");
+        }
+        expected.push_str("00");
+        assert_eq!(hex(&content), expected);
+
+        // Probe3: SetEntityData(42, custom_name "NpcName" present, visible true)
+        assert_eq!(
+            hex(&entity_custom_name_payload(42, "NpcName")),
+            "2a0206010800074e70634e616d65030801ff"
+        );
+        // Probe7: 带样式的组件（color=gold, bold=true）
+        assert_eq!(
+            hex(&component_from_display_name(
+                r#"{"text":"Gold","color":"gold","bold":true}"#
+            )),
+            "0a080005636f6c6f720004676f6c64080004746578740004476f6c64010004626f6c640100"
+        );
+        // Probe7: SetEntityData 带 Compound 组件
+        assert_eq!(
+            hex(&entity_custom_name_payload(
+                42,
+                r#"{"text":"Gold","color":"gold","bold":true}"#
+            )),
+            "2a0206010a080005636f6c6f720004676f6c64080004746578740004476f6c64010004626f6c640100030801ff"
+        );
+
+        // Probe3: AddEntity(42, uuid, 1.5, 64.0, 2.5, xRot=180, yRot=0, villager, data 0, headYaw=180)
+        let uuid: [u8; 16] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ];
+        assert_eq!(
+            hex(&add_entity_payload(42, &uuid, 145, 1.5, 64.0, 2.5, 0.0, 180.0, 180.0)),
+            "2a00112233445566778899aabbccddeeff91013ff8000000000000405000000000000040040000000000000080008000"
+        );
+        // Probe6: yaw=180, headYaw=180
+        assert_eq!(
+            hex(&add_entity_payload(
+                42,
+                &[0u8; 16],
+                145,
+                1.5,
+                64.0,
+                2.5,
+                180.0,
+                0.0,
+                180.0
+            )),
+            "2a0000000000000000000000000000000091013ff8000000000000405000000000000040040000000000000000808000"
+        );
+        // Probe3/7: RemoveEntities / TeleportEntity / BossBar / PlayerInfoRemove
+        assert_eq!(hex(&remove_entities_payload(&[42])), "012a");
+        assert_eq!(
+            hex(&teleport_entity_payload(42, 1.5, 64.0, 2.5, 0.0, 0.0, true)),
+            "2a3ff80000000000004050000000000000400400000000000000000000000000000000000000000000000000000000000000000000000000000000000001"
+        );
+        // Probe3 teleport with yRot=90 xRot=10 (对所有接口参数做一次换算校验)
+        assert_eq!(
+            hex(&teleport_entity_payload(42, 1.5, 65.0, 2.5, 90.0, 10.0, true)),
+            "2a3ff80000000000004050400000000000400400000000000000000000000000000000000000000000000000000000000042b40000412000000000000001"
+        );
+        assert_eq!(
+            hex(&boss_event_add_payload(&uuid, "Boss", 1.0, "red", "notched_10")),
+            "00112233445566778899aabbccddeeff00080004426f73733f800000020200"
+        );
+        assert_eq!(
+            hex(&boss_event_add_payload(&[0u8; 16], "Boss", 1.0, "red", "progress")),
+            "0000000000000000000000000000000000080004426f73733f800000020000"
+        );
+        assert_eq!(
+            hex(&boss_event_remove_payload(&uuid)),
+            "00112233445566778899aabbccddeeff01"
+        );
+        assert_eq!(
+            hex(&player_info_remove_payload(&[uuid])),
+            "0100112233445566778899aabbccddeeff"
+        );
+        assert_eq!(hex(&set_action_bar_text_payload("bar")), "080003626172");
+        assert_eq!(
+            hex(&transfer_payload("127.0.0.1", 25566)),
+            "093132372e302e302e31dec701"
+        );
     }
 }

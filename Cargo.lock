@@ -1296,7 +1296,10 @@ dependencies = [
  "qexed_status",
  "qexed_world",
  "qexed_world_plugin",
+ "serde",
+ "serde_json",
  "tokio",
+ "toml_edit",
  "uuid",
 ]
 

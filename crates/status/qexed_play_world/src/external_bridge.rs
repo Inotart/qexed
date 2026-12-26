@@ -18,6 +18,28 @@ struct Bridge {
 
 static BRIDGE: OnceLock<Mutex<Option<Bridge>>> = OnceLock::new();
 
+#[cfg(test)]
+static TEST_HANDLER: OnceLock<
+    Mutex<Option<std::sync::Arc<dyn Fn(ExternalEvent) -> Vec<ExternalAction> + Send + Sync>>>,
+> = OnceLock::new();
+
+/// 仅单元测试用的事件注入：绕过跨进程桥接直接返回插件动作。
+#[cfg(test)]
+pub fn install_test_handler(
+    handler: impl Fn(ExternalEvent) -> Vec<ExternalAction> + Send + Sync + 'static,
+) {
+    let slot = TEST_HANDLER.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(std::sync::Arc::new(handler));
+}
+
+#[cfg(test)]
+pub fn clear_test_handler() {
+    if let Some(slot) = TEST_HANDLER.get() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 fn slot() -> &'static Mutex<Option<Bridge>> {
     BRIDGE.get_or_init(|| Mutex::new(None))
 }
@@ -49,6 +71,14 @@ pub fn uninstall() {
 
 /// 是否安装了外部事件桥接。
 pub fn has_sink() -> bool {
+    #[cfg(test)]
+    if TEST_HANDLER
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .is_some_and(|guard| guard.is_some())
+    {
+        return true;
+    }
     slot()
         .lock()
         .ok()
@@ -64,6 +94,16 @@ pub fn dispatch(event: ExternalEvent) -> Vec<ExternalAction> {
 pub fn dispatch_batch(events: Vec<ExternalEvent>) -> Vec<ExternalAction> {
     if events.is_empty() {
         return Vec::new();
+    }
+    #[cfg(test)]
+    {
+        let handler = TEST_HANDLER
+            .get()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|guard| guard.clone());
+        if let Some(handler) = handler {
+            return events.into_iter().flat_map(|event| handler(event)).collect();
+        }
     }
     let bridge = slot().lock().ok().and_then(|guard| {
         guard.as_ref().map(|b| (b.core.clone(), b.service.clone()))

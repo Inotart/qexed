@@ -147,16 +147,21 @@ fn dimension_command_switches_dims_and_respawns_client() {
     assert!(respawn_frames(&repeat).is_empty());
     assert!(system_text(&repeat).contains("当前已在维度"));
 
-    // 未注册/不支持的维度与非法名称被拒绝，不改变当前维度。
-    let unsupported = world.handle_inbound_for(&alice, &command("/dimension acme:arena"));
-    assert!(system_text(&unsupported).contains("不支持"));
-    assert_eq!(world.dimension_of(&alice).as_deref(), Some(OVERWORLD));
+    // 合法自定义维度可切换；非法名称被拒绝且不改变当前维度。
+    let custom = world.handle_inbound_for(&alice, &command("/dimension acme:arena"));
+    assert_eq!(
+        respawn_frames(&custom),
+        vec![(0, "acme:arena".to_string())]
+    );
+    assert_eq!(world.dimension_of(&alice).as_deref(), Some("acme:arena"));
     let invalid = world.handle_inbound_for(&alice, &command("/dimension nope"));
     assert!(system_text(&invalid).contains("用法"));
-    assert!(!world
-        .switch_dimension_for(&alice, "acme:arena")
-        .iter()
-        .any(|(name, _)| *name == PACKET_RESPAWN));
+    assert_eq!(world.dimension_of(&alice).as_deref(), Some("acme:arena"));
+    let back_overworld = world.handle_inbound_for(&alice, &command("/dimension overworld"));
+    assert_eq!(
+        respawn_frames(&back_overworld),
+        vec![(0, OVERWORLD.to_string())]
+    );
     let _ = manager.shutdown();
 }
 

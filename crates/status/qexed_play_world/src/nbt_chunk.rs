@@ -187,6 +187,28 @@ impl ChunkData {
         true
     }
 
+    /// 批量修改方块并只重算一次高度图；返回每个编辑是否真正发生变化。
+    pub fn set_blocks(&mut self, edits: &[(i32, i32, i32, u32)]) -> Vec<bool> {
+        let mut changed = Vec::with_capacity(edits.len());
+        for &(lx, y, lz, state_id) in edits {
+            let Some(idx) = chunk_index(lx, y, lz) else {
+                changed.push(false);
+                continue;
+            };
+            if self.blocks[idx] == state_id {
+                changed.push(false);
+                continue;
+            }
+            self.blocks[idx] = state_id;
+            self.dirty = true;
+            changed.push(true);
+        }
+        if changed.iter().any(|c| *c) {
+            self.recompute_heightmaps();
+        }
+        changed
+    }
+
     fn recompute_heightmaps(&mut self) {
         let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
         let per_long = 64 / bits as usize;

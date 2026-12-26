@@ -64,6 +64,7 @@ pub struct PluginManager {
     initialized: Mutex<bool>,
     path: std::path::PathBuf,
     services: Arc<host::PluginHostServices>,
+    bridge_state: Arc<crate::bridge::BridgeState>,
 }
 
 impl PluginManager {
@@ -83,7 +84,13 @@ impl PluginManager {
             initialized: Mutex::new(false),
             path: path.as_ref().to_path_buf(),
             services,
+            bridge_state: Arc::new(crate::bridge::BridgeState::default()),
         }
+    }
+
+    /// 进程插件生命周期内共享的桥接状态（世界编辑/实体控制排队，跨批持久化）。
+    pub fn bridge_state(&self) -> Arc<crate::bridge::BridgeState> {
+        self.bridge_state.clone()
     }
 
     pub fn load_from_dir(path: impl AsRef<Path>) -> Self {
@@ -1191,6 +1198,7 @@ impl PluginManager {
             initialized: Mutex::new(true),
             path: std::path::PathBuf::new(),
             services,
+            bridge_state: Arc::new(crate::bridge::BridgeState::default()),
         }
     }
 

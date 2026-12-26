@@ -66,21 +66,68 @@ pub enum ExternalEvent {
         block_name: String,
     },
     ContainerClick { player: ExternalPlayer, slot: i16, button: i8 },
+    ContainerClose { player: ExternalPlayer, window_id: i32 },
     PlayerDeath { player: ExternalPlayer, cause: String },
     PlayerAttack { player: ExternalPlayer, target: String },
+    /// 玩家脚下踩到的方块位置发生变化（对齐 v4 `player_block_step`）。
+    BlockStep {
+        player: ExternalPlayer,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_state: u32,
+        block_name: String,
+    },
+    /// 玩家使用物品/右键点击方块（对齐 v4 `player_block_interact`，坐标为点击的方块）。
+    UseItemOn {
+        player: ExternalPlayer,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_state: u32,
+        block_name: String,
+        hand: String,
+        sequence: i32,
+    },
+    /// 玩家与受管实体（NPC/小游戏实体）交互（对齐 v4 `handle_plugin_npc_interact`）。
+    NpcInteract {
+        player: ExternalPlayer,
+        key: String,
+        entity_id: i32,
+        dimension: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        /// 已按交互手解析的事件名（对齐 v4 `handle_npc_interact(action=configured_event)`）。
+        action: String,
+        hand: String,
+        configured_event: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExternalAction {
     SystemMessage(String),
     Teleport {
+        /// 为空表示保持当前维度；非空时先切换维度再落地坐标。
+        #[serde(default)]
+        dimension: String,
         x: f64,
         y: f64,
         z: f64,
         yaw: Option<f32>,
         pitch: Option<f32>,
     },
-    GiveItem { item: String, count: i32 },
+    GiveItem {
+        item: String,
+        count: i32,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        lore: Vec<String>,
+    },
     ResetInventory,
     Velocity { x: f64, y: f64, z: f64, additive: bool },
     DamagePlayer(f32),
@@ -88,6 +135,55 @@ pub enum ExternalAction {
     OpenMenu(String),
     SetBlock { dimension: String, x: i32, y: i32, z: i32, block: String },
     BreakBlock { dimension: String, x: i32, y: i32, z: i32 },
+    BossBar {
+        id: String,
+        title: String,
+        progress: f32,
+        color: String,
+        overlay: String,
+    },
+    RemoveBossBar { id: String },
+    SetPlayersVisible { visible: bool },
+    Transfer {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        message: String,
+    },
+    ProxyConnect {
+        server: String,
+        #[serde(default)]
+        message: String,
+    },
+    /// 新增或替换受管实体（NPC/小游戏棋子/运行时实体）；宿主按 key 复用稳定实体 ID。
+    EntityUpsert {
+        key: String,
+        dimension: String,
+        entity_type: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        main_hand_event: String,
+        #[serde(default)]
+        off_hand_event: String,
+        #[serde(default)]
+        attack_event: String,
+    },
+    EntityMove {
+        key: String,
+        dimension: String,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    },
+    EntityRemove { key: String },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

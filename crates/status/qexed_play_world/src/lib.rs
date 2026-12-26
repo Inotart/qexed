@@ -12,6 +12,7 @@ pub mod codec;
 pub mod commands;
 pub mod dimension;
 pub mod hooks;
+pub mod menus;
 pub mod nbt_chunk;
 pub mod player;
 pub mod registry;

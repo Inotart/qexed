@@ -51,7 +51,13 @@ fn install_process_plugin(root: &Path) -> bool {
     let exe = repo
         .join("plugins/v4-compat/target/release")
         .join(format!("qexed_v4_compat{}", std::env::consts::EXE_SUFFIX));
-    let wasm = repo.join("plugins/v4/target/wasm32-unknown-unknown/release");
+    let wasm = std::env::var_os("QEXED_V4_WASM_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            repo.parent()
+                .unwrap()
+                .join("qexed-example-demo-plugins/target/wasm32-unknown-unknown/release")
+        });
     if !exe.is_file() || !wasm.is_dir() {
         return false;
     }
