@@ -336,3 +336,7 @@
 ### T30.4: 浅屿闲游 5 服备份/切换与插件迁移 | status: in_progress
 - [x] S30.4.1: 备份 5 服 Paper 配置/世界/插件回滚副本（`.qexed-rollback-20261226-222903`）；扩展 `stack_ctl.py` 支持 `--engine qexed` 并修复 PID 误判；重建 `qexed_server.exe`；5 服安装 `qexed.world.pumpkin` 并实测启动 + Velocity/Geyser 联调 + 26.1 客户端 E2E
 - [ ] S30.4.2: 按 `plugin_inventory.json` 迁移 5 服 144 个 Paper 插件 jar（57 个插件名，B1/B2/B3 三批）——受阻：qexed 尚未实现 Bukkit/Paper JVM 桥，详见 `.opencode/sync-issues.md`
+### T30.5: 搬回 qexed_log 并禁用 println!/print! | status: completed
+- [x] S30.5.1: 从 `f5c2f8993^` 恢复 `qexed_log`（`crates/log/qexed_log`，tklog + `log` 门面 + `log.toml` 配置 + CLI stdout 通道），接入 `qexed_server` / `qexed_door` 入口
+- [x] S30.5.2: 清零全仓库 194 处 `println!`/`print!`（服务端改 `log::*`，CLI 改 `qexed_log::stdout_line`/`stdout_write`，build.rs 用 `stdout().lock()`，单测改断言），新增 `tests/no_print_macros.rs` 守卫随 `cargo test --workspace` 强制执行
+- [x] S30.5.3: `cargo check --workspace --all-targets`=0、`cargo test --workspace` 152 套件 0 failed、`qexed_bench all --strict` 11 项 STRICT_OK、release 二进制与控制台/文件日志冒烟通过

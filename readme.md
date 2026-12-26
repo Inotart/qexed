@@ -35,9 +35,23 @@ Workspace 成员按目录分组（`crates/*/*`）：
 | `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 读写、包编解码与宏、全版本包 ID / 版本数据表 |
 | `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | 配置文档 schema、TypeScript 与值校验 |
 | `crates/language/` | `qexed_language` | 多语言翻译与 schema 汉化 |
+| `crates/log/` | `qexed_log` | 全局日志服务（tklog + `log` 门面）、CLI stdout 通道、禁用 `println!`/`print!` 守卫 |
 | `crates/network/` | `qexed_network` | TCP 绑定、帧读写、协议版本协商与转译钩子 |
 | `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包定义；协议测试库与 CLI（`headless_client/` 为 VanillaGradle Java 工程） |
 | `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
+
+## 日志规范（禁止 `println!` / `print!`）
+
+项目内禁止使用 `println!` / `print!`，由 `crates/log/qexed_log/tests/no_print_macros.rs` 随
+`cargo test --workspace` 强制检查：
+
+- 服务端与库运行日志：入口先 `qexed_log::init().await?`（读取 `<QEXED_CONFIG_ROOT>/log.toml`，
+  默认 `./log/qexed.log`，控制台与轮转文件同时输出），代码统一用
+  `log::{trace,debug,info,warn,error}!`；
+- CLI 结构化 stdout（JSON、协议行、benchmark 输出）：用 `qexed_log::stdout_line` /
+  `qexed_log::stdout_write`，保持机器可解析格式；
+- `build.rs` 的 Cargo 指令（`cargo:rerun-if-changed=...`）：通过
+  `writeln!(std::io::stdout().lock(), ...)` 输出。
 
 ## 构建与测试
 

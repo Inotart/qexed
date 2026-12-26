@@ -255,3 +255,13 @@
 - 真实链路 E2E：26.1 无头客户端（775）→ Velocity 25566（modern forwarding）→ qexed lobby 20000（777→779 投影）进入 Play，RCON `list` 显示 `QexedProbe26`；Velocity + Geyser 19132（146 custom items）同时就绪。
 - 插件迁移报告：`E:\浅屿闲游\test_reports\2026-11-27\qexed_migration_report.md`（144 jar / 57 插件名，B1/B2/B3 分批清单与回滚步骤）。
 - 阻塞：144 个 Paper 插件 jar 已迁移 0 个——qexed 无 Bukkit/Paper JVM 桥，当前仅支持 T0 静态 Rust 插件与 `runtime = "process"` 进程插件，详见 `.opencode/sync-issues.md`。
+
+## M30 T30.5（2026-12-27，搬回 qexed_log / 禁用 println! print!）
+
+- 从 `f5c2f8993^:crates/qexed_log` 恢复日志 crate 到 `crates/log/qexed_log`，workspace 新增 `crates/log/*` 与 `qexed_log.path`、workspace deps `chrono`/`colored`。
+- `qexed_log::init()` 自动初始化 `QEXED_CONFIG_ROOT`（默认 cwd）全局配置根、读取/生成 `<root>/log.toml`、配置 tklog 异步文件轮转（`./log/qexed.log`）+ 彩色控制台 `log_handler` + `ASYNC_LOG.uselog()`；新增 `stdout_line`/`stdout_write` 供 CLI 结构化数据输出（不加日志前缀）。
+- `qexed_server` / `qexed_door` 入口调用 `qexed_log::init().await?`，运行日志改 `log::{info,warn,error}!`；`paper_config_rcon.rs` 的 `Done (Xs)!` 断言改为行内包含（兼容 `[HH:MM:SS] [INFO] [qexed_server]` 前缀）。
+- 全仓库 194 处 `println!`/`print!` 清零：CLI/示例 166 处 → `qexed_log::stdout_line`/`stdout_write`（`{line}`/`{msg}` 捕获保持 `format!`）；build.rs 16 处 Cargo 指令 → `rerun_if_changed` + `writeln!(stdout().lock())`；`qexed_packet` 3 个单测 → `assert_eq!` 断言。
+- 新增 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫（扫描 `crates/**/*.rs`，排除注释，拒绝 `println!`/`print!`），随 `cargo test --workspace` 执行；`readme.md` 增加日志规范与目录行；`.gitignore` 忽略 `log.toml`。
+- 验证：`cargo check --workspace --all-targets`=0；`cargo test --workspace` 152 套件 0 failed（含守卫，日志 `%TEMP%\opencode\qexed_log_workspace_tests2.log`）；`cargo clippy -p qexed_log --all-targets` 无本 crate 警告；`qexed_bench all --strict` 11 项 STRICT_OK（`%TEMP%\opencode\qexed_log_bench.log`）；release 构建 + 冒烟输出 `[INFO] [qexed_server] Done (0.059s)!` 与 `log/qexed.log` 文件均正常。
+- 注意：浅屿闲游 5 服当前运行的是旧 release `qexed_server.exe`（运行中文件被占用，未覆盖）；需 `stack_ctl.py stop --engine qexed` 后重建并重启才会启用 qexed_log 文件日志。

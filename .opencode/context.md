@@ -224,6 +224,12 @@
 - 实测 5 服全部就绪、RCON 与 Velocity/Geyser 就绪、26.1（775）客户端经 Velocity → qexed lobby 成功进入 Play；未出现转译错误。
 - 关键限制：qexed 运行时目前无 JVM/Bukkit 桥，Paper 的 `org.bukkit.*` / `plugin.yml` jar 无法加载；5 服 RPG 玩法尚不可用，生产开放前须完成移植/桥接或按报告回滚。
 
+## M30 T30.5 检查点（2026-12-27）
+
+- `qexed_log` 已恢复至 `crates/log/qexed_log`；入口 `qexed_server`/`qexed_door` 调 `qexed_log::init().await?`，运行日志走 `log::*`，CLI 结构化 stdout 走 `qexed_log::stdout_line`/`stdout_write`，`build.rs` Cargo 指令走 `writeln!(stdout().lock())`。
+- 项目禁令：禁止 `println!` / `print!`，由 `crates/log/qexed_log/tests/no_print_macros.rs` 随 workspace 测试强制检查；新增代码不得引入（含 tests/examples/build.rs）。
+- 验证：152 套件 0 failed、bench 11 STRICT_OK、release 二进制控制台与 `log/qexed.log` 文件输出正常；浅屿闲游 5 服运行中的旧 release exe 未替换，重启后生效。
+
 ## 上下文压缩检查点（ses_d5ddd44d6ffdqs7EFAbRyutnXC）
 
 - 目标：M30 交付 764..777 协议投影 + 浅屿闲游 5 服（lobby/dungeon/rpg1/contract/bossgame）Paper→qexed；保留 54 协议/原版默认行为、可回滚副本、仅 `stack_ctl.py` 启停、代码/文档提交分离、不 force push。
