@@ -356,3 +356,8 @@
 - 5 服已替换为 wasmtime 48 版 qexed_v4_compat.exe（t31_8，22,137,856B）并 stack_ctl start 全部 ready（lobby pid 103184，rpg1 33536，dungeon 65084，contract 46168，bossgame 83928，proxy 122280）；	arget/release/qexed_server.exe 为 t31_6 void/teleport/edit-region 版（29,001,216B）。
 - 示例仓库 main：ba86b86（skyblock 命令过滤 + SDK/API MIT 等）；qexed-pumpkin-worldgen：09b9427 + 8ab89cd。
 - 注意：本次 docs 更新提交仅推送 origin/r1（upstream 已由 PR merge 领先一 commit；无代码差异）。
+
+## 上下文检查点 #15（2026-12-27 17:45）
+- 实体修复完成并合并：PR #47（https://github.com/qexed/qexed/pull/47，merge commit 9653d8854），本地/upstream r1 对齐；PR #46（clippy disallowed-macros + VSCode/Zed 配置）已合并（1dd2c3ab5）。
+- 5 服保持运行最新 release（29,008,896B，17:08）；实机 `/xiangqi` 实体正确；不要停/重启 5 服或操作用户游戏客户端——用户要求后续测试在 Docker 执行（镜像 `vsc-qexed_r1`，独立 target/cargo volume，`--cpus 4`）。
+- 剩余：763 及以下旧协议实体包未投影（ProtocolStepLegacyPlay 白名单只 login/player_position/custom_payload）；M31 T31.2 v4 功能矩阵、S30.4.2 Paper 插件桥、SI-1/SI-3 阻塞仍待处理。

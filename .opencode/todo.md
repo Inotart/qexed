@@ -367,3 +367,9 @@
 - [x] S31.5.2: 跨维度 Teleport 直接以目标坐标切维度（switch_dimension_at_for）并同步下发目标中心区块，不再先落默认出生点；修复 tictactoe 进场 30s chunk 加载超时
 - [x] S31.5.3: 贯通 world_register_edit_region 到宿主（ExternalAction::RegisterEditRegion + PlayWorld 区域表），自定义维度默认只读、破坏/放置被拒时回滚 block_update + ACK，插件写入按 llow_plugin_write；小游戏内不再误破坏方块
 - [x] S31.5.4: 修复 /help 被 Skyblock 插件劫持：dispatch_command 未声明命令早退回退内置帮助；示例仓库 skyblock 命令处理按声明过滤（commit a86b86 已推送）并兼容 Vec 命令声明；v4-compat 15 lib + 3 wasm_plugins 通过；新 release qexed_server.exe/qexed_v4_compat.exe 与 29 wasm 已部署 5 服并复测 /help、/xiangqi、void 象棋棋盘正常
+
+### T31.6: 小游戏实体渲染修复（跨协议实体类型 ID 映射） | status: completed
+- [x] S31.6.1: `qexed_translate` 补齐 entity 稠密映射（779/778 entities → 764..777，逐跳 diff 链；兜底 `armor_stand`）并在 `project_play_clientbound` 投影 `minecraft:add_entity`（重写 type VarInt；773..777 保留 movement LP 向量、≤772 移除）与 `minecraft:teleport_entity`（≤767 旧布局 `yRot i8 + xRot i8 + onGround`；768..777 透传）
+- [x] S31.6.2: 单测覆盖实体映射 / add_entity（含 movement 保留与移除）/ teleport_entity（764..767 转换、768+ 透传、角度打包与截断）/ armor_stand 兜底；本机 `cargo test -p qexed_translate` 99 passed、`cargo check --workspace --all-targets` 0 error、`cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros` 0 error；**Docker**（`vsc-qexed_r1` 镜像 + 独立 target/cargo volume，CPU 限 4）`cargo test -p qexed_translate --locked` 99 passed（不触碰 5 服）；Docker clippy 进行中
+- [x] S31.6.3: release `qexed_server.exe`（29,008,896B，17:08）已部署 5 服并启动；26.1 GUI 经 Velocity `/xiangqi` 实测棋子实体与配置一致（将=villager、士=wandering_trader、象=llama、马=horse、车=cow、炮=goat、兵=pig），截图 `test_reports/2026-11-27/shots/mc_xiangqi_fixed_entities.png` 与 `_zoom.jpg`；PR #47 已合并（merge commit `9653d8854`，https://github.com/qexed/qexed/pull/47），Docker clippy exit 0
+- [x] S31.6.4: 用户新增要求：后续测试在 Docker 中执行，不停止/重启 5 服、不操控用户游戏客户端/窗口（本次实机验证后已关闭 Commander 自启 GUI 客户端 pid 22752，5 服保持运行；Docker 测试使用 `vsc-qexed_r1` 镜像 + 独立 target/cargo volume + `--cpus 4`，未触碰 5 服）

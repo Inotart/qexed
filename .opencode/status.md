@@ -290,3 +290,23 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - /help 修复：4-compat dispatch_command 未声明命令直接返回空（宿主回退内置 /help）；PluginManager::plugin_commands 兼容单条/Vec 命令声明；示例仓库 skyblock 按 payload.command 过滤（commit a86b86 已推送 main）；4-compat wasm_plugins 3 passed。
 - 部署与实测：新 release server（	31_6 29,001,216B，含 void+Teleport+区域保护）、v4-compat（	31_7 21,219,328B）与 29 wasm 已部署 5 服，stack_ctl start 全部 ready；26.1 GUI 实测 /help 显示 qexed 内置帮助无 Skyblock；/xiangqi 菜单与开局正常（无 Skyblock 文本），象棋棋盘在 void 亮环境下渲染正常；客户端内左键点到棋子触发实体交互正常。
 - 注意：command_npc_demo 的 /hub 固定传送到当前维度 y=-53（在 void 场馆会落入虚空），为示例插件自身行为；当前 5 服运行新版本，PR #42 将随提交更新。
+
+## M31 T31.6 实体渲染问题（2026-12-27）
+- 现象：中国象棋小游戏实体（插件声明 `minecraft:villager` 等，宿主 `entity_types.tsv` 779 ID 145）经 qexed 翻译层下发 777 客户端后渲染成错误实体（777 表 ID 145 = `wandering_trader` 而非 villager 143），且 `qexed_translate` 未投影 `minecraft:add_entity`（无 entity registry 映射 / movement 字段处理）。
+- 核实：`mappings_generated` 777 entities 161 项（villager=143, horse=67, pig=101, cow=30）；778/779 entities 163 项（villager=145, horse=68, pig=103, cow=30）；`Vec3` movement LP 向量自 1.21.9（协议 773）起存在于 779 add_entity payload（零向量 1 字节 0x00），764..772 无。
+- 修复方向：`LegacyMappings` 增加 `entities` 稠密表（源 778 entities → 目标协议）；`project_play_clientbound` 增加 `minecraft:add_entity` 投影：重写 id/uuid 后的 type VarInt（mapped entity id），773..777 原样保留 type 之后字节（含 movement），≤772 跳过 24B 坐标后的 LP 向量（0x00 零向量 1 字节；非零 first+second+u32 BE+可选 first&0x04 VarInt）再保留旋转/data。
+- 任务已添加至 `todo.md` T31.6，委派子 Agent 实现（src 改动由子 Agent 完成）。
+
+## M31 T31.6 完成（2026-12-27 17:45）
+- 根因：qexed_translate 未对 764..777 投影实体包，779 实体 type ID 原样下发给 777 客户端（779 villager=145 → 777 表 145=wandering_trader），且 1.21.9+(773+) add_entity 新增的 movement LP 向量在 764..772 不存在、teleport_entity 在 764..767 与 768+ 布局不同。
+- 修复（commit 577d9d81b，PR #47 MERGED，merge commit 9653d8854）：
+  - `LegacyMappings.entities`（778 entities 163 项沿 mappings_generated 逐跳 diff 链映射到 764..777；`frostbite→zombie`、`ice_ball→snowball` 等；未知/越界兜底目标协议 armor_stand）；
+  - `project_add_entity`：重写 type VarInt；773..777 保留 movement、764..772 移除（支持 0x00 零向量 1B、非零 6B、带 first&0x04 VarInt 扩展 7B）；
+  - `project_teleport_entity`：764..767 旧布局 `id+xyz+yRot i8+xRot i8+onGround`（角度按 `(deg*256/360) as i32 as u8`），768..777 原样透传；
+  - `set_entity_data`/`remove_entities` 在 764..777 同形（当前发送 index 2/serializer 6 与 index 3/serializer 8，1.20.2–26.4 稳定），无需投影。
+  - 范围说明：763 及以下仍走 ProtocolStepLegacyPlay 白名单（只投影 login/player_position/custom_payload，实体包丢弃），未纳入本次。
+- 验证：本机 `cargo test -p qexed_translate` 99 passed、`cargo check --workspace --all-targets` 0 error、`cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros` 0 error。
+- Docker 测试（按用户要求，不影响 5 服/用户游戏）：镜像 `vsc-qexed_r1-ff230719017560affd326f6e6af43dff38dad8cc3681b9cf7ca7de48c8ef2ea2:latest`（linux/amd64，rustc 1.100.0），挂载 `E:/code/qexed_r1:/workspace:ro` + 独立 volume `qexed_r1_docker_target:/target`、`qexed_r1_docker_cargo:/root/.cargo/registry`，`--cpus 4`；`cargo test -p qexed_translate --locked` 99 passed/0 failed；`cargo clippy -p qexed_translate --all-targets --locked -- -D clippy::disallowed_macros` exit 0（仅既有 warning）。
+- 实机：release `qexed_server.exe`（29,008,896B，17:08，含 t31_6 修复）已部署 5 服（lobby pid 27260、rpg1 54048、dungeon 66252、contract 36408、bossgame 61536、proxy 116596；sv1/sv2 paper 15268/87912）；26.1 GUI 经 Velocity `/xiangqi` 实测 32 棋子实体与 `config/plugins/xiangqi/config.toml` 一致：将=villager、士=wandering_trader、象=llama、马=horse、车=cow、炮=goat、兵=pig；证据截图 `E:\浅屿闲游\test_reports\2026-11-27\shots\mc_xiangqi_fixed_entities.png`、`mc_xiangqi_fixed_entities_zoom.jpg`（用户此前截图 `mc_xiangqi_void_before_break.png` 对照错误实体）。
+- 用户新增要求：后续测试一律在 Docker 中执行，禁止影响用户打游戏（不得停/启 5 服、不得操控用户客户端窗口）。Commander 自启 probe GUI 客户端（pid 22752）已终止；5 服未再重启，保持运行。
+- PR #46（clippy disallowed-macros + 编辑器配置）已合并（1dd2c3ab5）；PR #47 已合并（9653d8854）；upstream/r1 与本地对齐。
