@@ -339,3 +339,14 @@
 - T31.5 修复完成并部署：void 自定义维度、Teleport 直接落点、编辑区域保护、/help/Skyblock 路由修复；示例仓库新 commit ba86b86；新 release server t31_6 / v4_compat t31_7 与 29 wasm 已部署 5 服，栈运行中（lobby pid 82424）。26.1 GUI 实测 /help=内置帮助、/xiangqi 菜单与 void 棋盘正常。
 - 未提交代码文件：qexed_plugin_api/src/bridge.rs、qexed_world_plugin/src/lib.rs+tests/vanilla_world.rs、qexed_play_world/src/{nbt_chunk,world}.rs + tests/multiworld.rs、v4-compat/src/{bridge,plugins/mod}.rs + tests/wasm_plugins.rs；下一步提交代码+文档并推送 origin/r1。
 - 未完全验证：井字棋 t31_6 下 30s chunk timeout 是否彻底消除（新直接落点后需复测；最后一次 client 15:17 join 无 timeout，但未跑 /tictactoe）；小游戏左键破坏在实机未直接验证（单测覆盖，GUI 左键点到棋子实体）。可继续验证后收尾。
+
+## 上下文检查点 #13（2026-12-27 15:24）
+- 已修复并部署：/help 内置帮助恢复（v4-compat dispatch_command 未匹配早退 + plugin_commands 支持 Vec + skyblock 按 payload.command 过滤；示例仓库提交 ba86b86 已推送 main）；编辑区域保护（ExternalAction::RegisterEditRegion、自定义维度默认只读、玩家破坏/放置拒绝并回滚、插件写入 allow_plugin_write）；自定义维度 void 区块；跨维度 Teleport 直接目标坐标落点（switch_dimension_at_for）。
+- r1 提交并推送 origin/r1：代码 355533514（M31 T31.5），文档 d9b620ed9；PR #42 https://github.com/qexed/qexed/pull/42 自动更新。
+- 部署状态：5 服运行最新 exe：target/release/qexed_server.exe 29,001,216B（t31_6，含 void/teleport/edit-region）；5 服 plugins/qexed.play.events/bin/qexed_v4_compat.exe 21,219,328B（t31_7）+ 29 wasm（示例仓库最新构建）；stack_ctl start 全部 ready（lobby pid 82424，rpg1 55592，dungeon 91636，contract 100284，bossgame 34104，proxy 70640）。GUI 客户端 pid 65416/hwnd 0x7761358 仍在运行（用户似乎手动测试；Commander 已停止对它注入输入）。
+- 验证：cargo check --workspace --all-targets 0；qexed_play_world 41 lib + 2 + 3 + 3 + 2 passed；qexed_world_plugin 5 passed；v4-compat lib 15 passed/5 ignored + wasm_plugins 3 passed。26.1 GUI 实测 /help 显示 qexed 内置帮助无 Skyblock；/xiangqi 菜单与 void 亮环境棋盘正常；无 Skyblock 文本。
+- 遗留/未验证：GUI 中左键保护未直接以破坏方块验证（单测已覆盖；左键点在棋子上走了实体交互）；t31_6 跨维度 Teleport 直接落点后井字棋进场 30s chunk timeout 待复测（15:17 join 无 timeout；tictactoe bot 注入因客户端聊天状态干扰未完成）；command_npc_demo /hub 仍固定传送到当前维度 y=-53（void 中会落虚空，示例插件行为）；T31.2 v4 服务端功能矩阵 pending；SI-1 Paper JVM 桥 blocked；SI-3 PR 由 Inotart 创建（缺 Doc Bot 私钥）。
+
+## 上下文检查点 #14（2026-12-27 15:47）
+- PR #42 已于 05:54Z 合并（含 a587..d094，不含 T31.5）。合并 upstream/r1（含 dependabot #43 wasmtime 48.0.7）后本地 r1 merge commit 4ecfc9958；修复 wasmtime 48 API 编译（instance.rs .context → map_err anyhow+get_typed_func Result）提交；新 v4-compat release t31_8 22,137,856B（wasmtime 48，wasm lib 15/5 ignored + wasm_plugins 3 passed）待部署。
+- 下一步：提交 docs、推送 origin/r1；创建新 PR（base r1 / head Inotart:r1，包含 T31.5 void/teleport/edit-region/help + wasmtime48 兼容）并合并；部署 t31_8 v4_compat 到 5 服并重启。
