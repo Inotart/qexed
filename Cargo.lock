@@ -837,6 +837,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1181,6 +1191,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_native_abi"
+version = "0.0.1"
+
+[[package]]
+name = "qexed_native_example"
+version = "0.0.1"
+dependencies = [
+ "qexed_native_abi",
+]
+
+[[package]]
 name = "qexed_nbt"
 version = "0.3.0"
 dependencies = [
@@ -1308,10 +1329,13 @@ name = "qexed_plugin"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "libloading",
+ "log",
  "qexed_configuration",
  "qexed_door",
  "qexed_kernel",
  "qexed_login",
+ "qexed_native_abi",
  "qexed_network",
  "qexed_packet",
  "qexed_play",

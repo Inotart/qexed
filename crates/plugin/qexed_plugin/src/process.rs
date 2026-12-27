@@ -923,6 +923,11 @@ impl ProcessLoader {
 
 /// 粗略判断原始 TOML 是否声明了 `runtime = "process"`，避免与其他加载器重复报错。
 pub(crate) fn raw_declares_process(text: &str) -> bool {
+    raw_declares_runtime(text, "process")
+}
+
+/// 粗略判断原始 TOML 是否声明了指定 `runtime`，供各加载器去重错误报告。
+pub(crate) fn raw_declares_runtime(text: &str, runtime: &str) -> bool {
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -934,7 +939,7 @@ pub(crate) fn raw_declares_process(text: &str) -> bool {
         if key.trim() != "runtime" {
             continue;
         }
-        if value.trim().trim_matches('"').trim_matches('\'').trim() == "process" {
+        if value.trim().trim_matches('"').trim_matches('\'').trim() == runtime {
             return true;
         }
     }

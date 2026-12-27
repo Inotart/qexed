@@ -1,0 +1,18 @@
+[package]
+name = "qexed_native_example"
+version.workspace = true
+authors.workspace = true
+description = "Example T1 native cdylib plugin implementing qexed_native_abi v1"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qexed_native_abi = { path = "../qexed_native_abi" }
+
+[lints]
+workspace = true

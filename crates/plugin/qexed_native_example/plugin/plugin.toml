@@ -1,0 +1,10 @@
+id = "qexed.native.example"
+version = "0.1.0"
+api = "0.1"
+runtime = "native"
+entry = "qexed_native_example"
+
+[capabilities]
+"fs.read" = ["config/**"]
+"fs.write" = ["config/**"]
+tick_budget_ms = 50.0
