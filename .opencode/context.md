@@ -415,3 +415,6 @@
 - 模型：4 个 Lead 当前 `workbuddy/global:hy4.1-flash#xhigh`（用户指定），但 WorkBuddy 免费池频繁不可用；紧急修复用 `opencode/deepseek-v4.1-flash-free` 显式指定子 Agent 成功。后续如 WorkBuddy 再失败即切 OpenCode Free。
 - 决策已登记：D1 T3 子进程 JVM 桥（不做同进程 JNI/NMS；待用户确认 U1/U2）、D2 T2 先统一 v4-compat 进程桥增强，门禁触发才内核直载 wasmtime；M36–M43 排期见 t2-t3-plugin-runtime-plan.md。
 - 剩余文档/工作：Lead-Migration 的 pyrpc 通道叶节点（ses_d484428e2ffer6mF33c9zZ13XJ）如返回再审查追加；所有剩余实现按 M35 P0→P1 与 M33 P0-3..5 并发推进；严禁停/启 5 服或操作用户游戏窗口，测试走 Docker 独立 volume。
+
+## 上下文检查点 #21（2026-12-27 22:55）
+- 按用户要求将 `qexed_door` 系统性改名为 `qexed_hand`（TCP 握手/全连接流程编排入口），公开类型 `Door→Hand`、`DoorError→HandError`，`ConnectionHooks`/`handle_connection*` 不变；PR #53 已合并（merge commit 见 upstream/r1），代码提交 `7ccce0e38` + 文档提交 `f0f0b67d3`，CI no-println/clippy 全绿，Docker `cargo test -p qexed_hand --locked` 24 passed，本机 83 passed；`git grep qexed_door`（排除历史日志）零残留。历史 todo/status/context 中旧名保留作历史记录。
