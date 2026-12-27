@@ -9,6 +9,7 @@
 //! 中调用 `CoreSdk::remove_plugin`，失败/禁用/卸载时自动回滚。
 
 pub mod furnace;
+pub mod playworld_bench;
 pub mod redstone;
 pub mod zombie;
 

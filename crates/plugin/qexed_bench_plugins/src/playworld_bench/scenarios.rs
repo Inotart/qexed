@@ -1,0 +1,762 @@
+//! 真实 PlayWorld 链路基准场景①–⑤（对应 `playworld-benchmark-plan.md` §2.1）。
+//!
+//! 口径：`chunk-encode` 为直接 codec 调用；其余场景经 `PlayWorld` 公开 API + `MockPacketSink` /
+//! `MockRemoteService` 模拟驱动，不含真实 TCP 压缩/加密、慢客户端背压与子进程管道开销。
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use qexed_play_world::codec::{
+    PACKET_ADD_ENTITY, PACKET_BLOCK_UPDATE, PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_REMOVE_ENTITIES,
+    PACKET_SET_TIME, PACKET_TELEPORT_ENTITY, read_varint,
+};
+use qexed_play_world::external_bridge;
+use qexed_play_world::{ChunkData, PlayWorld, Registry};
+use qexed_plugin_api::{EventBatch, ExternalAction, ExternalEvent};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::alloc;
+use super::bridge::MockRemoteService;
+use super::fast_chunk::{ChunkVariant, chunk_nbt};
+use super::harness::{
+    AIR, OVERWORLD, STONE, Samples, block_state, drain_background, fast_core, move_step_frame,
+    player_name, player_uuid, surrounding,
+};
+use super::options::Options;
+use super::report::{ScenarioReport, base_meta};
+
+const SERVICE_NAME: &str = "bench.play.events";
+
+fn meta_with(base: &Value, params: Value) -> Value {
+    let mut meta = base.clone();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("params".to_string(), params);
+    }
+    meta
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_report(
+    scenario: &'static str,
+    elements: usize,
+    ticks: u64,
+    samples: &Samples,
+    strict_limit_ms: Option<f64>,
+    invariants_ok: bool,
+    counters: Value,
+    detail: impl Into<String>,
+    meta: Value,
+) -> ScenarioReport {
+    ScenarioReport::from_packed_samples(
+        scenario,
+        elements,
+        ticks,
+        samples,
+        strict_limit_ms,
+        invariants_ok,
+        counters,
+        detail,
+        meta,
+    )
+}
+
+/// 场景①：`ChunkData::from_nbt` → `level_chunk_with_light_payload` 编码（4 种典型区块）。
+pub fn chunk_encode(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let registry = Registry::get();
+    let total = opt.count.max(4);
+    let per_variant = total / 4;
+    let mut chunks: Vec<(ChunkVariant, ChunkData)> = Vec::with_capacity(total);
+    let mut variant_sanity = true;
+    for (vi, variant) in ChunkVariant::ALL.iter().enumerate() {
+        let count = per_variant + usize::from(vi < total % 4);
+        for k in 0..count {
+            let nbt = chunk_nbt(k as i32, vi as i32, *variant)?;
+            let data = ChunkData::from_nbt(&nbt, registry)?;
+            if *variant == ChunkVariant::Fluid {
+                let water = registry.block_state_id("minecraft:water[level=0]").unwrap_or(u32::MAX);
+                if !data.blocks.contains(&water) {
+                    variant_sanity = false;
+                }
+            } else if data.blocks.iter().any(|&b| registry.is_fluid(b)) {
+                variant_sanity = false;
+            }
+            chunks.push((*variant, data));
+        }
+    }
+    let chunk_count = chunks.len();
+    for _ in 0..opt.warmup {
+        for (_, data) in &chunks {
+            let _ = data.level_chunk_with_light_payload();
+        }
+    }
+    let mut first_payloads: Vec<Vec<u8>> = Vec::with_capacity(chunk_count);
+    let mut samples = Samples::default();
+    let mut encoded_bytes_total = 0_u64;
+    let mut encodes = 0_u64;
+    let mut golden_ok = true;
+    alloc::reset();
+    alloc::enable();
+    for iteration in 0..opt.iterations.max(1) {
+        for (idx, (_, data)) in chunks.iter().enumerate() {
+            let started = Instant::now();
+            let payload = data.level_chunk_with_light_payload();
+            samples.record(started.elapsed());
+            encodes += 1;
+            encoded_bytes_total += payload.len() as u64;
+            if iteration == 0 {
+                first_payloads.push(payload);
+            } else if payload != first_payloads[idx] {
+                golden_ok = false;
+            }
+        }
+    }
+    alloc::disable();
+    let (alloc_count, alloc_bytes) = alloc::snapshot();
+    let stats = samples.summary();
+    let invariants_ok = golden_ok && variant_sanity && encodes == (chunk_count * opt.iterations.max(1)) as u64;
+    let counters = json!({
+        "variants": ChunkVariant::ALL.iter().map(|v| v.name()).collect::<Vec<_>>(),
+        "chunks": chunk_count,
+        "iterations": opt.iterations.max(1),
+        "encodes": encodes,
+        "alloc_count": alloc_count,
+        "alloc_bytes": alloc_bytes,
+        "allocs_per_encode": alloc_count as f64 / encodes.max(1) as f64,
+        "bytes_per_encode": alloc_bytes as f64 / encodes.max(1) as f64,
+        "ns_per_chunk": stats.avg_ms * 1_000_000.0,
+        "encoded_bytes_total": encoded_bytes_total,
+        "bytes_per_chunk": encoded_bytes_total as f64 / encodes.max(1) as f64,
+        "golden_match": golden_ok,
+        "variant_sanity": variant_sanity,
+    });
+    Ok(vec![sample_report(
+        "chunk-encode",
+        chunk_count,
+        encodes,
+        &samples,
+        Some(5.0),
+        invariants_ok,
+        counters,
+        format!("codec=level_chunk_with_light_payload variants=4 golden={golden_ok}"),
+        meta_with(base_meta, json!({"count": chunk_count, "iterations": opt.iterations.max(1)})),
+    )])
+}
+
+/// 场景①：`FastChunkSource` + 视距 3，多玩家沿同一路径连续移动 100 步。
+pub fn chunk_stream(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let radius = opt.view_radius.clamp(0, 3);
+    let steps = 100_usize;
+    let mut reports = Vec::new();
+    for &players in &opt.scenario_players(&[1, 4]) {
+        let (core, source) = fast_core(ChunkVariant::Uniform);
+        let world = PlayWorld::with_view_radius(core, radius);
+        let uuids: Vec<Uuid> = (0..players).map(player_uuid).collect();
+        let mut sink = super::harness::MockPacketSink::default();
+        let mut setup_ms = 0.0;
+        for (i, uuid) in uuids.iter().enumerate() {
+            let t = Instant::now();
+            let frames = world.spawn_frames_for(uuid, &player_name(i));
+            setup_ms += t.elapsed().as_secs_f64() * 1000.0;
+            sink.record(&frames);
+        }
+        let spawn_drain = drain_background(&world, &uuids);
+        sink.record(&spawn_drain.frames);
+        if spawn_drain.timed_out {
+            return Err("chunk-stream spawn drain timed out".into());
+        }
+        let mut expected_unique: HashSet<(i32, i32)> = HashSet::new();
+        for uuid in &uuids {
+            let c = world.center_for(uuid);
+            expected_unique.extend(surrounding(c.0, c.1, radius));
+        }
+        let mut step_samples = Samples::default();
+        let mut handle_samples = Samples::default();
+        let mut poll_samples = Samples::default();
+        let mut timeouts = 0_usize;
+        for step in 1..=steps {
+            let cx = step as i32;
+            let step_start = Instant::now();
+            for uuid in &uuids {
+                let frame = move_step_frame(8.5 + (cx * 16) as f64, 64.0, 8.5);
+                let t = Instant::now();
+                let frames = world.handle_inbound_for(uuid, &frame);
+                handle_samples.record(t.elapsed());
+                sink.record(&frames);
+                expected_unique.extend(surrounding(cx, 0, radius));
+            }
+            let poll_start = Instant::now();
+            let drained = drain_background(&world, &uuids);
+            poll_samples.record(poll_start.elapsed());
+            sink.record(&drained.frames);
+            if drained.timed_out {
+                timeouts += 1;
+            }
+            step_samples.record(step_start.elapsed());
+        }
+        let generated = source.generated();
+        let unique_needed = expected_unique.len() as u64;
+        let dedup_ok = generated == unique_needed;
+        let sent_ok = uuids.iter().all(|uuid| {
+            let c = world.center_for(uuid);
+            world.sent_chunks_for(uuid) == surrounding(c.0, c.1, radius)
+        });
+        let invariants_ok = dedup_ok && sent_ok && timeouts == 0;
+        let counters = json!({
+            "players": players,
+            "steps": steps,
+            "view_radius": radius,
+            "generated": generated,
+            "unique_needed": unique_needed,
+            "dedup_ok": dedup_ok,
+            "sent_chunks_ok": sent_ok,
+            "timeouts": timeouts,
+            "frames": sink.frames,
+            "bytes": sink.bytes,
+            "level_chunks": sink.count(PACKET_LEVEL_CHUNK_WITH_LIGHT),
+            "setup_ms": setup_ms,
+            "drain_polls": spawn_drain.polls,
+            "handle_p99_ms": handle_samples.summary().p99_ms,
+            "poll_p99_ms": poll_samples.summary().p99_ms,
+        });
+        reports.push(sample_report(
+            "chunk-stream",
+            players,
+            steps as u64,
+            &step_samples,
+            Some(500.0),
+            invariants_ok,
+            counters,
+            format!("generated={generated} unique={unique_needed} dedup={dedup_ok} sent_ok={sent_ok}"),
+            meta_with(base_meta, json!({"players": players, "view_radius": radius, "steps": steps})),
+        ));
+        for uuid in &uuids {
+            world.on_exit(uuid);
+        }
+    }
+    Ok(reports)
+}
+
+fn region_dir_bytes(dir: &std::path::Path) -> u64 {
+    fs::read_dir(dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "mca"))
+                .filter_map(|e| fs::metadata(e.path()).ok())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// 场景②：单方块编辑 → 同步 NBT 编码 + `.mca` 写盘，退出后重载一致性校验。
+pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let dirt = block_state("minecraft:dirt");
+    let gravel = block_state("minecraft:gravel");
+    let mut reports = Vec::new();
+    for &chunk_count in &opt.chunks {
+        let chunk_count = chunk_count.max(1);
+        let tmp = std::env::temp_dir().join(format!(
+            "qexed-bench-playworld-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).map_err(|e| format!("create temp save dir: {e}"))?;
+        let run = || -> Result<ScenarioReport, String> {
+            let (core, _) = fast_core(ChunkVariant::Uniform);
+            let world = PlayWorld::with_save_dir(core, 0, Some(tmp.clone()));
+            let uuid = player_uuid(0);
+            let frames = world.spawn_frames_for(&uuid, "bench_0");
+            let _ = frames;
+            let drain = drain_background(&world, &[uuid]);
+            if drain.timed_out {
+                return Err("block-edit-persist spawn drain timed out".into());
+            }
+            let grid = (chunk_count as f64).sqrt().ceil() as i32;
+            let coords: Vec<(i32, i32)> = (0..chunk_count)
+                .map(|k| (k as i32 % grid, k as i32 / grid))
+                .collect();
+            let region_path = tmp.join("region");
+            let region_start = region_dir_bytes(&region_path);
+            // 单块 NBT 字节数（真实 `ChunkData::to_nbt_bytes` 口径）。
+            let sample_nbt = chunk_nbt(coords[0].0, coords[0].1, ChunkVariant::Uniform)?;
+            let nbt_bytes_per_chunk = ChunkData::from_nbt(&sample_nbt, Registry::get())?
+                .to_nbt_bytes(Registry::get())?
+                .len() as u64;
+            let mut samples = Samples::default();
+            let mut expected: HashMap<(i32, i32, i32), u32> = HashMap::new();
+            let mut write_bytes_estimate = 0_u64;
+            let mut failed_edits = 0_usize;
+            for i in 0..opt.edits {
+                let (cx, cz) = coords[i % chunk_count];
+                // 每区块内按 (x,z,y) 递增枚举唯一下标；单区块容量 16*16*384 = 98304。
+                let per_chunk = i / chunk_count;
+                let local_x = (per_chunk % 16) as i32;
+                let local_z = ((per_chunk / 16) % 16) as i32;
+                let y = (per_chunk / 256) as i32;
+                let x = cx * 16 + local_x;
+                let z = cz * 16 + local_z;
+                // Uniform 区块源 y<16 为石头、y>=16 为空气；交替写入泥土/沙砾，
+                // 两者都与原地形不同，确保每次编辑都是真实状态变更而非空操作。
+                let state = if i % 2 == 0 { dirt } else { gravel };
+                let t = Instant::now();
+                let prev = world.set_block_in(OVERWORLD, x, y, z, state);
+                samples.record(t.elapsed());
+                if prev.is_none() {
+                    failed_edits += 1;
+                }
+                expected.insert((x, y, z), state);
+                // `write_chunk` 每次重写整个 region 文件；按该次写入后的 region 文件大小估算写盘字节。
+                write_bytes_estimate += region_dir_bytes(&region_path);
+            }
+            let region_end = region_dir_bytes(&region_path);
+            world.on_exit(&uuid);
+            drop(world);
+
+            let (reload_core, _) = fast_core(ChunkVariant::Uniform);
+            let reloaded = PlayWorld::with_save_dir(reload_core, 0, Some(tmp.clone()));
+            let _ = reloaded.spawn_frames_for(&uuid, "bench_0");
+            let reload_drain = drain_background(&reloaded, &[uuid]);
+            let mut mismatches = 0_usize;
+            for (&(x, y, z), &want) in &expected {
+                if reloaded.get_block_in(OVERWORLD, x, y, z) != Some(want) {
+                    mismatches += 1;
+                }
+            }
+            let reload_ok = mismatches == 0 && !reload_drain.timed_out;
+            let invariants_ok =
+                failed_edits == 0 && reload_ok && expected.len() == opt.edits;
+            let logical_bytes = opt.edits as u64 * nbt_bytes_per_chunk;
+            let counters = json!({
+                "edits": opt.edits,
+                "chunks": chunk_count,
+                "failed_edits": failed_edits,
+                "reload_checked": expected.len(),
+                "reload_mismatches": mismatches,
+                "reload_ok": reload_ok,
+                "region_bytes_start": region_start,
+                "region_bytes_end": region_end,
+                "region_delta_bytes": region_end as i64 - region_start as i64,
+                "nbt_bytes_per_chunk": nbt_bytes_per_chunk,
+                "written_bytes_estimate": write_bytes_estimate,
+                "logical_nbt_bytes": logical_bytes,
+                "write_amplification": write_bytes_estimate as f64 / logical_bytes.max(1) as f64,
+            });
+            let report = sample_report(
+                "block-edit-persist",
+                opt.edits,
+                opt.edits as u64,
+                &samples,
+                Some(100.0),
+                invariants_ok,
+                counters,
+                format!(
+                    "chunks={chunk_count} edits={} failed={failed_edits} reload_mismatches={mismatches} amp={:.2}x",
+                    opt.edits,
+                    write_bytes_estimate as f64 / logical_bytes.max(1) as f64
+                ),
+                meta_with(base_meta, json!({"edits": opt.edits, "chunks": chunk_count})),
+            );
+            Ok(report)
+        };
+        reports.push(run()?);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    Ok(reports)
+}
+
+/// 场景③：N 玩家 × 600 tick 移动/方块编辑/广播/`on_tick_for`。
+pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let radius = if opt.view_radius_set {
+        opt.view_radius.clamp(0, 3)
+    } else {
+        0
+    };
+    let ticks = opt.scenario_ticks(600);
+    let stone = block_state(STONE);
+    let air = block_state(AIR);
+    let mut reports = Vec::new();
+    for &players in &opt.scenario_players(&[1, 8, 20]) {
+        let (core, source) = fast_core(ChunkVariant::Uniform);
+        let world = PlayWorld::with_view_radius(core, radius);
+        let uuids: Vec<Uuid> = (0..players).map(player_uuid).collect();
+        let mut sink = super::harness::MockPacketSink::default();
+        for (i, uuid) in uuids.iter().enumerate() {
+            sink.record(&world.spawn_frames_for(uuid, &player_name(i)));
+        }
+        let drain = drain_background(&world, &uuids);
+        if drain.timed_out {
+            return Err("play-tick spawn drain timed out".into());
+        }
+        sink.record(&drain.frames);
+        let mut player_samples = Samples::default();
+        let mut tick_samples = Samples::default();
+        let mut edits = 0_u64;
+        let mut moves = 0_u64;
+        for tick in 0..ticks {
+            let tick_start = Instant::now();
+            for (i, uuid) in uuids.iter().enumerate() {
+                if tick % 10 == 0 {
+                    let step = (tick / 10) as i32;
+                    let cx = step + (i as i32 % 3);
+                    let cz = i as i32 / 3;
+                    let frame = move_step_frame(
+                        8.5 + (cx * 16) as f64,
+                        64.0,
+                        8.5 + (cz * 16) as f64,
+                    );
+                    sink.record(&world.handle_inbound_for(uuid, &frame));
+                    moves += 1;
+                }
+                if tick % 20 == 0 {
+                    let x = i as i32 * 3 + ((tick / 20) % 4) as i32;
+                    let z = 0;
+                    let state = if tick % 40 == 0 { air } else { stone };
+                    if world.set_block_in(OVERWORLD, x, 0, z, state).is_some() {
+                        edits += 1;
+                    }
+                }
+                let t = Instant::now();
+                let frames = world.on_tick_for(uuid, tick);
+                player_samples.record(t.elapsed());
+                sink.record(&frames);
+            }
+            tick_samples.record(tick_start.elapsed());
+        }
+        let tail = drain_background(&world, &uuids);
+        sink.record(&tail.frames);
+        let stats = tick_samples.summary();
+        let mspt = stats.p99_ms;
+        let tps = (20.0_f64).min(1000.0 / mspt.max(50.0));
+        let sent_ok = uuids.iter().all(|uuid| {
+            let c = world.center_for(uuid);
+            world.sent_chunks_for(uuid) == surrounding(c.0, c.1, radius)
+        });
+        let invariants_ok = sent_ok && !tail.timed_out;
+        let counters = json!({
+            "players": players,
+            "ticks": ticks,
+            "view_radius": radius,
+            "frames": sink.frames,
+            "bytes": sink.bytes,
+            "level_chunks": sink.count(PACKET_LEVEL_CHUNK_WITH_LIGHT),
+            "block_updates": sink.count(PACKET_BLOCK_UPDATE),
+            "set_time_frames": sink.count(PACKET_SET_TIME),
+            "edits": edits,
+            "moves": moves,
+            "generated": source.generated(),
+            "player_on_tick_p50_ms": player_samples.summary().p50_ms,
+            "player_on_tick_p99_ms": player_samples.summary().p99_ms,
+            "player_on_tick_p999_ms": player_samples.summary().p999_ms,
+            "mspt_p99": mspt,
+            "tps_estimate": tps,
+            "sent_chunks_ok": sent_ok,
+        });
+        reports.push(sample_report(
+            "play-tick",
+            players,
+            ticks,
+            &tick_samples,
+            Some(500.0),
+            invariants_ok,
+            counters,
+            format!("mspt_p99={mspt:.3}ms tps~{tps:.2} frames={} edits={edits}", sink.frames),
+            meta_with(base_meta, json!({"players": players, "ticks": ticks, "view_radius": radius})),
+        ));
+        for uuid in &uuids {
+            world.on_exit(uuid);
+        }
+    }
+    Ok(reports)
+}
+
+fn entity_upsert(e: usize, _call_no: u64) -> ExternalAction {
+    ExternalAction::EntityUpsert {
+        key: format!("bench-e{e}"),
+        dimension: OVERWORLD.to_string(),
+        entity_type: "minecraft:zombie".to_string(),
+        x: 8.5 + (e % 16) as f64,
+        y: 64.0,
+        z: 8.5 + ((e / 16) % 16) as f64,
+        yaw: 0.0,
+        pitch: 0.0,
+        display_name: String::new(),
+        main_hand_event: String::new(),
+        off_hand_event: String::new(),
+        attack_event: String::new(),
+    }
+}
+
+fn entity_move(e: usize, call_no: u64) -> ExternalAction {
+    ExternalAction::EntityMove {
+        key: format!("bench-e{e}"),
+        dimension: OVERWORLD.to_string(),
+        x: 8.5 + (e % 16) as f64 + ((call_no % 4) as f64 * 0.25),
+        y: 64.0,
+        z: 8.5 + ((e / 16) % 16) as f64,
+        yaw: 0.0,
+        pitch: 0.0,
+    }
+}
+
+/// 场景④：受管实体 Upsert/Move 经 `external_bridge` 注入后的广播与移动包去重。
+pub fn entity_sync(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let players = opt.scenario_players(&[20]).into_iter().max().unwrap_or(20);
+    let ticks = opt.scenario_ticks(200);
+    let radius = if opt.view_radius_set {
+        opt.view_radius.clamp(0, 3)
+    } else {
+        0
+    };
+    let mut reports = Vec::new();
+    for &entity_count in &opt.entities {
+        let (core, _) = fast_core(ChunkVariant::Uniform);
+        let world = PlayWorld::with_view_radius(core.clone(), radius);
+        let uuids: Vec<Uuid> = (0..players).map(player_uuid).collect();
+        let mut sink = super::harness::MockPacketSink::default();
+        for (i, uuid) in uuids.iter().enumerate() {
+            sink.record(&world.spawn_frames_for(uuid, &player_name(i)));
+        }
+        let drain = drain_background(&world, &uuids);
+        if drain.timed_out {
+            return Err("entity-sync spawn drain timed out".into());
+        }
+        sink.record(&drain.frames);
+        external_bridge::uninstall();
+        let upserted = Arc::new(Mutex::new(false));
+        let flag = upserted.clone();
+        let service = MockRemoteService::new(0, 0, move |call_no, batch: &EventBatch| {
+            let mut actions = Vec::new();
+            let mut did_upsert = flag.lock().unwrap_or_else(|e| e.into_inner());
+            if !*did_upsert {
+                *did_upsert = true;
+                for e in 0..entity_count {
+                    actions.push(entity_upsert(e, call_no));
+                }
+                return actions;
+            }
+            drop(did_upsert);
+            for event in &batch.events {
+                if let ExternalEvent::PlayerTick { player, .. } = event {
+                    let idx: usize = player
+                        .username
+                        .rsplit('_')
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    for e in (idx..entity_count).step_by(players.max(1)) {
+                        actions.push(entity_move(e, call_no));
+                    }
+                }
+            }
+            actions
+        });
+        let installed = service.register(&core, SERVICE_NAME)
+            && external_bridge::install(core.clone(), Some(SERVICE_NAME));
+        if !installed {
+            external_bridge::uninstall();
+            return Err("entity-sync failed to install mock bridge".into());
+        }
+        let mut player_samples = Samples::default();
+        let mut tick_samples = Samples::default();
+        let mut duplicates = 0_usize;
+        let mut teleport_entity_ids = HashSet::new();
+        let mut tick_frame_counts = 0_u64;
+        for tick in 0..ticks {
+            let tick_start = Instant::now();
+            for (i, uuid) in uuids.iter().enumerate() {
+                let t = Instant::now();
+                let frames = world.on_tick_for(uuid, tick);
+                player_samples.record(t.elapsed());
+                tick_frame_counts += frames.len() as u64;
+                for (name, payload) in &frames {
+                    if *name == PACKET_TELEPORT_ENTITY {
+                        let mut pos = 0;
+                        if let Some(id) = read_varint(payload, &mut pos)
+                            && !teleport_entity_ids.insert((i, id))
+                        {
+                            duplicates += 1;
+                        }
+                    }
+                }
+                sink.record(&frames);
+            }
+            teleport_entity_ids.clear();
+            tick_samples.record(tick_start.elapsed());
+        }
+        external_bridge::uninstall();
+        let invariants_ok = duplicates == 0 && service.calls() == players as u64 * ticks;
+        let counters = json!({
+            "players": players,
+            "entities": entity_count,
+            "ticks": ticks,
+            "rpc_calls": service.calls(),
+            "events": service.events(),
+            "avg_batch_events": service.events() as f64 / service.calls().max(1) as f64,
+            "request_bytes": service.request_bytes(),
+            "response_bytes": service.response_bytes(),
+            "frames": sink.frames,
+            "bytes": sink.bytes,
+            "add_entity": sink.count(PACKET_ADD_ENTITY),
+            "teleport_entity": sink.count(PACKET_TELEPORT_ENTITY),
+            "remove_entities": sink.count(PACKET_REMOVE_ENTITIES),
+            "teleport_duplicates_per_player_tick": duplicates,
+            "player_on_tick_p50_ms": player_samples.summary().p50_ms,
+            "player_on_tick_p99_ms": player_samples.summary().p99_ms,
+            "player_on_tick_p999_ms": player_samples.summary().p999_ms,
+            "tick_frame_counts": tick_frame_counts,
+        });
+        reports.push(sample_report(
+            "entity-sync",
+            entity_count,
+            ticks,
+            &tick_samples,
+            Some(500.0),
+            invariants_ok,
+            counters,
+            format!("entities={entity_count} players={players} teleports={} duplicates={duplicates}", sink.count(PACKET_TELEPORT_ENTITY)),
+            meta_with(base_meta, json!({"players": players, "entities": entity_count, "ticks": ticks})),
+        ));
+        for uuid in &uuids {
+            world.on_exit(uuid);
+        }
+    }
+    Ok(reports)
+}
+
+/// 场景⑤：mock `RemoteService` 走真实 `EventBatch`/`ActionBatch` JSON 往返，含零开销对照。
+pub fn external_bridge_bench(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let players = opt.scenario_players(&[20]).into_iter().max().unwrap_or(20);
+    let ticks = opt.scenario_ticks(200);
+    let radius = if opt.view_radius_set {
+        opt.view_radius.clamp(0, 3)
+    } else {
+        0
+    };
+    let (core, _) = fast_core(ChunkVariant::Uniform);
+    let world = PlayWorld::with_view_radius(core.clone(), radius);
+    let uuids: Vec<Uuid> = (0..players).map(player_uuid).collect();
+    let mut sink = super::harness::MockPacketSink::default();
+    for (i, uuid) in uuids.iter().enumerate() {
+        sink.record(&world.spawn_frames_for(uuid, &player_name(i)));
+    }
+    let drain = drain_background(&world, &uuids);
+    if drain.timed_out {
+        return Err("external-bridge spawn drain timed out".into());
+    }
+    sink.record(&drain.frames);
+    external_bridge::uninstall();
+
+    let service = MockRemoteService::new(opt.latency_ms, opt.error_every, |_call_no, _batch| Vec::new());
+    let has_sink_before = external_bridge::has_sink();
+    // 零开销对照组：未安装桥接时 on_tick_for 不产生 RPC。
+    for tick in 0..10 {
+        for uuid in &uuids {
+            sink.record(&world.on_tick_for(uuid, tick));
+        }
+    }
+    let rpc_before = service.calls();
+    let installed = service.register(&core, SERVICE_NAME)
+        && external_bridge::install(core.clone(), Some(SERVICE_NAME));
+    if !installed {
+        external_bridge::uninstall();
+        return Err("external-bridge failed to install mock bridge".into());
+    }
+    let has_sink_after = external_bridge::has_sink();
+    let mut player_samples = Samples::default();
+    let mut tick_samples = Samples::default();
+    let wall_start = Instant::now();
+    for tick in 0..ticks {
+        let tick_start = Instant::now();
+        for uuid in &uuids {
+            let t = Instant::now();
+            let frames = world.on_tick_for(uuid, tick);
+            player_samples.record(t.elapsed());
+            sink.record(&frames);
+        }
+        tick_samples.record(tick_start.elapsed());
+    }
+    let wall_s = wall_start.elapsed().as_secs_f64();
+    external_bridge::uninstall();
+    let expected_rpc = players as u64 * ticks;
+    let actual_rpc = service.calls();
+    let invariants_ok = !has_sink_before
+        && has_sink_after
+        && rpc_before == 0
+        && actual_rpc == expected_rpc
+        && !external_bridge::has_sink();
+    let counters = json!({
+        "players": players,
+        "ticks": ticks,
+        "latency_ms": opt.latency_ms,
+        "error_every": opt.error_every,
+        "errors": service.errors(),
+        "rpc_calls": actual_rpc,
+        "expected_rpc_calls": expected_rpc,
+        "rpc_before_install": rpc_before,
+        "events": service.events(),
+        "avg_events_per_rpc": service.events() as f64 / actual_rpc.max(1) as f64,
+        "request_bytes": service.request_bytes(),
+        "response_bytes": service.response_bytes(),
+        "rpc_per_sec": actual_rpc as f64 / wall_s.max(0.0001),
+        "frames": sink.frames,
+        "bytes": sink.bytes,
+        "has_sink_before": has_sink_before,
+        "has_sink_after": has_sink_after,
+        "player_on_tick_p50_ms": player_samples.summary().p50_ms,
+        "player_on_tick_p99_ms": player_samples.summary().p99_ms,
+        "player_on_tick_p999_ms": player_samples.summary().p999_ms,
+    });
+    let limit = opt.latency_ms as f64 + 100.0;
+    let report = sample_report(
+        "external-bridge",
+        players,
+        ticks,
+        &player_samples,
+        Some(limit),
+        invariants_ok,
+        counters,
+        format!("rpc={actual_rpc}/{expected_rpc} latency={}ms errors={}", opt.latency_ms, service.errors()),
+        meta_with(base_meta, json!({"players": players, "ticks": ticks, "latency_ms": opt.latency_ms})),
+    );
+    for uuid in &uuids {
+        world.on_exit(uuid);
+    }
+    Ok(vec![report])
+}
+
+pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
+    let meta = base_meta(opt.seed, &opt.argv);
+    let mut all = Vec::new();
+    for scenario in &opt.scenarios {
+        let reports = match scenario.as_str() {
+            "all" => {
+                let mut out = Vec::new();
+                out.extend(chunk_encode(opt, &meta)?);
+                out.extend(chunk_stream(opt, &meta)?);
+                out.extend(block_edit_persist(opt, &meta)?);
+                out.extend(play_tick(opt, &meta)?);
+                out.extend(entity_sync(opt, &meta)?);
+                out.extend(external_bridge_bench(opt, &meta)?);
+                out
+            }
+            "chunk-encode" => chunk_encode(opt, &meta)?,
+            "chunk-stream" => chunk_stream(opt, &meta)?,
+            "block-edit-persist" => block_edit_persist(opt, &meta)?,
+            "play-tick" => play_tick(opt, &meta)?,
+            "entity-sync" => entity_sync(opt, &meta)?,
+            "external-bridge" => external_bridge_bench(opt, &meta)?,
+            other => {
+                eprintln!("unknown scenario: {other}");
+                std::process::exit(2);
+            }
+        };
+        all.extend(reports);
+    }
+    Ok(all)
+}

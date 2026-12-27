@@ -13,10 +13,22 @@ qexed_kernel.workspace = true
 qexed_log.workspace = true
 qexed_plugin.workspace = true
 qexed_sdk_core.workspace = true
+qexed_play_world.workspace = true
+qexed_plugin_api.workspace = true
+qexed_nbt.workspace = true
+qexed_world.workspace = true
+bytes.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
 
 [[bin]]
 name = "qexed_bench"
 path = "src/main.rs"
+
+[[bin]]
+name = "qexed-bench-playworld"
+path = "src/playworld/main.rs"
 
 [lints]
 workspace = true
