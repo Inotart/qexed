@@ -406,3 +406,6 @@
 ## 2026-12-27 21:40 v4 功能矩阵完成（T31.2 输入）
 - `.opencode/docs/v4-feature-matrix.md`（447 行/104KB，Lead-Version 汇总 2 个叶节点片段并去重）：Top 结构缺口为 `ItemStack{item,count}`（无组件/NBT/耐久/附魔、GiveItem 丢 name/lore）与命令/权限空白（仅 16 类文本命令、无 OP/权限节点、普通玩家可执行 /gamemode /give /tp）；`PluginEvent` 实测 41 变体（非 42），仅约 19 个经 17 个 ExternalEvent 可达；红石/流体/随机刻/方块实体/合成/熔炉/附魔/药水/氧气全未实现；≤763 仅 3 个 Clientbound 帧；r1 玩家/区块 NBT 与 v4 不互读。Top-10 还原清单与 7 个文件所有权组 W1–W7 见文档 §3–§5。
 - 用户要求子 Agent 模型改为 `workbuddy/global:hy4.1-flash#xhigh`（models 工具确认该模型有 xhigh variant），4 个 Lead 已更新并备份 `opencode.json.bak-20261227-213843-lead-hy41-xhigh`；已按此模型重试 Lead-Gameplay。
+
+## 2026-12-27 21:45 rpg1 首批移植规格完成
+- `.opencode/docs/rpg-first-batch-port-spec.md`（142KB，Lead-Migration 叶节点产出）：entity_level/entity_model/hudinfo/level_stats/nameplate 5 个自研插件的 Java 行为规格 + qexed 移植映射 + 宿主能力缺口/优先级/移植路线 + 证据索引；提交入 r1。Lead-Migration 主协调会话因免费账号偶发不可用报错，但叶节点文档已完成并入库。
