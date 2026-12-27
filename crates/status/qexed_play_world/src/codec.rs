@@ -31,6 +31,10 @@ pub const PACKET_PLAYER_POSITION: &str = "minecraft:player_position";
 pub const PACKET_RESPAWN: &str = "minecraft:respawn";
 pub const PACKET_SET_CURSOR_ITEM: &str = "minecraft:set_cursor_item";
 pub const PACKET_SET_ACTION_BAR_TEXT: &str = "minecraft:set_action_bar_text";
+pub const PACKET_CLEAR_TITLES: &str = "minecraft:clear_titles";
+pub const PACKET_SET_SUBTITLE_TEXT: &str = "minecraft:set_subtitle_text";
+pub const PACKET_SET_TITLE_TEXT: &str = "minecraft:set_title_text";
+pub const PACKET_SET_TITLES_ANIMATION: &str = "minecraft:set_titles_animation";
 pub const PACKET_SET_DEFAULT_SPAWN_POSITION: &str = "minecraft:set_default_spawn_position";
 pub const PACKET_SET_EXPERIENCE: &str = "minecraft:set_experience";
 pub const PACKET_SET_HEALTH: &str = "minecraft:set_health";
@@ -554,14 +558,113 @@ pub fn set_held_slot_payload(slot: u8) -> Vec<u8> {
 /// `ItemStack.OPTIONAL_STREAM_CODEC`：空栈写 VarInt 0；
 /// 非空栈写 VarInt count + VarInt itemId + VarInt addedComponents(0) + VarInt removedComponents(0)。
 pub fn write_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
-    if item_id == 0 || count <= 0 {
+    write_item_stack_with_components(out, &crate::player::ItemStack::new(item_id, count));
+}
+
+/// 779 `DataComponentPatch` 组件 ID（对齐 `mapping-26.4.json` 的 `data_component_type`）。
+pub const COMPONENT_DAMAGE: i32 = 3;
+pub const COMPONENT_ITEM_NAME: i32 = 9;
+pub const COMPONENT_LORE: i32 = 11;
+pub const COMPONENT_ENCHANTMENTS: i32 = 13;
+pub const COMPONENT_CUSTOM_MODEL_DATA: i32 = 17;
+
+/// 经典附魔名 → 26.4.1 内置附魔注册表 ID（数据驱动附魔由服务端动态注册，此处仅映射常见内置项）。
+pub fn enchantment_registry_id(id: &str) -> i32 {
+    let name = id.trim().trim_start_matches("minecraft:");
+    match name {
+        "protection" => 0,
+        "fire_protection" => 1,
+        "feather_falling" => 2,
+        "blast_protection" => 3,
+        "projectile_protection" => 4,
+        "thorns" => 5,
+        "depth_strider" => 6,
+        "aqua_affinity" => 7,
+        "sharpness" => 8,
+        "smite" => 9,
+        "bane_of_arthropods" => 10,
+        "knockback" => 11,
+        "looting" => 12,
+        "sweeping_edge" => 13,
+        "fire_aspect" => 14,
+        "silk_touch" => 15,
+        "fortune" => 16,
+        "power" => 17,
+        "punch" => 18,
+        "flame" => 19,
+        "infinity" => 20,
+        "luck_of_the_sea" => 21,
+        "lure" => 22,
+        "loyalty" => 23,
+        "impaling" => 24,
+        "riptide" => 25,
+        "channeling" => 26,
+        "multishot" => 27,
+        "quick_charge" => 28,
+        "piercing" => 29,
+        "mending" => 30,
+        "vanishing" => 31,
+        "unbreaking" => 32,
+        "efficiency" => 33,
+        other => other.parse::<i32>().unwrap_or(0),
+    }
+}
+
+/// 按组件 ID 升序写 779 `DataComponentPatch`：added_count + removed_count + 各组件条目。
+pub fn write_item_components(out: &mut Vec<u8>, stack: &crate::player::ItemStack) {
+    let mut entries: Vec<(i32, Vec<u8>)> = Vec::new();
+    if let Some(damage) = stack.damage.filter(|v| *v >= 0) {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, damage);
+        entries.push((COMPONENT_DAMAGE, buf));
+    }
+    let name = stack.name.trim();
+    if !name.is_empty() {
+        entries.push((COMPONENT_ITEM_NAME, component_from_display_name(name)));
+    }
+    if !stack.lore.is_empty() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, stack.lore.len() as i32);
+        for line in &stack.lore {
+            buf.extend_from_slice(&component_from_display_name(line.trim()));
+        }
+        entries.push((COMPONENT_LORE, buf));
+    }
+    if !stack.enchantments.is_empty() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, stack.enchantments.len() as i32);
+        for enchantment in &stack.enchantments {
+            write_varint(&mut buf, enchantment_registry_id(&enchantment.id));
+            write_varint(&mut buf, enchantment.level.max(1));
+        }
+        entries.push((COMPONENT_ENCHANTMENTS, buf));
+    }
+    if let Some(custom_model_data) = stack.custom_model_data {
+        // 26.4.1 `CustomModelData` 为结构化 ItemCustomModelData：flags=1 表示携带 floats 列表。
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 1);
+        write_varint(&mut buf, 1);
+        buf.extend_from_slice(&(custom_model_data as f32).to_bits().to_be_bytes());
+        entries.push((COMPONENT_CUSTOM_MODEL_DATA, buf));
+    }
+    entries.sort_by_key(|(id, _)| *id);
+    write_varint(out, entries.len() as i32);
+    write_varint(out, 0);
+    for (id, payload) in entries {
+        write_varint(out, id);
+        out.extend_from_slice(&payload);
+    }
+}
+
+/// 带数据组件补丁的 `ItemStack.OPTIONAL_STREAM_CODEC`。
+pub fn write_item_stack_with_components(out: &mut Vec<u8>, stack: &crate::player::ItemStack) {
+    if stack.is_empty() {
         write_varint(out, 0);
         return;
     }
-    write_varint(out, count);
-    write_varint(out, item_id as i32);
-    write_varint(out, 0);
-    write_varint(out, 0);
+    write_varint(out, stack.count);
+    write_varint(out, stack.item as i32);
+    write_item_components(out, stack);
 }
 
 /// 读取简单 `ItemStack.OPTIONAL_STREAM_CODEC`（无组件补丁）；组件非空时返回 `None`。
@@ -582,39 +685,40 @@ pub fn read_item_stack(bytes: &[u8], pos: &mut usize) -> Option<(u32, i32)> {
 /// `ClientboundContainerSetContentPacket`：按官方 `InventoryMenu` 46 槽顺序编码
 /// （0 合成结果、1..4 合成格、5..8 护甲、9..35 主背包、36..44 快捷栏、45 副手）。
 /// 入参 `slots` 为 36 格玩家背包（0..8 快捷栏、9..35 主背包）。
-pub fn container_set_content_payload(slots: &[(u32, i32)]) -> Vec<u8> {
-    let mut menu: [(u32, i32); 46] = [(0, 0); 46];
+pub fn container_set_content_payload(slots: &[crate::player::ItemStack]) -> Vec<u8> {
+    let empty = crate::player::ItemStack::empty();
+    let mut menu: Vec<crate::player::ItemStack> = vec![empty.clone(); 46];
     for i in 0..27 {
-        menu[9 + i] = slots.get(9 + i).copied().unwrap_or((0, 0));
+        menu[9 + i] = slots.get(9 + i).cloned().unwrap_or_else(|| empty.clone());
     }
     for i in 0..9 {
-        menu[36 + i] = slots.get(i).copied().unwrap_or((0, 0));
+        menu[36 + i] = slots.get(i).cloned().unwrap_or_else(|| empty.clone());
     }
     let mut out = Vec::with_capacity(16 + 46 * 4);
     write_varint(&mut out, 0); // containerId = inventory
     write_varint(&mut out, 0); // stateId
     write_varint(&mut out, 46);
-    for &(item_id, count) in &menu {
-        write_item_stack(&mut out, item_id, count);
+    for stack in &menu {
+        write_item_stack_with_components(&mut out, stack);
     }
-    write_item_stack(&mut out, 0, 0); // carriedItem = empty
+    write_item_stack_with_components(&mut out, &empty); // carriedItem = empty
     out
 }
 
 /// `ClientboundContainerSetSlotPacket`：containerId VarInt + stateId VarInt + slot i16 BE + ItemStack。
-pub fn container_set_slot_payload(slot: i16, item_id: u32, count: i32) -> Vec<u8> {
+pub fn container_set_slot_payload(slot: i16, stack: &crate::player::ItemStack) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
     write_varint(&mut out, 0);
     write_varint(&mut out, 0);
     out.extend_from_slice(&slot.to_be_bytes());
-    write_item_stack(&mut out, item_id, count);
+    write_item_stack_with_components(&mut out, stack);
     out
 }
 
 /// `ClientboundSetCursorItemPacket`：ItemStack OPTIONAL。
-pub fn set_cursor_item_payload(item_id: u32, count: i32) -> Vec<u8> {
+pub fn set_cursor_item_payload(stack: &crate::player::ItemStack) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
-    write_item_stack(&mut out, item_id, count);
+    write_item_stack_with_components(&mut out, stack);
     out
 }
 
@@ -909,6 +1013,7 @@ fn json_scalar_text(value: &serde_json::Value) -> String {
 /// 26.4.1 `SynchedEntityData.DataValue` 序列化器 ID（`EntityDataSerializers` 注册顺序）。
 pub const ENTITY_DATA_BYTE: i32 = 0;
 pub const ENTITY_DATA_INT: i32 = 1;
+pub const ENTITY_DATA_FLOAT: i32 = 2;
 pub const ENTITY_DATA_STRING: i32 = 4;
 pub const ENTITY_DATA_COMPONENT: i32 = 5;
 pub const ENTITY_DATA_OPTIONAL_COMPONENT: i32 = 6;
@@ -938,6 +1043,14 @@ pub fn entity_custom_name_payload(entity_id: i32, display_name: &str) -> Vec<u8>
             (2, ENTITY_DATA_OPTIONAL_COMPONENT, optional),
             (3, ENTITY_DATA_BOOLEAN, vec![0x01]),
         ],
+    )
+}
+
+/// 生物生命值（LivingEntity index=20 FLOAT）+ 终止符，用于 `SetHealth`/`SetEntityAttributes` 同步。
+pub fn entity_health_payload(entity_id: i32, health: f32) -> Vec<u8> {
+    set_entity_data_payload(
+        entity_id,
+        &[(20, ENTITY_DATA_FLOAT, health.to_bits().to_be_bytes().to_vec())],
     )
 }
 
@@ -1102,7 +1215,31 @@ pub fn transfer_payload(host: &str, port: u16) -> Vec<u8> {
 
 /// 动作栏文本 `ClientboundSetActionBarTextPacket`：Component NBT。
 pub fn set_action_bar_text_payload(text: &str) -> Vec<u8> {
-    component_literal(text)
+    component_from_display_name(text)
+}
+
+/// `ClientboundSetTitleTextPacket`：Component NBT。
+pub fn set_title_text_payload(text: &str) -> Vec<u8> {
+    component_from_display_name(text)
+}
+
+/// `ClientboundSetSubtitleTextPacket`：Component NBT。
+pub fn set_subtitle_text_payload(text: &str) -> Vec<u8> {
+    component_from_display_name(text)
+}
+
+/// `ClientboundSetTitlesAnimationPacket`：fadeIn VarInt + stay VarInt + fadeOut VarInt。
+pub fn set_titles_animation_payload(fade_in: i32, stay: i32, fade_out: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    write_varint(&mut out, fade_in.max(0));
+    write_varint(&mut out, stay.max(0));
+    write_varint(&mut out, fade_out.max(0));
+    out
+}
+
+/// `ClientboundClearTitlesPacket`：reset bool。
+pub fn clear_titles_payload(reset: bool) -> Vec<u8> {
+    vec![u8::from(reset)]
 }
 
 /// `ClientboundOpenScreenPacket`：window_id VarInt + menu_type VarInt + title Component。
@@ -1214,6 +1351,7 @@ pub fn container_set_slot_payload_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::ItemStack;
 
     #[test]
     fn block_pos_roundtrip_matches_vanilla_packing() {
@@ -1294,10 +1432,10 @@ mod tests {
         );
         assert_eq!(hex(&set_experience_payload(0.5, 3, 100)), "3f0000000364");
         assert_eq!(
-            hex(&container_set_slot_payload(36, 1, 5)),
+            hex(&container_set_slot_payload(36, &ItemStack::new(1, 5))),
             "0000002405010000"
         );
-        assert_eq!(hex(&set_cursor_item_payload(1, 5)), "05010000");
+        assert_eq!(hex(&set_cursor_item_payload(&ItemStack::new(1, 5))), "05010000");
         assert_eq!(
             hex(&player_combat_kill_payload(1, "died")),
             "0108000464696564"
@@ -1310,9 +1448,9 @@ mod tests {
 
     #[test]
     fn container_content_maps_36_inventory_slots_to_46_menu_slots() {
-        let mut inv = vec![(0u32, 0i32); 36];
-        inv[0] = (1, 64); // hotbar 0 -> menu slot 36
-        inv[9] = (2, 7); // main 0 -> menu slot 9
+        let mut inv = vec![ItemStack::empty(); 36];
+        inv[0] = ItemStack::new(1, 64); // hotbar 0 -> menu slot 36
+        inv[9] = ItemStack::new(2, 7); // main 0 -> menu slot 9
         let payload = container_set_content_payload(&inv);
         let mut pos = 0;
         assert_eq!(read_varint(&payload, &mut pos), Some(0));
@@ -1327,6 +1465,77 @@ mod tests {
         assert_eq!(stacks[36], (1, 64));
         assert_eq!(stacks[45], (0, 0));
         assert_eq!(read_item_stack(&payload, &mut pos).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn item_stack_component_patch_encodes_779_extensions() {
+        use qexed_plugin_api::ItemEnchantment;
+        let mut stack = ItemStack::new(3, 2);
+        stack.name = "万魂幡".into();
+        stack.lore = vec!["第一行".into(), "第二行".into()];
+        stack.enchantments = vec![ItemEnchantment {
+            id: "minecraft:sharpness".into(),
+            level: 5,
+        }];
+        stack.custom_model_data = Some(1234);
+        stack.damage = Some(7);
+        let bytes = set_cursor_item_payload(&stack);
+        let mut pos = 0;
+        assert_eq!(read_varint(&bytes, &mut pos), Some(2));
+        assert_eq!(read_varint(&bytes, &mut pos), Some(3));
+        assert_eq!(read_varint(&bytes, &mut pos), Some(5)); // 5 个组件
+        assert_eq!(read_varint(&bytes, &mut pos), Some(0)); // 0 个移除
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            let id = read_varint(&bytes, &mut pos).unwrap();
+            ids.push(id);
+            match id {
+                COMPONENT_DAMAGE => assert_eq!(read_varint(&bytes, &mut pos), Some(7)),
+                COMPONENT_ITEM_NAME => {
+                    assert_eq!(&bytes[pos..pos + 2], &component_from_display_name("万魂幡")[..2]);
+                    pos += component_from_display_name("万魂幡").len();
+                }
+                COMPONENT_LORE => {
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(2));
+                    for line in ["第一行", "第二行"] {
+                        let encoded = component_from_display_name(line);
+                        assert_eq!(&bytes[pos..pos + encoded.len()], &encoded[..]);
+                        pos += encoded.len();
+                    }
+                }
+                COMPONENT_ENCHANTMENTS => {
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(1));
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(8)); // sharpness
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(5));
+                }
+                COMPONENT_CUSTOM_MODEL_DATA => {
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(1)); // flags = floats
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(1)); // 1 float
+                    assert_eq!(read_f32_be(&bytes, &mut pos), Some(1234.0));
+                }
+                other => panic!("unexpected component id {other}"),
+            }
+        }
+        assert_eq!(ids, vec![3, 9, 11, 13, 17]);
+        assert_eq!(pos, bytes.len());
+        assert_eq!(
+            read_item_stack(&bytes, &mut 0),
+            None,
+            "带组件补丁的栈不能被简单读取器解析"
+        );
+    }
+
+    #[test]
+    fn title_and_action_bar_payloads_match_779_codec() {
+        assert_eq!(set_title_text_payload("Big"), component_literal("Big"));
+        assert_eq!(set_subtitle_text_payload("Small"), component_literal("Small"));
+        assert_eq!(set_action_bar_text_payload("Bar"), component_literal("Bar"));
+        assert_eq!(
+            set_titles_animation_payload(10, 70, 20),
+            vec![10, 70, 20]
+        );
+        assert_eq!(clear_titles_payload(true), vec![1]);
+        assert_eq!(clear_titles_payload(false), vec![0]);
     }
 
     #[test]

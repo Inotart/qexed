@@ -2,12 +2,13 @@
 //!
 //! 全部逻辑为 779（26.4.1）原生语义的轻量实现，不依赖旧版代码。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use qexed_nbt::{ListHeader, Tag};
+use qexed_plugin_api::ItemEnchantment;
 use uuid::Uuid;
 
 use crate::codec::menu_slot_to_inventory;
@@ -88,19 +89,48 @@ impl GameMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// 26.4.1 物品栈：基础 `item`/`count` 之外携带名称、Lore、附魔、CustomModelData 与耐久。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ItemStack {
     pub item: u32,
     pub count: i32,
+    pub name: String,
+    pub lore: Vec<String>,
+    pub enchantments: Vec<ItemEnchantment>,
+    pub custom_model_data: Option<i32>,
+    pub damage: Option<i32>,
 }
 
 impl ItemStack {
     pub const fn empty() -> Self {
-        Self { item: 0, count: 0 }
+        Self {
+            item: 0,
+            count: 0,
+            name: String::new(),
+            lore: Vec::new(),
+            enchantments: Vec::new(),
+            custom_model_data: None,
+            damage: None,
+        }
     }
 
     pub const fn new(item: u32, count: i32) -> Self {
-        Self { item, count }
+        Self {
+            item,
+            count,
+            name: String::new(),
+            lore: Vec::new(),
+            enchantments: Vec::new(),
+            custom_model_data: None,
+            damage: None,
+        }
+    }
+
+    /// 保留全部组件数据，仅替换数量（拆分/合并堆时使用）。
+    pub fn with_count(&self, count: i32) -> Self {
+        let mut stack = self.clone();
+        stack.count = count;
+        stack
     }
 
     pub fn is_empty(&self) -> bool {
@@ -120,8 +150,8 @@ impl ItemStack {
             Self::empty()
         } else {
             Self {
-                item: self.item,
                 count: self.count.min(MAX_STACK),
+                ..self
             }
         }
     }
@@ -161,7 +191,10 @@ impl Inventory {
     }
 
     pub fn get(&self, index: usize) -> ItemStack {
-        self.slots.get(index).copied().unwrap_or(ItemStack::empty())
+        self.slots
+            .get(index)
+            .cloned()
+            .unwrap_or_else(ItemStack::empty)
     }
 
     pub fn set(&mut self, index: usize, stack: ItemStack) {
@@ -183,16 +216,31 @@ impl Inventory {
     }
 
     /// 向背包加入物品，返回未放下的剩余数量。
-    pub fn add_item(&mut self, item: u32, mut count: i32) -> i32 {
+    pub fn add_item(&mut self, item: u32, count: i32) -> i32 {
+        self.add_stack(ItemStack::new(item, count))
+    }
+
+    /// 向背包加入带组件数据的物品栈，返回未放下的剩余数量。
+    pub fn add_stack(&mut self, stack: ItemStack) -> i32 {
+        let item = stack.item;
+        let mut count = stack.count;
         if item == 0 || count <= 0 {
             return count.max(0);
         }
-        // 先合并到已有同类堆。
+        // 先合并到同类且组件一致的堆。
         for slot in self.slots.iter_mut() {
             if count <= 0 {
                 break;
             }
-            if slot.item == item && slot.count > 0 && slot.count < MAX_STACK {
+            if slot.item == item
+                && slot.count > 0
+                && slot.count < MAX_STACK
+                && slot.name == stack.name
+                && slot.lore == stack.lore
+                && slot.enchantments == stack.enchantments
+                && slot.custom_model_data == stack.custom_model_data
+                && slot.damage == stack.damage
+            {
                 let add = (MAX_STACK - slot.count).min(count);
                 slot.count += add;
                 count -= add;
@@ -205,7 +253,7 @@ impl Inventory {
             }
             if slot.is_empty() {
                 let add = MAX_STACK.min(count);
-                *slot = ItemStack::new(item, add);
+                *slot = stack.with_count(add);
                 count -= add;
             }
         }
@@ -252,7 +300,7 @@ impl Inventory {
                 }
                 let slot = self.get(index);
                 if self.cursor.is_empty() && !slot.is_empty() {
-                    self.cursor = ItemStack::new(slot.item, MAX_STACK);
+                    self.cursor = slot.with_count(MAX_STACK);
                     true
                 } else {
                     false
@@ -266,35 +314,42 @@ impl Inventory {
                 let remove = if button_u == 1 { slot.count } else { 1 };
                 let left = slot.count - remove;
                 self.slots[index] = if left > 0 {
-                    ItemStack::new(slot.item, left)
+                    slot.with_count(left)
                 } else {
                     ItemStack::empty()
                 };
                 true
             }
             6 => {
-                // PICKUP_ALL：把 cursor 同类物品填满背包。
+                // PICKUP_ALL：把 cursor 同类且组件一致的物品填满背包。
                 if self.cursor.is_empty() {
                     return false;
                 }
-                let item = self.cursor.item;
-                let mut remaining = self.cursor.count;
+                let cursor = self.cursor.clone();
+                let mut remaining = cursor.count;
                 for slot in self.slots.iter_mut() {
                     if remaining <= 0 {
                         break;
                     }
                     if slot.is_empty() {
                         let add = MAX_STACK.min(remaining);
-                        *slot = ItemStack::new(item, add);
+                        *slot = cursor.with_count(add);
                         remaining -= add;
-                    } else if slot.item == item && slot.count < MAX_STACK {
+                    } else if slot.item == cursor.item
+                        && slot.count < MAX_STACK
+                        && slot.name == cursor.name
+                        && slot.lore == cursor.lore
+                        && slot.enchantments == cursor.enchantments
+                        && slot.custom_model_data == cursor.custom_model_data
+                        && slot.damage == cursor.damage
+                    {
                         let add = (MAX_STACK - slot.count).min(remaining);
                         slot.count += add;
                         remaining -= add;
                     }
                 }
                 self.cursor = if remaining > 0 {
-                    ItemStack::new(item, remaining)
+                    cursor.with_count(remaining)
                 } else {
                     ItemStack::empty()
                 };
@@ -306,17 +361,17 @@ impl Inventory {
 
     fn click_pickup(&mut self, index: usize, right: bool) -> bool {
         let slot = self.get(index);
-        let cursor = self.cursor;
+        let cursor = self.cursor.clone();
         if cursor.is_empty() {
             if slot.is_empty() {
                 return false;
             }
             if right {
                 let take = (slot.count + 1) / 2;
-                self.cursor = ItemStack::new(slot.item, take);
+                self.cursor = slot.with_count(take);
                 let left = slot.count - take;
                 self.slots[index] = if left > 0 {
-                    ItemStack::new(slot.item, left)
+                    slot.with_count(left)
                 } else {
                     ItemStack::empty()
                 };
@@ -328,25 +383,32 @@ impl Inventory {
         }
         if slot.is_empty() {
             let place = if right { 1.min(cursor.count) } else { cursor.count };
-            self.slots[index] = ItemStack::new(cursor.item, place);
+            self.slots[index] = cursor.with_count(place);
             let left = cursor.count - place;
             self.cursor = if left > 0 {
-                ItemStack::new(cursor.item, left)
+                cursor.with_count(left)
             } else {
                 ItemStack::empty()
             };
             return true;
         }
-        if slot.item == cursor.item && slot.count < MAX_STACK {
+        if slot.item == cursor.item
+            && slot.count < MAX_STACK
+            && slot.name == cursor.name
+            && slot.lore == cursor.lore
+            && slot.enchantments == cursor.enchantments
+            && slot.custom_model_data == cursor.custom_model_data
+            && slot.damage == cursor.damage
+        {
             let add = if right {
                 1.min(MAX_STACK - slot.count).min(cursor.count)
             } else {
                 (MAX_STACK - slot.count).min(cursor.count)
             };
-            self.slots[index] = ItemStack::new(slot.item, slot.count + add);
+            self.slots[index] = slot.with_count(slot.count + add);
             let left = cursor.count - add;
             self.cursor = if left > 0 {
-                ItemStack::new(cursor.item, left)
+                cursor.with_count(left)
             } else {
                 ItemStack::empty()
             };
@@ -377,7 +439,14 @@ impl Inventory {
                 break;
             }
             let target = self.get(i);
-            if target.item == stack.item && target.count < MAX_STACK {
+            if target.item == stack.item
+                && target.count < MAX_STACK
+                && target.name == stack.name
+                && target.lore == stack.lore
+                && target.enchantments == stack.enchantments
+                && target.custom_model_data == stack.custom_model_data
+                && target.damage == stack.damage
+            {
                 let add = (MAX_STACK - target.count).min(remaining);
                 self.slots[i].count += add;
                 remaining -= add;
@@ -389,12 +458,12 @@ impl Inventory {
             }
             if self.get(i).is_empty() {
                 let add = MAX_STACK.min(remaining);
-                self.slots[i] = ItemStack::new(stack.item, add);
+                self.slots[i] = stack.with_count(add);
                 remaining -= add;
             }
         }
         self.slots[index] = if remaining > 0 {
-            ItemStack::new(stack.item, remaining)
+            stack.with_count(remaining)
         } else {
             ItemStack::empty()
         };
@@ -406,6 +475,8 @@ impl Inventory {
 #[derive(Debug, Clone, Copy)]
 pub struct SurvivalState {
     pub health: f32,
+    /// 最大生命值（属性模型值，默认 `MAX_HEALTH`；`apply_player_data` 读取 `MaxHealth`）。
+    pub max_health: f32,
     pub food: i32,
     pub saturation: f32,
     pub exhaustion: f32,
@@ -426,6 +497,7 @@ impl SurvivalState {
     pub fn full() -> Self {
         Self {
             health: MAX_HEALTH,
+            max_health: MAX_HEALTH,
             food: MAX_FOOD,
             saturation: DEFAULT_SATURATION,
             exhaustion: 0.0,
@@ -438,7 +510,20 @@ impl SurvivalState {
     }
 
     pub fn reset(&mut self) {
+        let max_health = self.max_health;
         *self = Self::full();
+        self.max_health = max_health;
+    }
+
+    /// 设置生命值并做死亡判定；返回是否由活转死。
+    pub fn set_health(&mut self, health: f32) -> bool {
+        if !health.is_finite() {
+            return false;
+        }
+        let was_dead = self.dead;
+        self.health = health.clamp(0.0, self.max_health.max(1.0));
+        self.dead = self.health <= 0.0;
+        !was_dead && self.dead
     }
 
     /// 施加伤害；返回是否导致死亡（仅本次触发时返回 `true`）。
@@ -473,11 +558,11 @@ impl SurvivalState {
         if self.dead {
             return true;
         }
-        if self.food >= NATURAL_REGEN_FOOD_THRESHOLD && self.health < MAX_HEALTH {
+        if self.food >= NATURAL_REGEN_FOOD_THRESHOLD && self.health < self.max_health {
             self.regen_ticks += 1;
             if self.regen_ticks >= NATURAL_REGEN_TICKS {
                 self.regen_ticks = 0;
-                self.health = (self.health + 1.0).min(MAX_HEALTH);
+                self.health = (self.health + 1.0).min(self.max_health);
                 self.exhaustion += 6.0;
             }
         } else {
@@ -582,6 +667,10 @@ pub struct PlayerSession {
     pub inventory: Inventory,
     pub game_mode: GameMode,
     pub survival: SurvivalState,
+    /// 玩家攻击伤害属性（默认 1.0）。
+    pub attack_damage: f32,
+    /// 命名空间 KV（PDC 等价）：`"namespace:key" -> KvValue JSON`，随玩家 NBT 持久化。
+    pub meta: BTreeMap<String, serde_json::Value>,
     pub xp_progress: f32,
     pub xp_level: i32,
     pub xp_total: i32,
@@ -606,6 +695,8 @@ impl PlayerSession {
             inventory: Inventory::default_stone(registry),
             game_mode: GameMode::Creative,
             survival,
+            attack_damage: 1.0,
+            meta: BTreeMap::new(),
             xp_progress: 0.0,
             xp_level: 0,
             xp_total: 0,
@@ -810,6 +901,46 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
             if let Some(info) = registry.item(stack.item) {
                 entries.push(("Item", Tag::String(Arc::from(info.name))));
             }
+            if !stack.name.is_empty() {
+                entries.push(("Name", Tag::String(Arc::from(stack.name.as_str()))));
+            }
+            if !stack.lore.is_empty() {
+                entries.push((
+                    "Lore",
+                    list(
+                        8, // TAG_String
+                        stack
+                            .lore
+                            .iter()
+                            .map(|line| Tag::String(Arc::from(line.as_str())))
+                            .collect(),
+                    ),
+                ));
+            }
+            if !stack.enchantments.is_empty() {
+                entries.push((
+                    "Enchantments",
+                    list(
+                        10, // TAG_Compound
+                        stack
+                            .enchantments
+                            .iter()
+                            .map(|ench| {
+                                compound(vec![
+                                    ("Id", Tag::String(Arc::from(ench.id.as_str()))),
+                                    ("Lvl", Tag::Int(ench.level)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ));
+            }
+            if let Some(cmd) = stack.custom_model_data {
+                entries.push(("CustomModelData", Tag::Int(cmd)));
+            }
+            if let Some(damage) = stack.damage {
+                entries.push(("Damage", Tag::Int(damage)));
+            }
             compound(entries)
         })
         .collect();
@@ -821,6 +952,12 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
             Tag::Double(session.position.2),
         ],
     );
+    let mut pdc = HashMap::new();
+    for (key, value) in &session.meta {
+        if let Ok(json) = serde_json::to_string(value) {
+            pdc.insert(key.clone(), Tag::String(Arc::from(json)));
+        }
+    }
     compound(vec![
         ("DataVersion", Tag::Int(DATA_VERSION)),
         ("Dimension", Tag::String(Arc::from(session.dimension.as_str()))),
@@ -830,11 +967,14 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
         ("GameMode", Tag::Int(session.game_mode.as_u8() as i32)),
         ("Selected", Tag::Int(session.inventory.selected as i32)),
         ("Health", Tag::Float(session.survival.health)),
+        ("MaxHealth", Tag::Float(session.survival.max_health)),
+        ("AttackDamage", Tag::Float(session.attack_damage)),
         ("Food", Tag::Int(session.survival.food)),
         ("Saturation", Tag::Float(session.survival.saturation)),
         ("XpProgress", Tag::Float(session.xp_progress)),
         ("XpLevel", Tag::Int(session.xp_level)),
         ("XpTotal", Tag::Int(session.xp_total)),
+        ("QexedPdc", Tag::Compound(Arc::new(pdc))),
         ("Inventory", list(10, inv_items)),
     ])
 }
@@ -878,9 +1018,30 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
     if let Some(Tag::Int(v)) = root.get("Selected") {
         session.inventory.selected = (*v).clamp(0, HOTBAR_SIZE as i32 - 1) as u8;
     }
+    if let Some(Tag::Float(v)) = root.get("MaxHealth") {
+        if v.is_finite() && *v >= 1.0 {
+            session.survival.max_health = *v;
+        }
+    }
+    if let Some(Tag::Float(v)) = root.get("AttackDamage") {
+        if v.is_finite() && *v >= 0.0 {
+            session.attack_damage = *v;
+        }
+    }
+    if let Some(Tag::Compound(map)) = root.get("QexedPdc") {
+        let mut meta = BTreeMap::new();
+        for (key, value) in map.iter() {
+            if let Tag::String(json) = value {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json.as_ref()) {
+                    meta.insert(key.clone(), parsed);
+                }
+            }
+        }
+        session.meta = meta;
+    }
     if let Some(Tag::Float(v)) = root.get("Health") {
         if v.is_finite() {
-            session.survival.health = v.clamp(0.0, MAX_HEALTH);
+            session.survival.health = v.clamp(0.0, session.survival.max_health);
             if session.survival.health <= 0.0 {
                 session.survival.reset();
             }
@@ -927,7 +1088,46 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
             })
             .filter(|id| registry.item(*id).is_some());
             if let (Some(id), true) = (item_id, slot < INVENTORY_SIZE) {
-                inventory.set(slot, ItemStack::new(id, count));
+                let mut stack = ItemStack::new(id, count);
+                if let Some(Tag::String(name)) = map.get("Name") {
+                    stack.name = name.to_string();
+                }
+                if let Some(Tag::List(_, lines)) = map.get("Lore") {
+                    stack.lore = lines
+                        .iter()
+                        .filter_map(|tag| match tag {
+                            Tag::String(s) => Some(s.to_string()),
+                            _ => None,
+                        })
+                        .collect();
+                }
+                if let Some(Tag::List(_, tags)) = map.get("Enchantments") {
+                    stack.enchantments = tags
+                        .iter()
+                        .filter_map(|tag| {
+                            let Tag::Compound(ench) = tag else {
+                                return None;
+                            };
+                            let id = match ench.get("Id") {
+                                Some(Tag::String(s)) => s.to_string(),
+                                _ => return None,
+                            };
+                            let level = match ench.get("Lvl") {
+                                Some(Tag::Int(v)) => *v,
+                                Some(Tag::Byte(v)) => *v as i32,
+                                _ => 1,
+                            };
+                            Some(ItemEnchantment { id, level })
+                        })
+                        .collect();
+                }
+                if let Some(Tag::Int(v)) = map.get("CustomModelData") {
+                    stack.custom_model_data = Some(*v);
+                }
+                if let Some(Tag::Int(v)) = map.get("Damage") {
+                    stack.damage = Some(*v);
+                }
+                inventory.set(slot, stack);
             }
         }
         inventory.selected = session.inventory.selected;
@@ -1101,5 +1301,55 @@ mod tests {
         assert_eq!(restored.survival.food, 15);
         assert_eq!(restored.xp_total, total);
         assert_eq!(restored.xp_level, level);
+    }
+
+    #[test]
+    fn player_data_nbt_persists_namespaced_meta_and_max_health() {
+        let registry = Registry::get();
+        let mut session = PlayerSession::new("tester", registry);
+        session.survival.max_health = 60.0;
+        session.survival.health = 45.0;
+        session.attack_damage = 8.5;
+        session.meta.insert(
+            "entity_level:entity_level".into(),
+            serde_json::json!({"Int": 7}),
+        );
+        session.meta.insert(
+            "qexed:display".into(),
+            serde_json::json!({"String": "幽魂"}),
+        );
+        session.meta.insert(
+            "qexed:ratio".into(),
+            serde_json::json!({"Float": 1.25}),
+        );
+        session.meta.insert(
+            "qexed:blob".into(),
+            serde_json::json!({"Bytes": [1, 2, 3]}),
+        );
+
+        let tag = player_data_to_nbt(&session, registry);
+        let mut restored = PlayerSession::new("tester", registry);
+        assert!(apply_player_data(&tag, registry, &mut restored));
+        assert_eq!(restored.survival.max_health, 60.0);
+        assert_eq!(restored.survival.health, 45.0);
+        assert_eq!(restored.attack_damage, 8.5);
+        assert_eq!(restored.meta, session.meta);
+
+        // 文件级往返：gzip 命名 NBT 保存/重载后命名空间 KV 仍完整。
+        let dir = std::env::temp_dir().join(format!(
+            "qexed_play_world_meta_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let uuid = Uuid::from_u128(991);
+        save_player_data(&dir, &uuid, registry, &session).unwrap();
+        let mut from_disk = PlayerSession::new("tester", registry);
+        assert!(load_player_data(&dir, &uuid, registry, &mut from_disk));
+        assert_eq!(from_disk.meta, session.meta);
+        assert_eq!(from_disk.survival.health, 45.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
 //! 出生区块与已缓存区块同步下发以避免入服等待；其余区块由后台工作线程异步生成
 //! 并经 [`PlayWorld::poll_ready_for`] 按玩家批量下发，移动/交互不阻塞在地形生成上。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -19,15 +19,17 @@ use crate::codec::{
     PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
     PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
     PACKET_CUSTOM_PAYLOAD, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
-    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_PLAYER_ABILITIES,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
     PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
     PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM, PACKET_SET_DEFAULT_SPAWN_POSITION,
     PACKET_SET_ENTITY_DATA, PACKET_SET_EXPERIENCE, PACKET_SET_HEALTH, PACKET_SET_HELD_SLOT,
-    PACKET_SET_TIME, PACKET_SYSTEM_CHAT, PACKET_TELEPORT_ENTITY, PACKET_TRANSFER,
+    PACKET_SET_SUBTITLE_TEXT, PACKET_SET_TITLE_TEXT, PACKET_SET_TITLES_ANIMATION,
+    PACKET_CLEAR_TITLES, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, PACKET_TELEPORT_ENTITY, PACKET_TRANSFER,
     SERVERBOUND_ATTACK, SERVERBOUND_CHANGE_GAME_MODE, SERVERBOUND_CHAT_COMMAND,
     SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT, SERVERBOUND_CLIENT_COMMAND,
-    SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE, SERVERBOUND_INTERACT,
+    SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE, SERVERBOUND_CUSTOM_PAYLOAD,
+    SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_SET_CARRIED_ITEM,
     SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM_ON, add_entity_payload,
@@ -35,13 +37,16 @@ use crate::codec::{
     boss_event_remove_payload, bungeecord_connect_payload, chunk_batch_finished_payload,
     chunk_batch_start_payload, container_close_payload, container_set_content_payload,
     container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
-    entity_custom_name_payload, forget_level_chunk_payload, game_event_payload,
-    inventory_to_menu_slot, menu_slot_to_inventory, player_abilities_payload_for, player_combat_kill_payload,
+    entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
+    inventory_to_menu_slot, menu_slot_to_inventory, parse_custom_payload,
+    player_abilities_payload_for, player_combat_kill_payload,
     player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
     read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, remove_entities_payload,
-    respawn_payload_in, set_chunk_cache_center_payload, set_chunk_cache_radius_payload,
-    set_cursor_item_payload, set_default_spawn_position_payload, set_experience_payload,
-    set_health_payload_values, set_held_slot_payload, set_time_payload, split_inbound,
+    respawn_payload_in, set_action_bar_text_payload, set_chunk_cache_center_payload,
+    set_chunk_cache_radius_payload, set_cursor_item_payload, set_default_spawn_position_payload, set_experience_payload,
+    set_health_payload_values, set_held_slot_payload, set_subtitle_text_payload,
+    set_time_payload, set_title_text_payload, set_titles_animation_payload,
+    clear_titles_payload, split_inbound,
     stable_uuid_bytes, system_chat_payload, teleport_entity_payload, transfer_payload,
     unpack_block_pos, MenuItemStack,
 };
@@ -87,7 +92,7 @@ struct SpawnSnapshot {
     mode: GameMode,
     health: (f32, i32, f32),
     xp: (f32, i32, i32),
-    inventory: Vec<(u32, i32)>,
+    inventory: Vec<ItemStack>,
 }
 
 /// 受管实体（NPC/小游戏棋子）的宿主记录；`key` 与桥接侧一致，稳定映射到实体 ID。
@@ -109,6 +114,12 @@ struct EntityRecord {
     attack_event: String,
     /// 受管实体当前生命值；`EntityUpsert` 创建时默认 20.0，由攻击结果动作扣减。
     health: f32,
+    /// 最大生命/攻击/护甲属性（对齐规格 §6.2 `EntityAttributes`）。
+    max_health: f32,
+    attack_damage: f32,
+    armor: f32,
+    /// 命名空间 KV（PDC 等价）：`"namespace:key" -> KvValue JSON`。
+    meta: BTreeMap<String, serde_json::Value>,
 }
 
 /// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
@@ -823,7 +834,7 @@ impl PlayWorld {
                 mode: session.game_mode,
                 health: session.survival.snapshot(),
                 xp: (session.xp_progress, session.xp_level, session.xp_total),
-                inventory: session.inventory.pairs(),
+                inventory: session.inventory.slots.clone(),
             }
         };
         if emit_dimension_respawn && snap.dimension != OVERWORLD {
@@ -1189,8 +1200,29 @@ impl PlayWorld {
             }
             SERVERBOUND_CLIENT_COMMAND => self.handle_client_command_for(uuid, payload),
             SERVERBOUND_CHANGE_GAME_MODE => self.handle_change_game_mode_for(uuid, payload),
+            SERVERBOUND_CUSTOM_PAYLOAD => self.handle_custom_payload_for(uuid, payload),
             _ => Vec::new(),
         }
+    }
+
+    /// 入站 779 `custom_payload`：解析 `(channel, data)` 后在锁外派发 `PluginMessage` 事件。
+    fn handle_custom_payload_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let Some((channel, data)) = parse_custom_payload(payload) else {
+            return Vec::new();
+        };
+        if !external_bridge::has_sink() {
+            return Vec::new();
+        }
+        // 先取玩家快照并释放 players 锁，再执行跨进程派发。
+        let Some(player) = self.external_player(uuid) else {
+            return Vec::new();
+        };
+        let actions = external_bridge::dispatch(ExternalEvent::PluginMessage {
+            player,
+            channel,
+            data: data.to_vec(),
+        });
+        self.apply_external_actions(uuid, actions)
     }
 
     /// 玩家每 tick 更新：下发区块/广播/时间/生存状态，并处理挖掘完成与周期存档。
@@ -1413,6 +1445,71 @@ impl PlayWorld {
         }
     }
 
+    /// 把帧定向投递给单个在线玩家；目标为 `actor` 时直接追加到 `out`。
+    fn deliver_to_player(
+        &self,
+        actor: &Uuid,
+        target: &Uuid,
+        frames: &ReplyFrames,
+        out: &mut ReplyFrames,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        if target == actor {
+            out.extend(frames.iter().cloned());
+            return;
+        }
+        let online = self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(target);
+        if online {
+            if let Ok(mut map) = self.broadcasts.lock() {
+                map.entry(*target)
+                    .or_default()
+                    .push_back(frames.to_vec());
+            }
+        }
+    }
+
+    /// 把 `custom_payload` 帧投递给指定 `viewer`（UUID 字符串）；未解析成功时退化为广播。
+    fn deliver_plugin_message(
+        &self,
+        actor: &Uuid,
+        channel: &str,
+        data: &[u8],
+        viewer: Option<&str>,
+        out: &mut ReplyFrames,
+    ) {
+        let frames = vec![(
+            PACKET_CUSTOM_PAYLOAD,
+            custom_payload_payload(channel, data),
+        )];
+        if let Some(target) = viewer.and_then(|v| Uuid::parse_str(v.trim()).ok()) {
+            self.deliver_to_player(actor, &target, &frames, out);
+            return;
+        }
+        let targets: Vec<Uuid> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players.keys().copied().collect()
+        };
+        if targets.contains(actor) {
+            out.extend(frames.iter().cloned());
+        }
+        let others: Vec<Uuid> = targets.into_iter().filter(|u| u != actor).collect();
+        if others.is_empty() {
+            return;
+        }
+        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in others {
+            map.entry(target)
+                .or_default()
+                .push_back(frames.to_vec());
+        }
+    }
+
     fn prepare_survival_sync(
         &self,
         uuid: &Uuid,
@@ -1454,11 +1551,11 @@ impl PlayWorld {
         vec![
             (
                 PACKET_CONTAINER_SET_CONTENT,
-                container_set_content_payload(&inventory.pairs()),
+                container_set_content_payload(&inventory.slots),
             ),
             (
                 PACKET_SET_CURSOR_ITEM,
-                set_cursor_item_payload(inventory.cursor.item, inventory.cursor.count),
+                set_cursor_item_payload(&inventory.cursor),
             ),
         ]
     }
@@ -1656,7 +1753,7 @@ impl PlayWorld {
         if changed {
             out.push((
                 PACKET_CONTAINER_SET_CONTENT,
-                container_set_content_payload(&session.inventory.pairs()),
+                container_set_content_payload(&session.inventory.slots),
             ));
         }
     }
@@ -2127,7 +2224,7 @@ impl PlayWorld {
                         session.inventory.set(
                             slot,
                             if left > 0 {
-                                ItemStack::new(stack.item, left)
+                                stack.with_count(left)
                             } else {
                                 ItemStack::empty()
                             },
@@ -2135,11 +2232,7 @@ impl PlayWorld {
                         let current = session.inventory.get(slot);
                         out.push((
                             PACKET_CONTAINER_SET_SLOT,
-                            container_set_slot_payload(
-                                inventory_to_menu_slot(slot),
-                                current.item,
-                                current.count,
-                            ),
+                            container_set_slot_payload(inventory_to_menu_slot(slot), &current),
                         ));
                     }
                 }
@@ -2309,8 +2402,7 @@ impl PlayWorld {
                             PACKET_CONTAINER_SET_SLOT,
                             container_set_slot_payload(
                                 inventory_to_menu_slot(session.inventory.selected_index()),
-                                current.item,
-                                current.count,
+                                &current,
                             ),
                         ));
                     }
@@ -2776,7 +2868,7 @@ impl PlayWorld {
         let current = session.inventory.get(index);
         vec![(
             PACKET_CONTAINER_SET_SLOT,
-            container_set_slot_payload(slot, current.item, current.count),
+            container_set_slot_payload(slot, &current),
         )]
     }
 
@@ -3017,6 +3109,282 @@ impl PlayWorld {
         }
     }
 
+    fn meta_key(namespace: &str, key: &str) -> String {
+        format!("{}:{}", namespace.trim(), key.trim())
+    }
+
+    fn find_entity_key(entities: &HashMap<String, EntityRecord>, id: &str) -> Option<String> {
+        let id = id.trim();
+        if entities.contains_key(id) {
+            return Some(id.to_string());
+        }
+        let target = Uuid::parse_str(id).ok()?;
+        let bytes = *target.as_bytes();
+        entities
+            .values()
+            .find(|record| {
+                record.uuid == bytes
+                    || Uuid::from_bytes(record.uuid)
+                        .to_string()
+                        .eq_ignore_ascii_case(id)
+            })
+            .map(|record| record.key.clone())
+    }
+
+    fn resolve_player_uuid(actor: &Uuid, uuid_str: &str) -> Uuid {
+        if uuid_str.trim().is_empty() {
+            *actor
+        } else {
+            Uuid::parse_str(uuid_str.trim()).unwrap_or(*actor)
+        }
+    }
+
+    fn apply_set_entity_meta(
+        &self,
+        entity_uuid: &str,
+        namespace: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) {
+        let key = Self::meta_key(namespace, key);
+        if key == ":" {
+            return;
+        }
+        let mut entities = self.entities.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entity_key) = Self::find_entity_key(&entities, entity_uuid) else {
+            return;
+        };
+        if let Some(record) = entities.get_mut(&entity_key) {
+            match value {
+                Some(value) => {
+                    record.meta.insert(key, value);
+                }
+                None => {
+                    record.meta.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn apply_set_player_meta(
+        &self,
+        actor: &Uuid,
+        player_uuid: &str,
+        namespace: &str,
+        key: &str,
+        value: Option<serde_json::Value>,
+    ) {
+        let key = Self::meta_key(namespace, key);
+        if key == ":" {
+            return;
+        }
+        let target = Self::resolve_player_uuid(actor, player_uuid);
+        if let Ok(mut players) = self.players.lock()
+            && let Some(session) = players.get_mut(&target)
+        {
+            match value {
+                Some(value) => {
+                    session.meta.insert(key, value);
+                }
+                None => {
+                    session.meta.remove(&key);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_set_entity_attributes(
+        &self,
+        actor: &Uuid,
+        entity_uuid: &str,
+        max_health: Option<f32>,
+        health: Option<f32>,
+        attack_damage: Option<f32>,
+        armor: Option<f32>,
+        heal_to_max: bool,
+        keep_health_ratio: bool,
+        out: &mut ReplyFrames,
+    ) {
+        let mut entities = self.entities.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entity_key) = Self::find_entity_key(&entities, entity_uuid) else {
+            return;
+        };
+        let (dead, frame) = {
+            let Some(record) = entities.get_mut(&entity_key) else {
+                return;
+            };
+            let ratio = if record.max_health > 0.0 {
+                record.health / record.max_health
+            } else {
+                1.0
+            };
+            if let Some(max) = max_health.filter(|v| v.is_finite() && *v > 0.0) {
+                record.max_health = max;
+                if keep_health_ratio {
+                    record.health = (ratio * max).clamp(0.0, max);
+                }
+            }
+            if let Some(attack) = attack_damage.filter(|v| v.is_finite() && *v >= 0.0) {
+                record.attack_damage = attack;
+            }
+            if let Some(armor) = armor.filter(|v| v.is_finite() && *v >= 0.0) {
+                record.armor = armor;
+            }
+            if heal_to_max {
+                record.health = record.max_health;
+            } else if let Some(health) = health.filter(|v| v.is_finite()) {
+                record.health = health.clamp(0.0, record.max_health);
+            } else {
+                record.health = record.health.clamp(0.0, record.max_health);
+            }
+            (
+                record.health <= 0.0,
+                (
+                    record.entity_id,
+                    record.dimension.clone(),
+                    entity_health_payload(record.entity_id, record.health),
+                ),
+            )
+        };
+        let (entity_id, dimension, payload) = frame;
+        if dead {
+            entities.remove(&entity_key);
+            let frames = vec![(
+                PACKET_REMOVE_ENTITIES,
+                remove_entities_payload(&[entity_id]),
+            )];
+            self.deliver_frames_in_dimension(actor, &dimension, &frames, out);
+        } else {
+            let frames = vec![(PACKET_SET_ENTITY_DATA, payload)];
+            self.deliver_frames_in_dimension(actor, &dimension, &frames, out);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_set_player_attributes(
+        &self,
+        actor: &Uuid,
+        player_uuid: &str,
+        max_health: Option<f32>,
+        attack_damage: Option<f32>,
+        health: Option<f32>,
+        keep_health_ratio: bool,
+        out: &mut ReplyFrames,
+    ) {
+        let target = Self::resolve_player_uuid(actor, player_uuid);
+        let (frames, death_event) = {
+            let Ok(mut players) = self.players.lock() else {
+                return;
+            };
+            let Some(session) = players.get_mut(&target) else {
+                return;
+            };
+            let old_max = session.survival.max_health;
+            let ratio = if old_max > 0.0 {
+                session.survival.health / old_max
+            } else {
+                1.0
+            };
+            if let Some(max) = max_health.filter(|v| v.is_finite() && *v > 0.0) {
+                session.survival.max_health = max;
+                if keep_health_ratio {
+                    session.survival.set_health(ratio * max);
+                }
+            }
+            if let Some(attack) = attack_damage.filter(|v| v.is_finite() && *v >= 0.0) {
+                session.attack_damage = attack;
+            }
+            if let Some(health) = health.filter(|v| v.is_finite()) {
+                session.survival.set_health(health);
+            }
+            self.prepare_survival_sync(&target, session)
+        };
+        self.deliver_to_player(actor, &target, &frames, out);
+        self.dispatch_death_event_for(actor, &target, death_event, out);
+    }
+
+    fn apply_set_health(
+        &self,
+        actor: &Uuid,
+        entity_uuid: &str,
+        player_uuid: &str,
+        health: f32,
+        out: &mut ReplyFrames,
+    ) {
+        if !entity_uuid.trim().is_empty() {
+            let mut entities = self.entities.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entity_key) = Self::find_entity_key(&entities, entity_uuid) else {
+                return;
+            };
+            let result = {
+                let Some(record) = entities.get_mut(&entity_key) else {
+                    return;
+                };
+                record.health = if health.is_finite() {
+                    health.clamp(0.0, record.max_health)
+                } else {
+                    record.health
+                };
+                (
+                    record.health <= 0.0,
+                    record.entity_id,
+                    record.dimension.clone(),
+                    entity_health_payload(record.entity_id, record.health),
+                )
+            };
+            let (dead, entity_id, dimension, payload) = result;
+            if dead {
+                entities.remove(&entity_key);
+                let frames = vec![(
+                    PACKET_REMOVE_ENTITIES,
+                    remove_entities_payload(&[entity_id]),
+                )];
+                self.deliver_frames_in_dimension(actor, &dimension, &frames, out);
+            } else {
+                let frames = vec![(PACKET_SET_ENTITY_DATA, payload)];
+                self.deliver_frames_in_dimension(actor, &dimension, &frames, out);
+            }
+            return;
+        }
+        let target = Self::resolve_player_uuid(actor, player_uuid);
+        let (frames, death_event) = {
+            let Ok(mut players) = self.players.lock() else {
+                return;
+            };
+            let Some(session) = players.get_mut(&target) else {
+                return;
+            };
+            session.survival.set_health(health);
+            self.prepare_survival_sync(&target, session)
+        };
+        self.deliver_to_player(actor, &target, &frames, out);
+        self.dispatch_death_event_for(actor, &target, death_event, out);
+    }
+
+    /// 将死亡事件派发给插件，并把结果帧定向投递给死亡玩家。
+    fn dispatch_death_event_for(
+        &self,
+        actor: &Uuid,
+        target: &Uuid,
+        event: Option<ExternalEvent>,
+        out: &mut ReplyFrames,
+    ) {
+        let Some(event) = event else {
+            return;
+        };
+        if !external_bridge::has_sink() {
+            return;
+        }
+        let actions = external_bridge::dispatch(event);
+        let mut action_frames = self.apply_external_actions(target, actions);
+        if target == actor {
+            out.append(&mut action_frames);
+        } else {
+            self.deliver_to_player(actor, target, &action_frames, out);
+        }
+    }
+
     fn apply_single_external_action(
         &self,
         uuid: &Uuid,
@@ -3092,17 +3460,31 @@ impl PlayWorld {
                 allow_plugin_write,
                 runtime_only,
             }),
-            // r1 背包模型无自定义名/lore，忽略 name/lore 字段。
-            ExternalAction::GiveItem { item, count, .. } => {
-                let name = commands::normalize_item_name(&item);
-                if let Some(id) = self.registry.item_id(&name) {
-                    if let Ok(mut players) = self.players.lock() {
-                        if let Some(session) = players.get_mut(uuid) {
-                            session.inventory.add_item(id, count.max(1));
-                            out.extend(Self::inventory_frames(&session.inventory));
+            // 应用物品扩展数据（name/lore/enchantments/custom_model_data/damage）并同步背包。
+            ExternalAction::GiveItem {
+                item,
+                count,
+                name,
+                lore,
+                enchantments,
+                custom_model_data,
+                damage,
+            } => {
+                    let item_name = commands::normalize_item_name(&item);
+                    if let Some(id) = self.registry.item_id(&item_name) {
+                        let mut stack = ItemStack::new(id, count.max(1));
+                        stack.name = name;
+                        stack.lore = lore;
+                        stack.enchantments = enchantments;
+                        stack.custom_model_data = custom_model_data;
+                        stack.damage = damage;
+                        if let Ok(mut players) = self.players.lock() {
+                            if let Some(session) = players.get_mut(uuid) {
+                                session.inventory.add_stack(stack);
+                                out.extend(Self::inventory_frames(&session.inventory));
+                            }
                         }
                     }
-                }
             }
             ExternalAction::ResetInventory => {
                 if let Ok(mut players) = self.players.lock() {
@@ -3138,7 +3520,37 @@ impl PlayWorld {
                 }
                 self.apply_death_event(uuid, death_event, out);
             }
-            ExternalAction::SetTitle(text) => Self::system_msg(out, &text),
+            ExternalAction::SetTitle(text) => Self::title_frames(
+                out,
+                &text,
+                "",
+                10,
+                70,
+                20,
+                false,
+            ),
+            ExternalAction::SetTitleFull {
+                title,
+                subtitle,
+                fade_in,
+                stay,
+                fade_out,
+                clear,
+            } => Self::title_frames(
+                out,
+                &title,
+                &subtitle,
+                fade_in,
+                stay,
+                fade_out,
+                clear,
+            ),
+            ExternalAction::SetActionBar { text } => {
+                out.push((
+                    PACKET_SET_ACTION_BAR_TEXT,
+                    set_action_bar_text_payload(&text),
+                ));
+            }
             ExternalAction::OpenMenu(menu) => {
                 self.open_menu_for(uuid, &menu, out);
             }
@@ -3188,6 +3600,79 @@ impl PlayWorld {
                     ));
                 }
             }
+            ExternalAction::SendPluginMessage {
+                channel,
+                data,
+                viewer,
+            } => self.deliver_plugin_message(
+                uuid,
+                &channel,
+                &data,
+                viewer.as_deref(),
+                out,
+            ),
+            ExternalAction::SetEntityMeta {
+                entity_uuid,
+                namespace,
+                key,
+                value,
+            } => self.apply_set_entity_meta(
+                &entity_uuid,
+                &namespace,
+                &key,
+                value.and_then(|v| serde_json::to_value(v).ok()),
+            ),
+            ExternalAction::SetPlayerMeta {
+                player_uuid,
+                namespace,
+                key,
+                value,
+            } => self.apply_set_player_meta(
+                uuid,
+                &player_uuid,
+                &namespace,
+                &key,
+                value.and_then(|v| serde_json::to_value(v).ok()),
+            ),
+            ExternalAction::SetEntityAttributes {
+                entity_uuid,
+                max_health,
+                health,
+                attack_damage,
+                armor,
+                heal_to_max,
+                keep_health_ratio,
+            } => self.apply_set_entity_attributes(
+                uuid,
+                &entity_uuid,
+                max_health,
+                health,
+                attack_damage,
+                armor,
+                heal_to_max,
+                keep_health_ratio,
+                out,
+            ),
+            ExternalAction::SetPlayerAttributes {
+                player_uuid,
+                max_health,
+                attack_damage,
+                health,
+                keep_health_ratio,
+            } => self.apply_set_player_attributes(
+                uuid,
+                &player_uuid,
+                max_health,
+                attack_damage,
+                health,
+                keep_health_ratio,
+                out,
+            ),
+            ExternalAction::SetHealth {
+                entity_uuid,
+                player_uuid,
+                health,
+            } => self.apply_set_health(uuid, &entity_uuid, &player_uuid, health, out),
             ExternalAction::EntityUpsert {
                 key,
                 dimension,
@@ -3221,6 +3706,10 @@ impl PlayWorld {
                     off_hand_event,
                     attack_event,
                     health: 20.0,
+                    max_health: 20.0,
+                    attack_damage: 1.0,
+                    armor: 0.0,
+                    meta: BTreeMap::new(),
                 };
                 self.apply_entity_upsert(uuid, record, out);
             }
@@ -3429,6 +3918,34 @@ impl PlayWorld {
 
     fn system_msg(out: &mut ReplyFrames, text: &str) {
         out.push((PACKET_SYSTEM_CHAT, system_chat_payload(text, false)));
+    }
+
+    /// 真实 779 Title/Subtitle/TitleAnimation/ClearTitles 包序列。
+    fn title_frames(
+        out: &mut ReplyFrames,
+        title: &str,
+        subtitle: &str,
+        fade_in: i32,
+        stay: i32,
+        fade_out: i32,
+        clear: bool,
+    ) {
+        if clear {
+            out.push((PACKET_CLEAR_TITLES, clear_titles_payload(true)));
+        }
+        out.push((
+            PACKET_SET_TITLES_ANIMATION,
+            set_titles_animation_payload(fade_in, stay, fade_out),
+        ));
+        if !subtitle.is_empty() {
+            out.push((
+                PACKET_SET_SUBTITLE_TEXT,
+                set_subtitle_text_payload(subtitle),
+            ));
+        }
+        if !title.is_empty() {
+            out.push((PACKET_SET_TITLE_TEXT, set_title_text_payload(title)));
+        }
     }
 
     fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
@@ -3861,6 +4378,14 @@ mod host_tests {
 
     fn frame_count(frames: &ReplyFrames, name: &'static str) -> usize {
         frames.iter().filter(|(id, _)| *id == name).count()
+    }
+
+    /// 从 JSON 构造外部动作，同时验证中性桥协议兼容。
+    fn action_from_json(json: &str) -> ExternalAction {
+        qexed_plugin_api::ActionBatch::from_json(format!(r#"{{"actions":[{json}]}}"#).as_bytes())
+            .unwrap()
+            .actions
+            .remove(0)
     }
 
     fn system_texts(frames: &ReplyFrames) -> Vec<String> {
@@ -5202,6 +5727,347 @@ message = "正在跳转"
                 .sum::<i32>(),
             1
         );
+    }
+
+    #[test]
+    fn custom_payload_inbound_and_outbound_roundtrip() {
+        use crate::codec::{parse_custom_payload, write_string};
+        let _guard = TEST_LOCK.lock().unwrap();
+        let observed = Arc::new(StdMutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let record = observed.clone();
+        external_bridge::install_test_handler(move |event| match event {
+            ExternalEvent::PluginMessage { channel, data, .. } => {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((channel.clone(), data.clone()));
+                vec![ExternalAction::SendPluginMessage {
+                    channel: "qexed:entity_meta".into(),
+                    data: format!("reply:{}", data.len()).into_bytes(),
+                    viewer: None,
+                }]
+            }
+            _ => Vec::new(),
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(330);
+        let bob = Uuid::from_u128(331);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+
+        let mut body = Vec::new();
+        write_string(&mut body, "floodgate:netease");
+        body.extend_from_slice(&[0x92, 0x01, 0x02]);
+        let frames =
+            world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CUSTOM_PAYLOAD, &body));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![("floodgate:netease".to_string(), vec![0x92, 0x01, 0x02])]
+        );
+        let outbound: Vec<_> = frames
+            .iter()
+            .filter(|(id, _)| *id == PACKET_CUSTOM_PAYLOAD)
+            .collect();
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(
+            parse_custom_payload(&outbound[0].1),
+            Some(("qexed:entity_meta".to_string(), &b"reply:3"[..]))
+        );
+        let bob_queue = world.broadcasts.lock().unwrap();
+        let bob_batch = bob_queue[&bob].front().unwrap();
+        assert_eq!(
+            parse_custom_payload(&bob_batch[0].1),
+            Some(("qexed:entity_meta".to_string(), &b"reply:3"[..]))
+        );
+        drop(bob_queue);
+
+        // viewer 定向：只投递目标玩家，不进入当前事件玩家帧。
+        let targeted = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SendPluginMessage {
+                channel: "floodgate:form".into(),
+                data: b"{}".to_vec(),
+                viewer: Some(bob.to_string()),
+            }],
+        );
+        assert_eq!(frame_count(&targeted, PACKET_CUSTOM_PAYLOAD), 0);
+        let bob_queue = world.broadcasts.lock().unwrap();
+        let last = bob_queue[&bob].back().unwrap();
+        assert_eq!(
+            parse_custom_payload(&last[0].1),
+            Some(("floodgate:form".to_string(), &b"{}"[..]))
+        );
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn entity_and_player_meta_attributes_and_health_roundtrip() {
+        use crate::player::{load_player_data, save_player_data};
+        let _guard = TEST_LOCK.lock().unwrap();
+        let deaths = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let record_deaths = deaths.clone();
+        external_bridge::install_test_handler(move |event| match event {
+            ExternalEvent::PlayerDeath { player, .. } => {
+                record_deaths.lock().unwrap().push(player.username.clone());
+                vec![ExternalAction::SystemMessage("death-hook".into())]
+            }
+            _ => Vec::new(),
+        });
+        let world = PlayWorld::with_save_dir(CoreSdk::default(), 0, Some(std::env::temp_dir().join(
+            format!("qexed_p03_world_{}", std::process::id()),
+        )));
+        let alice = Uuid::from_u128(340);
+        world.spawn_frames_for(&alice, "Alice");
+
+        let upsert = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityUpsert {
+                key: "boss_goblin".into(),
+                dimension: OVERWORLD.into(),
+                entity_type: "minecraft:zombie".into(),
+                x: 10.5,
+                y: 64.0,
+                z: 10.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                display_name: "Goblin".into(),
+                main_hand_event: String::new(),
+                off_hand_event: String::new(),
+                attack_event: String::new(),
+            }],
+        );
+        let entity_id = upsert
+            .iter()
+            .find(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .map(|(_, payload)| first_varint(payload))
+            .unwrap();
+        let uuid_str = Uuid::from_bytes(world.entities.lock().unwrap()["boss_goblin"].uuid).to_string();
+
+        let frames = world.apply_external_actions(
+            &alice,
+            vec![
+                action_from_json(
+                    r#"{"SetEntityMeta":{"entity_uuid":"boss_goblin","namespace":"entity_level","key":"entity_level","value":{"Int":7}}}"#,
+                ),
+                action_from_json(&format!(
+                    r#"{{"SetEntityMeta":{{"entity_uuid":"{uuid_str}","namespace":"qexed","key":"display","value":{{"String":"哥布林"}}}}}}"#
+                )),
+                ExternalAction::SetEntityAttributes {
+                    entity_uuid: "boss_goblin".into(),
+                    max_health: Some(100.0),
+                    health: None,
+                    attack_damage: Some(12.5),
+                    armor: Some(4.0),
+                    heal_to_max: false,
+                    keep_health_ratio: true,
+                },
+                ExternalAction::SetHealth {
+                    entity_uuid: "boss_goblin".into(),
+                    player_uuid: String::new(),
+                    health: 60.0,
+                },
+            ],
+        );
+        {
+            let entities = world.entities.lock().unwrap();
+            let record = &entities["boss_goblin"];
+            assert_eq!(record.health, 60.0);
+            assert_eq!(record.max_health, 100.0);
+            assert_eq!(record.attack_damage, 12.5);
+            assert_eq!(record.armor, 4.0);
+            assert_eq!(
+                record.meta.get("entity_level:entity_level"),
+                Some(&serde_json::json!({"Int": 7}))
+            );
+            assert_eq!(
+                record.meta.get("qexed:display"),
+                Some(&serde_json::json!({"String": "哥布林"}))
+            );
+        }
+        let health_frames: Vec<_> = frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_SET_ENTITY_DATA)
+            .collect();
+        assert_eq!(health_frames.len(), 2);
+        assert_eq!(health_frames[0].1, entity_health_payload(entity_id, 100.0));
+        assert_eq!(health_frames[1].1, entity_health_payload(entity_id, 60.0));
+
+        let killed = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetHealth {
+                entity_uuid: "boss_goblin".into(),
+                player_uuid: String::new(),
+                health: 0.0,
+            }],
+        );
+        assert!(world.entities.lock().unwrap().is_empty());
+        assert_eq!(killed.len(), 1);
+        assert_eq!(killed[0].0, PACKET_REMOVE_ENTITIES);
+        assert_eq!(killed[0].1, remove_entities_payload(&[entity_id]));
+
+        // 玩家命名空间 KV + 属性 + 生命同步，并写入存档再重载恢复。
+        let player_frames = world.apply_external_actions(
+            &alice,
+            vec![
+                action_from_json(
+                    r#"{"SetPlayerMeta":{"player_uuid":"","namespace":"entity_level","key":"entity_level","value":{"Int":9}}}"#,
+                ),
+                action_from_json(
+                    r#"{"SetPlayerMeta":{"player_uuid":"","namespace":"qexed","key":"temp","value":{"String":"drop"}}}"#,
+                ),
+                ExternalAction::SetPlayerMeta {
+                    player_uuid: String::new(),
+                    namespace: "qexed".into(),
+                    key: "temp".into(),
+                    value: None,
+                },
+                ExternalAction::SetPlayerAttributes {
+                    player_uuid: String::new(),
+                    max_health: Some(50.0),
+                    attack_damage: Some(6.0),
+                    health: Some(42.0),
+                    keep_health_ratio: false,
+                },
+            ],
+        );
+        assert!(player_frames
+            .iter()
+            .any(|(name, payload)| *name == PACKET_SET_HEALTH
+                && *payload == set_health_payload_values(42.0, 20, 5.0)));
+        {
+            let session = world.session_snapshot(&alice).unwrap();
+            assert_eq!(session.survival.max_health, 50.0);
+            assert_eq!(session.survival.health, 42.0);
+            assert_eq!(session.attack_damage, 6.0);
+            assert_eq!(session.meta.len(), 1);
+            assert_eq!(
+                session.meta.get("entity_level:entity_level"),
+                Some(&serde_json::json!({"Int": 9}))
+            );
+        }
+        let dir = world.save_dir().unwrap().to_path_buf();
+        save_player_data(&dir, &alice, world.registry(), &world.session_snapshot(&alice).unwrap())
+            .unwrap();
+        let mut restored = crate::player::PlayerSession::new("Alice", world.registry());
+        assert!(load_player_data(&dir, &alice, world.registry(), &mut restored));
+        assert_eq!(restored.survival.max_health, 50.0);
+        assert_eq!(restored.survival.health, 42.0);
+        assert_eq!(restored.attack_damage, 6.0);
+        assert_eq!(
+            restored.meta.get("entity_level:entity_level"),
+            Some(&serde_json::json!({"Int": 9}))
+        );
+
+        let dead = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetHealth {
+                entity_uuid: String::new(),
+                player_uuid: String::new(),
+                health: 0.0,
+            }],
+        );
+        assert!(dead.iter().any(|(name, _)| *name == PACKET_PLAYER_COMBAT_KILL));
+        assert_eq!(*deaths.lock().unwrap(), vec!["Alice".to_string()]);
+        external_bridge::clear_test_handler();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn give_item_applies_extensions_and_title_actionbar_frames() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::clear_test_handler();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(350);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+
+        let give = action_from_json(
+            r#"{"GiveItem":{"item":"minecraft:diamond_sword","count":1,
+                "name":"万魂幡","lore":["第一行","第二行"],
+                "enchantments":[{"id":"minecraft:sharpness","level":5}],
+                "custom_model_data":1234,"damage":7}}"#,
+        );
+        let frames = world.apply_external_actions(&alice, vec![give]);
+        let content = frames
+            .iter()
+            .find(|(name, _)| *name == PACKET_CONTAINER_SET_CONTENT)
+            .map(|(_, payload)| payload.as_slice())
+            .unwrap();
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        let stack = snapshot.inventory.get(0);
+        let stack_payload = set_cursor_item_payload(&stack);
+        assert!(
+            stack_payload.windows(4).any(|w| w == [5, 0, 3, 7]),
+            "payload={:02x?}",
+            stack_payload
+        );
+        assert!(content
+            .windows(stack_payload.len())
+            .any(|w| w == stack_payload.as_slice()));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        let stack = snapshot.inventory.get(0);
+        assert_eq!(stack.item, world.registry.item_id("minecraft:diamond_sword").unwrap());
+        assert_eq!(stack.name, "万魂幡");
+        assert_eq!(stack.lore, vec!["第一行", "第二行"]);
+        assert_eq!(stack.enchantments.len(), 1);
+        assert_eq!(stack.enchantments[0].id, "minecraft:sharpness");
+        assert_eq!(stack.enchantments[0].level, 5);
+        assert_eq!(stack.custom_model_data, Some(1234));
+        assert_eq!(stack.damage, Some(7));
+
+        let legacy_title = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetTitle("Legend".into())],
+        );
+        assert_eq!(frame_count(&legacy_title, PACKET_SYSTEM_CHAT), 0);
+        assert_eq!(frame_count(&legacy_title, PACKET_SET_TITLE_TEXT), 1);
+        assert_eq!(frame_count(&legacy_title, PACKET_SET_TITLES_ANIMATION), 1);
+        assert_eq!(
+            legacy_title
+                .iter()
+                .find(|(name, _)| *name == PACKET_SET_TITLE_TEXT)
+                .unwrap()
+                .1,
+            set_title_text_payload("Legend")
+        );
+
+        let full_title = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetTitleFull {
+                title: "Boss".into(),
+                subtitle: "Phase 2".into(),
+                fade_in: 5,
+                stay: 40,
+                fade_out: 10,
+                clear: true,
+            }],
+        );
+        let names: Vec<_> = full_title.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            vec![
+                PACKET_CLEAR_TITLES,
+                PACKET_SET_TITLES_ANIMATION,
+                PACKET_SET_SUBTITLE_TEXT,
+                PACKET_SET_TITLE_TEXT,
+            ]
+        );
+        assert_eq!(
+            full_title[1].1,
+            set_titles_animation_payload(5, 40, 10)
+        );
+        assert_eq!(full_title[2].1, set_subtitle_text_payload("Phase 2"));
+        assert_eq!(full_title[3].1, set_title_text_payload("Boss"));
+
+        let actionbar = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetActionBar {
+                text: "HP 30/50".into(),
+            }],
+        );
+        assert_eq!(actionbar.len(), 1);
+        assert_eq!(actionbar[0].0, PACKET_SET_ACTION_BAR_TEXT);
+        assert_eq!(actionbar[0].1, set_action_bar_text_payload("HP 30/50"));
     }
 }
 
