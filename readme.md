@@ -60,10 +60,17 @@ cargo build --release --target wasm32-unknown-unknown
 `plugins/v4-compat` 测试通过环境变量 `QEXED_V4_WASM_DIR` 指向上述仓库的
 `target/wasm32-unknown-unknown/release`；未设置且本地缺少 29 个 `.wasm` 时相关测试会优雅跳过。
 
-## 日志规范（禁止 `println!` / `print!`）
+## 日志规范（禁止使用标准库 `println!` / `print!`）
 
-项目内禁止使用 `println!` / `print!`，由 `crates/log/qexed_log/tests/no_print_macros.rs` 随
-`cargo test --workspace` 强制检查：
+Rust 源码中**禁止使用标准库 `println!` / `print!` 输出到 stdout**：不得出现
+`println!(...)`、`std::println!(...)`、`print!(...)`、`std::print!(...)`。
+由以下两道检查强制保证：
+
+- `cargo test --workspace` 中的 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫；
+- GitHub Actions workflow `.github/workflows/no-println.yml`，在 `push` / `pull_request` 到 `r1`
+  （以及手动 `workflow_dispatch`）时扫描 `crates/` 与 `plugins/` 下所有 `.rs` 源码（跳过 `target/`）。
+
+替代方案：
 
 - 服务端与库运行日志：入口先 `qexed_log::init().await?`（读取 `<QEXED_CONFIG_ROOT>/log.toml`，
   默认 `./log/qexed.log`，控制台与轮转文件同时输出），代码统一用
