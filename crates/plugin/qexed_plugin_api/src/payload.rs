@@ -98,7 +98,7 @@ pub struct MiningSpeedResponse {
     pub add: Option<f32>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockDropPosition {
     pub x: i32,
     pub y: i32,
@@ -130,7 +130,7 @@ pub struct BlockDropResponse {
     pub break_positions: Vec<BlockDropPosition>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BlockDropItem {
     pub item_id: i32,
     #[serde(default)]

@@ -238,26 +238,6 @@ fn capability_path(rel: &Path) -> String {
     format!("config/{}", rel.to_string_lossy().replace('\\', "/"))
 }
 
-/// 补充内核 `Capabilities::pattern_matches` 的 `**` 递归前缀语义
-/// （如 `config/**` 允许 `config/` 下任意深度的文件）。
-fn allows_glob(patterns: &[String], path: &str) -> bool {
-    patterns.iter().any(|pattern| {
-        if let Some(prefix) = pattern.strip_suffix("**") {
-            return path.starts_with(prefix);
-        }
-        if pattern == "*" || pattern == path {
-            return true;
-        }
-        if let Some(prefix) = pattern.strip_suffix('*') {
-            return path.starts_with(prefix);
-        }
-        if let Some(suffix) = pattern.strip_prefix('*') {
-            return path.ends_with(suffix);
-        }
-        false
-    })
-}
-
 fn resolve_config_file(
     state: &NativeHostState,
     path_ptr: *const u8,
@@ -269,10 +249,8 @@ fn resolve_config_file(
     let capability = capability_path(&rel);
     let allowed = if write {
         state.capabilities.allows_fs_write(&capability)
-            || allows_glob(&state.capabilities.fs_write, &capability)
     } else {
         state.capabilities.allows_fs_read(&capability)
-            || allows_glob(&state.capabilities.fs_read, &capability)
     };
     if !allowed {
         log::warn!(target: "qexed_native", "[native:{}] config {} denied for `{capability}`", state.id, if write { "write" } else { "read" });
@@ -1210,12 +1188,40 @@ mod tests {
         assert_eq!(read, content.len() as i64);
         assert_eq!(&buffer[..read as usize], content);
 
+        // `config/**` 对多级路径生效。
+        let nested = b"sub/nested.txt";
+        assert_eq!(
+            unsafe { (api.config_write.unwrap())(ud, nested.as_ptr(), nested.len(), content.as_ptr(), content.len()) },
+            NATIVE_OK
+        );
+        assert_eq!(
+            std::fs::read(root.join("plugins/test.native/config/sub/nested.txt")).unwrap(),
+            content
+        );
+        let mut nested_buffer = vec![0u8; 32];
+        let nested_read = unsafe {
+            (api.config_read.unwrap())(
+                ud,
+                nested.as_ptr(),
+                nested.len(),
+                nested_buffer.as_mut_ptr(),
+                nested_buffer.len(),
+            )
+        };
+        assert_eq!(nested_read, content.len() as i64);
+        assert_eq!(&nested_buffer[..nested_read as usize], content);
+
         let escape = b"../escape";
         assert_eq!(
             unsafe { (api.config_write.unwrap())(ud, escape.as_ptr(), escape.len(), content.as_ptr(), content.len()) },
             -1
         );
         assert!(!root.join("plugins/test.native/escape").exists());
+        let abs = b"/abs";
+        assert_eq!(
+            unsafe { (api.config_write.unwrap())(ud, abs.as_ptr(), abs.len(), content.as_ptr(), content.len()) },
+            -1
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

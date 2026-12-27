@@ -10,9 +10,10 @@ use std::sync::{Arc, Mutex};
 use log::{debug, info};
 use qexed_packet::net_types::GameProfile;
 use qexed_plugin_api::{
-    ActionBatch, BlockDropPosition, BlockStepPosition, EventBatch, ExternalAction, ExternalEvent,
-    ExternalPlayer, ItemStackPayload, NpcEntityPayload, NpcMutationOp, PlayerAction,
-    PlayerAttackQuery, PlayerClientPayload, PlayerInputState, PluginCommandResponse,
+    ActionBatch, BlockDropPosition, BlockDropQuery, BlockStepPosition, EventBatch,
+    ExternalAction, ExternalEvent, ExternalPlayer, ItemStackPayload, MiningSpeedQuery,
+    NpcEntityPayload, NpcMutationOp, PlayerAction, PlayerAttackQuery, PlayerClientPayload,
+    PlayerInputState, PluginCommandResponse,
 };
 
 use crate::players::{EntityPosition, OnlinePlayer, player_input_state, player_payload_owned};
@@ -587,6 +588,90 @@ impl V4Bridge {
                     fire_ticks: response.fire_ticks,
                 });
                 actions
+            }
+            ExternalEvent::MiningSpeed {
+                player,
+                dimension,
+                x: _,
+                y: _,
+                z: _,
+                block_state,
+                block_name,
+                tool_item: _,
+                tool_count: _,
+                tool_item_id,
+                hardness: _,
+                speed,
+            } => {
+                let mut current = online(player);
+                if !dimension.trim().is_empty() {
+                    current.dimension = dimension.clone();
+                }
+                let query = MiningSpeedQuery {
+                    block_state: *block_state as i32,
+                    block_name: block_name.clone(),
+                    item_id: tool_item_id.filter(|id| *id > 0),
+                    enchantments: Vec::new(),
+                    plugin_enchantments: Vec::new(),
+                    speed: *speed,
+                };
+                // v4 `apply_mining_speed` 已把 speed/multiplier/add 折算为最终有效速度
+                // 并夹在 >= 0.01；宿主按 hardness/speed 调整所需挖掘时长。
+                vec![ExternalAction::MiningSpeedResult {
+                    speed: self.manager.apply_mining_speed(query),
+                }]
+            }
+            ExternalEvent::BlockDrops {
+                player,
+                dimension,
+                x,
+                y,
+                z,
+                block_state,
+                block_name,
+                tool_item: _,
+                tool_count: _,
+                tool_item_id,
+                default_item: _,
+                default_item_id,
+            } => {
+                let mut current = online(player);
+                if !dimension.trim().is_empty() {
+                    current.dimension = dimension.clone();
+                }
+                let response = self.manager.apply_block_drops(BlockDropQuery {
+                    player: Some(player_payload_owned(&current)),
+                    player_position: Some(crate::players::player_position_payload(current.position)),
+                    block_state: *block_state as i32,
+                    block_name: block_name.clone(),
+                    position: BlockDropPosition {
+                        x: *x,
+                        y: *y,
+                        z: *z,
+                    },
+                    tool_item_id: tool_item_id.filter(|id| *id > 0),
+                    enchantments: Vec::new(),
+                    plugin_enchantments: Vec::new(),
+                    default_item_id: default_item_id.filter(|id| *id > 0),
+                });
+                // 无插件响应：不返回结果动作，宿主回退内置掉落。
+                match response {
+                    Some(response) => vec![ExternalAction::BlockDropsResult {
+                        // v4 `replace` 对应宿主 `cancel`：true 替换内置掉落，false 追加。
+                        cancel: response.replace,
+                        items: response.items,
+                        break_positions: response
+                            .break_positions
+                            .into_iter()
+                            .map(|position| BlockDropPosition {
+                                x: position.x,
+                                y: position.y,
+                                z: position.z,
+                            })
+                            .collect(),
+                    }],
+                    None => Vec::new(),
+                }
             }
         }
     }
@@ -1211,6 +1296,76 @@ mod tests {
                 knockback: None,
                 fire_ticks: None,
             }
+        );
+    }
+
+    #[test]
+    fn mining_speed_and_block_drops_dispatch_default_without_plugins() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(crate::plugins::PluginManager::from_dir(dir.path()));
+        let player = test_player();
+        let batch = EventBatch {
+            events: vec![
+                ExternalEvent::MiningSpeed {
+                    player: player.clone(),
+                    dimension: "minecraft:overworld".into(),
+                    x: 1,
+                    y: 64,
+                    z: 2,
+                    block_state: 1,
+                    block_name: "minecraft:stone".into(),
+                    tool_item: "minecraft:diamond_pickaxe".into(),
+                    tool_count: 1,
+                    tool_item_id: Some(777),
+                    hardness: 1.5,
+                    speed: 1.0,
+                },
+                ExternalEvent::BlockDrops {
+                    player: player.clone(),
+                    dimension: "minecraft:overworld".into(),
+                    x: 1,
+                    y: 64,
+                    z: 2,
+                    block_state: 1,
+                    block_name: "minecraft:stone".into(),
+                    tool_item: "minecraft:diamond_pickaxe".into(),
+                    tool_count: 1,
+                    tool_item_id: Some(777),
+                    default_item: "minecraft:cobblestone".into(),
+                    default_item_id: Some(12),
+                },
+            ],
+        };
+        let actions = ActionBatch::from_json(&dispatch_bytes(&manager, &batch.to_json()).unwrap())
+            .unwrap()
+            .actions;
+        // 无插件时 MiningSpeed 返回原速，BlockDrops 无响应（宿主回退内置掉落）。
+        assert_eq!(
+            actions,
+            vec![ExternalAction::MiningSpeedResult { speed: 1.0 }]
+        );
+
+        // 仅含必填字段的旧 JSON 同样解析并保持默认结果。
+        let legacy = r#"{"events":[
+            {"MiningSpeed":{"player":{
+                "uuid":"00000000-0000-0000-0000-000000000001","username":"Steve",
+                "entity_id":1,"dimension":"minecraft:overworld","language":"zh-CN",
+                "game_mode":0,"x":8.5,"y":64.0,"z":8.5,"yaw":0.0,"pitch":0.0,
+                "on_ground":true},"x":1,"y":64,"z":2,"block_state":1,"block_name":"minecraft:stone"}},
+            {"BlockDrops":{"player":{
+                "uuid":"00000000-0000-0000-0000-000000000001","username":"Steve",
+                "entity_id":1,"dimension":"minecraft:overworld","language":"zh-CN",
+                "game_mode":0,"x":8.5,"y":64.0,"z":8.5,"yaw":0.0,"pitch":0.0,
+                "on_ground":true},"x":1,"y":64,"z":2,"block_state":1,"block_name":"minecraft:stone"}}
+        ]}"#;
+        let legacy_actions = ActionBatch::from_json(
+            &dispatch_bytes(&manager, legacy.as_bytes()).unwrap(),
+        )
+        .unwrap()
+        .actions;
+        assert_eq!(
+            legacy_actions,
+            vec![ExternalAction::MiningSpeedResult { speed: 1.0 }]
         );
     }
 }

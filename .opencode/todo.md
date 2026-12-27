@@ -1,4 +1,4 @@
-## M1: 完善 qexed_protocol_test 全版本真实客户端测试工具 | status: completed
+﻿## M1: 完善 qexed_protocol_test 全版本真实客户端测试工具 | status: completed
 ### T1.1: 实现全版本真实客户端库与 CLI | status: completed
 - [x] S1.1.1: 实现版本分类、线格式辅助与真实客户端状态机（status/login/configuration/play）
 - [x] S1.1.2: 实现本地服务器 harness 与全版本套件驱动
@@ -348,7 +348,7 @@
 - [x] S31.1.1: 复制 `qexed_plugin_api`（不含 server feature，仅 serde）与 `plugins/v4`（SDK + 29 个示例插件，含 xiangqi/tictactoe），全部编译为 `wasm32-unknown-unknown` 并验证
 - [x] S31.1.2: 以独立 GPL 进程插件 `plugins/v4-compat` 承载 v4 WASM 宿主运行时（wasmtime、事件派发、宿主 API、经济/存储/服务、15 字段实体/NPC 控制），经 process v1 帧协议与宿主通信；宿主 `qexed_plugin_api::bridge` + `qexed_play_world::external_bridge` 中性批量协议，`qexed_server` 零 v4 依赖（`cargo tree -p qexed_server` 无 mongodb/wasmtime/mysql_async/redis/rusqlite）
 - [x] S31.1.3: 接入 `qexed_server` / `qexed_play_world` 事件与命令路由，实测小游戏插件加载与运行（29 个 wasm 加载；`qexed_play_world` 45 tests、`qexed_world_plugin` 5、`qexed_translate` 全绿；26.1 真实 GUI 经 Velocity 实测中国象棋菜单/NPC/开局/棋盘/棋子/BossBar/走子 AI/右键实体选中/离开大厅，井字棋菜单/开局/棋盘/命令与右键棋盘落子；pumpkin 插件支持自定义维度回退，截图与游戏视频在 `E:\浅屿闲游\test_reports\2026-11-27\shots\`）
-### T31.2: v4 服务端功能对照还原与矩阵 | status: pending
+### T31.2: v4 服务端功能对照还原与矩阵 | status: in_progress
 - [ ] S31.2.1: 输出 v4 vs r1 功能矩阵，还原缺失的服务端功能（命令/权限/经济/占位符/NPC/实体/背包/合成熔炉附魔/世界编辑/红石等）
 ### T31.3: 全量验证与 PR | status: completed
 - [x] S31.3.1: `cargo check/test --workspace`、`qexed_bench all --strict`、5 服实测、代码/文档分离提交并创建 PR #42（https://github.com/qexed/qexed/pull/42，含截图与游戏视频链接；注：本机未找到 Qexed Doc Bot App 私钥，PR 由 Inotart 账号创建，见 `.opencode/sync-issues.md` SI-3）
@@ -383,8 +383,26 @@
 ### T33.3: RPG 后续批次（P0-2..5 与插件实现） | status: pending
 - [ ] S33.3.1: `MiningSpeed`/`BlockDrops` 宿主挂接、实体/玩家命名空间 KV + 属性模型、物品扩展数据 + 真实 Title/ActionBar、通用双向 custom_payload（pyrpc `floodgate:netease`）+ Docker 测试基线；再按 P1–P3 实现实体 AI/药水/展示实体与各 rpg1 插件
 
-## M34: T1 原生动态库插件运行时（runtime = "native"） | status: in_progress
-### T34.1: T1 版本化 Native ABI、Loader 与示例/测试 | status: in_progress
-- [ ] S34.1.1: 新增 `qexed_native_abi`（ABI v1：版本/describe/create/register/enable/disable/unload/destroy、可选 tick/call/entity_tick_batch/generate_chunk；Host API：log/config_read/config_write/call_service/register_command/register_tick、能力与路径安全）；`qexed_plugin::native`（NativeLoader 默认注册、版本与 id/version 校验、不 dlclose 泄漏策略、NativePlugin 生命周期、NativeChunkSource/NativeRemoteService/NativeEntityBehavior、tick 预算计时）
-- [ ] S34.1.2: 新增 `qexed_native_example` cdylib 示例/fixture（plugin.toml + 导出符号 + 测试方法）；`qexed_plugin/tests/native_plugin.rs` 覆盖加载/错误/命令/远程调用/tick/配置能力/区块源/卸载生命周期
-- [ ] S34.1.3: 文档（设计文档 §34、readme 目录/运行时说明、crate 文档）+ Docker 测试与 clippy + 本机 `cargo check --workspace --all-targets` 验证；提交 PR 合并；不触碰 5 服/用户游戏
+## M34: T1 原生动态库插件运行时（runtime = "native"） | status: completed
+### T34.1: T1 版本化 Native ABI、Loader 与示例/测试 | status: completed
+- [x] S34.1.1: 新增 `qexed_native_abi`（ABI v1：版本/describe/create/register/enable/disable/unload/destroy、可选 tick/call/entity_tick_batch/generate_chunk；Host API：log/config_read/config_write/call_service/register_command/register_tick、能力与路径安全）；`qexed_plugin::native`（NativeLoader 默认注册、版本与 id/version 校验、不 dlclose 泄漏策略、NativePlugin 生命周期、NativeChunkSource/NativeRemoteService/NativeEntityBehavior、tick 预算计时）
+- [x] S34.1.2: 新增 `qexed_native_example` cdylib 示例/fixture（plugin.toml + 导出符号 + 测试方法）；`qexed_plugin/tests/native_plugin.rs` 覆盖加载/错误/命令/远程调用/tick/配置能力/区块源/卸载生命周期；Docker 33 passed（含 4 个 native_plugin 用例）、clippy 0 error；Windows native_plugin 4 passed + workspace check 通过
+- [x] S34.1.3: 文档（`.opencode/docs/plugin-system-design.md` §34 + `readme.md` 插件运行时表）；PR #49 已合并（merge commit `7a4a39ecd`，CI no-println pass、clippy pass），文档提交推送；不触碰 5 服/用户游戏
+
+## M35: 服务端完整度对标 Pumpkin / Paper / Folia（长期总目标） | status: in_progress
+> 用户长期任务：最终结果应与 Pumpkin、Paper、Folia 服务端完善程度媲美。每批改动必须：Docker/隔离环境验证、零回归、提交代码/文档分离提交并 PR 合并；不得停/启 5 服或操作用户游戏客户端（除非用户明确要求）；`.opencode/todo.md`/`context.md`/`status.md` 保持最新、未验证项不得标记完成。
+### T35.1: 对标能力矩阵与长期路线图 | status: completed
+- [x] S35.1.1: 对照本地参考源码（`E:\code\pumpkin-sparse`、`E:\code\paper-fork-qyxy\paper`、`E:\code\codes\地下世界服务器\Folia`、`E:\code\qexed-v4-merge`）与 qexed 现状，产出 `.opencode/docs/server-parity-roadmap.md`（283 行/51KB：参考源码可见性、对标框架、qexed 基线、8 组差距矩阵、P0–P4 阶段与量化验收、决策/风险、Top-10 下一步）；结论：差距集中在原版玩法纵深、插件生态（SI-1 57 插件 0 迁移）、并发模型（PlayWorld 全局锁/顺序 Scheduler/无区域所有权）；P0 优先：T1 Native 收口 → Docker+PlayWorld 真实基准 → RPG 战斗链/custom_payload → T31.2 v4 功能取舍 → T3 JVM 桥/T2 路径决策
+### T35.2: 运行时分层补齐（对标插件完善度） | status: in_progress
+- [ ] S35.2.1: T1 原生 cdylib 插件运行时（M34 T34.1，进行中）：版本化 ABI、NativeLoader、示例、测试、文档
+- [x] S35.2.2: T2 WASM 运行时评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：先统一 v4-compat 进程桥增强 + fuel/epoch/能力门禁/EventBatch v2/批量 outbox；门禁触发才做 MIT 宿主 qexed_wasm_core 直载 wasmtime）；T4 脚本/自定义注册表/资源包合并路线已列后续
+- [x] S35.2.3: T3 方案评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：外部子进程 JVM 桥为主 + Rust 等价底座 + Paper 回滚兜底；不做同进程 JNI、不兼容 NMS；B1→B2→B3 分批验收 SI-1；待用户决策 U1/U2 后于 M40 立项实现）
+### T35.3: 原版玩法与引擎完整度（对标 Paper/Pumpkin） | status: pending
+- [ ] S35.3.1: 生存核心（合成/熔炉/附魔/铁砧/酿造/食物/药水/经验/耐久/物品组件与 NBT、方块实体/容器/箱子/漏斗/告示牌、掉落物/经验球、红石/流体/随机刻/区块 tick、世界生成/结构/维度、床/难度/PVP/世界边界）
+- [ ] S35.3.2: 实体/生物系统（自然生成、AI/寻路/战斗/掉落/受伤死亡/投射物/载具、受管实体与自定义实体统一、插件事件/查询完整挂接）
+- [ ] S35.3.3: 服务端规则与管理（权限/OP、白名单/封禁、命令覆盖、聊天/队伍/跨服、世界保护/领地、备份/监控/RCON/自动恢复）
+### T35.4: 网络/协议/客户端兼容与性能对标 | status: pending
+- [ ] S35.4.1: 54 协议投影补齐（含 ≤763 旧协议实体/世界/容器/物品投影）、ViaVersion/ViaVelocity、Geyser/基岩与 floodgate:netease 通道、资源包/自定义注册表同步
+- [ ] S35.4.2: 性能与基准（M32 P0 落地：区块/实体流送、空间索引、调度/批量、零拷贝 ABI、红石/网络基准；对标 Folia/Paper 区域化多线程；10k 实体/100k 熔炉/区块流送/连接压测；看门狗/预算/诊断）
+### T35.5: 质量、测试与交付体系 | status: pending
+- [ ] S35.5.1: workspace 测试/CI（Windows/Linux/Docker）与跨平台修复；基准阈值回归；模糊/压力/并发/回放/回滚；文档/迁移/发布流程；兼容矩阵与限额声明

@@ -4,6 +4,7 @@
 //! 服务端本体通过 `CoreSdk::call_remote`（进程插件帧协议）调用，
 //! 属于冷路径、粗粒度、带超时的批量接口。
 
+use crate::payload::{BlockDropItem, BlockDropPosition};
 use serde::{Deserialize, Serialize};
 
 /// 外部事件插件在进程插件清单中声明的默认服务名。
@@ -126,6 +127,54 @@ pub enum ExternalEvent {
         hand: String,
         configured_event: String,
     },
+    /// 生存挖掘速度查询（对齐 v4 `MiningSpeedQuery`；新字段带默认值兼容旧 JSON）。
+    MiningSpeed {
+        player: ExternalPlayer,
+        #[serde(default)]
+        dimension: String,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_state: u32,
+        block_name: String,
+        #[serde(default)]
+        tool_item: String,
+        #[serde(default)]
+        tool_count: i32,
+        #[serde(default)]
+        tool_item_id: Option<i32>,
+        /// 原版方块硬度（宿主计算 `PendingDig` 所需时长用）。
+        #[serde(default)]
+        hardness: f32,
+        /// 基础挖掘速度（对齐 v4 `MiningSpeedQuery.speed`；r1 默认为 1.0）。
+        #[serde(default = "default_mining_speed")]
+        speed: f32,
+    },
+    /// 生存方块破坏掉落查询（对齐 v4 `BlockDropQuery`；新字段带默认值兼容旧 JSON）。
+    BlockDrops {
+        player: ExternalPlayer,
+        #[serde(default)]
+        dimension: String,
+        x: i32,
+        y: i32,
+        z: i32,
+        block_state: u32,
+        block_name: String,
+        #[serde(default)]
+        tool_item: String,
+        #[serde(default)]
+        tool_count: i32,
+        #[serde(default)]
+        tool_item_id: Option<i32>,
+        #[serde(default)]
+        default_item: String,
+        #[serde(default)]
+        default_item_id: Option<i32>,
+    },
+}
+
+fn default_mining_speed() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +284,20 @@ pub enum ExternalAction {
         knockback: Option<f32>,
         #[serde(default)]
         fire_ticks: Option<i32>,
+    },
+    /// 外部插件对挖掘速度的修正结果（对齐 v4 `MiningSpeedQuery`/`MiningSpeedResponse` 的最终速度）。
+    /// 宿主仅在 `speed` 有限且 > 0 时按 `required = hardness / speed` 缩短/延长挖掘时间。
+    MiningSpeedResult { speed: f32 },
+    /// 外部插件对生存方块掉落的结果（对齐 v4 `BlockDropResponse`）。
+    /// `cancel` 对应 `replace`：true 时用 `items` 替代内置掉落，false 时在内置掉落基础上追加。
+    BlockDropsResult {
+        #[serde(default)]
+        cancel: bool,
+        #[serde(default)]
+        items: Vec<BlockDropItem>,
+        /// 对应 v4 `break_positions`；宿主当前仅透传，暂未落地连锁破坏。
+        #[serde(default)]
+        break_positions: Vec<BlockDropPosition>,
     },
 }
 
@@ -356,6 +419,133 @@ mod tests {
                     knockback: None,
                     fire_ticks: None,
                 }],
+            }
+        );
+    }
+
+    #[test]
+    fn mining_speed_and_block_drops_json_roundtrip_accepts_legacy_payload() {
+        let legacy = r#"{"events":[
+            {"MiningSpeed":{"player":{
+                "uuid":"00000000-0000-0000-0000-000000000001","username":"Alice",
+                "entity_id":7,"dimension":"minecraft:overworld","language":"zh-CN",
+                "game_mode":0,"x":8.5,"y":64.0,"z":8.5,"yaw":0.0,"pitch":0.0,
+                "on_ground":true},"x":1,"y":64,"z":2,"block_state":3,"block_name":"minecraft:stone"}},
+            {"BlockDrops":{"player":{
+                "uuid":"00000000-0000-0000-0000-000000000001","username":"Alice",
+                "entity_id":7,"dimension":"minecraft:overworld","language":"zh-CN",
+                "game_mode":0,"x":8.5,"y":64.0,"z":8.5,"yaw":0.0,"pitch":0.0,
+                "on_ground":true},"x":1,"y":64,"z":2,"block_state":3,"block_name":"minecraft:stone"}}
+        ]}"#;
+        let decoded = EventBatch::from_json(legacy.as_bytes()).unwrap();
+        assert_eq!(decoded.events.len(), 2);
+        assert_eq!(
+            decoded.events[0],
+            ExternalEvent::MiningSpeed {
+                player: sample_player(),
+                dimension: String::new(),
+                x: 1,
+                y: 64,
+                z: 2,
+                block_state: 3,
+                block_name: "minecraft:stone".into(),
+                tool_item: String::new(),
+                tool_count: 0,
+                tool_item_id: None,
+                hardness: 0.0,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            decoded.events[1],
+            ExternalEvent::BlockDrops {
+                player: sample_player(),
+                dimension: String::new(),
+                x: 1,
+                y: 64,
+                z: 2,
+                block_state: 3,
+                block_name: "minecraft:stone".into(),
+                tool_item: String::new(),
+                tool_count: 0,
+                tool_item_id: None,
+                default_item: String::new(),
+                default_item_id: None,
+            }
+        );
+
+        let events = EventBatch {
+            events: vec![
+                ExternalEvent::MiningSpeed {
+                    player: sample_player(),
+                    dimension: "minecraft:overworld".into(),
+                    x: 1,
+                    y: 64,
+                    z: 2,
+                    block_state: 3,
+                    block_name: "minecraft:stone".into(),
+                    tool_item: "minecraft:diamond_pickaxe".into(),
+                    tool_count: 1,
+                    tool_item_id: Some(777),
+                    hardness: 1.5,
+                    speed: 1.0,
+                },
+                ExternalEvent::BlockDrops {
+                    player: sample_player(),
+                    dimension: "minecraft:overworld".into(),
+                    x: 1,
+                    y: 64,
+                    z: 2,
+                    block_state: 3,
+                    block_name: "minecraft:stone".into(),
+                    tool_item: "minecraft:diamond_pickaxe".into(),
+                    tool_count: 1,
+                    tool_item_id: Some(777),
+                    default_item: "minecraft:cobblestone".into(),
+                    default_item_id: Some(12),
+                },
+            ],
+        };
+        assert_eq!(EventBatch::from_json(&events.to_json()).unwrap(), events);
+
+        let actions = ActionBatch {
+            actions: vec![
+                ExternalAction::MiningSpeedResult { speed: 2.5 },
+                ExternalAction::BlockDropsResult {
+                    cancel: true,
+                    items: vec![BlockDropItem {
+                        item_id: 55,
+                        item_name: "minecraft:diamond".into(),
+                        count: 3,
+                    }],
+                    break_positions: vec![BlockDropPosition {
+                        x: 2,
+                        y: 64,
+                        z: 2,
+                    }],
+                },
+            ],
+        };
+        assert_eq!(ActionBatch::from_json(&actions.to_json()).unwrap(), actions);
+        let legacy_actions = r#"{"actions":[
+            {"MiningSpeedResult":{"speed":4.0}},
+            {"BlockDropsResult":{"cancel":false,"items":[{"item_id":-1,"item_name":"minecraft:coal"}]}}
+        ]}"#;
+        assert_eq!(
+            ActionBatch::from_json(legacy_actions.as_bytes()).unwrap(),
+            ActionBatch {
+                actions: vec![
+                    ExternalAction::MiningSpeedResult { speed: 4.0 },
+                    ExternalAction::BlockDropsResult {
+                        cancel: false,
+                        items: vec![BlockDropItem {
+                            item_id: -1,
+                            item_name: "minecraft:coal".into(),
+                            count: 1,
+                        }],
+                        break_positions: Vec::new(),
+                    },
+                ],
             }
         );
     }

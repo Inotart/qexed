@@ -1043,10 +1043,18 @@ dependencies = [
 name = "qexed_bench_plugins"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "chrono",
  "qexed_kernel",
  "qexed_log",
+ "qexed_nbt",
+ "qexed_play_world",
  "qexed_plugin",
+ "qexed_plugin_api",
  "qexed_sdk_core",
+ "qexed_world",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

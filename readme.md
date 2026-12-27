@@ -21,6 +21,31 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 
 `qexed_server` 的启动流程（见 `crates/plugin/qexed_server/src/main.rs`）：读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml` → 注册内建 T0 插件和加载器 → `PluginManager::load_all` 发现/依赖拓扑启用 → 把 `HookRegistry` 交给 `Door::bind_with_hooks` → 按需启动 RCON 与全局 20 TPS tick 驱动 → 输出 `Done (Xs)!`，退出时逆序卸载插件。
 
+### 仓库结构
+
+| 目录 | 主要 crate | 职责 |
+| --- | --- | --- |
+| `crates/config/` | `qexed_toml`、`qexed_config`、`qexed_config_macros` | TOML 保格式合并、机密字段拆分、声明式配置框架与属性宏 |
+| `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 读写、包编解码与宏、全版本包 ID / 版本数据表 |
+| `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | 配置文档 schema、TypeScript 与值校验 |
+| `crates/language/` | `qexed_language` | 多语言翻译与 schema 汉化 |
+| `crates/log/` | `qexed_log` | 全局日志服务（tklog + `log` 门面）、CLI stdout 通道、禁用 `println!`/`print!` 守卫 |
+| `crates/network/` | `qexed_network` | TCP 绑定、帧读写、协议版本协商与转译钩子 |
+| `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_native_abi`、`qexed_native_example`、`qexed_server` | 插件加载器/管理器与 Core SDK、T1 原生 `cdylib` C ABI v1 与示例插件、插件化服务端入口 |
+| `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包定义；协议测试库与 CLI（`headless_client/` 为 VanillaGradle Java 工程） |
+| `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
+
+### 插件运行时
+
+插件清单 `plugin.toml` 的 `runtime` 字段决定加载方式（`PluginManager::new` 默认注册 `ProcessLoader` 与 `NativeLoader`，T0 静态插件由服务端内建工厂注册）：
+
+| runtime | 说明 |
+| --- | --- |
+| `"static"` | T0 静态 Rust 插件，编译期接入、零 FFI 开销，如原版世界与 26.4.1 Play 插件 |
+| `"process"` | 外部进程插件，通用帧协议 v1 + 子进程隔离，任意语言/许可证 |
+| `"native"` | T1 原生 `cdylib` 插件，基于 `qexed_native_abi` v1 C ABI 同进程调用；受信任插件，将动态库与 `plugin.toml` 放入 `<QEXED_ROOT>/plugins/<dir>/` 即自动加载，示例见 `crates/plugin/qexed_native_example` |
+| WASM（v4-compat） | 独立工作区 `plugins/v4-compat`，承载旧版 29 个 WASM 示例插件（见下节） |
+
 ### 能力快照
 
 | 方向 | 现状 |
