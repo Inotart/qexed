@@ -372,3 +372,22 @@
 - RPG 第一批（S33.2）实现完成并通过 Docker 验收（exit 0）；代码 10e813d73 + docs 提交创建 PR。
 - 新指令：用户要求「T1 请完善」→ 已建 M34/T34.1：实现 `runtime="native"` 原生 cdylib 插件运行时（`qexed_native_abi` ABI v1 + `qexed_plugin::native` loader/NativePlugin + `qexed_native_example` cdylib 示例 + 集成测试 + 文档），保持默认行为与 5 服不受影响；所有编译/测试优先在 Docker（独立 target/cargo volume，`--cpus 4`），不触碰 5 服/用户游戏窗口。
 - 设计要点：版本化 C ABI（`NATIVE_ABI_VERSION=1`；导出 abi_version/describe/create/register/enable/disable/unload/destroy，可选 tick/call/entity_tick_batch/generate_chunk；Host API log/config_read/config_write/call_service/register_command/register_tick），`NativeLoader` 默认注册（PluginManager::new 与 ProcessLoader 并列），校验 abi/id、不 dlclose（进程级缓存/泄漏策略）、能力（fs.read/write）与路径安全检查、可选 ChunkSource/RemoteService/tick 集成与 PluginBudget 记录。
+
+## 上下文检查点 #18（2026-12-27 21:10）
+- 用户定义长期总目标：“你是一个长期任务，最终结果应当是完善程度与 pumpkin、paper、folia 服务端媲美。”已在 todo 新增长期里程碑 M35（T35.1 路线图、T35.2 运行时分层、T35.3 原版玩法/引擎、T35.4 协议/性能、T35.5 质量/交付），与已有 M31（v4 功能还原）、M33（rpg1 插件能力）、M34（T1 Native）并轨推进。
+- 当前后台：T1 Native 实现子 Agent（session ses_d486e7c09ffeoc4iW9v42FQ0mt）正在修改工作树（`crates/plugin/qexed_plugin/*`、新 `qexed_native_abi`/`qexed_native_example`/tests），尚未提交/完成；PR #48 已合并（9809e35e4，Docker 验收 exit 0）。本地 r1 已 ff 到 9809e35e4（本地比 origin 多 merge commit，树相同）。
+- 约束：所有测试/编译在 Docker 或隔离环境，严禁停/启 5 服或操作用户游戏客户端/桌面；代码提交与文档提交分离；PR 合并后才算完成；未验证项不标完成；无人值守不提问。
+- 下一步：等待/审查 T1 子 Agent 完成后 Docker 验收 + PR；并行启动只读分析子 Agent 产出 `.opencode/docs/server-parity-roadmap.md`；然后按 M35/M31/M33 优先级连续实现（先 T1→T2/T3 决策/运行时→原版玩法/实体/红石→性能基准）。
+
+## 上下文检查点 #19（2026-12-27 21:45）
+- T1 Native 代码已提交 `12a985028`（Docker 33 passed/clippy 0 error + Windows native_plugin 4 passed/workspace check），PR #49 已创建（no-println pass、clippy 云端 pending，后台 watch）。
+- T1 文档完成：`.opencode/docs/plugin-system-design.md` 追加 §34（T1 ABI/Loader/示例/安全/验证）+ `readme.md` 目录与插件运行时表（未提交，待 PR #49 合并后 docs 提交）。
+- `.opencode/docs/server-parity-roadmap.md`（283 行）与 `.opencode/docs/playworld-benchmark-plan.md`（27KB）已完成（未提交）。
+- 并行子 Agent 进行中：T2/T3 方案文档（`t2-t3-plugin-runtime-plan.md`）；代码任务 A（`MiningSpeed`/`BlockDrops` 宿主挂接，改 `qexed_plugin_api/bridge.rs`+`qexed_play_world/world.rs`+`v4-compat/bridge.rs`）；代码任务 B（真实 PlayWorld 基准，改 `crates/plugin/qexed_bench_plugins/**`）。文件所有权互不冲突。
+- 当前配置 `~/.config/opencode/opencode.json`：仅 Commander 有 `subagent: allow`，Free-WB-*/Expert-* 明确 `subagent: deny` + system "terminal agent: never spawn subagents"；用户询问嵌套分发可行性，已说明技术上可行但当前配置禁止及启用方式/风险（未改配置，待用户明确指令）。
+- 下一步：PR #49 CI 完成后合并；docs 提交（设计 §34/readme/todo/status/context/roadmap/benchmark-plan）；等 A/B/T2-T3 完成 → 审查/Docker 验证/独立 PR；继续按 M35 P0→P1 并发推进（真实基准跑数 → M32 优化 → 原版玩法/实体/T2/T3）。
+
+## 2026-12-27 21:30 进度与 Lead 分层配置
+- PR #49（T1 Native）已合并（merge commit 7a4a39ecd），M34 完成；docs 提交包含设计文档 §34、readme 插件运行时表、server-parity-roadmap.md、playworld-benchmark-plan.md。
+- 按用户要求建立「深度上限 2 层」分层：Commander → Lead（4 个大局点，workbuddy/global:deepseek-v4.1-flash，subagent allow）→ 叶节点（terminal，subagent deny；general/explore 已显式 deny）。新增 agents：Lead-Plugin（A 插件系统）、Lead-Version（B 原有版本内容还原）、Lead-Gameplay（C 原有 MC 内容还原/引擎基准）、Lead-Migration（D 迁移 MC 服务器插件与数据）；备份 ~/.config/opencode/opencode.json.bak-20261227-*。用户要求子 Agent 用 DeepSeek、选 global 免费模型（workbuddy/global:deepseek-v4.1-flash）；WorkBuddy 账号偶发 “all accounts are temporarily unavailable”，失败时重试/换顺位免费模型（OpenCode Free 优先策略）。已验证 Lead 能嵌套分派 general 叶节点（Lead-Migration 失败前已派出 2 个 general 子任务仍在运行）。
+- 在跑工作流：Workstream A（MiningSpeed/BlockDrops，改 qexed_plugin_api/bridge.rs、qexed_play_world/{world,player,external_bridge}.rs、v4-compat/bridge.rs）；T2/T3 方案文档（.opencode/docs/t2-t3-plugin-runtime-plan.md 已生成）；Lead-Gameplay（PlayWorld 基准，crates/plugin/qexed_bench_plugins 或 crates/bench）；Lead-Plugin（qexed_kernel Capabilities `**` glob 修复）；Lead-Version（v4-feature-matrix.md）；Lead-Migration 派出的 2 个 general 叶节点（rpg1 首批插件规格）。

@@ -1611,3 +1611,82 @@ core.delete_world("acme:arena");                                 // 注销并丢
 - `qexed_properties` 5 passed；`qexed_rcon` lib 3 + TCP 3 passed；`qexed_sdk_core` 命令注册表测试与 `qexed_plugin` 在线玩家表测试全绿。
 - 真实跨 crate：`cargo check --workspace --all-targets` 无 error（日志 `%TEMP%\opencode\m29_workspace_check.log`）；`cargo test --workspace`（带 `QEXED_TEST_PROCESS_CHUNK_BIN`）148 套件 0 failed（日志 `%TEMP%\opencode\m29_workspace_tests.log`）；`qexed_bench all --strict` 11 项 `STRICT_OK`（日志 `%TEMP%\opencode\m29_bench.log`）。
 - 证据级别：单元/集成/真实 26.3 无头客户端与真实子进程均为**实测**；与真实 Velocity 代理的端到端联调、真实 Paper 客户端双屏测试与 `E:\浅屿闲游` 切换尚未执行（留待 M30）。
+
+---
+
+## 34. T1 原生动态库插件运行时（runtime = "native"，M34，2026-12-27）
+
+本轮把 T1 从清单层的 `PluginRuntime::Native` 枚举完善为可用的原生动态库运行时：新增版本化 C ABI v1（`qexed_native_abi`）、宿主加载器与适配器（`qexed_plugin::native`）以及实现全部符号的示例 `cdylib`（`qexed_native_example`）。T0 静态插件仍是编译期零 FFI 的一等实现路径，`runtime = "process"` 进程插件走通用帧协议并以子进程隔离；T1 位于两者之间——同进程直接函数调用、无序列化开销，承担受信任的高性能玩法/逻辑扩展。`PluginManager::new` 现同时默认注册 `ProcessLoader` 与 `NativeLoader`（外加使用方追加的 `StaticLoader`），因此把动态库与 `plugin.toml` 放入 `<QEXED_ROOT>/plugins/<dir>/` 即可插拔，无需改动服务端代码。
+
+### 34.1 ABI v1（`qexed_native_abi`）
+
+- `NATIVE_ABI_VERSION = 1`；仅依赖 `core`，所有跨边界结构体 `#[repr(C)]`，不透明插件句柄为 `*mut c_void`（插件 `create` 分配、`destroy` 释放），字符串统一 UTF-8 `(ptr, len)` 而非 NUL 结尾。
+- 必需导出符号（8 个）：`qexed_native_abi_version`、`qexed_native_describe`、`qexed_native_create`、`qexed_native_register`、`qexed_native_enable`、`qexed_native_disable`、`qexed_native_unload`、`qexed_native_destroy`。可选导出符号（4 个）：`qexed_native_tick`、`qexed_native_call`、`qexed_native_entity_tick_batch`、`qexed_native_generate_chunk`。生命周期为 `create → describe/register → enable → [tick / call / entity_tick_batch / generate_chunk] → disable → unload → destroy`。
+- `NativePluginInfo`：`abi_version`、`(id_ptr, id_len)`、`(version_ptr, version_len)`、`flags`；`id`/`version` 指向动态库生命周期内有效的静态 UTF-8 字符串。
+- `NativeHostApi`：`struct_size` / `abi_version` / `user_data` 加 6 个可空函数指针，插件必须先判空再调用：
+  - `log(level, ptr, len)`：`0` error / `1` warn / `2` info / `3` debug / `4` trace；
+  - `config_read(user_data, path, out)` / `config_write(user_data, path, data)`：读写插件配置目录内文件；
+  - `call_service(user_data, service, method, req, out)`：调用其它插件的远程服务；
+  - `register_command(user_data, name, description, callback, callback_user_data)`：注册服务端命令，`args` 为 JSON 数组字符串；
+  - `register_tick(user_data, interval_ms, callback, callback_user_data)`：注册按间隔触发的 tick 回调。
+- 两段式输出约定（凡带 `(out_ptr, out_cap)` 的调用统一遵循）：`out_ptr == null && out_cap == 0` 查询所需字节数并返回 `>= 0`；`NATIVE_BUFFER_TOO_SMALL = -2` 表示缓冲不足；`NATIVE_ERR = -1` 表示错误；成功写入输出并返回写入字节数（`>= 0`）。宿主侧 `call_output_two_phase` 负责查询/扩容（上限 4 MiB），插件侧 `write_output` 生成合规返回值。
+- `NativeEntityState` 与内核 `qexed_kernel::engine::EntityState` 字段一一对应，共 56 字节：`entity_id: u64`、`type_raw_id: u32`（`RawId.0` 固定宽度，偏移 8）、`pos: [f64; 3]`（偏移 16）、`yaw: f32`（40）、`pitch: f32`（44）、`alive: u8`（48，`ALIVE_TRUE = 1` / `ALIVE_FALSE = 0`）；`bool` 以 `u8` 跨边界，避免 Rust `bool` 布局假设。
+
+### 34.2 NativeLoader / NativePlugin（`qexed_plugin::native`）
+
+- **发现**：`NativeLoader::discover` 扫描 `<plugins_dir>/*/plugin.toml`，仅接管 `runtime = "native"`。`raw_declares_native` 复用 `raw_declares_runtime(text, "native")` 粗判原始 TOML，使 `StaticLoader`/`ProcessLoader` 对 native 清单静默跳过、非法清单只在 `NativeLoader` 报一次，三个运行时互不重复报错。
+- **entry 解析**：`resolve_library_candidates` 以 `entry` 相对插件目录（允许绝对路径）依次尝试：原样、追加平台后缀 `DLL_SUFFIX`（Windows `.dll` / Linux `.so` / macOS `.dylib`）、Unix `DLL_PREFIX`（`lib`）+ 后缀；取第一个存在的文件。
+- **校验**：`qexed_native_abi_version() == NATIVE_ABI_VERSION`；`describe` 的 `abi_version` 一致、`id`/`version` 为非空 UTF-8、`describe.id == manifest.id`（版本不同仅告警）；8 个必需符号齐全，否则返回 `KernelError::Loader`。校验通过后 `keep_library` 永久保留 `libloading::Library`。
+- **不 dlclose**：进程级 `NATIVE_LIBRARIES: OnceLock<Mutex<Vec<Library>>>` 保存库句柄，永不释放；禁用/卸载只调用插件 `unload`/`destroy`，函数指针与库同寿；同一路径可重复加载并创建新实例（重载不触发 `dlclose` 后的代码页失效）。
+- **生命周期与内核语义**：内核 `PluginHost::disable` 会回滚注册项并重置 `registered = false`，其后 `unload` 不再调用 `on_unload`。因此 `NativePlugin::on_disable` 先调用插件 `disable`，再 `teardown(true)` 完成插件 `unload`/`destroy`（置 `active = false`、清空待注册项）；`on_unload` 仅作为未启用插件的兜底；`Drop` 只做 `destroy`（带 `catch_unwind`）防止句柄泄漏。
+- **Host API 细节**：`NativeHostState`（`Arc` 地址固定）经 `user_data` 传给插件；`active: AtomicBool` 在 teardown 后拒绝后续回调。
+  - `log` 回调不带 `user_data`，使用最近注册/启用的 native 插件 id 作为前缀 `[native:<id>]`，`target = "qexed_native"`。
+  - `config_read`/`config_write` 限定在 `<root>/plugins/<id>/config`：`safe_config_rel` 拒绝空路径、绝对路径、`..`、反斜杠与 NUL，仅允许 `Normal`/`CurDir` 段；能力路径为 `config/<rel>`，按 `Capabilities::allows_fs_read`/`allows_fs_write` 或 `**` 递归前缀匹配判定，能力为空默认拒绝（写失败返回 `-1`，读失败返回 `NATIVE_ERR`）。
+  - `call_service` 转发 `CoreSdk::call_remote`；`register_command` 收集请求后由 `on_register` 落实为 `ServerCommand::register_server_command`，并挂 `ctx.on_cleanup` 反注册。
+- **tick**：若库导出 `qexed_native_tick` 优先，注册 `Phase::PreTick` 的 `native:tick` 系统每 tick 调用（并记录 `PluginBudget::record_tick`，超预算告警）；否则消费插件在 `register` 期间通过 `host.register_tick` 提交的回调，按 `interval_ms` 节流注册到同一 `Phase::PreTick`/`native:tick` 系统。两者不会重复注册。
+- **扩展适配器**：
+  - `qexed_native_call` → `NativeRemoteService`（`RemoteService`），经 `CoreSdk::register_remote_service(&id, id, svc)` 以插件 id 暴露远程方法；
+  - `qexed_native_generate_chunk` → `NativeChunkSource`（`ChunkSource`），种子取 `QEXED_WORLD_SEED`（默认 `12345`）、默认维度 `minecraft:overworld`，经 `CoreSdk::switch_chunk(&id, source, EngineMode::Optimized)` 替换主引擎，并在 `ctx.on_cleanup` 调用 `core.remove_plugin(&id)` 回退原版区块引擎；
+  - `NativePlugin::entity_behavior()` → `NativeEntityBehavior`（`EntityBehavior`）：把 `&mut [EntityState]` 一次转换为 `Vec<NativeEntityState>`、单次 FFI 批量调用 `qexed_native_entity_tick_batch` 后再转换回内核状态，避免逐实体跨界。
+
+### 34.3 示例插件与安装（`qexed_native_example`）
+
+- 导出全部 8 个必需符号与 4 个可选符号；所有日志经 `NativeHostApi.log` 输出，不直接打印 stdout。
+- `register`：通过 Host API 注册服务端命令 `nativeping`（返回 `pong:<JSON 参数数组>`）、请求 50ms tick 回调，并在能力允许时写入 `config/state.txt`；`qexed_native_tick` 每 tick 累计计数；`unload` 写 `config/unloaded.txt` 供生命周期断言。
+- `qexed_native_call` 支持 `ping`（`pong`）、`state`（`phase/ticks/config_writes/config_reads/commands/register_tick_calls`）、`echo`（原样返回）、`write_config`（`<相对路径>\n<内容>`）、`read_config`（默认 `state.txt`）、`call_service`（`<service>\n<method>\n<payload>`）、`fail`（错误码 `-1`）。
+- `qexed_native_generate_chunk` 返回 `NATIVE_CHUNK:<x>:<z>`；`qexed_native_entity_tick_batch` 对整批实体执行 `pos[1] += 1.0`、`yaw += 1.0`。
+- 清单示例 `crates/plugin/qexed_native_example/plugin/plugin.toml`：
+
+```toml
+id = "qexed.native.example"
+version = "0.1.0"
+api = "0.1"
+runtime = "native"
+entry = "qexed_native_example"
+
+[capabilities]
+"fs.read" = ["config/**"]
+"fs.write" = ["config/**"]
+tick_budget_ms = 50.0
+```
+
+- 安装：`cargo build -p qexed_native_example` 后把动态库（Windows `qexed_native_example.dll` / Linux `libqexed_native_example.so` / macOS `libqexed_native_example.dylib`）与 `plugin/plugin.toml` 同放于 `<QEXED_ROOT>/plugins/<dir>/`，启动服务端即自动发现、加载与启用；`entry` 无需写平台前后缀。
+
+### 34.4 安全边界与已知限制
+
+- T1 与 T0/Process 同属**受信任插件**：同进程执行，`NativeSymbols`/`NativeHandle` 与 `NativePlugin` 的 `unsafe impl Send`（及 `Sync`）均附 SAFETY 说明——库句柄永不 `dlclose`、函数指针始终有效、生命周期由 `PluginHost` 串行化、回调仅在插件 active 期间执行。插件跨越 `destroy` 访问 `NativeHostApi.user_data` 属未定义行为；插件 panic/段错误/内存破坏的风险由信任模型承担，不提供 WASM 级沙箱。
+- 已知限制：
+  - `NativeHostLogFn` 无 `user_data`，多插件交错日志的 `[native:<id>]` 前缀取最近注册/启用的插件 id，并发交错时可能不精确；
+  - `host.register_tick` 的集成路径在示例插件中因导出 `qexed_native_tick` 而被优先生效路径覆盖，收集/节流逻辑由 `native.rs` 单测覆盖；
+  - 不热卸载：`Library` 句柄进程级永久保留（代际保留策略），禁用/重载仅释放插件实例并新建实例，频繁更换不同 `.dll`/`.so` 路径会持续累积库句柄。
+
+### 34.5 验证记录
+
+| 检查（Docker `vsc-qexed_r1` 镜像、`--cpus 4`、独立 target/cargo volume） | 结果 |
+|---|---|
+| `cargo check -p qexed_native_abi -p qexed_native_example -p qexed_plugin --all-targets` | 0 error |
+| `cargo build -p qexed_native_example --locked` | 0 |
+| `cargo test -p qexed_native_abi -p qexed_plugin --locked` | 33 passed（含 4 个 `native_plugin` 集成用例：失败仅报一次、完整生命周期/命令/远程服务/tick/配置/区块/卸载与重载、无写能力拒绝、10k 实体一次批量 tick） |
+| `cargo clippy ... -D clippy::disallowed_macros` | 0 error |
+
+Windows 宿主机补充验证：`cargo check --workspace --all-targets` 无 error；`cargo test -p qexed_plugin --test native_plugin --locked` 4 passed（真实 `.dll` 加载/重载）。本轮未启停 5 服、未操作用户游戏窗口。

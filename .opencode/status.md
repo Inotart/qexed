@@ -322,3 +322,18 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - Docker 验收通过：`docker run --rm --cpus 4 -v E:/code/qexed_r1:/workspace:ro -v qexed_r1_docker_target:/target -v qexed_r1_docker_cargo:/root/.cargo/registry -e CARGO_TARGET_DIR=/target <vsc-qexed_r1 镜像> cargo test -p qexed_plugin_api -p qexed_play_world --locked` → exit 0；qexed_plugin_api bridge 2 passed；qexed_play_world host_tests 3 passed 等各套件全部通过（不触碰 5 服/桌面）。
 - 代码 commit `10e813d73`（feat: route RPG combat events through v4 bridge）已推 origin/r1；本文档随 RPG 第一批 PR 提交（代码/文档分离提交）。
 - 下一阶段按用户指令：完善 T1 原生动态库插件运行时（M34，见 todo）。
+
+## M35 长期目标启动（2026-12-27 21:10）
+- 用户要求最终完善度对标 Pumpkin/Paper/Folia；已建立 M35 长期路线（T35.1 对标矩阵/路线图、T35.2 运行时分层 T1–T4/Process、T35.3 原版玩法/实体/红石/管理、T35.4 协议/基岩/性能、T35.5 质量/CI/交付）。
+- 当前进行：M34 T1 Native 子 Agent 实现中（工作树改动待审查/Docker 验收/PR）；并行启动只读对标分析子 Agent 写 `.opencode/docs/server-parity-roadmap.md`。
+- 纪律：每批 Docker/隔离验证、零回归、代码/文档分离提交 PR 合并；不触碰运行中的 5 服与用户游戏窗口；`.opencode` todo/context/status 持续维护。
+
+## M35 T35.1 路线图完成（2026-12-27）
+- 已产出 `.opencode/docs/server-parity-roadmap.md`（283 行/51KB），核实本地参考：Pumpkin 稀疏 9 crate + WIT 快照、Paper 26.3 + 1429 patch、Folia 1.21.8 本地源码（`E:\code\codes\地下世界服务器\Folia`：RegionizedServer/TickRegionScheduler/ThreadedRegionizer/RegionizedTaskQueue/FoliaWatchdogThread 等）、v4 参考 `qexed-v4-merge`。
+- 关键结论：真正差距 = ①原版玩法纵深（合成/熔炉/附魔/铁砧/酿造/药水/红石/流体/随机刻/方块实体/容器/实体 AI/寻路/掉落/投射物）②插件生态 SI-1（144 jar/57 插件 0 迁移，T3 桥为分叉）③并发规模（Scheduler 6 阶段顺序、PlayWorld 全局锁+同步全量持久化、无 Folia 式区域所有权）；`qexed_bench` 10k/100k 为 Core SDK 切片基准、未接真实 PlayWorld 链路。
+- P0 优先：T1 Native 收口（M34 进行中）→ Docker 隔离测试 + PlayWorld 真实基准 → RPG P0 战斗链/custom_payload（M33）→ T31.2 v4 功能还原取舍 → D1 T3 JVM 桥 / D2 T2 主路径决策；阶段 P0 收口 → P1 原版玩法/引擎优化 → P2 插件生态/规模实体 → P3 Folia 式区域并发 → P4 运维/发布。
+- 未决风险：SI-1（Bukkit 桥决策）、SI-2（网易基岩未实机验证）、SI-3（PR Bot 凭据）、Folia 区域边界算法细节（标注待核实）、readme.md 中 Plugin-Core/Manager 过期声明。
+
+## M35 T35.1/基准方案补记（2026-12-27）
+- 新增 `.opencode/docs/playworld-benchmark-plan.md`（27KB）：盘点现有 `qexed_bench` 11 项 STRICT_OK 属 Core SDK 切片基准；规划真实 PlayWorld 基准（chunk-encode/chunk-stream、block-edit-persist、play-tick/entity-sync、external-bridge；100k 真实熔炉/红石/流体/网络列为后续），建议独立 crate `crates/bench/qexed_bench_playworld`（零改 qexed_server 依赖，MockPacketSink+CoreSdk::register_remote_service 注入桥接）、阈值与 Docker 门禁（`--cpus 4 --memory 4g --network none`，JSON 落盘、CI 独立 job 仅报警）。
+- 注意：并行子 Agent B 正在 `crates/plugin/qexed_bench_plugins` 实现首批真实基准，完成后与本文档的 crate 形态/指标对齐或迁移。
