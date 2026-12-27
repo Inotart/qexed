@@ -534,25 +534,59 @@ impl V4Bridge {
                     Vec::new()
                 }
             }
-            ExternalEvent::PlayerAttack { player, target } => {
+            ExternalEvent::PlayerAttack {
+                player,
+                target,
+                target_entity_id,
+                target_uuid,
+                target_player,
+                weapon_item,
+                weapon_count,
+                damage,
+                knockback,
+                fire_ticks,
+            } => {
                 let current = online(player);
+                let weapon = if *weapon_count <= 0 || weapon_item.trim().is_empty() {
+                    empty_item()
+                } else {
+                    ItemStackPayload {
+                        item_id: 0,
+                        item_name: weapon_item.clone(),
+                        display_name: String::new(),
+                        count: *weapon_count,
+                        damage: 0,
+                        max_damage: 0,
+                        enchantments: Vec::new(),
+                        plugin_enchantments: Vec::new(),
+                    }
+                };
                 let response = self.manager.apply_player_attack(PlayerAttackQuery {
                     player: player_payload_owned(&current),
                     dimension: current.dimension.clone(),
                     position: crate::players::player_position_payload(current.position),
-                    target_entity_id: 0,
-                    target_uuid: [0; 16],
-                    target_player: None,
+                    target_entity_id: *target_entity_id,
+                    target_uuid: *target_uuid,
+                    target_player: target_player.as_ref().map(|p| player_payload_owned(&online(p))),
                     target_type: target.clone(),
-                    weapon: empty_item(),
-                    damage: 1.0,
-                    knockback: 0.0,
-                    fire_ticks: 0,
+                    weapon,
+                    damage: *damage,
+                    knockback: *knockback,
+                    fire_ticks: *fire_ticks,
                 });
-                actions_from(PluginCommandResponse {
+                let mut actions = actions_from(PluginCommandResponse {
                     handled: !response.actions.is_empty(),
                     actions: response.actions,
-                })
+                });
+                // 放在插件动作末尾：宿主先落地插件动作，再按修正值结算受管实体伤害。
+                actions.push(ExternalAction::EntityAttackResult {
+                    entity_id: *target_entity_id,
+                    cancel: response.cancel,
+                    damage: response.damage,
+                    knockback: response.knockback,
+                    fire_ticks: response.fire_ticks,
+                });
+                actions
             }
         }
     }
@@ -1120,5 +1154,63 @@ mod tests {
         );
         assert!(matches!(&mapped[10], ExternalAction::BossBar { id, .. } if id == "timer"));
         assert_eq!(mapped[11], ExternalAction::RemoveBossBar { id: "timer".into() });
+    }
+
+    #[test]
+    fn player_attack_dispatches_full_query_and_returns_attack_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(crate::plugins::PluginManager::from_dir(dir.path()));
+        let player = test_player();
+        let target_uuid = [0xAB; 16];
+        let event = ExternalEvent::PlayerAttack {
+            player: player.clone(),
+            target: "minecraft:villager".into(),
+            target_entity_id: 0x4000_0007,
+            target_uuid,
+            target_player: None,
+            weapon_item: "minecraft:diamond_sword".into(),
+            weapon_count: 1,
+            damage: 7.0,
+            knockback: 0.4,
+            fire_ticks: 40,
+        };
+        let batch = EventBatch {
+            events: vec![event.clone()],
+        };
+        let bytes = dispatch_bytes(&manager, &batch.to_json()).unwrap();
+        let actions = ActionBatch::from_json(&bytes).unwrap().actions;
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            actions[0],
+            ExternalAction::EntityAttackResult {
+                entity_id: 0x4000_0007,
+                cancel: false,
+                damage: None,
+                knockback: None,
+                fire_ticks: None,
+            }
+        );
+        // 旧 JSON（仅 player/target）也兼容并回传 entity_id=0 的默认结果。
+        let legacy = r#"{"events":[{"PlayerAttack":{"player":{
+            "uuid":"00000000-0000-0000-0000-000000000001","username":"Steve",
+            "entity_id":1,"dimension":"minecraft:overworld","language":"zh-CN",
+            "game_mode":0,"x":8.5,"y":64.0,"z":8.5,"yaw":0.0,"pitch":0.0,
+            "on_ground":true},"target":"minecraft:zombie"}}]}"#;
+        let legacy_actions = ActionBatch::from_json(
+            &dispatch_bytes(&manager, legacy.as_bytes()).unwrap(),
+        )
+        .unwrap()
+        .actions;
+        assert_eq!(legacy_actions.len(), 1);
+        assert_eq!(
+            legacy_actions[0],
+            ExternalAction::EntityAttackResult {
+                entity_id: 0,
+                cancel: false,
+                damage: None,
+                knockback: None,
+                fire_ticks: None,
+            }
+        );
     }
 }

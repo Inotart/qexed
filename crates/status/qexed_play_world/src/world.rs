@@ -107,6 +107,8 @@ struct EntityRecord {
     main_hand_event: String,
     off_hand_event: String,
     attack_event: String,
+    /// 受管实体当前生命值；`EntityUpsert` 创建时默认 20.0，由攻击结果动作扣减。
+    health: f32,
 }
 
 /// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
@@ -1202,6 +1204,8 @@ impl PlayWorld {
             }
         }
         let mut broadcast_batch: ReplyFrames = Vec::new();
+        let mut block_break_events: Vec<ExternalEvent> = Vec::new();
+        let mut death_event: Option<ExternalEvent> = None;
         let block_dimension: Option<String>;
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
@@ -1214,7 +1218,9 @@ impl PlayWorld {
                 if !session.survival.dead {
                     session.survival.tick(session.position.1);
                 }
-                frames.extend(Self::prepare_survival_sync(session));
+                let (sync, death) = self.prepare_survival_sync(uuid, session);
+                frames.extend(sync);
+                death_event = death;
                 if !session.survival.dead {
                     if let Some(dig) = session.pending_dig {
                         if dig.can_finish(Instant::now()) {
@@ -1233,14 +1239,17 @@ impl PlayWorld {
                                 ) {
                                     if current != AIR_STATE_ID as u32 && current == dig.state_id {
                                         let before = frames.len();
-                                        self.apply_break(
+                                        if let Some(event) = self.apply_break(
+                                            uuid,
                                             session,
                                             dig.position.0,
                                             dig.position.1,
                                             dig.position.2,
                                             current,
                                             &mut frames,
-                                        );
+                                        ) {
+                                            block_break_events.push(event);
+                                        }
                                         broadcast_batch.extend(frames[before..].iter().cloned());
                                     }
                                 }
@@ -1255,6 +1264,9 @@ impl PlayWorld {
                 }
             }
         }
+        // 在释放 players 锁后再派发外部事件，避免跨进程阻塞与锁顺序风险。
+        self.dispatch_block_break_events(uuid, block_break_events, &mut frames);
+        self.apply_death_event(uuid, death_event, &mut frames);
         // 仅把方块更新广播给同维度其他玩家（背包/血量帧与 actor 绑定）。
         let block_only: ReplyFrames = broadcast_batch
             .into_iter()
@@ -1401,8 +1413,13 @@ impl PlayWorld {
         }
     }
 
-    fn prepare_survival_sync(session: &mut PlayerSession) -> ReplyFrames {
+    fn prepare_survival_sync(
+        &self,
+        uuid: &Uuid,
+        session: &mut PlayerSession,
+    ) -> (ReplyFrames, Option<ExternalEvent>) {
         let mut out = Vec::new();
+        let mut death_event = None;
         if session.survival.dead && !session.death_notified {
             session.death_notified = true;
             let name = if session.username.is_empty() {
@@ -1415,6 +1432,12 @@ impl PlayWorld {
                 PACKET_PLAYER_COMBAT_KILL,
                 player_combat_kill_payload(1, &message),
             ));
+            if external_bridge::has_sink() {
+                death_event = Some(ExternalEvent::PlayerDeath {
+                    player: self.external_player_snapshot(uuid, session),
+                    cause: "unknown".to_string(),
+                });
+            }
         }
         if session.health_changed() {
             let (health, food, saturation) = session.survival.snapshot();
@@ -1424,7 +1447,7 @@ impl PlayWorld {
             ));
             session.last_health_sent = (health, food, saturation);
         }
-        out
+        (out, death_event)
     }
 
     fn inventory_frames(inventory: &Inventory) -> ReplyFrames {
@@ -1440,17 +1463,100 @@ impl PlayWorld {
         ]
     }
 
+    /// 在释放 `players` 锁之后派发死亡事件，并将插件动作落地到当前玩家帧。
+    fn apply_death_event(
+        &self,
+        uuid: &Uuid,
+        event: Option<ExternalEvent>,
+        out: &mut ReplyFrames,
+    ) {
+        if let Some(event) = event {
+            if external_bridge::has_sink() {
+                let actions = external_bridge::dispatch(event);
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
+    }
+
+    /// 从已持有的 `PlayerSession` 构造外部玩家快照（避免重入 `players` 锁）。
+    fn external_player_snapshot(&self, uuid: &Uuid, session: &PlayerSession) -> ExternalPlayer {
+        ExternalPlayer {
+            uuid: uuid.to_string(),
+            username: session.username.clone(),
+            entity_id: (uuid.as_u128().wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64) as i32,
+            dimension: session.dimension.clone(),
+            language: "zh-CN".to_string(),
+            game_mode: session.game_mode.as_u8() as i32,
+            x: session.position.0,
+            y: session.position.1,
+            z: session.position.2,
+            yaw: session.yaw,
+            pitch: session.pitch,
+            on_ground: self
+                .on_ground
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(uuid)
+                .copied()
+                .unwrap_or(false),
+        }
+    }
+
+    fn block_break_event(
+        &self,
+        uuid: &Uuid,
+        session: &PlayerSession,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) -> Option<ExternalEvent> {
+        if !external_bridge::has_sink() {
+            return None;
+        }
+        let block_name = self
+            .registry
+            .block_state_name(state_id)
+            .unwrap_or("minecraft:stone")
+            .to_string();
+        Some(ExternalEvent::BlockBreak {
+            player: self.external_player_snapshot(uuid, session),
+            x,
+            y,
+            z,
+            block_state: state_id,
+            block_name,
+        })
+    }
+
+    fn dispatch_block_break_events(
+        &self,
+        uuid: &Uuid,
+        events: Vec<ExternalEvent>,
+        out: &mut ReplyFrames,
+    ) {
+        for event in events {
+            if external_bridge::has_sink() {
+                let actions = external_bridge::dispatch(event);
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
+    }
+
     /// 破坏方块：更新区块、广播给其他玩家，并在生存模式把掉落物放入背包。
+    /// 返回 `BlockBreak` 事件供调用者在释放 `players` 锁后派发。
     fn apply_break(
         &self,
+        uuid: &Uuid,
         session: &mut PlayerSession,
         x: i32,
         y: i32,
         z: i32,
         state_id: u32,
         out: &mut ReplyFrames,
-    ) {
+    ) -> Option<ExternalEvent> {
         let dimension = session.dimension.clone();
+        let mut event = None;
         if self
             .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
             .is_some()
@@ -1459,6 +1565,7 @@ impl PlayWorld {
                 PACKET_BLOCK_UPDATE,
                 block_update_payload((x, y, z), AIR_STATE_ID as u32),
             ));
+            event = self.block_break_event(uuid, session, x, y, z, state_id);
         }
         if session.game_mode.is_survival_like() {
             if let Some(item) = drop_item_for_block_state(self.registry, state_id) {
@@ -1471,6 +1578,7 @@ impl PlayWorld {
                 }
             }
         }
+        event
     }
 
     /// `ServerboundMovePlayerPacket$Pos` / `$PosRot`：3×f64 BE 坐标 + 可选 2×f32 + flags。
@@ -1510,6 +1618,7 @@ impl PlayWorld {
         };
         let mut out = ReplyFrames::new();
         let previous: ExternalPose;
+        let mut death_event = None;
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
@@ -1538,9 +1647,12 @@ impl PlayWorld {
                 if let Some(damage) = session.survival.on_move(y, on_ground) {
                     session.survival.damage(damage);
                 }
-                out.extend(Self::prepare_survival_sync(session));
+                let (sync, death) = self.prepare_survival_sync(uuid, session);
+                out.extend(sync);
+                death_event = death;
             }
         }
+        self.apply_death_event(uuid, death_event, &mut out);
         out.extend(self.update_center_for(uuid, cx, cz));
         if external_bridge::has_sink() {
             if let Some(player) = self.external_player(uuid) {
@@ -1662,6 +1774,7 @@ impl PlayWorld {
         let now = Instant::now();
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
+        let mut block_break_events: Vec<ExternalEvent> = Vec::new();
 
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = players.get_mut(uuid) else {
@@ -1699,7 +1812,11 @@ impl PlayWorld {
                                 if dig.can_finish(now) {
                                     session.pending_dig = None;
                                     let before = out.len();
-                                    self.apply_break(session, x, y, z, prev, &mut out);
+                                    if let Some(event) =
+                                        self.apply_break(uuid, session, x, y, z, prev, &mut out)
+                                    {
+                                        block_break_events.push(event);
+                                    }
                                     block_broadcast.extend(out[before..].iter().cloned());
                                 } else {
                                     session.pending_dig = Some(dig);
@@ -1724,6 +1841,11 @@ impl PlayWorld {
                                 PACKET_BLOCK_UPDATE,
                                 block_update_payload((x, y, z), AIR_STATE_ID as u32),
                             ));
+                            if let Some(event) =
+                                self.block_break_event(uuid, session, x, y, z, prev)
+                            {
+                                block_break_events.push(event);
+                            }
                         }
                     }
                     out.push((
@@ -1765,6 +1887,11 @@ impl PlayWorld {
                                 PACKET_BLOCK_UPDATE,
                                 block_update_payload((x, y, z), AIR_STATE_ID as u32),
                             ));
+                            if let Some(event) =
+                                self.block_break_event(uuid, session, x, y, z, prev)
+                            {
+                                block_break_events.push(event);
+                            }
                         }
                     }
                     out.push((
@@ -1778,7 +1905,11 @@ impl PlayWorld {
                             if let Some(current) = self.get_block_in(&dimension, x, y, z) {
                                 if current != AIR_STATE_ID as u32 && current == dig.state_id {
                                     let before = out.len();
-                                    self.apply_break(session, x, y, z, current, &mut out);
+                                    if let Some(event) =
+                                        self.apply_break(uuid, session, x, y, z, current, &mut out)
+                                    {
+                                        block_break_events.push(event);
+                                    }
                                     block_broadcast.extend(out[before..].iter().cloned());
                                 }
                             }
@@ -1825,6 +1956,7 @@ impl PlayWorld {
         }
         drop(players);
         self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
+        self.dispatch_block_break_events(uuid, block_break_events, &mut out);
         out
     }
 
@@ -2258,12 +2390,61 @@ impl PlayWorld {
     }
 
     /// `ServerboundAttackPacket`：entityId VarInt。
+    /// 先派发完整 `PlayerAttack`（对齐 v4 战斗/插件事件链），再保留 r1 小游戏棋子的
+    /// `NpcInteract(action="attack")` 行为，合并两路帧。
     fn handle_attack_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
         let mut idx = 0;
         let Some(entity_id) = read_varint(payload, &mut idx) else {
             return Vec::new();
         };
-        self.handle_npc_interact_for(uuid, entity_id, "attack")
+        let mut frames = Vec::new();
+        if external_bridge::has_sink() {
+            let record = {
+                let entities = self
+                    .entities
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                entities
+                    .values()
+                    .find(|record| record.entity_id == entity_id)
+                    .cloned()
+            };
+            if let Some(record) = record {
+                let player = self.external_player(uuid);
+                let (weapon_item, weapon_count) = {
+                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    players
+                        .get(uuid)
+                        .map(|session| {
+                            let stack = session.inventory.selected_stack();
+                            let name = self
+                                .registry
+                                .item(stack.item)
+                                .map(|info| info.name.to_string())
+                                .unwrap_or_else(|| "minecraft:air".to_string());
+                            (name, stack.count)
+                        })
+                        .unwrap_or_else(|| ("minecraft:air".to_string(), 0))
+                };
+                if let Some(player) = player {
+                    let actions = external_bridge::dispatch(ExternalEvent::PlayerAttack {
+                        player,
+                        target: record.entity_type,
+                        target_entity_id: entity_id,
+                        target_uuid: record.uuid,
+                        target_player: None,
+                        weapon_item,
+                        weapon_count,
+                        damage: 1.0,
+                        knockback: 0.0,
+                        fire_ticks: 0,
+                    });
+                    frames.extend(self.apply_external_actions(uuid, actions));
+                }
+            }
+        }
+        frames.extend(self.handle_npc_interact_for(uuid, entity_id, "attack"));
+        frames
     }
 
     /// `ServerboundInteractPacket`：entityId VarInt + hand VarInt + 其余忽略。
@@ -2490,26 +2671,7 @@ impl PlayWorld {
     fn external_player(&self, uuid: &Uuid) -> Option<ExternalPlayer> {
         let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let session = players.get(uuid)?;
-        Some(ExternalPlayer {
-            uuid: uuid.to_string(),
-            username: session.username.clone(),
-            entity_id: (uuid.as_u128().wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64) as i32,
-            dimension: session.dimension.clone(),
-            language: "zh-CN".to_string(),
-            game_mode: session.game_mode.as_u8() as i32,
-            x: session.position.0,
-            y: session.position.1,
-            z: session.position.2,
-            yaw: session.yaw,
-            pitch: session.pitch,
-            on_ground: self
-                .on_ground
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(uuid)
-                .copied()
-                .unwrap_or(false),
-        })
+        Some(self.external_player_snapshot(uuid, session))
     }
 
     /// 将外部事件插件返回的动作在 r1 PlayWorld 中落地。
@@ -2734,14 +2896,18 @@ impl PlayWorld {
                 out.extend(self.teleport_for(uuid, nx, ny, nz));
             }
             ExternalAction::DamagePlayer(amount) => {
+                let mut death_event = None;
                 if let Ok(mut players) = self.players.lock() {
                     if let Some(session) = players.get_mut(uuid) {
                         if session.survival.damage(amount) {
                             Self::system_msg(out, &format!("{} died", session.username));
-                            out.extend(Self::prepare_survival_sync(session));
+                            let (sync, death) = self.prepare_survival_sync(uuid, session);
+                            out.extend(sync);
+                            death_event = death;
                         }
                     }
                 }
+                self.apply_death_event(uuid, death_event, out);
             }
             ExternalAction::SetTitle(text) => Self::system_msg(out, &text),
             ExternalAction::OpenMenu(menu) => {
@@ -2825,6 +2991,7 @@ impl PlayWorld {
                     main_hand_event,
                     off_hand_event,
                     attack_event,
+                    health: 20.0,
                 };
                 self.apply_entity_upsert(uuid, record, out);
             }
@@ -2897,6 +3064,50 @@ impl PlayWorld {
                         remove_entities_payload(&[record.entity_id]),
                     )];
                     self.deliver_frames_in_dimension(uuid, &record.dimension, &frames, out);
+                }
+            }
+            ExternalAction::EntityAttackResult {
+                entity_id,
+                cancel,
+                damage,
+                knockback: _,
+                fire_ticks: _,
+            } => {
+                // r1 受管实体暂无速度/燃烧状态同步，knockback 与 fire_ticks 暂不落地。
+                // 不提前 return：cancel 或实体不存在都只跳过本次扣血，保证同一批后续动作继续处理。
+                if !cancel {
+                    let amount = damage.unwrap_or(1.0).max(0.0);
+                    let dead = {
+                        let mut entities = self
+                            .entities
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        entities
+                            .values_mut()
+                            .find(|record| record.entity_id == entity_id)
+                            .map(|record| {
+                                record.health = (record.health - amount).max(0.0);
+                                (record.health <= 0.0)
+                                    .then(|| (record.key.clone(), record.dimension.clone()))
+                            })
+                            .flatten()
+                    };
+                    if let Some((key, dimension)) = dead {
+                        let removed = {
+                            let mut entities = self
+                                .entities
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            entities.remove(&key)
+                        };
+                        if removed.is_some() {
+                            let frames = vec![(
+                                PACKET_REMOVE_ENTITIES,
+                                remove_entities_payload(&[entity_id]),
+                            )];
+                            self.deliver_frames_in_dimension(uuid, &dimension, &frames, out);
+                        }
+                    }
                 }
             }
             ExternalAction::SetBlock { .. } | ExternalAction::BreakBlock { .. } => {}
@@ -3174,13 +3385,19 @@ impl PlayWorld {
                 Self::system_msg(&mut out, &format!("当前时间：{now}"));
             }
             Command::Kill => {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(session) = players.get_mut(uuid) {
-                    if !session.survival.dead {
-                        session.survival.damage(MAX_HEALTH);
+                let mut death_event = None;
+                {
+                    let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(session) = players.get_mut(uuid) {
+                        if !session.survival.dead {
+                            session.survival.damage(MAX_HEALTH);
+                        }
+                        let (sync, death) = self.prepare_survival_sync(uuid, session);
+                        out.extend(sync);
+                        death_event = death;
                     }
-                    out.extend(Self::prepare_survival_sync(session));
                 }
+                self.apply_death_event(uuid, death_event, &mut out);
             }
             Command::Clear => {
                 let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
@@ -3745,6 +3962,322 @@ message = "正在跳转"
             e,
             ExternalEvent::NpcInteract { hand, .. } if hand == "attack"
         )));
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn player_attack_block_break_and_death_route_to_bridge() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        let attack_mode = Arc::new(StdMutex::new(0u8));
+        let mode = attack_mode.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            match event {
+                ExternalEvent::PlayerAttack {
+                    target_entity_id, ..
+                } => {
+                    let mut actions = vec![ExternalAction::SystemMessage("attack_hook".into())];
+                    let result = match *mode.lock().unwrap() {
+                        0 => ExternalAction::EntityAttackResult {
+                            entity_id: target_entity_id,
+                            cancel: false,
+                            damage: Some(5.0),
+                            knockback: None,
+                            fire_ticks: None,
+                        },
+                        1 => ExternalAction::EntityAttackResult {
+                            entity_id: target_entity_id,
+                            cancel: true,
+                            damage: Some(5.0),
+                            knockback: None,
+                            fire_ticks: None,
+                        },
+                        _ => ExternalAction::EntityAttackResult {
+                            entity_id: target_entity_id,
+                            cancel: false,
+                            damage: None,
+                            knockback: None,
+                            fire_ticks: None,
+                        },
+                    };
+                    actions.push(result);
+                    actions
+                }
+                ExternalEvent::BlockBreak { .. } => {
+                    vec![ExternalAction::SystemMessage("break_hook".into())]
+                }
+                ExternalEvent::NpcInteract { configured_event, .. } => {
+                    vec![ExternalAction::SystemMessage(format!("npc:{configured_event}"))]
+                }
+                ExternalEvent::PlayerDeath { .. } => {
+                    vec![ExternalAction::SystemMessage("death_hook".into())]
+                }
+                _ => Vec::new(),
+            }
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(315);
+        let bob = Uuid::from_u128(316);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let sword = world.registry.item_id("minecraft:diamond_sword").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(sword, 3));
+        }
+        events.lock().unwrap().clear();
+
+        let upsert = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityUpsert {
+                key: "npc_target".into(),
+                dimension: OVERWORLD.into(),
+                entity_type: "minecraft:villager".into(),
+                x: 10.5,
+                y: 64.0,
+                z: 10.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                display_name: "Target".into(),
+                main_hand_event: "main_click".into(),
+                off_hand_event: "off_click".into(),
+                attack_event: "attack_hit".into(),
+            }],
+        );
+        let entity_id = upsert
+            .iter()
+            .find(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .map(|(_, payload)| first_varint(payload))
+            .unwrap();
+        let entity_uuid = world.entities.lock().unwrap()["npc_target"].uuid;
+        assert_eq!(world.entities.lock().unwrap()["npc_target"].health, 20.0);
+
+        let attack_frame = |entity_id: i32| {
+            let mut body = Vec::new();
+            write_varint(&mut body, entity_id);
+            inbound(SERVERBOUND_ATTACK, &body)
+        };
+        let hit = world.handle_inbound_for(&alice, &attack_frame(entity_id));
+        assert!(system_texts(&hit).contains(&"attack_hook".to_string()));
+        // 原有 NpcInteract attack_event 行为保留。
+        assert!(system_texts(&hit).contains(&"npc:attack_hit".to_string()));
+        let attack_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ExternalEvent::PlayerAttack { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(attack_events.len(), 1);
+        assert!(matches!(
+            &attack_events[0],
+            ExternalEvent::PlayerAttack {
+                target,
+                target_entity_id,
+                target_uuid,
+                target_player: None,
+                weapon_item,
+                weapon_count,
+                damage,
+                knockback,
+                fire_ticks,
+                ..
+            } if target == "minecraft:villager"
+                && *target_entity_id == entity_id
+                && *target_uuid == entity_uuid
+                && weapon_item == "minecraft:diamond_sword"
+                && *weapon_count == 3
+                && *damage == 1.0
+                && *knockback == 0.0
+                && *fire_ticks == 0
+        ));
+        assert_eq!(world.entities.lock().unwrap()["npc_target"].health, 15.0);
+
+        // cancel:true 时插件动作仍执行，但不扣血。
+        *attack_mode.lock().unwrap() = 1;
+        let canceled = world.handle_inbound_for(&alice, &attack_frame(entity_id));
+        assert!(system_texts(&canceled).contains(&"attack_hook".to_string()));
+        assert!(system_texts(&canceled).contains(&"npc:attack_hit".to_string()));
+        assert_eq!(world.entities.lock().unwrap()["npc_target"].health, 15.0);
+
+        // 再命中三次扣至 0，实体移除并向同维度玩家广播 remove_entities。
+        *attack_mode.lock().unwrap() = 0;
+        let mut remove_frames = Vec::new();
+        for _ in 0..3 {
+            remove_frames.extend(world.handle_inbound_for(&alice, &attack_frame(entity_id)));
+        }
+        assert!(world.entities.lock().unwrap().is_empty());
+        assert_eq!(frame_count(&remove_frames, PACKET_REMOVE_ENTITIES), 1);
+        let bob_tick = world.on_tick_for(&bob, 1);
+        assert_eq!(frame_count(&bob_tick, PACKET_REMOVE_ENTITIES), 1);
+
+        // 生存破坏方块派发 BlockBreak，并应用插件返回的动作。
+        events.lock().unwrap().clear();
+        let grass = world.registry.block_state_id("minecraft:short_grass").unwrap();
+        world.set_block_in(OVERWORLD, 8, -64, 8, grass).unwrap();
+        let broken = world.handle_inbound_for(&alice, &player_action(0, (8, -64, 8), 10));
+        assert!(system_texts(&broken).contains(&"break_hook".to_string()));
+        let break_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ExternalEvent::BlockBreak { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(break_events.len(), 1);
+        assert!(matches!(
+            &break_events[0],
+            ExternalEvent::BlockBreak {
+                x: 8,
+                y: -64,
+                z: 8,
+                block_state,
+                block_name,
+                ..
+            } if *block_state == grass && block_name == "minecraft:short_grass"
+        ));
+        // STOP_DESTROY_BLOCK 完成挖掘路径同样派发。
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 9, -64, 9, stone).unwrap();
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (9, -64, 9), 11));
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = world.handle_inbound_for(&alice, &player_action(3, (9, -64, 9), 12));
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ExternalEvent::BlockBreak { .. }))
+                .count(),
+            2
+        );
+
+        // 死亡派发 PlayerDeath，保留死亡聊天与 respawn 行为。
+        events.lock().unwrap().clear();
+        let kill = world.apply_external_actions(&alice, vec![ExternalAction::DamagePlayer(100.0)]);
+        assert!(system_texts(&kill).contains(&"death_hook".to_string()));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            ExternalEvent::PlayerDeath { player, cause }
+                if player.username == "Alice" && cause == "unknown"
+        )));
+        let _ = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CLIENT_COMMAND, &[0]));
+        let _ = world.execute_command_for(&alice, "/kill");
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ExternalEvent::PlayerDeath { .. }))
+                .count(),
+            2
+        );
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn entity_attack_result_keeps_following_actions() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let attack_mode = Arc::new(StdMutex::new(0u8));
+        let mode = attack_mode.clone();
+        external_bridge::install_test_handler(move |event| match event {
+            ExternalEvent::PlayerAttack {
+                target_entity_id, ..
+            } => match *mode.lock().unwrap() {
+                0 => vec![
+                    ExternalAction::EntityAttackResult {
+                        entity_id: target_entity_id,
+                        cancel: true,
+                        damage: Some(5.0),
+                        knockback: None,
+                        fire_ticks: None,
+                    },
+                    ExternalAction::SystemMessage("after-cancel".into()),
+                ],
+                1 => vec![
+                    ExternalAction::EntityAttackResult {
+                        entity_id: target_entity_id,
+                        cancel: false,
+                        damage: Some(5.0),
+                        knockback: None,
+                        fire_ticks: None,
+                    },
+                    ExternalAction::SystemMessage("after-hit".into()),
+                ],
+                _ => vec![
+                    ExternalAction::SetBlock {
+                        dimension: OVERWORLD.into(),
+                        x: 12,
+                        y: 64,
+                        z: 12,
+                        block: "minecraft:stone".into(),
+                    },
+                    ExternalAction::EntityAttackResult {
+                        entity_id: target_entity_id,
+                        cancel: true,
+                        damage: Some(5.0),
+                        knockback: None,
+                        fire_ticks: None,
+                    },
+                    ExternalAction::SystemMessage("tail".into()),
+                ],
+            },
+            _ => Vec::new(),
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(317);
+        world.spawn_frames_for(&alice, "Alice");
+        let upsert = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityUpsert {
+                key: "npc_chain".into(),
+                dimension: OVERWORLD.into(),
+                entity_type: "minecraft:villager".into(),
+                x: 10.5,
+                y: 64.0,
+                z: 10.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                display_name: "Chain".into(),
+                main_hand_event: String::new(),
+                off_hand_event: String::new(),
+                attack_event: String::new(),
+            }],
+        );
+        let entity_id = upsert
+            .iter()
+            .find(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .map(|(_, payload)| first_varint(payload))
+            .unwrap();
+        let attack_frame = |entity_id: i32| {
+            let mut body = Vec::new();
+            write_varint(&mut body, entity_id);
+            inbound(SERVERBOUND_ATTACK, &body)
+        };
+
+        // cancel:true 只跳过扣血，不丢后续 SystemMessage。
+        let canceled = world.handle_inbound_for(&alice, &attack_frame(entity_id));
+        assert_eq!(world.entities.lock().unwrap()["npc_chain"].health, 20.0);
+        assert!(system_texts(&canceled).contains(&"after-cancel".to_string()));
+
+        // cancel:false 扣血后仍处理后续 SystemMessage。
+        *attack_mode.lock().unwrap() = 1;
+        let hit = world.handle_inbound_for(&alice, &attack_frame(entity_id));
+        assert_eq!(world.entities.lock().unwrap()["npc_chain"].health, 15.0);
+        assert!(system_texts(&hit).contains(&"after-hit".to_string()));
+
+        // SetBlock 在 EntityAttackResult 之前：编辑块先 flush，后续 tail 消息不丢失。
+        *attack_mode.lock().unwrap() = 2;
+        let chained = world.handle_inbound_for(&alice, &attack_frame(entity_id));
+        assert_eq!(world.entities.lock().unwrap()["npc_chain"].health, 15.0);
+        assert!(system_texts(&chained).contains(&"tail".to_string()));
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 64, 12), Some(stone));
+        assert_eq!(frame_count(&chained, PACKET_BLOCK_UPDATE), 1);
         external_bridge::clear_test_handler();
     }
 

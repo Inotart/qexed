@@ -68,7 +68,28 @@ pub enum ExternalEvent {
     ContainerClick { player: ExternalPlayer, slot: i16, button: i8 },
     ContainerClose { player: ExternalPlayer, window_id: i32 },
     PlayerDeath { player: ExternalPlayer, cause: String },
-    PlayerAttack { player: ExternalPlayer, target: String },
+    /// 玩家攻击目标实体（对齐 v4 `PlayerAttackQuery`；新字段均带默认值以兼容旧 JSON）。
+    PlayerAttack {
+        player: ExternalPlayer,
+        /// 目标类型名（旧字段；受管实体取 `entity_type`）。
+        target: String,
+        #[serde(default)]
+        target_entity_id: i32,
+        #[serde(default)]
+        target_uuid: [u8; 16],
+        #[serde(default)]
+        target_player: Option<ExternalPlayer>,
+        #[serde(default)]
+        weapon_item: String,
+        #[serde(default)]
+        weapon_count: i32,
+        #[serde(default)]
+        damage: f32,
+        #[serde(default)]
+        knockback: f32,
+        #[serde(default)]
+        fire_ticks: i32,
+    },
     /// 玩家脚下踩到的方块位置发生变化（对齐 v4 `player_block_step`）。
     BlockStep {
         player: ExternalPlayer,
@@ -203,6 +224,18 @@ pub enum ExternalAction {
         pitch: f32,
     },
     EntityRemove { key: String },
+    /// 外部插件对玩家攻击结果的修正（对齐 v4 `PlayerAttackResponse`）。
+    EntityAttackResult {
+        entity_id: i32,
+        #[serde(default)]
+        cancel: bool,
+        #[serde(default)]
+        damage: Option<f32>,
+        #[serde(default)]
+        knockback: Option<f32>,
+        #[serde(default)]
+        fire_ticks: Option<i32>,
+    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -232,5 +265,98 @@ impl ActionBatch {
 
     pub fn from_json(bytes: &[u8]) -> Result<Self, String> {
         serde_json::from_slice(bytes).map_err(|err| format!("invalid action batch: {err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_player() -> ExternalPlayer {
+        ExternalPlayer {
+            uuid: "00000000-0000-0000-0000-000000000001".into(),
+            username: "Alice".into(),
+            entity_id: 7,
+            dimension: "minecraft:overworld".into(),
+            language: "zh-CN".into(),
+            game_mode: 0,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            on_ground: true,
+        }
+    }
+
+    #[test]
+    fn player_attack_json_roundtrip_accepts_legacy_payload() {
+        let legacy = r#"{"events":[{"PlayerAttack":{"player":{
+            "uuid":"00000000-0000-0000-0000-000000000001","username":"Alice",
+            "entity_id":7,"dimension":"minecraft:overworld","language":"zh-CN",
+            "game_mode":0,"x":8.5,"y":64.0,"z":8.5,"yaw":0.0,"pitch":0.0,
+            "on_ground":true},"target":"minecraft:villager"}}]}"#;
+        let decoded = EventBatch::from_json(legacy.as_bytes()).unwrap();
+        assert_eq!(decoded.events.len(), 1);
+        assert_eq!(
+            decoded.events[0],
+            ExternalEvent::PlayerAttack {
+                player: sample_player(),
+                target: "minecraft:villager".into(),
+                target_entity_id: 0,
+                target_uuid: [0; 16],
+                target_player: None,
+                weapon_item: String::new(),
+                weapon_count: 0,
+                damage: 0.0,
+                knockback: 0.0,
+                fire_ticks: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn player_attack_and_entity_attack_result_json_roundtrip() {
+        let target_uuid = [11u8; 16];
+        let event = ExternalEvent::PlayerAttack {
+            player: sample_player(),
+            target: "minecraft:villager".into(),
+            target_entity_id: 0x4000_0001,
+            target_uuid,
+            target_player: None,
+            weapon_item: "minecraft:diamond_sword".into(),
+            weapon_count: 1,
+            damage: 7.0,
+            knockback: 0.5,
+            fire_ticks: 80,
+        };
+        let events = EventBatch {
+            events: vec![event.clone()],
+        };
+        assert_eq!(EventBatch::from_json(&events.to_json()).unwrap(), events);
+
+        let actions = ActionBatch {
+            actions: vec![ExternalAction::EntityAttackResult {
+                entity_id: 0x4000_0001,
+                cancel: false,
+                damage: Some(5.0),
+                knockback: None,
+                fire_ticks: Some(20),
+            }],
+        };
+        assert_eq!(ActionBatch::from_json(&actions.to_json()).unwrap(), actions);
+        let legacy_action = r#"{"actions":[{"EntityAttackResult":{"entity_id":42,"cancel":true}}]}"#;
+        assert_eq!(
+            ActionBatch::from_json(legacy_action.as_bytes()).unwrap(),
+            ActionBatch {
+                actions: vec![ExternalAction::EntityAttackResult {
+                    entity_id: 42,
+                    cancel: true,
+                    damage: None,
+                    knockback: None,
+                    fire_ticks: None,
+                }],
+            }
+        );
     }
 }
