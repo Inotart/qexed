@@ -6,7 +6,9 @@
 
 use std::sync::{Mutex, OnceLock};
 
-pub use qexed_plugin_api::{ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
+pub use qexed_plugin_api::{
+    BlockDropItem, BlockDropPosition, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose,
+};
 
 use qexed_plugin_api::{ActionBatch, DISPATCH_METHOD, EventBatch, PLAY_EVENTS_SERVICE};
 use qexed_sdk_core::CoreSdk;

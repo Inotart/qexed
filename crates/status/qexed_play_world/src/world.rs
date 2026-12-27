@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use qexed_sdk_core::CoreSdk;
@@ -50,9 +50,9 @@ use crate::dimension::{self, OVERWORLD};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
-    GameMode, Inventory, ItemStack, MAX_HEALTH, PendingDig, PlayerSession, block_hardness,
-    drop_item_for_block_state, load_player_data, save_player_data, xp_needed_for_level,
-    xp_state_for_total,
+    GameMode, Inventory, ItemStack, MAX_HEALTH, MIN_BREAK_DURATION, PendingDig, PlayerSession,
+    block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
+    xp_needed_for_level, xp_state_for_total,
 };
 use crate::registry::{AIR_STATE_ID, Registry};
 use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
@@ -1204,7 +1204,7 @@ impl PlayWorld {
             }
         }
         let mut broadcast_batch: ReplyFrames = Vec::new();
-        let mut block_break_events: Vec<ExternalEvent> = Vec::new();
+        let mut break_outcomes: Vec<BreakOutcome> = Vec::new();
         let mut death_event: Option<ExternalEvent> = None;
         let block_dimension: Option<String>;
         {
@@ -1239,7 +1239,7 @@ impl PlayWorld {
                                 ) {
                                     if current != AIR_STATE_ID as u32 && current == dig.state_id {
                                         let before = frames.len();
-                                        if let Some(event) = self.apply_break(
+                                        break_outcomes.push(self.apply_break(
                                             uuid,
                                             session,
                                             dig.position.0,
@@ -1247,9 +1247,7 @@ impl PlayWorld {
                                             dig.position.2,
                                             current,
                                             &mut frames,
-                                        ) {
-                                            block_break_events.push(event);
-                                        }
+                                        ));
                                         broadcast_batch.extend(frames[before..].iter().cloned());
                                     }
                                 }
@@ -1265,7 +1263,9 @@ impl PlayWorld {
             }
         }
         // 在释放 players 锁后再派发外部事件，避免跨进程阻塞与锁顺序风险。
-        self.dispatch_block_break_events(uuid, block_break_events, &mut frames);
+        for outcome in break_outcomes {
+            self.finish_break(uuid, outcome, &mut frames);
+        }
         self.apply_death_event(uuid, death_event, &mut frames);
         // 仅把方块更新广播给同维度其他玩家（背包/血量帧与 actor 绑定）。
         let block_only: ReplyFrames = broadcast_batch
@@ -1543,8 +1543,8 @@ impl PlayWorld {
         }
     }
 
-    /// 破坏方块：更新区块、广播给其他玩家，并在生存模式把掉落物放入背包。
-    /// 返回 `BlockBreak` 事件供调用者在释放 `players` 锁后派发。
+    /// 破坏方块第一阶段（持 `players` 锁）：更新区块、写入方块更新帧，并收集待派发事件。
+    /// 返回 `BreakOutcome`，由调用者在释放锁后调用 [`PlayWorld::finish_break`] 完成派发与掉落结算。
     fn apply_break(
         &self,
         uuid: &Uuid,
@@ -1554,9 +1554,9 @@ impl PlayWorld {
         z: i32,
         state_id: u32,
         out: &mut ReplyFrames,
-    ) -> Option<ExternalEvent> {
+    ) -> BreakOutcome {
         let dimension = session.dimension.clone();
-        let mut event = None;
+        let mut block_break_event = None;
         if self
             .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
             .is_some()
@@ -1565,20 +1565,197 @@ impl PlayWorld {
                 PACKET_BLOCK_UPDATE,
                 block_update_payload((x, y, z), AIR_STATE_ID as u32),
             ));
-            event = self.block_break_event(uuid, session, x, y, z, state_id);
+            block_break_event = self.block_break_event(uuid, session, x, y, z, state_id);
         }
-        if session.game_mode.is_survival_like() {
-            if let Some(item) = drop_item_for_block_state(self.registry, state_id) {
-                let leftover = session.inventory.add_item(item, 1);
-                if leftover == 0 {
-                    out.push((
-                        PACKET_CONTAINER_SET_CONTENT,
-                        container_set_content_payload(&session.inventory.pairs()),
-                    ));
+        let default_drop_item = if session.game_mode.is_survival_like() {
+            drop_item_for_block_state(self.registry, state_id)
+        } else {
+            None
+        };
+        let drops_event = if session.game_mode.is_survival_like() && external_bridge::has_sink() {
+            self.block_drops_event(uuid, session, x, y, z, state_id, default_drop_item)
+        } else {
+            None
+        };
+        BreakOutcome {
+            block_break_event,
+            drops_event,
+            default_drop_item,
+        }
+    }
+
+    /// 破坏方块第二阶段（不持 `players` 锁）：派发 `BlockBreak`/`BlockDrops`，
+    /// 应用插件掉落并同步背包帧。无外部桥接时完全保持内置掉落行为。
+    fn finish_break(&self, uuid: &Uuid, outcome: BreakOutcome, out: &mut ReplyFrames) {
+        if let Some(event) = outcome.block_break_event {
+            self.dispatch_block_break_events(uuid, vec![event], out);
+        }
+        let mut drops = outcome.default_drop_item.map(|item| vec![(item, 1)]);
+        let mut has_plugin_result = false;
+        let mut cancel = false;
+        let mut plugin_drops: Vec<(u32, i32)> = Vec::new();
+        if let Some(event) = outcome.drops_event {
+            let actions = external_bridge::dispatch(event);
+            for action in actions {
+                if let ExternalAction::BlockDropsResult {
+                    cancel: replace,
+                    items,
+                    ..
+                } = action
+                {
+                    has_plugin_result = true;
+                    // 对齐 v4 `BlockDropResponse.replace`：true 替换内置掉落，false 追加。
+                    if replace {
+                        cancel = true;
+                        plugin_drops.clear();
+                    }
+                    for item in items {
+                        let count = item.count.min(64);
+                        if count <= 0 {
+                            continue;
+                        }
+                        if let Some(id) =
+                            resolve_external_drop_item(self.registry, &item.item_name, item.item_id)
+                        {
+                            plugin_drops.push((id, count));
+                        } else {
+                            log::warn!(
+                                "[qexed_play_world] unknown plugin block drop item: {}",
+                                item.item_name
+                            );
+                        }
+                    }
                 }
             }
         }
-        event
+        if has_plugin_result {
+            let mut resolved = if cancel {
+                Vec::new()
+            } else {
+                drops.take().unwrap_or_default()
+            };
+            resolved.extend(plugin_drops);
+            drops = Some(resolved);
+        }
+        let Some(drops) = drops.filter(|drops| !drops.is_empty()) else {
+            return;
+        };
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return;
+        };
+        if !session.game_mode.is_survival_like() {
+            return;
+        }
+        let mut changed = false;
+        for (item, count) in drops {
+            if session.inventory.add_item(item, count) < count {
+                changed = true;
+            }
+        }
+        if changed {
+            out.push((
+                PACKET_CONTAINER_SET_CONTENT,
+                container_set_content_payload(&session.inventory.pairs()),
+            ));
+        }
+    }
+
+    /// 生存 START_DESTROY_BLOCK 的实际落地：按插件修正后的所需时长建立/结算挖掘。
+    fn apply_start_destroy(
+        &self,
+        uuid: &Uuid,
+        session: &mut PlayerSession,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        now: Instant,
+        required: Duration,
+        out: &mut ReplyFrames,
+        block_broadcast: &mut ReplyFrames,
+        break_outcome: &mut Option<BreakOutcome>,
+    ) {
+        let dig = PendingDig::with_required((x, y, z), state_id, now, required);
+        if dig.can_finish(now) {
+            session.pending_dig = None;
+            let before = out.len();
+            *break_outcome = Some(self.apply_break(uuid, session, x, y, z, state_id, out));
+            block_broadcast.extend(out[before..].iter().cloned());
+        } else {
+            session.pending_dig = Some(dig);
+        }
+    }
+
+    fn mining_speed_event(
+        &self,
+        uuid: &Uuid,
+        session: &PlayerSession,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        block_name: &str,
+        hardness: f32,
+    ) -> ExternalEvent {
+        let held = session.inventory.selected_stack();
+        ExternalEvent::MiningSpeed {
+            player: self.external_player_snapshot(uuid, session),
+            dimension: session.dimension.clone(),
+            x,
+            y,
+            z,
+            block_state: state_id,
+            block_name: block_name.to_string(),
+            tool_item: self
+                .registry
+                .item(held.item)
+                .map(|info| info.name.to_string())
+                .unwrap_or_default(),
+            tool_count: held.count,
+            tool_item_id: (held.item != 0).then_some(held.item as i32),
+            hardness,
+            speed: 1.0,
+        }
+    }
+
+    fn block_drops_event(
+        &self,
+        uuid: &Uuid,
+        session: &PlayerSession,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        default_drop_item: Option<u32>,
+    ) -> Option<ExternalEvent> {
+        let held = session.inventory.selected_stack();
+        let block_name = self
+            .registry
+            .block_state_name(state_id)
+            .unwrap_or("minecraft:stone")
+            .to_string();
+        Some(ExternalEvent::BlockDrops {
+            player: self.external_player_snapshot(uuid, session),
+            dimension: session.dimension.clone(),
+            x,
+            y,
+            z,
+            block_state: state_id,
+            block_name,
+            tool_item: self
+                .registry
+                .item(held.item)
+                .map(|info| info.name.to_string())
+                .unwrap_or_default(),
+            tool_count: held.count,
+            tool_item_id: (held.item != 0).then_some(held.item as i32),
+            default_item: default_drop_item
+                .and_then(|id| self.registry.item(id))
+                .map(|info| info.name.to_string())
+                .unwrap_or_default(),
+            default_item_id: default_drop_item.map(|id| id as i32),
+        })
     }
 
     /// `ServerboundMovePlayerPacket$Pos` / `$PosRot`：3×f64 BE 坐标 + 可选 2×f32 + flags。
@@ -1775,188 +1952,240 @@ impl PlayWorld {
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
         let mut block_break_events: Vec<ExternalEvent> = Vec::new();
+        let mut break_outcome: Option<BreakOutcome> = None;
+        // 生存 START_DESTROY_BLOCK 需要在释放 players 锁后派发 MiningSpeed；
+        // 收集查询并暂缓 PendingDig 计算，避免持锁跨进程调用。
+        let mut mining_request: Option<(ExternalEvent, u32, f32)> = None;
 
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(session) = players.get_mut(uuid) else {
-            return Vec::new();
-        };
-        let dimension = session.dimension.clone();
+        let dimension: String;
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            dimension = session.dimension.clone();
 
-        // 编辑区域保护：拒绝破坏时回滚客户端预测，不修改真实方块，也不保留挖掘进度。
-        if matches!(action, 0 | 3) && !self.player_can_break(&dimension, x, y, z) {
-            session.pending_dig = None;
-            out.push((
-                PACKET_BLOCK_CHANGED_ACK,
-                block_changed_ack_payload(sequence),
-            ));
-            let state = self
-                .get_block_in(&dimension, x, y, z)
-                .unwrap_or(u32::from(AIR_STATE_ID));
-            out.push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), state)));
-            return out;
-        }
-
-        match action {
-            // START_DESTROY_BLOCK
-            0 => {
-                if session.game_mode.is_survival_like() && !session.survival.dead {
-                    if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
-                        if prev != AIR_STATE_ID as u32 {
-                            let name = self
-                                .registry
-                                .block_state_name(prev)
-                                .unwrap_or("minecraft:stone");
-                            let hardness = block_hardness(name);
-                            if hardness.is_finite() {
-                                let dig = PendingDig::new((x, y, z), prev, now, hardness);
-                                if dig.can_finish(now) {
-                                    session.pending_dig = None;
-                                    let before = out.len();
-                                    if let Some(event) =
-                                        self.apply_break(uuid, session, x, y, z, prev, &mut out)
-                                    {
-                                        block_break_events.push(event);
-                                    }
-                                    block_broadcast.extend(out[before..].iter().cloned());
-                                } else {
-                                    session.pending_dig = Some(dig);
-                                }
-                            } else {
-                                session.pending_dig = None;
-                            }
-                        }
-                    }
-                    out.push((
-                        PACKET_BLOCK_CHANGED_ACK,
-                        block_changed_ack_payload(sequence),
-                    ));
-                } else if session.game_mode.is_creative() {
-                    if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
-                        if prev != AIR_STATE_ID as u32
-                            && self
-                                .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
-                                .is_some()
-                        {
-                            out.push((
-                                PACKET_BLOCK_UPDATE,
-                                block_update_payload((x, y, z), AIR_STATE_ID as u32),
-                            ));
-                            if let Some(event) =
-                                self.block_break_event(uuid, session, x, y, z, prev)
-                            {
-                                block_break_events.push(event);
-                            }
-                        }
-                    }
-                    out.push((
-                        PACKET_BLOCK_CHANGED_ACK,
-                        block_changed_ack_payload(sequence),
-                    ));
-                } else {
-                    out.push((
-                        PACKET_BLOCK_CHANGED_ACK,
-                        block_changed_ack_payload(sequence),
-                    ));
-                }
-            }
-            // CHANGE_DESTROY_DIRECTION
-            1 => {
-                out.push((
-                    PACKET_BLOCK_CHANGED_ACK,
-                    block_changed_ack_payload(sequence),
-                ));
-            }
-            // ABORT_DESTROY_BLOCK
-            2 => {
+            // 编辑区域保护：拒绝破坏时回滚客户端预测，不修改真实方块，也不保留挖掘进度。
+            if matches!(action, 0 | 3) && !self.player_can_break(&dimension, x, y, z) {
                 session.pending_dig = None;
                 out.push((
                     PACKET_BLOCK_CHANGED_ACK,
                     block_changed_ack_payload(sequence),
                 ));
+                let state = self
+                    .get_block_in(&dimension, x, y, z)
+                    .unwrap_or(u32::from(AIR_STATE_ID));
+                out.push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), state)));
+                return out;
             }
-            // STOP_DESTROY_BLOCK
-            3 => {
-                if session.game_mode.is_creative() {
-                    if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
-                        if prev != AIR_STATE_ID as u32
-                            && self
-                                .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
-                                .is_some()
-                        {
-                            out.push((
-                                PACKET_BLOCK_UPDATE,
-                                block_update_payload((x, y, z), AIR_STATE_ID as u32),
-                            ));
-                            if let Some(event) =
-                                self.block_break_event(uuid, session, x, y, z, prev)
-                            {
-                                block_break_events.push(event);
-                            }
-                        }
-                    }
-                    out.push((
-                        PACKET_BLOCK_CHANGED_ACK,
-                        block_changed_ack_payload(sequence),
-                    ));
-                } else if session.game_mode.is_survival_like() && !session.survival.dead {
-                    let pending = session.pending_dig.take();
-                    if let Some(dig) = pending {
-                        if dig.position == (x, y, z) && dig.can_finish(now) {
-                            if let Some(current) = self.get_block_in(&dimension, x, y, z) {
-                                if current != AIR_STATE_ID as u32 && current == dig.state_id {
-                                    let before = out.len();
-                                    if let Some(event) =
-                                        self.apply_break(uuid, session, x, y, z, current, &mut out)
-                                    {
-                                        block_break_events.push(event);
+
+            match action {
+                // START_DESTROY_BLOCK
+                0 => {
+                    if session.game_mode.is_survival_like() && !session.survival.dead {
+                        if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
+                            if prev != AIR_STATE_ID as u32 {
+                                let name = self
+                                    .registry
+                                    .block_state_name(prev)
+                                    .unwrap_or("minecraft:stone");
+                                let hardness = block_hardness(name);
+                                if hardness.is_finite() {
+                                    if external_bridge::has_sink() {
+                                        mining_request = Some((
+                                            self.mining_speed_event(
+                                                uuid, session, x, y, z, prev, name, hardness,
+                                            ),
+                                            prev,
+                                            hardness,
+                                        ));
+                                    } else {
+                                        self.apply_start_destroy(
+                                            uuid,
+                                            session,
+                                            x,
+                                            y,
+                                            z,
+                                            prev,
+                                            now,
+                                            required_dig_duration(hardness, None),
+                                            &mut out,
+                                            &mut block_broadcast,
+                                            &mut break_outcome,
+                                        );
                                     }
-                                    block_broadcast.extend(out[before..].iter().cloned());
+                                } else {
+                                    session.pending_dig = None;
                                 }
                             }
                         }
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
+                    } else if session.game_mode.is_creative() {
+                        if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
+                            if prev != AIR_STATE_ID as u32
+                                && self
+                                    .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
+                                    .is_some()
+                            {
+                                out.push((
+                                    PACKET_BLOCK_UPDATE,
+                                    block_update_payload((x, y, z), AIR_STATE_ID as u32),
+                                ));
+                                if let Some(event) =
+                                    self.block_break_event(uuid, session, x, y, z, prev)
+                                {
+                                    block_break_events.push(event);
+                                }
+                            }
+                        }
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
+                    } else {
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
                     }
-                    out.push((
-                        PACKET_BLOCK_CHANGED_ACK,
-                        block_changed_ack_payload(sequence),
-                    ));
-                } else {
+                }
+                // CHANGE_DESTROY_DIRECTION
+                1 => {
                     out.push((
                         PACKET_BLOCK_CHANGED_ACK,
                         block_changed_ack_payload(sequence),
                     ));
                 }
-            }
-            // DROP_ALL_ITEMS / DROP_ITEM
-            4 | 5 => {
-                let slot = session.inventory.selected_index();
-                let stack = session.inventory.get(slot);
-                if !stack.is_empty() {
-                    let remove = if action == 4 { stack.count } else { 1 };
-                    let left = stack.count - remove;
-                    session.inventory.set(
-                        slot,
-                        if left > 0 {
-                            ItemStack::new(stack.item, left)
-                        } else {
-                            ItemStack::empty()
-                        },
-                    );
-                    let current = session.inventory.get(slot);
+                // ABORT_DESTROY_BLOCK
+                2 => {
+                    session.pending_dig = None;
                     out.push((
-                        PACKET_CONTAINER_SET_SLOT,
-                        container_set_slot_payload(
-                            inventory_to_menu_slot(slot),
-                            current.item,
-                            current.count,
-                        ),
+                        PACKET_BLOCK_CHANGED_ACK,
+                        block_changed_ack_payload(sequence),
                     ));
                 }
+                // STOP_DESTROY_BLOCK
+                3 => {
+                    if session.game_mode.is_creative() {
+                        if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
+                            if prev != AIR_STATE_ID as u32
+                                && self
+                                    .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
+                                    .is_some()
+                            {
+                                out.push((
+                                    PACKET_BLOCK_UPDATE,
+                                    block_update_payload((x, y, z), AIR_STATE_ID as u32),
+                                ));
+                                if let Some(event) =
+                                    self.block_break_event(uuid, session, x, y, z, prev)
+                                {
+                                    block_break_events.push(event);
+                                }
+                            }
+                        }
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
+                    } else if session.game_mode.is_survival_like() && !session.survival.dead {
+                        let pending = session.pending_dig.take();
+                        if let Some(dig) = pending {
+                            if dig.position == (x, y, z) && dig.can_finish(now) {
+                                if let Some(current) = self.get_block_in(&dimension, x, y, z) {
+                                    if current != AIR_STATE_ID as u32 && current == dig.state_id {
+                                        let before = out.len();
+                                        break_outcome = Some(self.apply_break(
+                                            uuid, session, x, y, z, current, &mut out,
+                                        ));
+                                        block_broadcast.extend(out[before..].iter().cloned());
+                                    }
+                                }
+                            }
+                        }
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
+                    } else {
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
+                    }
+                }
+                // DROP_ALL_ITEMS / DROP_ITEM
+                4 | 5 => {
+                    let slot = session.inventory.selected_index();
+                    let stack = session.inventory.get(slot);
+                    if !stack.is_empty() {
+                        let remove = if action == 4 { stack.count } else { 1 };
+                        let left = stack.count - remove;
+                        session.inventory.set(
+                            slot,
+                            if left > 0 {
+                                ItemStack::new(stack.item, left)
+                            } else {
+                                ItemStack::empty()
+                            },
+                        );
+                        let current = session.inventory.get(slot);
+                        out.push((
+                            PACKET_CONTAINER_SET_SLOT,
+                            container_set_slot_payload(
+                                inventory_to_menu_slot(slot),
+                                current.item,
+                                current.count,
+                            ),
+                        ));
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
-        drop(players);
+        // 锁外派发 MiningSpeed 并按结果落地 PendingDig；无结果时回退原硬度公式。
+        if let Some((event, prev_state, hardness)) = mining_request {
+            let speed = external_bridge::dispatch(event).into_iter().find_map(|action| {
+                match action {
+                    ExternalAction::MiningSpeedResult { speed }
+                        if speed.is_finite() && speed > 0.0 =>
+                    {
+                        Some(speed)
+                    }
+                    _ => None,
+                }
+            });
+            let required = required_dig_duration(hardness, speed);
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get_mut(uuid) {
+                if session.game_mode.is_survival_like()
+                    && !session.survival.dead
+                    && self.get_block_in(&dimension, x, y, z) == Some(prev_state)
+                {
+                    self.apply_start_destroy(
+                        uuid,
+                        session,
+                        x,
+                        y,
+                        z,
+                        prev_state,
+                        Instant::now(),
+                        required,
+                        &mut out,
+                        &mut block_broadcast,
+                        &mut break_outcome,
+                    );
+                }
+            }
+        }
         self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
         self.dispatch_block_break_events(uuid, block_break_events, &mut out);
+        if let Some(outcome) = break_outcome {
+            self.finish_break(uuid, outcome, &mut out);
+        }
         out
     }
 
@@ -3110,7 +3339,10 @@ impl PlayWorld {
                     }
                 }
             }
-            ExternalAction::SetBlock { .. } | ExternalAction::BreakBlock { .. } => {}
+            ExternalAction::SetBlock { .. }
+            | ExternalAction::BreakBlock { .. }
+            | ExternalAction::MiningSpeedResult { .. }
+            | ExternalAction::BlockDropsResult { .. } => {}
         }
     }
 
@@ -3489,6 +3721,41 @@ impl PlayWorld {
         out.extend(self.update_center_for(uuid, cx, cz));
         out
     }
+}
+/// 破坏方块的锁内结果：事件收集与掉落查询留待释放 `players` 锁后派发/结算。
+struct BreakOutcome {
+    block_break_event: Option<ExternalEvent>,
+    drops_event: Option<ExternalEvent>,
+    default_drop_item: Option<u32>,
+}
+
+/// 插件挖掘速度（有限正数）作用于 r1 的“硬度即秒数”模型；无插件结果时保持原公式。
+fn required_dig_duration(hardness: f32, speed: Option<f32>) -> Duration {
+    let base = Duration::from_secs_f64(hardness.max(0.0) as f64);
+    let Some(speed) = speed.filter(|value| value.is_finite() && *value > 0.0) else {
+        return base.max(MIN_BREAK_DURATION);
+    };
+    Duration::from_secs_f64((hardness.max(0.0) as f64) / speed as f64).max(MIN_BREAK_DURATION)
+}
+
+/// 把插件返回的单件掉落解析为宿主物品 ID；未知项返回 `None` 由调用方告警并忽略。
+fn resolve_external_drop_item(registry: &Registry, name: &str, item_id: i32) -> Option<u32> {
+    if item_id > 0 {
+        let id = item_id as u32;
+        if registry.item(id).is_some() {
+            return Some(id);
+        }
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("minecraft:{trimmed}")
+    };
+    registry.item_id(&full)
 }
 
 /// 26.4.1 `Direction` 枚举顺序：`DOWN, UP, NORTH, SOUTH, WEST, EAST`。
@@ -4696,6 +4963,245 @@ message = "正在跳转"
         assert_eq!(frame_count(&shown, PACKET_PLAYER_INFO_UPDATE), 1);
         assert!(!world.hidden_players.lock().unwrap().contains(&alice));
         external_bridge::clear_test_handler();
+    }
+
+    fn make_survival_with_empty_inventory(world: &Arc<PlayWorld>, uuid: &Uuid) {
+        let _ = world.set_game_mode_for(uuid, GameMode::Survival);
+        let mut players = world.players.lock().unwrap();
+        let session = players.get_mut(uuid).unwrap();
+        let size = session.inventory.pairs().len();
+        for slot in 0..size {
+            session.inventory.set(slot, ItemStack::empty());
+        }
+    }
+
+    #[test]
+    fn mining_speed_result_adjusts_pending_dig_duration() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        let speed = Arc::new(StdMutex::new(Some(4.0_f32)));
+        let speed_ref = speed.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            match event {
+                ExternalEvent::MiningSpeed { .. } => speed_ref
+                    .lock()
+                    .unwrap()
+                    .map(|speed| ExternalAction::MiningSpeedResult { speed })
+                    .into_iter()
+                    .collect(),
+                _ => Vec::new(),
+            }
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(321);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+        events.lock().unwrap().clear();
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+        world.set_block_in(OVERWORLD, 8, -64, 8, stone).unwrap();
+
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (8, -64, 8), 1));
+        let mining: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ExternalEvent::MiningSpeed { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(mining.len(), 1);
+        assert!(matches!(
+            &mining[0],
+            ExternalEvent::MiningSpeed {
+                x: 8,
+                y: -64,
+                z: 8,
+                block_state,
+                block_name,
+                hardness,
+                speed: reported_speed,
+                ..
+            } if *block_state == stone
+                && block_name == "minecraft:stone"
+                && (*hardness - 1.5).abs() < 0.001
+                && (*reported_speed - 1.0).abs() < 0.001
+        ));
+        let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
+        assert_eq!(dig.position, (8, -64, 8));
+        assert!(dig.required >= MIN_BREAK_DURATION);
+        assert!(
+            dig.required < Duration::from_millis(450),
+            "speed 4.0 should shorten 1.5s hardness dig: {:?}",
+            dig.required
+        );
+
+        std::thread::sleep(Duration::from_millis(420));
+        let broken = world.handle_inbound_for(&alice, &player_action(3, (8, -64, 8), 2));
+        assert_eq!(frame_count(&broken, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -64, 8), Some(air));
+
+        // 插件未给出有效速度时回退原硬度公式（stone = 1.5s）。
+        *speed.lock().unwrap() = None;
+        world.set_block_in(OVERWORLD, 9, -64, 9, stone).unwrap();
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (9, -64, 9), 3));
+        let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
+        assert!(
+            dig.required >= Duration::from_millis(1450),
+            "fallback must use hardness: {:?}",
+            dig.required
+        );
+        assert_eq!(world.get_block_in(OVERWORLD, 9, -64, 9), Some(stone));
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn block_drops_result_replaces_and_appends_builtin_drop() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let cobblestone = world.registry.item_id("minecraft:cobblestone").unwrap();
+        let diamond = world.registry.item_id("minecraft:diamond").unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        let cancel = Arc::new(StdMutex::new(true));
+        let cancel_ref = cancel.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            match event {
+                ExternalEvent::MiningSpeed { .. } => {
+                    vec![ExternalAction::MiningSpeedResult { speed: 100.0 }]
+                }
+                ExternalEvent::BlockDrops { .. } => {
+                    vec![ExternalAction::BlockDropsResult {
+                        cancel: *cancel_ref.lock().unwrap(),
+                        items: vec![
+                            crate::external_bridge::BlockDropItem {
+                                item_id: diamond as i32,
+                                item_name: "minecraft:diamond".into(),
+                                count: 3,
+                            },
+                            crate::external_bridge::BlockDropItem {
+                                item_id: -1,
+                                item_name: "minecraft:unknown_fake_item".into(),
+                                count: 2,
+                            },
+                        ],
+                        break_positions: vec![crate::external_bridge::BlockDropPosition {
+                            x: 8,
+                            y: -64,
+                            z: 8,
+                        }],
+                    }]
+                }
+                _ => Vec::new(),
+            }
+        });
+        let alice = Uuid::from_u128(322);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+        events.lock().unwrap().clear();
+        let air = u32::from(AIR_STATE_ID);
+        world.set_block_in(OVERWORLD, 8, -64, 8, stone).unwrap();
+
+        // speed 100.0 使 1.5s 硬度夹到 MIN_BREAK_DURATION，配合容差即时完成挖掘。
+        let broken = world.handle_inbound_for(&alice, &player_action(0, (8, -64, 8), 1));
+        assert_eq!(frame_count(&broken, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -64, 8), Some(air));
+        let drops_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ExternalEvent::BlockDrops { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(drops_events.len(), 1);
+        assert!(matches!(
+            &drops_events[0],
+            ExternalEvent::BlockDrops {
+                x: 8,
+                y: -64,
+                z: 8,
+                block_state,
+                block_name,
+                default_item,
+                default_item_id,
+                ..
+            } if *block_state == stone
+                && block_name == "minecraft:stone"
+                && default_item == "minecraft:cobblestone"
+                && *default_item_id == Some(cobblestone as i32)
+        ));
+        let pairs = world.session_snapshot(&alice).unwrap().inventory.pairs();
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(id, _)| *id == diamond)
+                .map(|(_, count)| *count)
+                .sum::<i32>(),
+            3
+        );
+        assert!(!pairs.iter().any(|(id, _)| *id == cobblestone));
+
+        // cancel:false 时在内置掉落基础上追加插件物品。
+        *cancel.lock().unwrap() = false;
+        world.set_block_in(OVERWORLD, 9, -64, 9, stone).unwrap();
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (9, -64, 9), 2));
+        let pairs = world.session_snapshot(&alice).unwrap().inventory.pairs();
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(id, _)| *id == cobblestone)
+                .map(|(_, count)| *count)
+                .sum::<i32>(),
+            1
+        );
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(id, _)| *id == diamond)
+                .map(|(_, count)| *count)
+                .sum::<i32>(),
+            6
+        );
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn block_drops_without_bridge_falls_back_to_builtin_drop() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::clear_test_handler();
+        assert!(!external_bridge::has_sink());
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(323);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+        let dirt = world.registry.block_state_id("minecraft:dirt").unwrap();
+        let dirt_item = world.registry.item_id("minecraft:dirt").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+        world.set_block_in(OVERWORLD, 8, -64, 8, dirt).unwrap();
+
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (8, -64, 8), 1));
+        let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
+        assert!(
+            dig.required >= Duration::from_millis(450),
+            "no-bridge dig must follow hardness: {:?}",
+            dig.required
+        );
+        std::thread::sleep(Duration::from_millis(450));
+        let broken = world.handle_inbound_for(&alice, &player_action(3, (8, -64, 8), 2));
+        assert_eq!(frame_count(&broken, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -64, 8), Some(air));
+        let pairs = world.session_snapshot(&alice).unwrap().inventory.pairs();
+        assert_eq!(
+            pairs
+                .iter()
+                .filter(|(id, _)| *id == dirt_item)
+                .map(|(_, count)| *count)
+                .sum::<i32>(),
+            1
+        );
     }
 }
 

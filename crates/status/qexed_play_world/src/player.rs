@@ -543,7 +543,21 @@ pub struct PendingDig {
 impl PendingDig {
     pub fn new(position: (i32, i32, i32), state_id: u32, now: Instant, hardness: f32) -> Self {
         let secs = (hardness.max(0.0) as f64) * 1.0;
-        let required = Duration::from_secs_f64(secs).max(MIN_BREAK_DURATION);
+        Self::with_required(
+            position,
+            state_id,
+            now,
+            Duration::from_secs_f64(secs).max(MIN_BREAK_DURATION),
+        )
+    }
+
+    /// 外部挖掘速度插件修正后直接指定所需时长；无插件时与 `new` 完全一致。
+    pub fn with_required(
+        position: (i32, i32, i32),
+        state_id: u32,
+        now: Instant,
+        required: Duration,
+    ) -> Self {
         Self {
             position,
             state_id,

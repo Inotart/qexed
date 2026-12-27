@@ -282,6 +282,15 @@ fn native_example_loads_command_remote_tick_config_chunk_and_reloads() {
         core.call_remote("qexed.native.example", "read_config", b"caller.txt").unwrap(),
         b"hello"
     );
+    assert_eq!(
+        core.call_remote("qexed.native.example", "write_config", b"nested/deep.txt\nhello nested").unwrap(),
+        b"ok"
+    );
+    assert_eq!(std::fs::read(config_dir.join("nested/deep.txt")).unwrap(), b"hello nested");
+    assert_eq!(
+        core.call_remote("qexed.native.example", "read_config", b"nested/deep.txt").unwrap(),
+        b"hello nested"
+    );
     assert!(core.call_remote("qexed.native.example", "write_config", b"../escape\nBAD").is_err());
     assert!(!base.join("plugins/qexed.native.example/escape").exists());
     assert!(core.call_remote("qexed.native.example", "write_config", b"/tmp/escape\nBAD").is_err());
