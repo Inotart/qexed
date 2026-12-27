@@ -350,3 +350,9 @@
 ## 上下文检查点 #14（2026-12-27 15:47）
 - PR #42 已于 05:54Z 合并（含 a587..d094，不含 T31.5）。合并 upstream/r1（含 dependabot #43 wasmtime 48.0.7）后本地 r1 merge commit 4ecfc9958；修复 wasmtime 48 API 编译（instance.rs .context → map_err anyhow+get_typed_func Result）提交；新 v4-compat release t31_8 22,137,856B（wasmtime 48，wasm lib 15/5 ignored + wasm_plugins 3 passed）待部署。
 - 下一步：提交 docs、推送 origin/r1；创建新 PR（base r1 / head Inotart:r1，包含 T31.5 void/teleport/edit-region/help + wasmtime48 兼容）并合并；部署 t31_8 v4_compat 到 5 服并重启。
+
+## PR #44 合并与最终部署（2026-12-27 15:48）
+- PR #44（https://github.com/qexed/qexed/pull/44）已由 Inotart 合并（merge commit 441ee3445），包含 M31 T31.5 void 自定义维度 / 跨维度 Teleport / 编辑区域保护 / /help 命令路由修复与 wasmtime 48 兼容修复；本地 r1 已 fast-forward 对齐 upstream/r1（441ee3445）。
+- 5 服已替换为 wasmtime 48 版 qexed_v4_compat.exe（t31_8，22,137,856B）并 stack_ctl start 全部 ready（lobby pid 103184，rpg1 33536，dungeon 65084，contract 46168，bossgame 83928，proxy 122280）；	arget/release/qexed_server.exe 为 t31_6 void/teleport/edit-region 版（29,001,216B）。
+- 示例仓库 main：ba86b86（skyblock 命令过滤 + SDK/API MIT 等）；qexed-pumpkin-worldgen：09b9427 + 8ab89cd。
+- 注意：本次 docs 更新提交仅推送 origin/r1（upstream 已由 PR merge 领先一 commit；无代码差异）。
