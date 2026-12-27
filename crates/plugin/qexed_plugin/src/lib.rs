@@ -7,6 +7,8 @@
 //!   `plugins/*/plugin.toml` 目录发现与错误收集；
 //! - [`process`]：[`ProcessLoader`]（`runtime = "process"` 外部进程插件，仅需放入
 //!   插件目录即可提供区块源，无需修改本体代码）与通用的长度前缀帧协议客户端；
+//! - [`native`]：[`NativeLoader`]（`runtime = "native"` T1 原生 `cdylib` 插件，
+//!   版本化 C ABI v1、不 dlclose 的库缓存、Host API 与注册/回调适配）；
 //! - [`manager`]：[`PluginManager`] 串联发现 → 加载 → 依赖拓扑启用 → 钩子注册 → 退出清理。
 //!
 //! 使用方式（服务端入口）：
@@ -21,6 +23,7 @@
 pub mod hooks;
 pub mod loader;
 pub mod manager;
+pub mod native;
 pub mod process;
 
 pub use hooks::{HookRegistry, OnlinePlayer};
@@ -28,6 +31,10 @@ pub use loader::{
     Discovery, LoadFailure, PluginCandidate, PluginLoader, PluginSource, StaticLoader,
 };
 pub use manager::{LoadReport, PluginManager};
+pub use native::{
+    NativeChunkSource, NativeEntityBehavior, NativeLoader, NativePlugin, NativeRemoteService,
+    from_native_entity, resolve_library_candidates, to_native_entity,
+};
 pub use process::{
     DEFAULT_TIMEOUT_MS, ENV_PROCESS_TIMEOUT, ProcessChunkConfig, ProcessChunkPlugin,
     ProcessChunkSource, ProcessEventHandler, ProcessLoader, ProcessPluginEvent, ProcessRemotePlugin,
