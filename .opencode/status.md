@@ -361,3 +361,8 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 
 ## 模型统一调整（2026-12-28 00:00）
 - 用户要求「子agent 模型统一使用 hy4.1-flash xHigh」；改用 `workbuddy/hy4.1-flash#xhigh`（此前 `global:hy4.1-flash#xhigh` 报 all accounts unavailable），4 条工作流全部重新启动并成功进入后台：W-A ses_d46ddba0fffeFMh87hMOA7040d、W-B ses_d46dd9c7fffewPm91aXPQrnjOB、W-C ses_d46dd7eabffezI77i1ha4uHoE3、W-D ses_d46dd6072ffeWUUN5XKNCoLrNN。绝不使用 deepseek v4 pro。
+
+## 2026-12-28 00:30 下一波并发工作流（PR #54 CI 运行中）
+- 本地提交（未推送前已 push origin 并在 PR #54）：13ca04b94 T3 JVM桥MVP、0cd7a6355 T2-B增强、7add37ab0 RPG P0-3/4/5、7b5c6e7df 区块写放大优化、d27487b2c 清零 rustc 警告、66530a448 CI零警告门禁、e82c0d3cb 文档。
+- PR #54（https://github.com/qexed/qexed/pull/54）CI 3 job（no-println/clippy/cargo build 零警告）运行中，通过后合并并设置 r1 分支保护要求三检查。
+- 下一波 3 条工作流已启动（文件所有权互不重叠，均用 workbuddy/hy4.1-flash#xhigh）：W-E（ses_d46b50be5ffesNeFhYEyVAhjl3）qexed_bukkit_host + B1≥8/12真实jar门禁；W-F（ses_d46b4e56dffe65FQbplKe3y6pS）rpg1 首批5插件等价进程插件 `plugins/rpg1-compat/`；W-G（ses_d46b4bf09ffejBK1AZtOfDZNPs）合成/熔炉/方块实体 NBT 往返。
