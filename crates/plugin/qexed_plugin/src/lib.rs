@@ -2,7 +2,7 @@
 //!
 //! 模块：
 //! - [`hooks`]：[`HookRegistry`] 聚合多个插件的阶段钩子与包钩子，并实现
-//!   `qexed_door::ConnectionHooks` 接入服务端；在连接生命周期节点发布统一冷事件；
+//!   `qexed_hand::ConnectionHooks` 接入服务端；在连接生命周期节点发布统一冷事件；
 //! - [`loader`]：[`PluginLoader`] 抽象、[`StaticLoader`]（T0 工厂注册 + 内建插件）、
 //!   `plugins/*/plugin.toml` 目录发现与错误收集；
 //! - [`process`]：[`ProcessLoader`]（`runtime = "process"` 外部进程插件，仅需放入
@@ -14,7 +14,7 @@
 //! 使用方式（服务端入口）：
 //! 1. 构造 [`PluginManager`] 并注册加载器（如 [`StaticLoader`]）；
 //! 2. 调用 [`PluginManager::load_all`] / [`PluginManager::load_from_root`]；
-//! 3. 将 [`PluginManager::hooks`] 包成 `Arc<dyn ConnectionHooks>` 交给 `Door::bind_with_hooks`；
+//! 3. 将 [`PluginManager::hooks`] 包成 `Arc<dyn ConnectionHooks>` 交给 `Hand::bind_with_hooks`；
 //! 4. 退出时调用 [`PluginManager::shutdown`] 逆序禁用/卸载并清理钩子。
 //!
 //! 插件在 `on_register` 中通过 `ctx.require::<HookRegistry>()` 取得钩子注册表，

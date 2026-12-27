@@ -1,7 +1,7 @@
 //! 一次性并行全版本矩阵测试。
 //!
 //! 单命令并发跑完 `all_supported_protocols()` 中的全部 54 个协议：
-//! 1. 每个协议以真实 TCP 客户端连接本地 `qexed_door` 并捕获线格式帧；
+//! 1. 每个协议以真实 TCP 客户端连接本地 `qexed_hand` 并捕获线格式帧；
 //! 2. 用协议对应版本的**官方原版客户端包 codec** 逐帧解码（`run_vanilla_oracle`）；
 //! 3. 对全部 54 个协议并行运行完整无头原版客户端进服连接：34 个官方映射协议使用
 //!    VanillaGradle 官方映射 `joined-<version>.jar`，20 个社区映射协议使用 Legacy Fabric

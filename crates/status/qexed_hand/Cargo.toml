@@ -1,5 +1,5 @@
 [package]
-name = "qexed_door"
+name = "qexed_hand"
 version.workspace = true
 authors.workspace = true
 description.workspace = true

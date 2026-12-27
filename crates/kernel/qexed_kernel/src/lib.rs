@@ -1,7 +1,7 @@
 //! `qexed_kernel`：面向「万物皆插件」的最小内核契约与 hook 点。
 //!
 //! 本 crate 只提供**契约与轻量实现**，不引入 ECS / WASM / JNI 等重依赖，也不改变
-//! 现有流程的默认行为；现有 `status/login/configuration/play/door/network/translate/world`
+//! 现有流程的默认行为；现有 `status/login/configuration/play/hand/network/translate/world`
 //! 通过可选 hook 接口接入，默认均为空操作（零行为变化）。
 //!
 //! 模块划分与设计文档 `.opencode/docs/plugin-system-design.md` 对齐：

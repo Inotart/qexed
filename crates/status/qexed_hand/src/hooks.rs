@@ -56,7 +56,7 @@ pub trait ConnectionHooks: Send + Sync {
     }
 }
 
-/// 空操作钩子（[`crate::Door::bind`] 与 [`crate::handle_connection`] 默认使用）。
+/// 空操作钩子（[`crate::Hand::bind`] 与 [`crate::handle_connection`] 默认使用）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopConnectionHooks;
 

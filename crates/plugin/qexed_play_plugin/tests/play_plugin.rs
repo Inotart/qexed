@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use qexed_kernel::{
     KernelError, Plugin, PluginContext, PluginId, PluginManifest,
 };
-use qexed_door::ConnectionHooks;
+use qexed_hand::ConnectionHooks;
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_play_plugin::{PLAY_PROTOCOL, PlayWorldPlugin};
 use qexed_protocol::{MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT};

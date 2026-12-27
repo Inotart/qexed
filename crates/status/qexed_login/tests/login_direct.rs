@@ -1,4 +1,4 @@
-//! `qexed_login` 直接调用测试（内存 duplex；door 入口已提前做协议校验，这里单独覆盖
+//! `qexed_login` 直接调用测试（内存 duplex；hand 入口已提前做协议校验，这里单独覆盖
 //! `handle_login` 自身的 `supported_protocols` 校验与 `login_disconnect` 发送）。
 
 use std::sync::Arc;

@@ -1,4 +1,4 @@
-//! qexed_door：TCP 入口与流程编排。
+//! qexed_hand：TCP 入口与流程编排。
 //!
 //! 每连接流程（共享一个 [`ConnectionState`]，读写两侧同步协议号 / 压缩 / 加密）：
 //! 1. 读 `minecraft:intention` 握手（proxy 状态，handshake 包 ID 按参考协议查表）；
@@ -48,7 +48,7 @@ const HANDSHAKE_REFERENCE_PROTOCOL: u32 = 764;
 
 /// 入口层错误（单个连接的失败只影响该连接）。
 #[derive(Debug, thiserror::Error)]
-pub enum DoorError {
+pub enum HandError {
     #[error("network error: {0}")]
     Network(#[from] TcpConnectError),
     #[error(transparent)]
@@ -85,13 +85,13 @@ pub enum DoorError {
 
 // ─────────────────────────── 帧解析辅助 ───────────────────────────
 
-fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), DoorError> {
+fn split_frame(frame: &BytesMut) -> Result<(i32, &[u8]), HandError> {
     let (id, header_len) = qexed_network::split_packet_id(frame)
-        .map_err(|_| DoorError::MalformedFrame)?;
+        .map_err(|_| HandError::MalformedFrame)?;
     Ok((id, &frame[header_len..]))
 }
 
-fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, DoorError> {
+fn decode_payload<T: PacketCodec>(payload: &[u8]) -> Result<T, HandError> {
     let mut slice = payload;
     let mut reader = PacketReader::new(&mut slice);
     Ok(reader.deserialize::<T>()?)
@@ -101,31 +101,31 @@ async fn read_frame_timeout<R: tokio::io::AsyncRead + Unpin>(
     packets: &mut PacketStream<R>,
     dur: Duration,
     what: &'static str,
-) -> Result<Option<BytesMut>, DoorError> {
+) -> Result<Option<BytesMut>, HandError> {
     match tokio::time::timeout(dur, packets.read_packet()).await {
-        Err(_) => Err(DoorError::Timeout(what)),
+        Err(_) => Err(HandError::Timeout(what)),
         Ok(Ok(frame)) => Ok(frame),
-        Ok(Err(err)) => Err(DoorError::Network(err)),
+        Ok(Err(err)) => Err(HandError::Network(err)),
     }
 }
 
-// ─────────────────────────── Door ───────────────────────────
+// ─────────────────────────── Hand ───────────────────────────
 
 /// 监听入口：持有 TcpListener 与共享配置 / 认证器 / 连接钩子。
-pub struct Door {
+pub struct Hand {
     listener: TcpListener,
     settings: Arc<ServerSettings>,
     authenticator: Arc<Authenticator>,
     hooks: Arc<dyn ConnectionHooks>,
 }
 
-impl Door {
+impl Hand {
     /// 绑定监听地址（如 `"127.0.0.1:0"`，随后可用 [`Self::local_addr`] 取实际端口）。
     pub async fn bind(
         addr: &str,
         settings: ServerSettings,
         authenticator: Arc<Authenticator>,
-    ) -> Result<Self, DoorError> {
+    ) -> Result<Self, HandError> {
         Self::bind_with_hooks(
             addr,
             settings,
@@ -141,7 +141,7 @@ impl Door {
         settings: ServerSettings,
         authenticator: Arc<Authenticator>,
         hooks: Arc<dyn ConnectionHooks>,
-    ) -> Result<Self, DoorError> {
+    ) -> Result<Self, HandError> {
         let listener = qexed_network::bind(addr).await?;
         Ok(Self {
             listener,
@@ -152,7 +152,7 @@ impl Door {
     }
 
     /// 实际监听地址（测试传 `127.0.0.1:0` 时可取系统分配端口）。
-    pub fn local_addr(&self) -> Result<SocketAddr, DoorError> {
+    pub fn local_addr(&self) -> Result<SocketAddr, HandError> {
         Ok(self.listener.local_addr()?)
     }
 
@@ -160,8 +160,8 @@ impl Door {
     ///
     /// 每条连接 `tokio::spawn(handle_connection)`；单连接失败被忽略，不会让服务退出。
     /// 退出时 abort 仍存活的连接任务。
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), DoorError> {
-        let Door {
+    pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), HandError> {
+        let Hand {
             listener,
             settings,
             authenticator,
@@ -202,7 +202,7 @@ impl Door {
                                 )
                                 .await
                                 {
-                                    eprintln!("qexed_door connection error: {err}");
+                                    eprintln!("qexed_hand connection error: {err}");
                                 }
                             }));
                         }
@@ -230,7 +230,7 @@ pub async fn handle_connection(
     peer: SocketAddr,
     settings: Arc<ServerSettings>,
     authenticator: Arc<Authenticator>,
-) -> Result<(), DoorError> {
+) -> Result<(), HandError> {
     handle_connection_with_hooks(
         stream,
         peer,
@@ -253,7 +253,7 @@ pub async fn handle_connection_with_hooks(
     settings: Arc<ServerSettings>,
     authenticator: Arc<Authenticator>,
     hooks: &dyn ConnectionHooks,
-) -> Result<(), DoorError> {
+) -> Result<(), HandError> {
     hooks.on_connection_open(peer);
     let result =
         handle_connection_inner(stream, peer, settings, authenticator, hooks).await;
@@ -267,7 +267,7 @@ async fn handle_connection_inner(
     settings: Arc<ServerSettings>,
     authenticator: Arc<Authenticator>,
     hooks: &dyn ConnectionHooks,
-) -> Result<(), DoorError> {
+) -> Result<(), HandError> {
     use qexed_configuration::{ConfigurationHooks, NoopConfigurationHooks};
     use qexed_login::{LoginHooks, NoopLoginHooks};
     use qexed_play::{NoopPlayHooks, PlayHooks};
@@ -289,14 +289,14 @@ async fn handle_connection_inner(
         Direction::Serverbound,
         "minecraft:intention",
     )
-    .ok_or(DoorError::HandshakeLookup)?;
+    .ok_or(HandError::HandshakeLookup)?;
 
     let frame = read_frame_timeout(&mut packets, settings.io_timeout, "intention")
         .await?
-        .ok_or(DoorError::Closed("intention"))?;
+        .ok_or(HandError::Closed("intention"))?;
     let (id, payload) = split_frame(&frame)?;
     if id != expected_handshake_id {
-        return Err(DoorError::UnexpectedPacket {
+        return Err(HandError::UnexpectedPacket {
             expected_name: "minecraft:intention",
             expected: expected_handshake_id,
             actual: id,
@@ -305,7 +305,7 @@ async fn handle_connection_inner(
     let intention: IntentionLayout1 = decode_payload(payload)?;
     let protocol = intention.protocol_version.0;
     let next_state = intention.next_state.0;
-    eprintln!("qexed_door handshake protocol={protocol} next_state={next_state}");
+    eprintln!("qexed_hand handshake protocol={protocol} next_state={next_state}");
     hooks.on_handshake(peer, protocol, next_state);
     state.set_packet_hook(hooks.packet_hook());
 
@@ -325,7 +325,7 @@ async fn handle_connection_inner(
                 let _ = sink.shutdown().await;
                 return Ok(());
             }
-            other => return Err(DoorError::UnsupportedNextState(other)),
+            other => return Err(HandError::UnsupportedNextState(other)),
         }
     }
 
@@ -478,7 +478,7 @@ async fn handle_connection_inner(
                             .await?;
                         }
                         other => {
-                            return Err(DoorError::Configuration(
+                            return Err(HandError::Configuration(
                                 qexed_configuration::ConfigurationError::UnsupportedProtocol(
                                     other,
                                 ),
@@ -492,7 +492,7 @@ async fn handle_connection_inner(
                 Err(err) => {
                     let _ = sink.flush().await;
                     let _ = sink.shutdown().await;
-                    return Err(DoorError::Login(err));
+                    return Err(HandError::Login(err));
                 }
             }
 
@@ -500,7 +500,7 @@ async fn handle_connection_inner(
             let _ = sink.shutdown().await;
             Ok(())
         }
-        other => Err(DoorError::UnsupportedNextState(other)),
+        other => Err(HandError::UnsupportedNextState(other)),
     }
 }
 
@@ -517,7 +517,7 @@ mod tests {
 
         assert!(matches!(
             split_frame(&BytesMut::from(&[0x80_u8; 5][..])),
-            Err(DoorError::MalformedFrame)
+            Err(HandError::MalformedFrame)
         ));
     }
 
@@ -529,7 +529,7 @@ mod tests {
         ] {
             assert!(matches!(
                 split_frame(&BytesMut::from(bad)),
-                Err(DoorError::MalformedFrame)
+                Err(HandError::MalformedFrame)
             ));
         }
         let frame = BytesMut::from(&[0xff_u8, 0xff, 0xff, 0xff, 0x0f][..]);

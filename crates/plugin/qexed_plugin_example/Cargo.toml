@@ -11,7 +11,7 @@ edition.workspace = true
 [dependencies]
 qexed_kernel.workspace = true
 qexed_plugin.workspace = true
-qexed_door.workspace = true
+qexed_hand.workspace = true
 qexed_status.workspace = true
 qexed_login.workspace = true
 qexed_configuration.workspace = true

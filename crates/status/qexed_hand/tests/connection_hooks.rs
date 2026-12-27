@@ -1,5 +1,5 @@
 //! `ConnectionHooks` 端到端测试：连接生命周期事件、PacketHook 安装、Status/Login/
-//! Configuration/Play 各阶段钩子经 `Door` 生效，且默认行为零变化。
+//! Configuration/Play 各阶段钩子经 `Hand` 生效，且默认行为零变化。
 
 mod common;
 
@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::{decode, run_offline_protocol, send_handshake, Client, TEST_USERNAME};
 use qexed_auth::{AuthConfig, Authenticator};
 use qexed_configuration::ConfigurationHooks;
-use qexed_door::{ConnectionHooks, Door};
+use qexed_hand::{ConnectionHooks, Hand};
 use qexed_login::{LoginHooks, LoginOutcome};
 use qexed_network::{Direction, PacketHook, Stage};
 use qexed_packet::net_types::GameProfile;
@@ -164,16 +164,16 @@ fn auth() -> Arc<Authenticator> {
     Arc::new(Authenticator::new_mojang(AuthConfig::default()).expect("mojang authenticator"))
 }
 
-async fn start_door_with_hooks(
+async fn start_hand_with_hooks(
     settings: ServerSettings,
     hooks: Arc<TestHooks>,
-) -> (SocketAddr, watch::Sender<bool>, JoinHandle<Result<(), qexed_door::DoorError>>) {
-    let door = Door::bind_with_hooks("127.0.0.1:0", settings, auth(), hooks)
+) -> (SocketAddr, watch::Sender<bool>, JoinHandle<Result<(), qexed_hand::HandError>>) {
+    let hand = Hand::bind_with_hooks("127.0.0.1:0", settings, auth(), hooks)
         .await
         .expect("bind_with_hooks");
-    let addr = door.local_addr().expect("local_addr");
+    let addr = hand.local_addr().expect("local_addr");
     let (tx, rx) = watch::channel(false);
-    let handle = tokio::spawn(async move { door.run(rx).await });
+    let handle = tokio::spawn(async move { hand.run(rx).await });
     (addr, tx, handle)
 }
 
@@ -187,22 +187,22 @@ async fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-async fn stop_door(
+async fn stop_hand(
     tx: watch::Sender<bool>,
-    handle: JoinHandle<Result<(), qexed_door::DoorError>>,
+    handle: JoinHandle<Result<(), qexed_hand::HandError>>,
 ) {
     let _ = tx.send(true);
     let result = tokio::time::timeout(Duration::from_secs(3), handle)
         .await
-        .expect("door stop timeout")
-        .expect("door join");
-    result.expect("door run");
+        .expect("hand stop timeout")
+        .expect("hand join");
+    result.expect("hand run");
 }
 
 #[tokio::test]
 async fn status_connection_hooks_apply_packet_and_status_hooks() {
     let hooks = Arc::new(TestHooks::new());
-    let (addr, tx, handle) = start_door_with_hooks(settings(), hooks.clone()).await;
+    let (addr, tx, handle) = start_hand_with_hooks(settings(), hooks.clone()).await;
 
     let mut client = Client::connect(addr, 779).await;
     send_handshake(&mut client, 1).await;
@@ -246,14 +246,14 @@ async fn status_connection_hooks_apply_packet_and_status_hooks() {
     assert!(hooks.counters.inbound.load(Ordering::SeqCst) >= 2);
     assert!(hooks.counters.outbound.load(Ordering::SeqCst) >= 2);
 
-    stop_door(tx, handle).await;
+    stop_hand(tx, handle).await;
 }
 
 #[tokio::test]
-async fn login_configuration_play_hooks_run_through_door() {
+async fn login_configuration_play_hooks_run_through_hand() {
     let hooks = Arc::new(TestHooks::new());
     let settings = settings();
-    let (addr, tx, handle) = start_door_with_hooks(settings.clone(), hooks.clone()).await;
+    let (addr, tx, handle) = start_hand_with_hooks(settings.clone(), hooks.clone()).await;
 
     run_offline_protocol(addr, 779, &settings, 2).await;
     wait_until("connection close hook", || hooks.has_event("close")).await;
@@ -279,5 +279,5 @@ async fn login_configuration_play_hooks_run_through_door() {
     assert_eq!(hooks.play_baseline_len.load(Ordering::SeqCst), 1);
     wait_until("play exit hook", || hooks.play_exited.load(Ordering::SeqCst)).await;
 
-    stop_door(tx, handle).await;
+    stop_hand(tx, handle).await;
 }

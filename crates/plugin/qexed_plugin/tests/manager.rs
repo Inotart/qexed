@@ -8,7 +8,7 @@ use qexed_kernel::{
     Capabilities, KERNEL_API_VERSION, KernelError, Plugin, PluginContext, PluginManifest,
     PluginRuntime, Provides, Requires,
 };
-use qexed_door::ConnectionHooks;
+use qexed_hand::ConnectionHooks;
 use qexed_plugin::{HookRegistry, PluginManager, StaticLoader};
 use qexed_sdk_core::CoreSdk;
 use qexed_status::StatusHooks;

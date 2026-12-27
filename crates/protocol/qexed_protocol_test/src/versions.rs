@@ -134,7 +134,7 @@ pub fn play_keep_alive_encoding(protocol: i32) -> KeepAliveEncoding {
     }
 }
 
-/// 协议在 Play 阶段期望收到的初始服务端帧数量（针对 qexed_door 的最小可玩序列）。
+/// 协议在 Play 阶段期望收到的初始服务端帧数量（针对 qexed_hand 的最小可玩序列）。
 ///
 /// `None` 表示不强制数量（对任意第三方服务端探测时仍逐帧校验 ID 与首包语义）。
 pub fn expected_play_initial_frames(protocol: i32) -> Option<usize> {

@@ -14,7 +14,7 @@ use qexed_auth::{
     AuthError, Authenticator, DerivedSession, SessionKeyPair, SessionVerifier,
     derive_client_session, minecraft_server_hash, offline_profile,
 };
-use qexed_door::{Door, DoorError};
+use qexed_hand::{Hand, HandError};
 use qexed_nbt::Tag;
 use qexed_network::{ConnectionState, Direction, PacketSink, PacketStream, Stage};
 use qexed_packet::net_types::{ByteArray, Either, GameProfile, VarInt};
@@ -48,34 +48,34 @@ pub async fn with_timeout<F: Future>(what: &str, fut: F) -> F::Output {
 
 // ─────────────────────────── 服务端 harness ───────────────────────────
 
-pub struct RunningDoor {
+pub struct RunningHand {
     pub addr: SocketAddr,
     shutdown: watch::Sender<bool>,
-    handle: JoinHandle<Result<(), DoorError>>,
+    handle: JoinHandle<Result<(), HandError>>,
 }
 
-pub async fn start_door(settings: ServerSettings, auth: Arc<Authenticator>) -> RunningDoor {
-    let door = with_timeout("Door::bind", Door::bind("127.0.0.1:0", settings, auth))
+pub async fn start_hand(settings: ServerSettings, auth: Arc<Authenticator>) -> RunningHand {
+    let hand = with_timeout("Hand::bind", Hand::bind("127.0.0.1:0", settings, auth))
         .await
         .expect("bind");
-    let addr = door.local_addr().expect("local_addr");
+    let addr = hand.local_addr().expect("local_addr");
     let (tx, rx) = watch::channel(false);
-    let handle = tokio::spawn(async move { door.run(rx).await });
-    RunningDoor {
+    let handle = tokio::spawn(async move { hand.run(rx).await });
+    RunningHand {
         addr,
         shutdown: tx,
         handle,
     }
 }
 
-impl RunningDoor {
+impl RunningHand {
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
         match tokio::time::timeout(Duration::from_secs(3), self.handle).await {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => panic!("door run failed: {err}"),
-            Ok(Err(join)) => panic!("door task join error: {join}"),
-            Err(_) => panic!("door did not shut down in time"),
+            Ok(Ok(Err(err))) => panic!("hand run failed: {err}"),
+            Ok(Err(join)) => panic!("hand task join error: {join}"),
+            Err(_) => panic!("hand did not shut down in time"),
         }
     }
 }

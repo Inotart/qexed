@@ -4,7 +4,7 @@
 //! 1. [`client::RealClient`]：真实客户端协议状态机（TCP 握手 → Status / Login →
 //!    RSA 或 X25519 加密 → 压缩协商 → Configuration → Play），逐帧按
 //!    `qexed_packet_id_table` 校验包 ID，解析注册表/tags/Join Game 并发送真实客户端包；
-//! 2. [`harness`]：启动本地 `qexed_door` 实例与 Mock 会话校验器，驱动全版本端到端自测；
+//! 2. [`harness`]：启动本地 `qexed_hand` 实例与 Mock 会话校验器，驱动全版本端到端自测；
 //! 3. [`headless`]：调用 `headless_client/` 中构建的无头原版 Minecraft 客户端（不启动窗口，直接驱动原版 Netty
 //!    管线、协议注册表/codec、X25519 会话密钥与注册表/维度 NBT 解码器），1.14.4..26.4.1 使用
 //!    VanillaGradle 官方映射，1.7.2..1.14.3 使用 Legacy Fabric Yarn / Fabric Yarn 扁平化社区映射，

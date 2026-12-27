@@ -71,7 +71,7 @@ impl ProtocolStep340 {
         chain
     }
 
-    /// 供 `qexed_door` 注册使用的链构造器：跳过 `(340, 393)` 默认直通跳并注册真实本跳。
+    /// 供 `qexed_hand` 注册使用的链构造器：跳过 `(340, 393)` 默认直通跳并注册真实本跳。
     pub fn chain_excluding() -> TranslationChain {
         TranslationChain::builder()
             .with_default_identity_chain_excluding(&[(340, 393)])

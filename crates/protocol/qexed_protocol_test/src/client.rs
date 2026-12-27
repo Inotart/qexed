@@ -43,7 +43,7 @@ pub struct ClientOptions {
     pub step_timeout: Duration,
     /// 进入 Play 后等待初始服务端帧的静默窗口。
     pub play_idle_window: Duration,
-    /// 是否严格校验 Play 初始帧数量（针对 qexed_door；对第三方服务器可关闭）。
+    /// 是否严格校验 Play 初始帧数量（针对 qexed_hand；对第三方服务器可关闭）。
     pub strict_play_sequence: bool,
     /// 进入 Play 后是否发送真实客户端 keep_alive / accept_teleportation。
     pub send_play_keep_alive: bool,
@@ -1470,7 +1470,7 @@ fn validate_play_position(protocol: i32, payload: &[u8]) -> Result<(), ProbeErro
 
 /// 构造 Play Serverbound `minecraft:keep_alive` 载荷。
 ///
-/// qexed_door 的 779 权威基准发送 8 字节 `0` 载荷，其旧协议转译链
+/// qexed_hand 的 779 权威基准发送 8 字节 `0` 载荷，其旧协议转译链
 /// (`ProtocolStep340::verify_serverbound`) 统一按 i64 校验 8 字节回显，包括 47..=338。
 /// 1.7.2/1.7.10（4/5）的 `keep_alive` 线格式为 i32（4B），由
 /// `ProtocolStepLegacyPlay` 升级为 779 的 i64。因此 4/5 回显/补发 4 字节，其余 8 字节。

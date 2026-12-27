@@ -1115,7 +1115,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qexed_door"
+name = "qexed_hand"
 version = "0.0.1"
 dependencies = [
  "bytes",
@@ -1292,7 +1292,7 @@ name = "qexed_play_plugin"
 version = "0.0.1"
 dependencies = [
  "bytes",
- "qexed_door",
+ "qexed_hand",
  "qexed_kernel",
  "qexed_packet",
  "qexed_play",
@@ -1340,7 +1340,7 @@ dependencies = [
  "libloading",
  "log",
  "qexed_configuration",
- "qexed_door",
+ "qexed_hand",
  "qexed_kernel",
  "qexed_login",
  "qexed_native_abi",
@@ -1370,7 +1370,7 @@ dependencies = [
  "bytes",
  "qexed_auth",
  "qexed_configuration",
- "qexed_door",
+ "qexed_hand",
  "qexed_kernel",
  "qexed_login",
  "qexed_packet",
@@ -1413,7 +1413,7 @@ dependencies = [
  "cfb8",
  "flate2",
  "qexed_auth",
- "qexed_door",
+ "qexed_hand",
  "qexed_log",
  "qexed_nbt",
  "qexed_network",
@@ -1452,7 +1452,7 @@ version = "0.0.1"
 dependencies = [
  "log",
  "qexed_auth",
- "qexed_door",
+ "qexed_hand",
  "qexed_kernel",
  "qexed_log",
  "qexed_login",

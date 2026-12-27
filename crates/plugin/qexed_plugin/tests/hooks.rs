@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use qexed_configuration::ConfigurationHooks;
-use qexed_door::ConnectionHooks;
+use qexed_hand::ConnectionHooks;
 use qexed_kernel::{
     ConnectionClosed, ConnectionOpened, EventBus, EventPriority, HandshakeReceived, LoginFailed,
     LoginSucceeded, PlayEntered, PlayExited, PluginId,

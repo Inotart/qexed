@@ -183,7 +183,7 @@ qexed_protocol_test — 全版本真实客户端进服测试工具 (4..=779, 54 
   --all-protocols          对全部 54 个协议依次执行真实客户端探测
   --all-versions-parallel  一次性并行全版本矩阵测试（真实客户端 + 原版 codec + 映射版无头客户端）
   --jobs <N>               并行矩阵最大并发数 (默认 8)
-  --self-test              启动内置 qexed_door 并在其上运行全版本自测
+  --self-test              启动内置 qexed_hand 并在其上运行全版本自测
   --compression <N>        --self-test 服务端压缩阈值 (默认 256；负数关闭)
   --timeout <SECS>         单步超时秒数 (默认 10)
   --idle-ms <MS>           Play 初始帧静默窗口 (默认 150)
@@ -191,7 +191,7 @@ qexed_protocol_test — 全版本真实客户端进服测试工具 (4..=779, 54 
   --no-keep-alive          进入 Play 后不发送客户端保活包
   --headless               使用 VanillaGradle 原版无头客户端探测 --addr
   --headless-version <V>    无头原版客户端版本（1.14.4+ 官方映射或 1.7.2–1.14.3 社区 Yarn 映射，默认 26.4.1）
-  --headless-self-test     启动内置 qexed_door 并用原版无头客户端走 Status + Login
+  --headless-self-test     启动内置 qexed_hand 并用原版无头客户端走 Status + Login
   --vanilla-oracle         用协议对应版本的原版客户端 codec 逐帧验证探测帧（可配合 --self-test / --all-protocols / --protocol）
   --matrix-oracle          在 --all-versions-parallel 中额外执行 ASM 反射 oracle 诊断（较慢，默认关闭）
   --json                   以 JSON 输出探测报告

@@ -1,6 +1,6 @@
 //! 本地服务器 harness 与全版本套件驱动。
 //!
-//! 用于在没有外部服务器的情况下，用真实客户端对内置 `qexed_door` 执行
+//! 用于在没有外部服务器的情况下，用真实客户端对内置 `qexed_hand` 执行
 //! 全协议（4..=779）端到端自测；同时提供 [`MockVerifier`] 以覆盖在线 RSA /
 //! X25519 认证分支。
 
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use qexed_auth::{AuthConfig, AuthError, Authenticator, SessionVerifier, offline_profile};
-use qexed_door::{Door, DoorError};
+use qexed_hand::{Hand, HandError};
 use qexed_packet::net_types::GameProfile;
 use qexed_status::ServerSettings;
 use tokio::sync::watch;
@@ -21,19 +21,19 @@ use tokio::task::JoinHandle;
 use crate::client::{ClientOptions, RealClient};
 use crate::{ClientReport, ProbeError, ProbeMode, all_supported_protocols};
 
-/// 启动本地 `qexed_door`（监听 `127.0.0.1:0`）。
+/// 启动本地 `qexed_hand`（监听 `127.0.0.1:0`）。
 pub async fn spawn_local_server(
     settings: ServerSettings,
     auth: Arc<Authenticator>,
 ) -> Result<RunningServer, ProbeError> {
-    let door = Door::bind("127.0.0.1:0", settings.clone(), auth)
+    let hand = Hand::bind("127.0.0.1:0", settings.clone(), auth)
         .await
-        .map_err(|e| ProbeError::InvalidArgument(format!("bind local door: {e}")))?;
-    let addr = door
+        .map_err(|e| ProbeError::InvalidArgument(format!("bind local hand: {e}")))?;
+    let addr = hand
         .local_addr()
         .map_err(|e| ProbeError::InvalidArgument(format!("local_addr: {e}")))?;
     let (tx, rx) = watch::channel(false);
-    let handle = tokio::spawn(async move { door.run(rx).await });
+    let handle = tokio::spawn(async move { hand.run(rx).await });
     Ok(RunningServer {
         addr,
         settings,
@@ -47,7 +47,7 @@ pub struct RunningServer {
     pub addr: SocketAddr,
     settings: ServerSettings,
     shutdown: watch::Sender<bool>,
-    handle: JoinHandle<Result<(), DoorError>>,
+    handle: JoinHandle<Result<(), HandError>>,
 }
 
 impl RunningServer {
@@ -59,9 +59,9 @@ impl RunningServer {
         let _ = self.shutdown.send(true);
         match tokio::time::timeout(Duration::from_secs(3), self.handle).await {
             Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => panic!("door run failed: {err}"),
-            Ok(Err(join)) => panic!("door task join error: {join}"),
-            Err(_) => panic!("door did not shut down in time"),
+            Ok(Ok(Err(err))) => panic!("hand run failed: {err}"),
+            Ok(Err(join)) => panic!("hand task join error: {join}"),
+            Err(_) => panic!("hand did not shut down in time"),
         }
     }
 }

@@ -419,7 +419,7 @@ impl ProtocolStepLegacy {
         chain
     }
 
-    /// 供 `qexed_door` 注册使用的链构造器：跳过 `(protocol, protocol + 1)` 默认直通跳
+    /// 供 `qexed_hand` 注册使用的链构造器：跳过 `(protocol, protocol + 1)` 默认直通跳
     /// 并注册真实本跳，其余 52 跳保持 `IdentityStep`。
     pub fn chain_excluding_for(protocol: i32) -> TranslationChain {
         let step = Self::new(protocol);
