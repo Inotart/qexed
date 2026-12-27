@@ -282,3 +282,11 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 ## 最终交付状态（2026-12-27 05:59）
 - PR #42: https://github.com/qexed/qexed/pull/42（Inotart 账号创建；Qexed Doc Bot 私钥缺失见 SI-3）；origin/r1 代码 242166ad5 + 文档 71900d9cb（随后文档补充提交）。
 - 示例仓库 qexed/qexed-example-demo-plugins 0406b97；qexed/qexed-pumpkin-worldgen 09b9427 + 8ab89cd；5 服 stack_ctl.py start --engine qexed 全部 ready。
+
+## M31 T31.5 实机问题修复（2026-12-27 15:23）
+- 自定义维度 void：ChunkData::void + PlayWorld::chunk_in 非原版维度直接 void（保留 .mca 存档优先与持久化）；qexed_world_plugin 自定义维度返回 void NBT；cargo test -p qexed_play_world（lib 41 + chunk_streaming 2 + m22_gameplay 3 + multiworld 3 + play_world 2）与 qexed_world_plugin 5 passed。
+- 跨维度 Teleport：新增 switch_dimension_at_for 直接落点目标坐标并下发目标中心区块，无默认出生点 (0,0)/forget；消除井字棋进场 chunk 加载超时路径。
+- 编辑区域保护：ExternalAction::RegisterEditRegion + 4-compat 解析推送 + PlayWorld 保存并强制：自定义维度默认只读；玩家破坏/放置被拒时回滚 lock_update + lock_changed_ack；插件写入检查 llow_plugin_write；qexed_play_world 新增 host_tests，4-compat 15 lib passed。
+- /help 修复：4-compat dispatch_command 未声明命令直接返回空（宿主回退内置 /help）；PluginManager::plugin_commands 兼容单条/Vec 命令声明；示例仓库 skyblock 按 payload.command 过滤（commit a86b86 已推送 main）；4-compat wasm_plugins 3 passed。
+- 部署与实测：新 release server（	31_6 29,001,216B，含 void+Teleport+区域保护）、v4-compat（	31_7 21,219,328B）与 29 wasm 已部署 5 服，stack_ctl start 全部 ready；26.1 GUI 实测 /help 显示 qexed 内置帮助无 Skyblock；/xiangqi 菜单与开局正常（无 Skyblock 文本），象棋棋盘在 void 亮环境下渲染正常；客户端内左键点到棋子触发实体交互正常。
+- 注意：command_npc_demo 的 /hub 固定传送到当前维度 y=-53（在 void 场馆会落入虚空），为示例插件自身行为；当前 5 服运行新版本，PR #42 将随提交更新。

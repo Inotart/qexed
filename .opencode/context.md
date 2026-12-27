@@ -306,3 +306,36 @@
 - PR #42 已创建 https://github.com/qexed/qexed/pull/42（正文含概述/验证/图片视频链接/已知限制）；作者 Inotart（Qexed Doc Bot App 私钥未在本机找到，记 SI-3）。
 - 未完成/阻塞：T31.2 v4 服务端功能矩阵还原 pending；SI-1 Paper 插件 JVM 桥 blocked（S30.4.2 需用户决策）；SI-2 网易基岩直连 unverified；SI-3 Doc Bot PR 身份 blocked（需私钥）。
 - 可选遗留：多插件 join 并发传送最终落 PVP 大厅；tictactoe 负 y 地下偏暗（改 void/flat）；velocity 服务器名 lobby vs 插件配置 lobby_1；skyblock Commands WARN；M32 P0 引擎优化待启动。
+
+## 上下文检查点 #8（2026-12-27 13:47）
+- 用户追问「是不是没解决区块问题」：承认自定义维度此前仅回退 Overworld 地形导致井字棋负 y 地下昏暗 + 出生区块(128,127)临时生成触发客户端加载区块超时；M32 P0 区块优化未实施。已委派修复：
+- 运行中子 Agent：Free-WB-HyGlobal ses_d4bce984dffeQPKME7IqGZdU94：在 qexed_r1 新增 ChunkData::void，PlayWorld::chunk_in 对合法自定义维度无存档时直接生成纯空气 void 区块（不走引擎）；qexed_world_plugin 对自定义维度返回 void 区块 NBT 并更新 vanilla_world 测试；补测试 + cargo test -p qexed_play_world / qexed_world_plugin / workspace check + cargo build --release -p qexed_server；不改 .opencode、不启停/部署服务器；pumpkin 直接调用兜底可保持不动。
+- 完成后的下一步：审阅子 Agent 结果，停 5 服用 stack_ctl.py stop --engine qexed，部署新 release server 到 target/release/qexed_server.exe 即可（stack_ctl 默认路径），重启 5 服，复测 26.1 客户端井字棋（地下不再昏暗、开局无 chunk 超时），更新 docs 提交推送 origin/r1（PR #42 会自动更新）。
+- 当前基线：origin/r1 最新 d094c8794；PR #42 https://github.com/qexed/qexed/pull/42（Inotart 作者）；示例仓库 qexed/qexed-example-demo-plugins 0406b97；qexed-pumpkin-worldgen 09b9427+8ab89cd；5 服运行中（stack_ctl start 后 ready）；全量测试 155 套件 0 failed（m31_workspace_test3.log）；bench 11 STRICT_OK。
+
+## 上下文检查点 #9（2026-12-27 14:34）
+- 自定义维度 void 修复已完成并部署：subagent 修改 nbt_chunk.rs ChunkData::void、world.rs chunk_in 自定义维度不走引擎直接 void、qexed_world_plugin void NBT、更新测试；cargo test -p qexed_play_world（lib 38 + multiworld 3 等全过）、qexed_world_plugin 5、check 0；因服务器锁住主 exe，使用 CARGO_TARGET_DIR=C:\Users\12198\AppData\Local\Temp\opencode\qexed_r1_release_t31_4 构建 release，Commander 已停服用其 exe 替换 target/release/qexed_server.exe（28,971,008B）并重启 5 服 ready；清除了 lobby 测试生成的 world/dimensions/qexed 旧存档。
+- 26.1 GUI 复测：井字棋棋盘明亮（void 生效），但仍有 30s Timed out while waiting for the client to load chunks。根因：ExternalAction::Teleport 先 switch_dimension_for 放到默认出生点(8.5,-63,8.5)/(0,0) chunk 并 enqueue，然后 teleport_for 到目标 (2049.5,-51,2046.5) 中心 (128,127)；客户端 loading 等最终位置区块导致超时。
+- 运行中子 Agent：Free-WB-HyGlobal ses_d4bce984dffeQPKME7IqGZdU94 正在修复：新增 switch_dimension_at_for（直接设目标坐标/朝向→respawn + spawn_frames_with，不发 (0,0) 区块/forget），ExternalAction::Teleport 跨维度时改用之；加回归测试 + cargo test -p qexed_play_world + workspace check + 独立 target 目录 %TEMP%\opencode\qexed_r1_release_t31_5 构建 release；不启停/部署服务器。
+- 完成后下一步：停 5 服用 stack_ctl.py stop --engine qexed，复制 %TEMP%\opencode\qexed_r1_release_t31_5\release\qexed_server.exe 到 E:\code\qexed_r1\target\release\qexed_server.exe，重启 stack_ctl.py start --engine qexed；清 lobby world/dimensions/qexed 如需；启动 26.1 GUI 复测 /tictactoe 点击开始应无 timeout 且立即显示棋盘，再回归 /xiangqi；更新文档、提交推送 origin/r1（PR #42 更新）。
+- 当前 GUI 客户端可能仍运行（pid 59344），hwnd 0x13054e；重测前可停掉。5 服运行中（lobby pid 44320）。最新 commit origin/r1 d094c8794（尚未提交 void/teleport 修复）。
+
+## 上下文检查点 #10（2026-12-27 14:45）
+- 状态：void 自定义维度已部署；跨维度 Teleport 修复完成但尚未部署：新 exe 在 C:\Users\12198\AppData\Local\Temp\opencode\qexed_r1_release_t31_5\release\qexed_server.exe（28,975,104B，2026-12-27 14:44:13），cargo test -p qexed_play_world lib 39 + 其他全过；主 target/release exe 仍是 t31_4 版本（28,971,008B）。
+- 用户新问题：小游戏里点方块正常，但能莫名破坏方块（插件 world_register_edit_region 被 WorldEditBridge 丢弃，宿主无保护；r1 默认 Creative 破坏立即生效）。已委派 Free-WB-HyGlobal ses_d4bce984dffeQPKME7IqGZdU94 正在实现：ExternalAction::RegisterEditRegion、v4-compat register_region 解析 4 布尔推 pending、PlayWorld.edit_regions 保存、自定义维度默认只读 + 区域 allow 标志、破坏/放置拒绝回滚 block_update+ACK、插件写入 allow_plugin_write 检查、补测试、独立 target %TEMP%\opencode\qexed_r1_release_t31_6 构建 release；不启停/部署/commit。
+- 当前运行状态：5 服运行中（lobby pid 44320）使用 t31_4 void 版；GUI 客户端 pid 59344 可能还开着（hwnd 0x13054e）在 tictactoe 场景。
+- 下一步（收到子 Agent 完成通知后）：审阅 diff；stack_ctl.py stop --engine qexed；复制 t31_6 release exe 到 E:\code\qexed_r1\target\release\qexed_server.exe；stack_ctl.py start --engine qexed；必要时清理 lobby world/dimensions/qexed（测试生成）；重启 26.1 GUI 实测：(a) /tictactoe 点击开始应无 30s chunk timeout 并立即显示棋盘；(b) 小游戏内左键长按/破坏方块被拒绝且不破坏棋盘/地板；(c) 右键棋盘格落子/点 NPC/中国象棋命令仍正常；(d) 原版 overworld 行为不回归。随后更新 .opencode 状态、提交推送 origin/r1（PR #42 自动更新）。
+- 现状基线：PR #42 https://github.com/qexed/qexed/pull/42；origin/r1 d094c8794；示例仓库 0406b97；pumpkin repo 09b9427+8ab89cd；5 服 start ready。
+
+## 上下文检查点 #11（2026-12-27 15:05）
+- t31_6 release（跨维度 Teleport 直接落点 + 编辑区域保护）已部署到 5 服（target/release/qexed_server.exe 29,001,216B），stack_ctl start 后 lobby/rpg1/dungeon/contract/bossgame ready（lobby pid 54844；sv1/sv2 也 ready；proxy 117624）。
+- 26.1 GUI 客户端（pid 30712，hwnd 0x727cc）已连接并运行；用户似乎手动在该客户端输入命令测试：/hub 把玩家传到当前 pvp_lobby 的 y=-53 导致黑屏（command_npc_demo dimension:String::new() 留在当前维度+固定 y=-53，非我们代码 bug，但已知）；/help 反复显示 Skyblock 帮助（用户报告问题）。
+- /help 根因：skyblock 与 api_consumer_demo 插件 command_execute 不检查 payload.command；v4-compat dispatch_command 未匹配任何声明命令时仍广播给所有插件；宿主 world.rs 外部动作非空不回退内置 Help。
+- 运行中子 Agent：Free-WB-HyGlobal ses_d4bce984dffeQPKME7IqGZdU94 修复 /help：改示例仓库 skyblock/api_consumer_demo 按 payload.command 过滤、commit+push 新 repo、构建 29 wasm；v4-compat bridge.rs dispatch_command 对 !matched 直接返回空；wasm_plugins 测试断言 help 无 Skyblock、xiangqi 无 Skyblock、skyblock 仍帮助；用独立 %TEMP%\opencode\qexed_v4_compat_release_t31_7 构建 qexed_v4_compat.exe（不启停/部署、不 commit r1）。
+- 收到结果后：审阅；停 5 服 stack_ctl.py stop --engine qexed；复制新 qexed_v4_compat.exe 到 5 服 plugins/qexed.play.events/bin/qexed_v4_compat.exe，并把新 repo 构建的 29 wasm（至少 skyblock.wasm、api_consumer_demo.wasm）复制到各服 plugins/qexed.play.events/bin/wasm/；重启 stack；复测 GUI：/help 应为 qexed 内置帮助不含 Skyblock，/xiangqi 无 Skyblock 文本，小游戏内左键破坏被回滚保护、右键棋盘交互正常，tictactoe 开局无 30s chunk timeout（需重新观察；t31_6 初次 join 仍出现一次 30s timeout 于 15:00:54，可能多插件 join 连续 respawn 影响客户端 loading，待复测定位）。之后更新 .opencode 文档、提交推送 origin/r1（PR #42 更新）与示例仓库已由子 Agent push。
+- 现状 git：origin/r1 d094c8794 + 本地未提交 T31.5/31.6（void、teleport、edit regions）改动；示例仓库已 push 到 0406b97（/help 修复后将新 commit）；qexed-pumpkin-worldgen 09b9427+8ab89cd。PR #42。
+
+## 上下文检查点 #12（2026-12-27 15:23）
+- T31.5 修复完成并部署：void 自定义维度、Teleport 直接落点、编辑区域保护、/help/Skyblock 路由修复；示例仓库新 commit ba86b86；新 release server t31_6 / v4_compat t31_7 与 29 wasm 已部署 5 服，栈运行中（lobby pid 82424）。26.1 GUI 实测 /help=内置帮助、/xiangqi 菜单与 void 棋盘正常。
+- 未提交代码文件：qexed_plugin_api/src/bridge.rs、qexed_world_plugin/src/lib.rs+tests/vanilla_world.rs、qexed_play_world/src/{nbt_chunk,world}.rs + tests/multiworld.rs、v4-compat/src/{bridge,plugins/mod}.rs + tests/wasm_plugins.rs；下一步提交代码+文档并推送 origin/r1。
+- 未完全验证：井字棋 t31_6 下 30s chunk timeout 是否彻底消除（新直接落点后需复测；最后一次 client 15:17 join 无 timeout，但未跑 /tictactoe）；小游戏左键破坏在实机未直接验证（单测覆盖，GUI 左键点到棋子实体）。可继续验证后收尾。
