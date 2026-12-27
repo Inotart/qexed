@@ -1,9 +1,11 @@
-# 浅屿闲游 rpg1 自研插件第一批核心 5 个：行为规格提取 + qexed 移植映射（草稿）
+# 浅屿闲游 rpg1 首批插件移植规格：Java 行为 → qexed 宿主 API 映射与数据迁移（M33/M35 输入）
 
-> 性质：只读源码分析草稿（供 Lead/Commander 汇总），不修改仓库文件。
-> 范围：`entity_level`、`entity_model`、`hudinfo`、`level_stats`、`nameplate`（Java 源码 + rpg1 实际配置），以及 r1（`E:\code\qexed_r1`）现有宿主/桥接能力基线。
+> 文档状态：只读分析产出（对应 `.opencode/todo.md` S33.3.1 / T35.1 输入；新建文档，不改代码）。
+> 日期：2026-12-27。约束：不引入 Bukkit/Paper JVM 桥；目标运行时为 qexed 原生插件体系（Rust T0/T1 / Process 插件 / v4-compat WASM 插件）；所有测试在 Docker/隔离环境执行，不触碰 5 服与用户游戏。
+> 范围：首批 5 个核心插件 `entity_level`、`entity_model`、`hudinfo`、`level_stats`、`nameplate`，以及依赖/配套 `spawn_level`、`join_shield`、`no_advancement`、`pyrpc` 通道；并给出数据迁移、宿主 API 缺口与按依赖排序的交付清单。
 > 证据约定：`文件名:行号` 或 `文件名#方法`；配置键写作 `a.b.c`；不确定处标注「待核实」。
 > 基线时间：2026-12-27（r1 工作树含 M33 第一批 PlayerAttack/BlockBreak/PlayerDeath/EntityAttackResult/受管实体 health，以及 Workstream A 的 MiningSpeed/BlockDrops）。
+> 章节导航：§0 公共事实与 r1 基线 → §1–§5 核心 5 插件 → §6 宿主能力缺口汇总（5 插件）→ §7–§10 依赖插件与 pyrpc 通道（见文末续篇）→ §11 数据迁移 → §12 交付清单与并行性 → §13 风险/待核实/下一步。
 
 ---
 
