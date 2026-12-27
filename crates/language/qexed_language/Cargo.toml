@@ -15,3 +15,6 @@ qexed_doc_macros.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 log.workspace = true
+
+[lints]
+workspace = true

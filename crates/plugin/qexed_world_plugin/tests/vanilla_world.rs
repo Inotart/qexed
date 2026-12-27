@@ -323,7 +323,7 @@ fn chunk_generation_hook_edits_vanilla_terrain_and_clear_restores() {
     assert_ne!(hooked, baseline);
     let hooked_nbt = VanillaChunkSource::decode_chunk_nbt(&hooked).expect("decode hooked");
     let hooked_blocks = decode_chunk_blocks(data, &hooked_nbt, -64, 384).expect("decode blocks");
-    assert_eq!(hooked_blocks[(0 * 384 + (64 + 64)) * 256], 42);
+    assert_eq!(hooked_blocks[((64 + 64) * 256)], 42);
 
     source.clear_hook();
     assert_eq!(source.generate_chunk(0, 0).expect("restored chunk"), baseline);

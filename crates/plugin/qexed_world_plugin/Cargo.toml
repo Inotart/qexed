@@ -17,3 +17,6 @@ qexed_world.workspace = true
 
 [dev-dependencies]
 qexed_kernel.workspace = true
+
+[lints]
+workspace = true

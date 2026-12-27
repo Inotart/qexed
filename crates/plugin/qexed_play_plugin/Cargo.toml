@@ -23,3 +23,6 @@ qexed_status.workspace = true
 qexed_door.workspace = true
 qexed_protocol.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

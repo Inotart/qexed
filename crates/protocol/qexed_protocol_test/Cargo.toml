@@ -30,3 +30,6 @@ uuid.workspace = true
 [dev-dependencies]
 aes = "0.9.3"
 cfb8 = "0.9.1"
+
+[lints]
+workspace = true

@@ -12,3 +12,6 @@ edition.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
+
+[lints]
+workspace = true

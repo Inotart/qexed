@@ -75,3 +75,21 @@ jobs:
               sys.exit(1)
           print(f'代码检查通过：{checked} 个 .rs 文件未发现标准库 println!/print!')
           PY
+
+  clippy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Clippy 编译期禁止标准库 println!/print!（根 workspace）
+        run: cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros
+
+      - name: Clippy 编译期禁止标准库 println!/print!（plugins/v4-compat）
+        run: cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D clippy::disallowed_macros

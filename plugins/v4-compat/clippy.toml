@@ -1,0 +1,4 @@
+disallowed-macros = [
+    { path = "std::println", reason = "禁止使用标准库 println!，请使用 log::* 或 qexed_log::stdout_line/stdout_write" },
+    { path = "std::print", reason = "禁止使用标准库 print!，请使用 log::* 或 qexed_log::stdout_line/stdout_write" },
+]

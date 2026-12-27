@@ -1,0 +1,10 @@
+{
+  "lsp": {
+    "rust-analyzer": {
+      "initialization_options": {
+        "check": { "command": "clippy" },
+        "linkedProjects": ["Cargo.toml", "plugins/v4-compat/Cargo.toml"]
+      }
+    }
+  }
+}

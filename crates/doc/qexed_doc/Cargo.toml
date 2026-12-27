@@ -12,3 +12,6 @@ inventory.workspace = true
 
 [dev-dependencies]
 qexed_doc_macros.workspace = true
+
+[lints]
+workspace = true

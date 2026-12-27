@@ -16,3 +16,6 @@ qexed_status.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

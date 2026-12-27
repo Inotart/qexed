@@ -17,3 +17,6 @@ qexed_sdk_core.workspace = true
 [[bin]]
 name = "qexed_bench"
 path = "src/main.rs"
+
+[lints]
+workspace = true

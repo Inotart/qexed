@@ -27,3 +27,6 @@ serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 qexed_nbt.workspace = true
+
+[lints]
+workspace = true

@@ -31,3 +31,6 @@ qexed_play.workspace = true
 qexed_protocol_test.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

@@ -21,3 +21,6 @@ sha2 = "0.10"
 [[bin]]
 name = "qexed-world"
 path = "src/bin/qexed-world.rs"
+
+[lints]
+workspace = true

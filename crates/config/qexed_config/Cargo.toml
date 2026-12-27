@@ -27,3 +27,6 @@ toml_edit = { workspace = true, features = ["serde"] }
 [[test]]
 name = "config_secrets"
 required-features = ["global-root", "secrets"]
+
+[lints]
+workspace = true

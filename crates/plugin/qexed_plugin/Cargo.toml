@@ -30,3 +30,6 @@ tokio.workspace = true
 name = "qexed-test-process-plugin"
 path = "src/bin/process_fixture.rs"
 test = false
+
+[lints]
+workspace = true

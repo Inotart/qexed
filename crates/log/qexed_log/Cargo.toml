@@ -18,3 +18,6 @@ colored.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tklog.workspace = true
+
+[lints]
+workspace = true

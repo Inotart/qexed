@@ -25,3 +25,6 @@ uuid.workspace = true
 [dev-dependencies]
 qexed_packet_id_table.workspace = true
 tokio.workspace = true
+
+[lints]
+workspace = true

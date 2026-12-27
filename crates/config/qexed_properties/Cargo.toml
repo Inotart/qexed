@@ -10,3 +10,6 @@ categories = ["config", "parsers"]
 
 [dependencies]
 thiserror.workspace = true
+
+[lints]
+workspace = true
