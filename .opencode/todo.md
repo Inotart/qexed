@@ -395,8 +395,8 @@
 - [x] S35.1.1: 对照本地参考源码（`E:\code\pumpkin-sparse`、`E:\code\paper-fork-qyxy\paper`、`E:\code\codes\地下世界服务器\Folia`、`E:\code\qexed-v4-merge`）与 qexed 现状，产出 `.opencode/docs/server-parity-roadmap.md`（283 行/51KB：参考源码可见性、对标框架、qexed 基线、8 组差距矩阵、P0–P4 阶段与量化验收、决策/风险、Top-10 下一步）；结论：差距集中在原版玩法纵深、插件生态（SI-1 57 插件 0 迁移）、并发模型（PlayWorld 全局锁/顺序 Scheduler/无区域所有权）；P0 优先：T1 Native 收口 → Docker+PlayWorld 真实基准 → RPG 战斗链/custom_payload → T31.2 v4 功能取舍 → T3 JVM 桥/T2 路径决策
 ### T35.2: 运行时分层补齐（对标插件完善度） | status: in_progress
 - [ ] S35.2.1: T1 原生 cdylib 插件运行时（M34 T34.1，进行中）：版本化 ABI、NativeLoader、示例、测试、文档
-- [ ] S35.2.2: T2 WASM 运行时（内核直载或统一到独立进程桥；批量 ABI/能力/预算/超时）与 T4 脚本/自定义注册表/资源包合并路线
-- [ ] S35.2.3: T3 Bukkit/Paper JVM 桥（或等价 API 替代决策，解决 SI-1：57 个 Paper 插件/46 个 rpg1 插件迁移）
+- [x] S35.2.2: T2 WASM 运行时评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：先统一 v4-compat 进程桥增强 + fuel/epoch/能力门禁/EventBatch v2/批量 outbox；门禁触发才做 MIT 宿主 qexed_wasm_core 直载 wasmtime）；T4 脚本/自定义注册表/资源包合并路线已列后续
+- [x] S35.2.3: T3 方案评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：外部子进程 JVM 桥为主 + Rust 等价底座 + Paper 回滚兜底；不做同进程 JNI、不兼容 NMS；B1→B2→B3 分批验收 SI-1；待用户决策 U1/U2 后于 M40 立项实现）
 ### T35.3: 原版玩法与引擎完整度（对标 Paper/Pumpkin） | status: pending
 - [ ] S35.3.1: 生存核心（合成/熔炉/附魔/铁砧/酿造/食物/药水/经验/耐久/物品组件与 NBT、方块实体/容器/箱子/漏斗/告示牌、掉落物/经验球、红石/流体/随机刻/区块 tick、世界生成/结构/维度、床/难度/PVP/世界边界）
 - [ ] S35.3.2: 实体/生物系统（自然生成、AI/寻路/战斗/掉落/受伤死亡/投射物/载具、受管实体与自定义实体统一、插件事件/查询完整挂接）
