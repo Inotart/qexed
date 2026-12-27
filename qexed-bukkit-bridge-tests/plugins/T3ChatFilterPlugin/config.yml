@@ -1,0 +1,3 @@
+enabled: true
+blocked-word: spam
+replacement: '[blocked]'

@@ -1,0 +1,9 @@
+name: T3EventPlugin
+version: 0.1.0
+main: qexed.test.event.EventPlugin
+api-version: '26.3'
+depend: [T3SmokePlugin]
+commands:
+  tbevent:
+    description: Event statistics
+    usage: /tbevent

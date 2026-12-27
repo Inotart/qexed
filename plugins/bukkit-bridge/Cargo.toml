@@ -1,0 +1,48 @@
+# qexed Bukkit/Paper JVM 子进程桥（独立 workspace，零宿主依赖）。
+#
+# 本 workspace 与宿主（根 Cargo.toml）完全隔离：不依赖 qexed_kernel / qexed_plugin /
+# qexed_server 等任何宿主 crate，也不进入宿主构建图（根 `cargo tree -p qexed_server`
+# 不会出现本 crate 的任何依赖）。
+#
+# 职责（T3-0/T3-1 MVP，对应 SI-1）：
+#   - `qexed_bukkit_host` 库：按 qexed 进程插件帧协议 v1 风格（u32 body_len LE +
+#     u8 version + u32 seq + u8 op + payload；Ping/Describe/Call/Notify/Shutdown；
+#     status 0/1/255）启动并管理 OpenJDK 子进程，stdin/stdout 仅承载帧、stderr 走日志，
+#     带超时/崩溃检测与自动重启；`dispatch(EventBatch JSON) -> ActionBatch JSON`，
+#     与 `qexed_plugin_api::bridge` 的 EventBatch/ActionBatch JSON 口径一致（本 crate
+#     内以 serde 镜像同构类型，避免引入宿主依赖）。
+#   - `qexed_bukkit_host` 二进制：手工驱动子进程的最小命令行 harness（调试/验收用）。
+
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_bukkit_host"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+description = "Standalone Bukkit/Paper JVM subprocess bridge host (frame protocol v1) for qexed"
+
+[lib]
+name = "qexed_bukkit_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qexed_bukkit_host"
+path = "src/bin/qexed_bukkit_host.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+disallowed_macros = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -1,0 +1,9 @@
+name: T3ChatFilterPlugin
+version: 0.1.0
+main: qexed.test.chat.ChatFilterPlugin
+api-version: '26.3'
+load: POSTWORLD
+commands:
+  tbfilter:
+    description: Chat filter status and config reload
+    usage: /tbfilter [reload|save]

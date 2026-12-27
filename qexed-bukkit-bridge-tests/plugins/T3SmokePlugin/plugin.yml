@@ -1,0 +1,18 @@
+name: T3SmokePlugin
+version: 0.1.0
+main: qexed.test.smoke.SmokePlugin
+api-version: '26.3'
+load: STARTUP
+softdepend: [T3ChatFilterPlugin]
+commands:
+  tbping:
+    description: Bridge ping command
+    usage: /tbping [message]
+    aliases: [bridge_ping]
+    permission: tbping.use
+  tbsched:
+    description: Schedule sync tasks
+    usage: /tbsched
+permissions:
+  tbping.use:
+    default: true
