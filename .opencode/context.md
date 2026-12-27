@@ -395,3 +395,14 @@
 ## 2026-12-27 21:55 决策登记与文档（T2/T3）
 - `.opencode/docs/t2-t3-plugin-runtime-plan.md`（56KB）完成：D1（T3 子进程 JVM 桥，不做同进程 JNI、不兼容 NMS；Rust 等价底座 + Paper 回滚副本兜底；B1→B2→B3 分批）、D2（T2 先统一 v4-compat 进程桥增强 fuel/epoch + 能力门禁 + EventBatch v2 + 批量 outbox；仅当真实基准三选二门禁触发才引入 MIT 宿主 qexed_wasm_core 直载 wasmtime，wasmtime 48.0.7 为 Apache-2.0 WITH LLVM-exception 可合法入 MIT 宿主）；建议里程碑 M36–M43 与文件所有权矩阵；待用户决策 U1–U5（U1 接受子进程 JVM 桥；U2 兼容目标 B1/B2/B3、NMS 拒绝；U3 门禁触发时允许 wasmtime 入宿主；U4 示例仓库 MITNC 仅复用 MIT SDK/API；U5 5 服保留 Paper 回滚副本直到 SI-1 解除）。
 - 暂按默认建议推进（不阻塞）：先做 v4-compat 进程桥增强与 M33 P0-2..5 宿主能力；T3 子进程桥待 M40 立项前由用户确认 U1/U2。
+
+## 2026-12-27 21:38 Lead 模型切换
+- WorkBuddy 免费池持续报 “all accounts are temporarily unavailable”（Lead-Migration/Lead-Gameplay 重试失败），已将 4 个 Lead 的模型切换为 OpenCode Free DeepSeek：`opencode/deepseek-v4.1-flash-free`（仍为 DeepSeek 免费，符合免费优先策略；备份 `opencode.json.bak-20261227-212738-lead-ocfree`）。待 WorkBuddy 池恢复后可切回 `workbuddy/global:deepseek-v4.1-flash`。
+- Lead-Version 的叶节点已用 opencode free 运行；Lead-Gameplay 已用新模型重试。
+
+## 2026-12-27 22:00 模型不可用情况
+- WorkBuddy global 免费池也出现 “all accounts are temporarily unavailable”（Lead-Gameplay 用 workbuddy/global:hy4flash-free 重试失败）。当前均衡策略：Lead 在未显式指定时用 `opencode/deepseek-v4.1-flash-free`（OpenCode Free 稳定，且与用户“DeepSeek/global 免费”诉求一致），叶节点优先 general/explore（OpenCode Free），WorkBuddy 免费池恢复后再切回 global:deepseek-v4.1-flash/global:hy4flash-free。
+
+## 2026-12-27 21:40 v4 功能矩阵完成（T31.2 输入）
+- `.opencode/docs/v4-feature-matrix.md`（447 行/104KB，Lead-Version 汇总 2 个叶节点片段并去重）：Top 结构缺口为 `ItemStack{item,count}`（无组件/NBT/耐久/附魔、GiveItem 丢 name/lore）与命令/权限空白（仅 16 类文本命令、无 OP/权限节点、普通玩家可执行 /gamemode /give /tp）；`PluginEvent` 实测 41 变体（非 42），仅约 19 个经 17 个 ExternalEvent 可达；红石/流体/随机刻/方块实体/合成/熔炉/附魔/药水/氧气全未实现；≤763 仅 3 个 Clientbound 帧；r1 玩家/区块 NBT 与 v4 不互读。Top-10 还原清单与 7 个文件所有权组 W1–W7 见文档 §3–§5。
+- 用户要求子 Agent 模型改为 `workbuddy/global:hy4.1-flash#xhigh`（models 工具确认该模型有 xhigh variant），4 个 Lead 已更新并备份 `opencode.json.bak-20261227-213843-lead-hy41-xhigh`；已按此模型重试 Lead-Gameplay。

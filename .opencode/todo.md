@@ -348,7 +348,7 @@
 - [x] S31.1.1: 复制 `qexed_plugin_api`（不含 server feature，仅 serde）与 `plugins/v4`（SDK + 29 个示例插件，含 xiangqi/tictactoe），全部编译为 `wasm32-unknown-unknown` 并验证
 - [x] S31.1.2: 以独立 GPL 进程插件 `plugins/v4-compat` 承载 v4 WASM 宿主运行时（wasmtime、事件派发、宿主 API、经济/存储/服务、15 字段实体/NPC 控制），经 process v1 帧协议与宿主通信；宿主 `qexed_plugin_api::bridge` + `qexed_play_world::external_bridge` 中性批量协议，`qexed_server` 零 v4 依赖（`cargo tree -p qexed_server` 无 mongodb/wasmtime/mysql_async/redis/rusqlite）
 - [x] S31.1.3: 接入 `qexed_server` / `qexed_play_world` 事件与命令路由，实测小游戏插件加载与运行（29 个 wasm 加载；`qexed_play_world` 45 tests、`qexed_world_plugin` 5、`qexed_translate` 全绿；26.1 真实 GUI 经 Velocity 实测中国象棋菜单/NPC/开局/棋盘/棋子/BossBar/走子 AI/右键实体选中/离开大厅，井字棋菜单/开局/棋盘/命令与右键棋盘落子；pumpkin 插件支持自定义维度回退，截图与游戏视频在 `E:\浅屿闲游\test_reports\2026-11-27\shots\`）
-### T31.2: v4 服务端功能对照还原与矩阵 | status: pending
+### T31.2: v4 服务端功能对照还原与矩阵 | status: in_progress
 - [ ] S31.2.1: 输出 v4 vs r1 功能矩阵，还原缺失的服务端功能（命令/权限/经济/占位符/NPC/实体/背包/合成熔炉附魔/世界编辑/红石等）
 ### T31.3: 全量验证与 PR | status: completed
 - [x] S31.3.1: `cargo check/test --workspace`、`qexed_bench all --strict`、5 服实测、代码/文档分离提交并创建 PR #42（https://github.com/qexed/qexed/pull/42，含截图与游戏视频链接；注：本机未找到 Qexed Doc Bot App 私钥，PR 由 Inotart 账号创建，见 `.opencode/sync-issues.md` SI-3）
