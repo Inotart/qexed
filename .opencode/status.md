@@ -337,3 +337,9 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 ## M35 T35.1/基准方案补记（2026-12-27）
 - 新增 `.opencode/docs/playworld-benchmark-plan.md`（27KB）：盘点现有 `qexed_bench` 11 项 STRICT_OK 属 Core SDK 切片基准；规划真实 PlayWorld 基准（chunk-encode/chunk-stream、block-edit-persist、play-tick/entity-sync、external-bridge；100k 真实熔炉/红石/流体/网络列为后续），建议独立 crate `crates/bench/qexed_bench_playworld`（零改 qexed_server 依赖，MockPacketSink+CoreSdk::register_remote_service 注入桥接）、阈值与 Docker 门禁（`--cpus 4 --memory 4g --network none`，JSON 落盘、CI 独立 job 仅报警）。
 - 注意：并行子 Agent B 正在 `crates/plugin/qexed_bench_plugins` 实现首批真实基准，完成后与本文档的 crate 形态/指标对齐或迁移。
+
+## 2026-12-27 22:40 两批 PR 合并与真实基准基线
+- PR #50 已合并（merge commit 06c452d7d）：MiningSpeed/BlockDrops 宿主挂接 + `qexed_kernel` Capabilities `**` glob 支持 + native workaround 移除 + v4-compat Cargo.lock 同步；CI no-println/clippy 全绿；期间合并上游 PR #51（readme.md 更新，冲突已解决保留入口表/启动流程 + 仓库结构/插件运行时）。
+- PR #52 已合并（merge commit 4948f957a）：真实 PlayWorld 基准 suite `qexed-bench-playworld`（6 场景 chunk-encode/chunk-stream/block-edit-persist/play-tick/entity-sync/external-bridge，计数据分配器/MockPacketSink/MockRemoteService/JSON/strict/PLAYWORLD_BENCH.md）；CI no-println/clippy 全绿。
+- Docker release 真实基线（`--cpus 3`，独立 volume `qexed_r1_docker_target_bench`）：chunk-encode p99 0.619ms/119.75 allocs/55,930B；chunk-stream radius=3 p99 7.748ms、radius=4 p99 20.475ms（generated=749==unique）；block-edit-persist 10000 edits p99 2.514/2.595/2.682ms，写放大 3.46x/13.85x/117.22x（100 chunks 突出，P1 优化目标）；play-tick p20 p99 1.537ms/tps 20；entity-sync e1000 p99 7.078ms/duplicates=0；external-bridge 2ms 延迟 p99 2.196ms/475.9 rpc/s。注意：内存 MockSink/MockRemoteService，不含真实 TCP/子进程 IPC/wasmtime，不等同 5 服真服性能。
+- 下一步：M35 P1 按基线收紧阈值 + 优化写放大（区域文件增量/脏区块合并）、M33 P0-3..P0-5（KV/属性、物品扩展+真实 Title/ActionBar、双向 custom_payload）、T2-B 进程桥增强（fuel/epoch/EventBatch v2/批量 outbox），再进入 T3 JVM 子进程桥 MVP（需用户确认 U1/U2）。
