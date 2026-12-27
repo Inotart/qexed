@@ -209,7 +209,7 @@ mod tests {
 
         // 传给转译器的必须是 779 权威 ID（当前 778/779 包 ID 表恰巧一致：
         // client_778_id == baseline_id，故本断言验证单转译与权威帧语义，
-        // 而 778 实机端到端断言见 qexed_door/tests/flow.rs）。
+        // 而 778 实机端到端断言见 qexed_hand/tests/flow.rs）。
         assert_eq!(client_778_id, baseline_id);
         assert_eq!(translator.seen.load(Ordering::SeqCst), baseline_id);
         let encoded = BytesMut::from(sink.into_inner().as_slice());

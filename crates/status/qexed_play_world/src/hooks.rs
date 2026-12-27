@@ -51,7 +51,7 @@ impl KeepAliveState {
 /// 经 `qexed_translate` 投影到 779 权威基准、可使用原生 Play 世界的客户端协议。
 ///
 /// - 779（26.4.1）：直通 779 权威层；
-/// - 778（26.4）：由 `qexed_door` 注册默认链，按 779 表收发；
+/// - 778（26.4）：由 `qexed_hand` 注册默认链，按 779 表收发；
 /// - 764..=777（1.20.2..26.3）：`ProtocolStepLegacy` 把客户端帧升级为 779 权威语义、
 ///   把 779 权威出站帧投影回客户端协议；`PlayWorldHooks` 看到的始终是 779 帧。
 pub const TRANSLATED_NATIVE_PROTOCOLS: std::ops::RangeInclusive<i32> = 764..=779;

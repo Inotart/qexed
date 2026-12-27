@@ -1,4 +1,4 @@
-//! qexed_door 全协议端到端测试（真实 TCP 回环 + 客户端帧驱动）。
+//! qexed_hand 全协议端到端测试（真实 TCP 回环 + 客户端帧驱动）。
 //!
 //! 覆盖协议全集 4..=779（数据表中的 54 个协议）：
 //! - Status：每协议 status_request → status_response(JSON) → ping/pong 回显 → 关闭；
@@ -8,7 +8,7 @@
 //! - 在线 MockVerifier：≤777 RSA 加密 key、778..=779 X25519 派生 + authentication_digest，
 //!   成功进入 Configuration 后：764..=777 经转译链进 Play，778/779 进 Play；
 //!   认证失败得到 login_disconnect 且关闭（26.4 明文）；
-//! - 协议范围拒绝、边界协议单列断言、26.4 签名非法、超时与 Door 生命周期。
+//! - 协议范围拒绝、边界协议单列断言、26.4 签名非法、超时与 Hand 生命周期。
 //!
 //! 所有客户端包 ID 均按协议查表，不硬编码；无内部函数直调模拟。
 
@@ -22,7 +22,7 @@ use common::{
     assert_hyphenated_uuid_340, client_26_4_login, decode, expect_login_disconnect,
     recv_key_request_26_4,
     run_auth_failure_protocol, run_offline_protocol, run_online_protocol, send_handshake,
-    send_hello, start_door, with_timeout,
+    send_hello, start_hand, with_timeout,
 };
 use qexed_auth::{AuthConfig, Authenticator, SessionKeyPair, derive_client_session, offline_profile};
 use qexed_network::{Direction, Stage};
@@ -90,7 +90,7 @@ fn all_protocols_constant_covers_entire_id_table() {
 #[tokio::test]
 async fn status_all_protocols() {
     let settings = test_settings();
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for &protocol in ALL_PROTOCOLS {
         let mut client = Client::connect(server.addr, protocol).await;
@@ -163,7 +163,7 @@ async fn status_all_protocols() {
 #[tokio::test]
 async fn offline_all_protocols_with_compression() {
     let settings = test_settings();
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for &protocol in ALL_PROTOCOLS {
         with_timeout(
@@ -190,7 +190,7 @@ async fn offline_without_compression_representatives() {
         kick_message: "no compression kick".to_string(),
         ..test_settings()
     };
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
     for &protocol in &[4, 5, 47, 340, 754, 763, 764, 766, 767, 775, 776, 777, 778, 779] {
         with_timeout(
             &format!("offline no-compression protocol {protocol}"),
@@ -208,7 +208,7 @@ async fn offline_zero_threshold_representatives() {
         kick_message: "zero threshold kick".to_string(),
         ..test_settings()
     };
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
     for &protocol in &[4, 47, 763, 764, 766, 776, 777, 778, 779] {
         with_timeout(
             &format!("offline threshold=0 protocol {protocol}"),
@@ -228,7 +228,7 @@ async fn online_mock_verifier_all_protocols() {
         online_mode: true,
         ..test_settings()
     };
-    let server = start_door(settings.clone(), mock_auth(verifier.clone())).await;
+    let server = start_hand(settings.clone(), mock_auth(verifier.clone())).await;
 
     for &protocol in ALL_PROTOCOLS {
         with_timeout(
@@ -250,7 +250,7 @@ async fn online_mock_verifier_without_compression() {
         kick_message: "online no compression".to_string(),
         ..test_settings()
     };
-    let server = start_door(settings.clone(), mock_auth(verifier.clone())).await;
+    let server = start_hand(settings.clone(), mock_auth(verifier.clone())).await;
     for &protocol in &[4, 47, 340, 763, 764, 766, 767, 775, 776, 777, 778, 779] {
         with_timeout(
             &format!("online no-compression protocol {protocol}"),
@@ -268,7 +268,7 @@ async fn online_auth_failure_all_protocols() {
         online_mode: true,
         ..test_settings()
     };
-    let server = start_door(settings.clone(), mock_auth(verifier.clone())).await;
+    let server = start_hand(settings.clone(), mock_auth(verifier.clone())).await;
 
     for &protocol in ALL_PROTOCOLS {
         with_timeout(
@@ -285,7 +285,7 @@ async fn online_auth_failure_all_protocols() {
 #[tokio::test]
 async fn protocol_26_4_invalid_key_signature_sends_plaintext_disconnect() {
     let settings = test_settings();
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for &protocol in &[778, 779] {
         let mut client = Client::connect(server.addr, protocol).await;
@@ -335,7 +335,7 @@ async fn unsupported_protocol_range_rejects_login_and_status() {
             supported_protocols: 779..=779,
             ..test_settings()
         };
-        let server = start_door(settings, mojang_auth()).await;
+        let server = start_hand(settings, mojang_auth()).await;
         let mut client = Client::connect(server.addr, 777).await;
         send_handshake(&mut client, 2).await;
         expect_login_disconnect(&mut client, "Unsupported protocol version").await;
@@ -352,7 +352,7 @@ async fn unsupported_protocol_range_rejects_login_and_status() {
             supported_protocols: 4..=9,
             ..test_settings()
         };
-        let server = start_door(settings, mojang_auth()).await;
+        let server = start_hand(settings, mojang_auth()).await;
         let mut client = Client::connect(server.addr, 779).await;
         send_handshake(&mut client, 2).await;
         expect_login_disconnect(&mut client, "Unsupported protocol version").await;
@@ -368,7 +368,7 @@ async fn unsupported_protocol_range_rejects_login_and_status() {
 #[tokio::test]
 async fn boundary_protocols_match_expected_branch() {
     let settings = test_settings();
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for &protocol in BOUNDARY_PROTOCOLS {
         let mut client = Client::connect(server.addr, protocol).await;
@@ -510,7 +510,7 @@ async fn boundary_protocols_match_expected_branch() {
     server.stop().await;
 }
 
-// ─────────────────────────── 6. 超时 / 异常 / Door 生命周期 ───────────────────────────
+// ─────────────────────────── 6. 超时 / 异常 / Hand 生命周期 ───────────────────────────
 
 #[tokio::test]
 async fn session_verify_timeout_sends_login_disconnect() {
@@ -521,7 +521,7 @@ async fn session_verify_timeout_sends_login_disconnect() {
         io_timeout: Duration::from_secs(2),
         ..test_settings()
     };
-    let server = start_door(settings, mock_auth(verifier)).await;
+    let server = start_hand(settings, mock_auth(verifier)).await;
 
     for &protocol in &[775, 778, 779] {
         let mut client = Client::connect(server.addr, protocol).await;
@@ -576,7 +576,7 @@ async fn io_timeout_and_unexpected_packets_do_not_break_server() {
         io_timeout: Duration::from_millis(250),
         ..test_settings()
     };
-    let server = start_door(settings, mojang_auth()).await;
+    let server = start_hand(settings, mojang_auth()).await;
 
     // (1) 握手超时 → 服务端关闭。
     let mut idle = Client::connect(server.addr, 775).await;
@@ -636,8 +636,8 @@ async fn io_timeout_and_unexpected_packets_do_not_break_server() {
 }
 
 #[tokio::test]
-async fn door_shutdown_stops_accept_loop_and_aborts_connections() {
-    let server = start_door(test_settings(), mojang_auth()).await;
+async fn hand_shutdown_stops_accept_loop_and_aborts_connections() {
+    let server = start_hand(test_settings(), mojang_auth()).await;
     let addr = server.addr;
     let mut idle = Client::connect(addr, 775).await;
     // 先完成一次正常 status 往返，再触发 shutdown。
@@ -668,7 +668,7 @@ async fn door_shutdown_stops_accept_loop_and_aborts_connections() {
 async fn offline_legacy_protocols_never_send_rsa_encryption_request() {
     let settings = test_settings();
     assert!(!settings.online_mode);
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
     let threshold = settings.compression_threshold;
 
     for &protocol in ALL_PROTOCOLS.iter().filter(|&&p| p < 778) {
@@ -804,7 +804,7 @@ async fn offline_26_4_has_no_legacy_rsa_request_and_activates_encryption_only_af
 
     let settings = test_settings();
     assert!(!settings.online_mode);
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for &protocol in &[778, 779] {
         with_timeout(
@@ -943,7 +943,7 @@ async fn configuration_failure_sends_correct_disconnect_for_778_and_779() {
     use qexed_protocol::packets::select_known_packs::SelectKnownPacksConfigurationServerboundLayout1;
 
     let settings = test_settings();
-    let server = start_door(settings.clone(), mojang_auth()).await;
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for protocol in [778, 779] {
         let mut client = Client::connect(server.addr, protocol).await;
@@ -1006,7 +1006,7 @@ async fn legacy_protocols_enter_play_via_translator() {
                 compression_threshold: threshold,
                 ..test_settings()
             };
-            let server = start_door(settings.clone(), mojang_auth()).await;
+            let server = start_hand(settings.clone(), mojang_auth()).await;
             let mut client = Client::connect(server.addr, protocol).await;
             send_handshake(&mut client, 2).await;
             send_hello(&mut client, TEST_USERNAME).await;
@@ -1054,7 +1054,7 @@ async fn protocol_340_enters_play_via_translator() {
             } else {
                 mojang_auth()
             };
-            let server = start_door(settings.clone(), auth).await;
+            let server = start_hand(settings.clone(), auth).await;
             let mut client = Client::connect(server.addr, 340).await;
             send_handshake(&mut client, 2).await;
             send_hello(&mut client, TEST_USERNAME).await;
@@ -1142,7 +1142,7 @@ async fn legacy_play_protocols_enter_play_via_translator() {
             compression_threshold: threshold,
             ..test_settings()
         };
-        let server = start_door(settings.clone(), mojang_auth()).await;
+        let server = start_hand(settings.clone(), mojang_auth()).await;
         for &protocol in common::LEGACY_PLAY_PROTOCOLS {
             let mut client = Client::connect(server.addr, protocol).await;
             send_handshake(&mut client, 2).await;

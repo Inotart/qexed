@@ -23,7 +23,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use uuid::Uuid;
 use qexed_configuration::ConfigurationHooks;
-use qexed_door::ConnectionHooks;
+use qexed_hand::ConnectionHooks;
 use qexed_kernel::{
     ConnectionClosed, ConnectionOpened, EventBus, HandshakeReceived, LoginFailed, LoginSucceeded,
     PlayEntered, PlayExited, PluginId,

@@ -1,6 +1,6 @@
 //! 真实客户端全版本集成测试：覆盖 `qexed_packet_id_table::all_protocols()` 的全部 54 个协议。
 //!
-//! 与静态 ID/字节 oracle 不同，每项测试都启动本地 `qexed_door`，并以真实 TCP 客户端
+//! 与静态 ID/字节 oracle 不同，每项测试都启动本地 `qexed_hand`，并以真实 TCP 客户端
 //! 身份走完 handshake → status / login → 加密 → 压缩 → configuration → play，
 //! 逐帧按目标协议查表校验，并发送真实客户端 Play 保活/移动包。
 
@@ -40,7 +40,7 @@ fn suite_options(addr: std::net::SocketAddr, mode: ProbeMode, online: bool) -> S
 async fn status_probe_all_54_protocols() {
     let server = spawn_local_server(settings(false, 256, "kicked"), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
     let report = run_suite(suite_options(server.addr, ProbeMode::Status, false)).await;
     server.stop().await;
     assert_eq!(report.total, PROTOCOL_COUNT);
@@ -60,7 +60,7 @@ async fn status_probe_all_54_protocols() {
 async fn offline_login_enters_play_for_all_54_protocols() {
     let server = spawn_local_server(settings(false, 256, "kicked"), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
     let report = run_suite(suite_options(server.addr, ProbeMode::All, false)).await;
     server.stop().await;
     assert_eq!(report.total, PROTOCOL_COUNT);
@@ -114,7 +114,7 @@ async fn online_login_rsa_and_x25519_for_all_54_protocols() {
     let verifier = Arc::new(MockVerifier::accept());
     let server = spawn_local_server(settings(true, 256, "kicked"), mock_auth(verifier.clone()))
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
     let report = run_suite(suite_options(server.addr, ProbeMode::Login, true)).await;
     server.stop().await;
     assert_eq!(report.total, PROTOCOL_COUNT);
@@ -160,7 +160,7 @@ async fn compression_disabled_all_54_protocols() {
     let verifier = Arc::new(MockVerifier::accept());
     let server = spawn_local_server(settings(true, -1, "kicked"), mock_auth(verifier))
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
     let report = run_suite(suite_options(server.addr, ProbeMode::Login, true)).await;
     server.stop().await;
     assert!(
@@ -177,7 +177,7 @@ async fn unsupported_protocol_and_auth_failure_are_reported_as_disconnect() {
     restricted.supported_protocols = 779..=779;
     let server = spawn_local_server(restricted, mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
     let options = ClientOptions {
         mode: ProbeMode::Login,
         step_timeout: Duration::from_secs(6),
@@ -200,7 +200,7 @@ async fn unsupported_protocol_and_auth_failure_are_reported_as_disconnect() {
     let verifier = Arc::new(MockVerifier::reject());
     let server = spawn_local_server(settings(true, 256, "kicked"), mock_auth(verifier.clone()))
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
     let options = ClientOptions {
         mode: ProbeMode::Login,
         online_mode: true,

@@ -1,6 +1,6 @@
 //! qexed_server：插件化服务端入口。
 //!
-//! 在 `qexed_door` 入口基础上接入插件运行时（T0 静态插件）：
+//! 在 `qexed_hand` 入口基础上接入插件运行时（T0 静态插件）：
 //! 1. 读取 `<QEXED_ROOT>/server.properties`（Paper 语义）作为默认配置，
 //!    `QEXED_*` 环境变量优先覆盖（映射见 [`server_config`]）；
 //! 2. 创建 [`StaticLoader`]，注册内建默认原版世界插件 `qexed.world.vanilla`
@@ -9,7 +9,7 @@
 //!    `<plugins_dir>/<dir>/plugin.toml` 发现的静态插件，需代码内注册对应工厂）；
 //! 3. [`PluginManager::load_all`] 发现 → 加载 → 按依赖拓扑启用 → 钩子注册；
 //!    加载失败仅记录日志，不中断服务；
-//! 4. 将 [`PluginManager::hooks`] 交给 `Door::bind_with_hooks`（Play 层 26.4.1
+//! 4. 将 [`PluginManager::hooks`] 交给 `Hand::bind_with_hooks`（Play 层 26.4.1
 //!    原生世界逻辑由内建 T0 插件 `qexed.play.26_4_1`（[`PlayWorldPlugin`]）注册；
 //!    未加载该插件时仅保留 `qexed_play` 最小 Play 基线）；
 //! 5. 若 `enable-rcon=true`（`rcon.password` 非空），启动 Source RCON 服务
@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use qexed_auth::{AuthConfig, Authenticator};
-use qexed_door::{ConnectionHooks, Door};
+use qexed_hand::{ConnectionHooks, Hand};
 use qexed_play_plugin::PlayWorldPlugin;
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_plugin_example::ExamplePlugin;
@@ -123,14 +123,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         log::info!("qexed_server external event bridge active");
     }
 
-    // 钩子聚合表：既交给 Door，也供 RCON 查询在线玩家。
+    // 钩子聚合表：既交给 Hand，也供 RCON 查询在线玩家。
     let hook_registry = manager.hooks();
     let hooks: Arc<dyn ConnectionHooks> = Arc::new(hook_registry.clone());
 
     // Mojang 认证器：即使 online_mode=false 也构造（只生成 RSA 密钥，不发网络请求）。
     let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
-    let door = Door::bind_with_hooks(&config.bind, settings.clone(), authenticator, hooks).await?;
-    let local_addr = door.local_addr()?;
+    let hand = Hand::bind_with_hooks(&config.bind, settings.clone(), authenticator, hooks).await?;
+    let local_addr = hand.local_addr()?;
     log::info!("qexed_server listening on {local_addr}");
 
     // ── Source RCON（Paper `enable-rcon` 语义） ──
@@ -195,7 +195,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // 发送端保持存活：服务一直运行直到进程被终止。
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    let result = door.run(shutdown_rx).await;
+    let result = hand.run(shutdown_rx).await;
     if let Some(task) = rcon_task {
         task.abort();
     }

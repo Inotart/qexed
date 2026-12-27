@@ -1,4 +1,4 @@
-//! qexed_door 可运行入口：监听 TCP，按全版本流程处理 status / login，
+//! qexed_hand 可运行入口：监听 TCP，按全版本流程处理 status / login，
 //! 764..=779 完成 Configuration 后进入 Play；340 与 G1..G13 共 37 个协议无 Configuration，
 //! 注册 `Stage::Play` 的 `ProtocolStep340` / `ProtocolStepLegacyPlay` 转译链后进 779 基准 Play
 //! （4..=779 全 54 协议无配置阶段踢出）。
@@ -16,7 +16,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use qexed_auth::{AuthConfig, Authenticator};
-use qexed_door::Door;
+use qexed_hand::Hand;
 use qexed_status::ServerSettings;
 use tokio::sync::watch;
 
@@ -69,12 +69,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     // Mojang 认证器：即使 online_mode=false 也构造（只生成 RSA 密钥，不发网络请求）。
     let authenticator = Arc::new(Authenticator::new_mojang(AuthConfig::default())?);
-    let door = Door::bind(&bind, settings, authenticator).await?;
-    let local_addr = door.local_addr()?;
-    log::info!("qexed_door listening on {local_addr}");
+    let hand = Hand::bind(&bind, settings, authenticator).await?;
+    let local_addr = hand.local_addr()?;
+    log::info!("qexed_hand listening on {local_addr}");
 
     // 发送端保持存活：服务一直运行直到进程被终止。
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    door.run(shutdown_rx).await?;
+    hand.run(shutdown_rx).await?;
     Ok(())
 }

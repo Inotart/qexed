@@ -42,7 +42,7 @@
 
 | 关键路径 | 入口与调用链 | 已知瓶颈线索（gtasa §3.2，行号以最新代码重定位） |
 |---|---|---|
-| 连接 / 登录 / 入服 | `qexed_door`→`qexed_login`/`qexed_configuration`→`qexed_play::handle_play`（`crates/status/qexed_play/src/lib.rs`）→`PlayWorldHooks::on_play_enter`→`PlayWorld::spawn_frames_for`（`world.rs:761`）→`qexed_translate` 投影 | 出生视距 3 共 49 块，启动阶段区块帧集中下发；`send_play_frames` 逐帧 `send_raw` + `flush` |
+| 连接 / 登录 / 入服 | `qexed_hand`→`qexed_login`/`qexed_configuration`→`qexed_play::handle_play`（`crates/status/qexed_play/src/lib.rs`）→`PlayWorldHooks::on_play_enter`→`PlayWorld::spawn_frames_for`（`world.rs:761`）→`qexed_translate` 投影 | 出生视距 3 共 49 块，启动阶段区块帧集中下发；`send_play_frames` 逐帧 `send_raw` + `flush` |
 | 区块流送 / 生成 / 编码 | `PlayWorld::chunk_in`（`world.rs:399`）→`core.generate_chunk_in`→`VanillaChunkSource`（`qexed_world_plugin/src/lib.rs`）→`World::generate_chunk`；后台 `background_worker`→`build_chunk_frame`→`level_chunk_with_light_payload`（`codec.rs:687-783`）→`ready`→`poll_ready_for` | 单 worker FIFO + 按玩家入队重复生成；`queue.contains` 线性扫；锁内编码；每 section 调色板 O(n·palette)；`ready` 全量 drain 重建；`generate_chunk` 不含装饰；`VanillaChunkSource` 全局 `Mutex<World>` |
 | 方块编辑与 `.mca` 持久化 | `handle_inbound_for`→`set_block_in`（`world.rs:604`）→`persist_chunk_in`（`world.rs:534`）→`nbt_chunk::to_nbt_bytes`→`qexed_world::region::write_chunk`；`on_exit` 全量刷脏 | 全局 `chunks` 锁内全量 NBT 编码；`.mca` 每次整文件读/写/flush；写失败 `let _ =` 吞掉；单块编辑写放大数 MB |
 | 玩家移动 / 区块中心更新 | `handle_move_player_for`（`world.rs:1585`）→`update_center_for`（`world.rs:1076`）→`dispatch(PlayerMove)` | 每移动包重建 `HashSet<(i32,i32)>`；每块重复锁 `chunks`；每移动包同步跨进程 `dispatch` |

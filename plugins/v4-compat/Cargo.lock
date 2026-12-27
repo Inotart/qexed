@@ -2637,7 +2637,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qexed_door"
+name = "qexed_hand"
 version = "0.0.1"
 dependencies = [
  "bytes",
@@ -2802,7 +2802,7 @@ dependencies = [
  "libloading",
  "log",
  "qexed_configuration",
- "qexed_door",
+ "qexed_hand",
  "qexed_kernel",
  "qexed_login",
  "qexed_native_abi",

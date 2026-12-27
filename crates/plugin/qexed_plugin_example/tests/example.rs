@@ -1,10 +1,10 @@
-//! 示例插件集成测试：钩子聚合生效、统计字段、品牌覆盖、冷事件与经 `Door` 的端到端 Status。
+//! 示例插件集成测试：钩子聚合生效、统计字段、品牌覆盖、冷事件与经 `Hand` 的端到端 Status。
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use qexed_auth::{AuthConfig, Authenticator};
-use qexed_door::{ConnectionHooks, Door};
+use qexed_hand::{ConnectionHooks, Hand};
 use qexed_kernel::{EventPriority, LoginSucceeded, PluginId};
 use qexed_login::{LoginHooks, LoginOutcome};
 use qexed_packet::net_types::GameProfile;
@@ -174,8 +174,8 @@ fn example_plugin_registers_hooks_and_reports_stats() {
 }
 
 #[tokio::test]
-async fn status_connection_served_through_door_with_example_plugin() {
-    let base = temp_base("door");
+async fn status_connection_served_through_hand_with_example_plugin() {
+    let base = temp_base("hand");
     let loader = StaticLoader::new();
     loader
         .register_builtin(ExamplePlugin::manifest(), || Box::new(ExamplePlugin::new()))
@@ -194,12 +194,12 @@ async fn status_connection_served_through_door_with_example_plugin() {
     let authenticator =
         Arc::new(Authenticator::new_mojang(AuthConfig::default()).expect("authenticator"));
     let hooks: Arc<dyn ConnectionHooks> = Arc::new(manager.hooks());
-    let door = Door::bind_with_hooks("127.0.0.1:0", settings, authenticator, hooks)
+    let hand = Hand::bind_with_hooks("127.0.0.1:0", settings, authenticator, hooks)
         .await
         .expect("bind_with_hooks");
-    let addr = door.local_addr().expect("local_addr");
+    let addr = hand.local_addr().expect("local_addr");
     let (tx, rx) = watch::channel(false);
-    let handle = tokio::spawn(async move { door.run(rx).await });
+    let handle = tokio::spawn(async move { hand.run(rx).await });
 
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     stream
@@ -253,9 +253,9 @@ async fn status_connection_served_through_door_with_example_plugin() {
     let _ = tx.send(true);
     let result = tokio::time::timeout(Duration::from_secs(3), handle)
         .await
-        .expect("door stop timeout")
-        .expect("door join");
-    result.expect("door run");
+        .expect("hand stop timeout")
+        .expect("hand join");
+    result.expect("hand run");
 
     // 清理钩子并确认插件清理逻辑正常。
     manager.shutdown();

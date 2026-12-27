@@ -29,7 +29,7 @@
 
 | 模块 | 现状 | 对插件系统的影响 |
 |---|---|---|
-| `qexed_door` | TCP 入口、握手、按协议分流；每连接 `tokio::spawn` | 连接/IO 与逻辑 tick 解耦的天然入口；`handle_connection` 里的流程编排应变成内核 + 插件链 |
+| `qexed_hand` | TCP 入口、握手、按协议分流；每连接 `tokio::spawn` | 连接/IO 与逻辑 tick 解耦的天然入口；`handle_connection` 里的流程编排应变成内核 + 插件链 |
 | `qexed_status/login/configuration` | 完整状态机 | 可作为第一批「内置插件」迁移对象 |
 | `qexed_play` | 仅最小 `login` 帧 + 保持连接（无区块/实体/世界） | Play 核心（tick、ECS、注册表、区块流送）是插件系统第一个真正大客户 |
 | `qexed_network` | `PacketStream`/`PacketSink`/`ConnectionState`；已有 `PacketTranslator` 钩子 | `PacketTranslator` 已是插件式扩展点（按连接注册）；可升级为「协议包插件」 |
@@ -427,7 +427,7 @@ tokio runtime (IO)                       simulation pool (fixed, e.g. N-2 cores)
 ### Stage 0：内核契约与内置插件化（T0）
 
 - 新 crate：`qexed_kernel`（插件宿主/生命周期/服务注册表/配置/能力清单）、`qexed_schedule`（tick 阶段 + 并行调度 + 时间轮）、`qexed_registry`（注册表 + 原版数据）、`qexed_ecs`（实体/组件/空间网格，或先最小自研）。
-- 把 `qexed_status` / `qexed_login` / `qexed_configuration` / `qexed_door` 的流程编排、`qexed_translate` 的转译链、`qexed_world` 包装为 T0 插件/服务，保持现有 54 协议测试全绿。
+- 把 `qexed_status` / `qexed_login` / `qexed_configuration` / `qexed_hand` 的流程编排、`qexed_translate` 的转译链、`qexed_world` 包装为 T0 插件/服务，保持现有 54 协议测试全绿。
 - 基准骨架（分配计数、阶段计时、空插件开销测试）。
 - 验收：现有 `cargo test --workspace` 与 54 协议矩阵不回退；插件空 tick 开销 < 1 µs；注册表查表 < 5 ns。
 
@@ -912,7 +912,7 @@ pub trait RedstoneMiddleware: Send + Sync {
 | `crates/status/qexed_login/src/hooks.rs` | `LoginHooks::{on_login_begin,on_username,on_profile,on_login_success,on_login_error}`、`handle_login_with_hooks` | `NoopLoginHooks` | `tests/login_hooks.rs` 3 passed |
 | `crates/status/qexed_configuration/src/hooks.rs` | `ConfigurationHooks::{server_brand,on_outbound_frame,on_inbound_frame}`、`handle_configuration_with_hooks`（779 权威语义，版本转译仍由 translator 完成） | `NoopConfigurationHooks` | `tests/configuration_hooks.rs` 2 passed |
 | `crates/status/qexed_play/src/hooks.rs` | `PlayHooks::{on_play_enter,tick_interval,on_tick,on_clientbound,on_serverbound,on_play_exit}`、`handle_play_with_hooks` | `NoopPlayHooks`（`tick_interval=None`，保持原阻塞读取 + `io_timeout`） | `tests/play_hooks.rs` 2 passed |
-| `crates/status/qexed_door/src/hooks.rs` | `ConnectionHooks::{on_connection_open,on_handshake,on_connection_close,packet_hook,status_hooks,login_hooks,configuration_hooks,play_hooks}`、`Door::bind_with_hooks`、`handle_connection_with_hooks` | `NoopConnectionHooks` | `tests/connection_hooks.rs` 2 passed |
+| `crates/status/qexed_hand/src/hooks.rs` | `ConnectionHooks::{on_connection_open,on_handshake,on_connection_close,packet_hook,status_hooks,login_hooks,configuration_hooks,play_hooks}`、`Hand::bind_with_hooks`、`handle_connection_with_hooks` | `NoopConnectionHooks` | `tests/connection_hooks.rs` 2 passed |
 | `crates/world/qexed_world/src/hooks.rs` | `ChunkGenerationHook::{on_chunk_generated,on_chunk_decorated}`、`World::{set_hook,clear_hook}` | `hook=None` 输出逐字节不变 | `tests/chunk_hooks.rs` 1 passed |
 | `crates/config/qexed_config/src/config_path.rs` | `plugin_root_at` / `plugin_config_file_at` / `plugin_data_dir_at`（`plugins/<id>/{config,data}`，拒绝路径穿越） | 纯路径推导 | 单测 2 passed |
 | `crates/status/qexed_translate/src/chain.rs` | `TranslationChain::replace_step_shared`（插件注入 `Arc<dyn ProtocolStep>`），模块文档说明插件扩展点；连接级包改写走 `PacketHook` | 默认 Identity 链不变 | `tests/chain.rs` 9 passed |
@@ -933,7 +933,7 @@ pub trait RedstoneMiddleware: Send + Sync {
 |---|---|
 | `crates/plugin/qexed_plugin` | `HookRegistry`（多插件钩子聚合 + `ConnectionHooks` 实现 + 冷事件发布）、`PluginLoader`/`StaticLoader`（`plugins/*/plugin.toml` 发现 + 工厂/内建清单 + 错误收集）、`PluginManager`/`LoadReport`（发现→加载→拓扑启用→退出清理） |
 | `crates/plugin/qexed_plugin_example` | 示例 T0 插件 `qexed.example`：连接/Status/登录/Play 统计、Status JSON `qexed_example` 字段、brand `qexed-example`、内嵌 `plugin.toml`、`on_cleanup` 回滚 |
-| `crates/plugin/qexed_server` | 插件化服务端入口：`QEXED_ROOT`（默认 `.`）/`QEXED_PLUGINS_DIR`（默认 `<root>/plugins`）、注册内建示例插件、加载失败仅记录不中断、`Door::bind_with_hooks(Arc::new(manager.hooks()))`、退出 `manager.shutdown()` |
+| `crates/plugin/qexed_server` | 插件化服务端入口：`QEXED_ROOT`（默认 `.`）/`QEXED_PLUGINS_DIR`（默认 `<root>/plugins`）、注册内建示例插件、加载失败仅记录不中断、`Hand::bind_with_hooks(Arc::new(manager.hooks()))`、退出 `manager.shutdown()` |
 
 ### 19.2 内核补强（`qexed_kernel`）
 
@@ -963,10 +963,10 @@ pub trait RedstoneMiddleware: Send + Sync {
 | `cargo test -p qexed_kernel` | 17 passed（新增失败回滚/重试/`disable_all`/`unload_all` 与统一事件测试） |
 | `qexed_plugin` `tests/hooks.rs` | 5 passed（聚合顺序/拒绝/品牌/tick/包钩子链/冷事件/连接观测） |
 | `qexed_plugin` `tests/manager.rs` | 3 passed（目录发现与清单错误、失败回滚与依赖阻断、重复 id/缺失依赖） |
-| `qexed_plugin_example` `tests/example.rs` | 2 passed（钩子聚合与统计、经 `Door` 的真实 TCP Status/ping 端到端） |
+| `qexed_plugin_example` `tests/example.rs` | 2 passed（钩子聚合与统计、经 `Hand` 的真实 TCP Status/ping 端到端） |
 | `cargo check --workspace --all-targets` | 0 |
 | `cargo test --workspace` | 0（0 failed，日志 `C:\Users\12198\AppData\Local\Temp\opencode\workspace_test_m9.log`） |
-| `cargo build -p qexed_server -p qexed_door` | 0 |
+| `cargo build -p qexed_server -p qexed_hand` | 0 |
 
 ### 19.6 尚未实现（后续迭代）
 
@@ -1082,7 +1082,7 @@ pub trait RedstoneMiddleware: Send + Sync {
 ### 22.3 阶段钩子与服务端接线
 
 - `qexed_play::PlayHooks::on_serverbound_reply` 为向后兼容的入站即时回复钩子（默认空），在 `play_loop` 两条分支中于入站帧处理后立即 `send_play_frames` + `flush`；保持同步签名以维持 54 协议时序与确定性，异步工作按 §15.1 模型 A 由宿主在线程池执行。`qexed_plugin::HookRegistry` 转发该钩子；`qexed_play/tests/play_hooks.rs` 增加旧协议零回归断言。
-- `qexed_server::ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks` 后交给 `Door::bind_with_hooks`，未改 `handle_play` 基线。
+- `qexed_server::ServerHooks` 叠加 `manager.hooks()` 与 `PlayWorldHooks` 后交给 `Hand::bind_with_hooks`，未改 `handle_play` 基线。
 
 ### 22.4 验证证据
 
@@ -1545,7 +1545,7 @@ core.delete_world("acme:arena");                                 // 注销并丢
 
 - 新增 `crates/plugin/qexed_play_plugin`（清单 id `qexed.play.26_4_1`，内嵌 `plugin.toml`，`runtime="static"`）：包裹 `qexed_play_world::{PlayWorld, PlayWorldHooks}`，`on_register` 经 `ctx.require::<CoreSdk>()`/`ctx.require::<HookRegistry>()` 创建世界并注册 `PlayHooks`；`ctx.on_cleanup` 移除本插件钩子并回滚其设置的主版本。
 - 主版本门控：`PrimaryProtocolGate` 每次钩子调用检查 `CoreSdk::primary_protocol() == 779`；主版本被改为其它受支持版本时 26.4.1 插件自动停用（无 40ms tick/世界帧/命令/keepalive），回到 779 自动恢复；非法设置无法生效。
-- `qexed_server`：移除 `ServerHooks` 硬绑定与 `qexed_play_world` 依赖，内建注册 `PlayWorldPlugin` 并直接以 `Arc::new(manager.hooks())` 交给 `Door::bind_with_hooks`；未加载该插件时 `HookRegistry::play_hooks()` 为 `None`，退化到 `qexed_play` 最小 Play 基线。真实 26.4.1 客户端方块破坏/放置、流式加载、多世界与持久化既有测试全绿。
+- `qexed_server`：移除 `ServerHooks` 硬绑定与 `qexed_play_world` 依赖，内建注册 `PlayWorldPlugin` 并直接以 `Arc::new(manager.hooks())` 交给 `Hand::bind_with_hooks`；未加载该插件时 `HookRegistry::play_hooks()` 为 `None`，退化到 `qexed_play` 最小 Play 基线。真实 26.4.1 客户端方块破坏/放置、流式加载、多世界与持久化既有测试全绿。
 - 边界：`qexed_translate::TARGET_PROTOCOL=779` 仍为核心权威转译基准；主版本设置当前体现于 Status 报告与 26.4.1 Play 插件启停；`qexed-pumpkin-worldgen` 外部进程插件协议 v1 不变。
 
 ### 32.3 验证

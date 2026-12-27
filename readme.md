@@ -16,10 +16,10 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 
 | 入口 | 定位 | 关键能力 |
 | --- | --- | --- |
-| `qexed_door` | 纯协议/转译入口 | 54 协议的 Status / Login / Configuration / Play 流程编排与转译链，环境变量配置，不含插件与世界生成 |
-| `qexed_server` | **推荐的服务端入口** | 在 `qexed_door` 上叠加插件运行时、`server.properties`、Source RCON、Velocity modern forwarding、原版地形、可玩 Play 世界与持久化 |
+| `qexed_hand` | TCP 入口 / 握手与全连接流程编排 | 54 协议的 Status / Login / Configuration / Play 流程编排与转译链，环境变量配置，不含插件与世界生成 |
+| `qexed_server` | **推荐的服务端入口** | 在 `qexed_hand` 上叠加插件运行时、`server.properties`、Source RCON、Velocity modern forwarding、原版地形、可玩 Play 世界与持久化 |
 
-`qexed_server` 的启动流程（见 `crates/plugin/qexed_server/src/main.rs`）：读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml` → 注册内建 T0 插件和加载器 → `PluginManager::load_all` 发现/依赖拓扑启用 → 把 `HookRegistry` 交给 `Door::bind_with_hooks` → 按需启动 RCON 与全局 20 TPS tick 驱动 → 输出 `Done (Xs)!`，退出时逆序卸载插件。
+`qexed_server` 的启动流程（见 `crates/plugin/qexed_server/src/main.rs`）：读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml` → 注册内建 T0 插件和加载器 → `PluginManager::load_all` 发现/依赖拓扑启用 → 把 `HookRegistry` 交给 `Hand::bind_with_hooks` → 按需启动 RCON 与全局 20 TPS tick 驱动 → 输出 `Done (Xs)!`，退出时逆序卸载插件。
 
 ### 仓库结构
 
@@ -33,7 +33,7 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 | `crates/network/` | `qexed_network` | TCP 绑定、帧读写、协议版本协商与转译钩子 |
 | `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_native_abi`、`qexed_native_example`、`qexed_server` | 插件加载器/管理器与 Core SDK、T1 原生 `cdylib` C ABI v1 与示例插件、插件化服务端入口 |
 | `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包定义；协议测试库与 CLI（`headless_client/` 为 VanillaGradle Java 工程） |
-| `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
+| `crates/status/` | `qexed_hand`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
 
 ### 插件运行时
 
@@ -86,8 +86,8 @@ cargo build -p qexed_protocol_test --bin qexed_protocol_test
 # 插件化入口（推荐）
 cargo run -p qexed_server
 
-# 纯协议/转译入口
-cargo run -p qexed_door
+# TCP 入口 / 握手与全连接流程编排
+cargo run -p qexed_hand
 ```
 
 `qexed_server` 默认监听 `0.0.0.0:25565`，根目录 `<QEXED_ROOT>` 默认为当前目录，插件目录默认为 `<root>/plugins`。就绪日志为 `Done (Xs)! For help, type "help"`（兼容 Paper / `stack_ctl.py` 的就绪判定），运行日志同时输出控制台与 `./log/qexed.log`。
@@ -178,7 +178,7 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 | `crates/log/` | `qexed_log` | 全局日志服务、`log.toml` 配置、CLI stdout 通道、禁用 `println!` 守卫 |
 | `crates/network/` | `qexed_network` | TCP 绑定、VarInt 帧读写、协议版本协商、连接状态、`PacketHook` 与 `PacketTranslator` 钩子 |
 | `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包类型/协议目录与 `ServerVersion`；真实 TCP 客户端、映射版无头原版客户端、Java Agent、并行矩阵 CLI |
-| `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_play_world`、`qexed_rcon`、`qexed_translate` | 连接编排、认证（RSA / X25519-HKDF / Velocity 转发）、各阶段处理、779 原生可玩世界、Source RCON、779 权威层转译链 |
+| `crates/status/` | `qexed_hand`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_play_world`、`qexed_rcon`、`qexed_translate` | 连接编排、认证（RSA / X25519-HKDF / Velocity 转发）、各阶段处理、779 原生可玩世界、Source RCON、779 权威层转译链 |
 | `crates/world/` | `qexed_world` | 官方 26.4.1 JSON 数据包驱动地形：密度函数、噪声、材质规则、生物群系、雕刻、特征、区块 NBT 与 Anvil 区域文件；含 `qexed-world` CLI |
 | `crates/kernel/` | `qexed_kernel` | 「万物皆插件」最小内核契约：`plugin.toml` 清单、生命周期与宿主、服务注册表、冷热事件总线、调度器、注册表、引擎槽、多世界契约、预算与插件路径 |
 | `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_plugin_api`、`qexed_server`、`qexed_plugin_example`、`qexed_play_plugin`、`qexed_world_plugin`、`qexed_bench_plugins`、`qexed_native_abi`、`qexed_native_example` | 加载器/钩子聚合/生命周期、Core SDK、中性外部事件协议、插件化入口、内建与示例插件、基准与原生 ABI |
@@ -186,7 +186,7 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 | `.opencode/docs/` | — | 插件系统设计草案（§0–§33）、RPG 插件能力矩阵、引擎参考分析等研发记录 |
 | `.github/workflows/`、`scripts/` | — | 禁止 `println!` 的 CI 扫描、PR 合并 QQ 群通知与配套脚本 |
 
-分层关系：`qexed_network` 收发 `BytesMut` 帧 → `qexed_translate` 的 `NetworkTranslator` 把客户端帧升级到 779 权威语义、把 779 出站帧投影回客户端协议 → 各阶段 crate 处理状态机 → `qexed_door` 编排连接 → `qexed_plugin`/`qexed_server` 把插件钩子聚合表与运行时接入 → `qexed_play_world`（经 `qexed_play_plugin`）与 `qexed_world`（经 `qexed_world_plugin`）提供可玩世界。
+分层关系：`qexed_network` 收发 `BytesMut` 帧 → `qexed_translate` 的 `NetworkTranslator` 把客户端帧升级到 779 权威语义、把 779 出站帧投影回客户端协议 → 各阶段 crate 处理状态机 → `qexed_hand` 编排连接 → `qexed_plugin`/`qexed_server` 把插件钩子聚合表与运行时接入 → `qexed_play_world`（经 `qexed_play_plugin`）与 `qexed_world`（经 `qexed_world_plugin`）提供可玩世界。
 
 ### 协议族与转译
 
@@ -332,7 +332,7 @@ cargo build --release --target wasm32-unknown-unknown
 以真实客户端身份探测服务器，覆盖 `qexed_packet_id_table::all_protocols()` 的 54 个协议：
 
 ```bash
-# 内置 qexed_door 全版本自测（Status + Login）与在线模式自测
+# 内置 qexed_hand 全版本自测（Status + Login）与在线模式自测
 cargo run -p qexed_protocol_test -- --self-test
 cargo run -p qexed_protocol_test -- --self-test --online
 
@@ -403,7 +403,7 @@ cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D cl
 
 ## 已知限制与边界
 
-- **项目仍处早期研发**：`version 0.0.1`，API 与线格式实现持续演进；两个入口的定位不同，`qexed_door` 单独运行时不含插件、世界与玩法逻辑。
+- **项目仍处早期研发**：`version 0.0.1`，API 与线格式实现持续演进；两个入口的定位不同，`qexed_hand` 单独运行时不含插件、世界与玩法逻辑。
 - **原生可玩世界仅 `764..=779`**：763 及以下旧协议只保留最小 Play 基线（3 帧出站白名单），`ProtocolStepLegacyPlay` 不投影实体包；转译层对复杂包仍有 OPAQUE 字节透传与部分覆盖。
 - **没有 Bukkit/Paper JVM 桥（T3）**：不能加载 `plugin.yml` / `org.bukkit.*` 的 Java jar；现有 Paper 插件生态需重写为 Rust T0 / 原生 / 进程插件。WASM 玩法由独立的 GPL 进程 `qexed_v4_compat` 承载，不是本体 WASM 加载器。
 - **玩法是轻量实现，不是完整原版**：合成/熔炉/红石/实体 AI 等尚未纳入 Play 循环；仅生存模式放置消耗物品，掉落、死亡消息、伤害来源、放置目标等有明确简化（见 `.opencode/docs/plugin-system-design.md` §26.6 与 `.opencode/docs/rpg-plugin-capabilities.md` 的 P0–P3 路线图）。

@@ -37,7 +37,7 @@ Handshake(minecraft:intention) → Status(status_request/ping_request/pong_respo
 ## CLI 用法
 
 ```powershell
-# 内置 qexed_door 全版本离线自测（Status + Login，54 个协议）
+# 内置 qexed_hand 全版本离线自测（Status + Login，54 个协议）
 cargo run -p qexed_protocol_test -- --self-test
 
 # 内置自测：在线模式（RSA + 26.4 X25519，Mock 会话校验器）
@@ -75,7 +75,7 @@ cargo run -p qexed_protocol_test -- --all-versions-parallel --matrix-oracle
 ```
 
 `--mode` 支持 `status`（仅服务器列表查询）、`login`（真实登录进 Play）、`all`（两条独立连接，先 Status 再 Login，默认）。
-对第三方服务器若初始帧数量与 qexed_door 不同，可加 `--no-strict-play` 关闭帧数严格校验。
+对第三方服务器若初始帧数量与 qexed_hand 不同，可加 `--no-strict-play` 关闭帧数严格校验。
 
 ## 无头原版客户端（`headless_client/`）
 
@@ -109,7 +109,7 @@ cargo run -p qexed_protocol_test -- --all-versions-parallel --matrix-oracle
 ## 一次性并行全版本矩阵（`--all-versions-parallel`）
 
 单命令并发跑完全部 54 个协议（`src/matrix.rs` / `run_parallel_matrix`），通过 `--jobs` 控制并发槽（默认 8）：
-1. 每个协议以真实 TCP 客户端连接本地 `qexed_door` 并捕获线格式帧；
+1. 每个协议以真实 TCP 客户端连接本地 `qexed_hand` 并捕获线格式帧；
 2. 对捕获帧做协议对应版本原版客户端 codec 回放（`--vanilla-oracle` 的 ASM 反射诊断，**默认关闭**，可用 `--matrix-oracle` 开启；因需为每协议准备原版运行库，较慢且存在已知缺口，仅作辅助信息）；
 3. 对全部 54 个协议并行运行对应版本的映射版无头原版客户端进服：34 个官方映射协议标注 `headless=Play`（`mojang-official`），20 个社区 Yarn 映射协议标注 `headless=Play[community-yarn]`；两者严格区分，不以社区映射冒充官方映射；
 4. gradle / TinyRemapper 运行库准备串行化（同一工程目录避免冲突），真实探测与 JVM 解码在并发槽中并行执行。
@@ -133,7 +133,7 @@ cargo run -p qexed_protocol_test -- --all-versions-parallel --matrix-oracle
 
 - `RealClient::probe(addr, protocol, options)`：执行一次探测并返回带逐包日志的 `ClientReport`。
 - `ClientOptions`：用户名、在线模式、探测模式、超时、Play 静默窗口、严格帧序列、保活开关、日志回调。
-- `spawn_local_server(settings, auth)` / `run_suite(options)`：启动本地 `qexed_door` 并驱动全版本套件；`MockVerifier` 用于在线会话校验分支。
+- `spawn_local_server(settings, auth)` / `run_suite(options)`：启动本地 `qexed_hand` 并驱动全版本套件；`MockVerifier` 用于在线会话校验分支。
 - `run_headless_client(options)` / `run_headless_client_117(options)` / `run_headless_client_118(options)` / `run_headless_client_for_version(version, options)` / `run_community_headless_client_for_version(version, options)` / `official_mapped_version_names()` / `official_mapped_versions()` / `community_mapped_versions()` / `community_mapped_version_names()` / `HeadlessClientOptions` / `HeadlessClientReport`：运行 26.4.1、1.17.1、1.18.2、任意官方映射版本或 1.7.2–1.14.3 社区 Yarn 映射版本的无头原版客户端并解析 JSON 报告（`HeadlessClientReport.mapping` 区分 `mojang-official` 与 `community-yarn`）；`ensure_headless_client_built` / `ensure_headless_client_built_for` / `ensure_community_client_built_for` / `find_java_25` 用于环境准备。
 - `run_parallel_matrix(options)` / `MatrixOptions` / `MatrixReport` / `MatrixRow`：一次性并行全版本矩阵测试（真实客户端 + 原版 codec 诊断 + 映射版无头原版客户端）。
 - `resolve_protocol` / `all_supported_protocols` / `protocol_label`：版本解析与覆盖查询。

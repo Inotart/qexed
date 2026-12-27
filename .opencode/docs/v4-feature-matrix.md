@@ -213,7 +213,7 @@
 | 局域网发现 | `v4/lan_discovery.rs` + `v4/server.rs:14 spawn` | 无 | 无 LAN 广播 | P2 | 按需 |
 | 服务器列表/状态 | v4 状态响应（未深读） | `qexed_status/src/lib.rs`（MOTD/max_players/version/protocol/`ServerSettings`、`server_version` 可被 `CoreSdk` 覆盖） | 基本对齐；`sample` 恒空、无图标/`enforces_secure_chat` | P2 | 按需 |
 | 连接加密与会话密钥 | v4 协议层实现（合并仓未含网络 crate，未核实） | `qexed_login/src/lib.rs::{enable_legacy_encryption,enable_directional_encryption}`、`session_keys.rs`（RSA-1024 + 778/779 X25519-HKDF 分方向 AES） | 4..=777 legacy 加密与 778/779 方向加密均已实现；与 v4 行为细节未对照 | P2 | 对照验证 |
-| 连接限速/接入限制 | v4 `qexed_config` 存在 `app/qexed_ip_connection_speed_test` 配置（服务端实现未核实） | 无（`qexed_door` 直接接受连接） | 无 IP 限速/连接速度探测配置 | P2 | M36-网络：`qexed_door`（按需） |
+| 连接限速/接入限制 | v4 `qexed_config` 存在 `app/qexed_ip_connection_speed_test` 配置（服务端实现未核实） | 无（`qexed_hand` 直接接受连接） | 无 IP 限速/连接速度探测配置 | P2 | M36-网络：`qexed_hand`（按需） |
 
 ### 1.16 插件宿主 / 事件 / 查询 / 动作（总览）
 
@@ -329,7 +329,7 @@
 | 协议族 | 当前链路 | 玩法帧覆盖/限制 | 影响与优先级 |
 |---|---|---|---|
 | 779（26.4.1） | 直通 779 原生 `PlayWorld`（`pw/hooks.rs:57 TRANSLATED_NATIVE_PROTOCOLS = 764..=779`） | 全部 r1 玩法帧可用 | 主目标版本，P0 |
-| 778（26.4） | `qexed_door` 默认链，按 779 表收发 | 与 779 同（未核实 778 独立差异） | 跟随 779，P2 |
+| 778（26.4） | `qexed_hand` 默认链，按 779 表收发 | 与 779 同（未核实 778 独立差异） | 跟随 779，P2 |
 | 764..=777（1.20.2..26.3） | `ProtocolStepLegacy` 升级入站/投影出站，`PlayWorld` 看到 779 帧；`translate/steps/legacy_play.rs::project_play_clientbound` 白名单 10 类：`level_chunk_with_light`、`block_update`、`container_set_content`、`container_set_slot`、`set_cursor_item`、`set_time`、`set_default_spawn_position`、`respawn`、`add_entity`、`teleport_entity`，另 764 专用 `system_chat`/`player_combat_kill` 转 JSON 组件 | 未列入白名单的玩法帧（`boss_event`、`set_action_bar_text`、`set_title_*`、`set_objective`/`set_score`、`sound`、`update_mob_effect`、`set_equipment`、`set_entity_data`、`open_screen`、`container_close`、`set_experience`、`set_health`、`remove_entities`、`block_changed_ack`、`transfer` 等）不在投影器分支；`project_play_clientbound` 对未知帧返回 `Ok(false)` 后由 `protocol_legacy.rs` 原样放行（`DROP_PLAY_CLIENTBOUND` 仅列 12 个丢弃名）——按 779 编码发给旧客户端可能解码失败/被忽略；物品栈投影仅 item/count，组件被丢弃 | **P1**：每新增玩法帧（Title/ActionBar/Scoreboard/音效/药水/装备/物品组件）必须同步加入投影器并补 `protocol_legacy` 测试；建立“协议 × 玩法帧”覆盖矩阵 |
 | 340（1.12.2） | `ProtocolStep340` 13 帧最小序列；`PlayWorldHooks` 不激活（`supports_native_world(340)==false`） | 仅 login/player_position/空区块/health/held_slot/container_set_content(空)/player_info_update/game_event | P2（仅进服演示基线，不可玩法） |
 | 4..=763 其余 37 协议 | `ProtocolStepLegacyPlay`：`CLIENTBOUND_PROJECTORS` 仅 3 帧（`login`、`player_position`、`custom_payload`）；`SERVERBOUND_UPGRADERS` 仅 keep_alive/move_*/accept_teleportation（G1/G2 5 项）；`PlayWorldHooks` 不激活 | 入站玩法包（player_action/use_item_on/container_click/chat/command/attack/interact 等）全部被 `translate_serverbound` 丢弃；出站所有玩法帧不在 3 帧白名单按 `drop_packet` 丢弃；`initial_play_baseline` 仅 2 帧 | P2：≤763 客户端无法进入可玩世界；如需开放须先扩白名单+投影器并处理 1.8 前无线格式差异 |

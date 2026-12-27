@@ -14,7 +14,7 @@ qexed_sdk_core.workspace = true
 qexed_native_abi = { path = "../qexed_native_abi" }
 libloading = "0.8"
 log.workspace = true
-qexed_door.workspace = true
+qexed_hand.workspace = true
 qexed_status.workspace = true
 qexed_login.workspace = true
 qexed_configuration.workspace = true

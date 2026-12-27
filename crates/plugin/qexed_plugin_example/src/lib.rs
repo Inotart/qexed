@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use bytes::BytesMut;
 use qexed_configuration::ConfigurationHooks;
-use qexed_door::ConnectionHooks;
+use qexed_hand::ConnectionHooks;
 use qexed_kernel::{EventPriority, KernelError, Plugin, PluginContext, PluginManifest, TickEvent};
 use qexed_login::{LoginError, LoginHooks, LoginOutcome};
 use qexed_packet::net_types::GameProfile;

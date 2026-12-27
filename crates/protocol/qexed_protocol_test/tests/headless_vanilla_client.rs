@@ -46,7 +46,7 @@ async fn probe(
 async fn headless_vanilla_26_4_1_completes_status_and_login() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let status = probe(server.addr, HeadlessMode::Status, "HeadlessVanilla").await;
     assert!(status.ok, "{}", status.summary());
@@ -92,7 +92,7 @@ async fn headless_vanilla_26_4_1_online_mode_login() {
     let verifier = Arc::new(MockVerifier::accept());
     let server = spawn_local_server(settings(true, 256), mock_auth(verifier.clone()))
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let login = probe(server.addr, HeadlessMode::Login, "HeadlessOnline").await;
     assert!(login.ok, "{}", login.summary());
@@ -110,7 +110,7 @@ async fn headless_vanilla_reports_unsupported_protocol_disconnect() {
     restricted.supported_protocols = 769..=769;
     let server = spawn_local_server(restricted, mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let login = probe(server.addr, HeadlessMode::Login, "HeadlessRejected").await;
     assert!(!login.ok, "{}", login.summary());
@@ -132,7 +132,7 @@ async fn headless_vanilla_reports_unsupported_protocol_disconnect() {
 async fn headless_vanilla_26_4_1_login_without_compression() {
     let server = spawn_local_server(settings(false, -1), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let login = probe(server.addr, HeadlessMode::Login, "HeadlessNoComp").await;
     assert!(login.ok, "{}", login.summary());
@@ -149,7 +149,7 @@ async fn headless_vanilla_26_4_1_login_without_compression() {
 async fn headless_vanilla_1_18_2_accepts_dimension_nbt_and_joins() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let options = HeadlessClientOptions {
         host: server.addr.ip().to_string(),
@@ -185,7 +185,7 @@ async fn headless_vanilla_1_18_2_accepts_dimension_nbt_and_joins() {
 async fn headless_vanilla_1_17_1_accepts_dimension_nbt_and_joins() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let options = HeadlessClientOptions {
         host: server.addr.ip().to_string(),
@@ -219,7 +219,7 @@ async fn headless_vanilla_1_17_1_accepts_dimension_nbt_and_joins() {
 async fn headless_vanilla_community_1_9_1_accepts_int_dimension_and_joins() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     let options = HeadlessClientOptions {
         host: server.addr.ip().to_string(),
@@ -251,7 +251,7 @@ async fn headless_vanilla_community_1_9_1_accepts_int_dimension_and_joins() {
 async fn headless_vanilla_community_covers_1_7_2_and_1_13_2() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
-        .expect("spawn door");
+        .expect("spawn hand");
 
     for (version, protocol) in [("1.7.2", 4), ("1.13.2", 404)] {
         let options = HeadlessClientOptions {

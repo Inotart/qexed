@@ -82,7 +82,7 @@ impl PluginManager {
         self.loaders.push(loader);
     }
 
-    /// 钩子聚合表（可交给 `Door::bind_with_hooks`）。
+    /// 钩子聚合表（可交给 `Hand::bind_with_hooks`）。
     pub fn hooks(&self) -> HookRegistry {
         self.hooks.clone()
     }

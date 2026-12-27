@@ -8,7 +8,7 @@ import java.util.HexFormat;
 
 /**
  * 使用指定版本 Mojang 官方映射原版 codec 生成该版本合法的网络注册表 NBT，
- * 输出为未命名 NBT 根标签的十六进制字符串，供 qexed_door 服务端按版本发送。
+ * 输出为未命名 NBT 根标签的十六进制字符串，供 qexed_hand 服务端按版本发送。
  * 编译期不引用任何 Minecraft/Netty 类，运行中按官方映射名反射调用。
  */
 public final class DumpNetworkCodec {

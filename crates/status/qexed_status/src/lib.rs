@@ -27,7 +27,7 @@ pub use hooks::{NoopStatusHooks, StatusHooks};
 
 // ─────────────────────────── 共享配置 ───────────────────────────
 
-/// 服务端流程共享配置（status / login / configuration / door 共用，放本叶子 crate 避免环依赖）。
+/// 服务端流程共享配置（status / login / configuration / hand 共用，放本叶子 crate 避免环依赖）。
 #[derive(Debug, Clone)]
 pub struct ServerSettings {
     /// MOTD 文本（status JSON `description.text`）。
@@ -139,7 +139,7 @@ async fn read_frame_timeout<R: AsyncRead + Unpin>(
 
 // ─────────────────────────── Status 流程 ───────────────────────────
 
-/// 处理一次 Status 阶段会话（调用前 `sink`/`packets` 共享的协议号已由 door 设置）。
+/// 处理一次 Status 阶段会话（调用前 `sink`/`packets` 共享的协议号已由 hand 设置）。
 ///
 /// - `status_request` 不合法 / 超时 / 连接关闭 → 返回对应错误；
 /// - 已回复 `status_response` 后：等待 `ping_request` 并回复 `pong_response`；
