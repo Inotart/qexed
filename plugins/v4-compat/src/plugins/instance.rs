@@ -1,4 +1,8 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result};
 use wasmtime::{Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
@@ -23,6 +27,7 @@ use super::{
         host_world_break_block, host_world_register_edit_region, host_world_set_block,
         host_world_set_blocks,
     },
+    sandbox::SandboxConfig,
 };
 use qexed_plugin_api::PluginManifest;
 
@@ -30,6 +35,7 @@ const MAX_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_QUERY_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(super) struct PluginInstance {
+    pub(super) path: PathBuf,
     pub(super) name: String,
     pub(super) manifest: PluginManifest,
     pub(super) priority: i32,
@@ -39,6 +45,8 @@ pub(super) struct PluginInstance {
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
     dealloc: Option<TypedFunc<(i32, i32), ()>>,
+    fuel_per_call: u64,
+    epoch_deadline_ticks: u64,
 }
 
 fn register_host_apis(linker: &mut Linker<PluginState>) -> Result<()> {
@@ -244,14 +252,46 @@ impl PluginInstance {
         engine: &Engine,
         path: PathBuf,
         services: Arc<PluginHostServices>,
+        sandbox: &SandboxConfig,
+    ) -> Result<Self> {
+        let module = Module::from_file(engine, &path)
+            .map_err(|err| anyhow::anyhow!("编译插件 {}: {err}", path.display()))?;
+        Self::build(path, module, services, sandbox)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_wasm_bytes(
+        name: &str,
+        bytes: &[u8],
+        services: Arc<PluginHostServices>,
+        sandbox: &SandboxConfig,
+    ) -> Result<Self> {
+        let engine = sandbox.engine()?;
+        let module = Module::new(&engine, bytes)
+            .map_err(|err| anyhow::anyhow!("编译 WASM 插件 {name}: {err}"))?;
+        Self::build(PathBuf::from(format!("{name}.wasm")), module, services, sandbox)
+    }
+
+    fn build(
+        path: PathBuf,
+        module: Module,
+        services: Arc<PluginHostServices>,
+        sandbox: &SandboxConfig,
     ) -> Result<Self> {
         let name = path
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or("plugin")
             .to_string();
-        let module = Module::from_file(engine, &path)
-            .map_err(|err| anyhow::anyhow!("编译插件 {}: {err}", path.display()))?;
+        let missing = sandbox.capabilities.missing_for_module(&module);
+        if !missing.is_empty() {
+            let names = missing
+                .iter()
+                .map(|capability| capability.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!("插件 {name} 请求未授权能力: {names}");
+        }
         let exported_names = module
             .exports()
             .map(|export| export.name().to_string())
@@ -261,14 +301,23 @@ impl PluginInstance {
             .copied()
             .filter(|event| exported_names.contains(event.export_name()))
             .collect::<HashSet<_>>();
+        let counters = services.counters().clone();
         let mut store = Store::new(
-            engine,
+            module.engine(),
             PluginState {
                 name: name.clone(),
                 services,
+                capabilities: sandbox.capabilities.clone(),
+                denied_warnings: Mutex::new(BTreeSet::new()),
+                counters,
             },
         );
-        let mut linker = Linker::new(engine);
+        store
+            .set_fuel(sandbox.fuel_per_call)
+            .map_err(|err| anyhow::anyhow!("设置插件 {name} fuel 失败: {err}"))?;
+        store.set_epoch_deadline(sandbox.epoch_deadline_ticks);
+        store.epoch_deadline_trap();
+        let mut linker = Linker::new(module.engine());
         linker
             .func_wrap("qexed", "log", host_log)
             .map_err(|err| anyhow::anyhow!("注册插件宿主日志 API: {err}"))?;
@@ -285,6 +334,10 @@ impl PluginInstance {
         let dealloc = instance
             .get_typed_func::<(i32, i32), ()>(&mut store, "qexed_plugin_dealloc")
             .ok();
+        store
+            .set_fuel(sandbox.fuel_per_call)
+            .map_err(|err| anyhow::anyhow!("重置插件 {name} fuel 失败: {err}"))?;
+        store.set_epoch_deadline(sandbox.epoch_deadline_ticks);
         let priority = instance
             .get_typed_func::<(), i32>(&mut store, "qexed_plugin_priority")
             .ok()
@@ -302,17 +355,11 @@ impl PluginInstance {
         )
         .unwrap_or_else(|err| {
             log::warn!("WASM plugin manifest read failed: plugin={name}, error={err:#}");
-            PluginManifest {
-                id: name.clone(),
-                version: String::new(),
-                depends: Vec::new(),
-                optional_depends: Vec::new(),
-                load_after: Vec::new(),
-                services: Vec::new(),
-            }
+            default_manifest(&name)
         });
 
         Ok(Self {
+            path,
             name,
             manifest,
             priority,
@@ -322,11 +369,23 @@ impl PluginInstance {
             memory,
             alloc,
             dealloc,
+            fuel_per_call: sandbox.fuel_per_call,
+            epoch_deadline_ticks: sandbox.epoch_deadline_ticks,
         })
     }
 
-    pub(super) fn supports_event(&self, event: PluginEvent) -> bool {
-        self.supported_events.contains(&event)
+    /// 每次插件调用前补充 fuel 与 epoch 预算，避免多次事件共享同一配额。
+    fn reset_budget(&mut self) -> Result<()> {
+        self.store
+            .set_fuel(self.fuel_per_call)
+            .map_err(|err| anyhow::anyhow!("重置 WASM fuel 失败: {err}"))?;
+        self.store.set_epoch_deadline(self.epoch_deadline_ticks);
+        self.store.epoch_deadline_trap();
+        Ok(())
+    }
+
+    pub(super) fn supported_events(&self) -> &HashSet<PluginEvent> {
+        &self.supported_events
     }
 
     pub(super) fn call_event(&mut self, event: PluginEvent, payload: &[u8]) -> Result<()> {
@@ -337,6 +396,7 @@ impl PluginInstance {
                 MAX_EVENT_PAYLOAD_BYTES
             );
         }
+        self.reset_budget()?;
 
         match event {
             PluginEvent::Init => {
@@ -384,6 +444,7 @@ impl PluginInstance {
                 MAX_EVENT_PAYLOAD_BYTES
             );
         }
+        self.reset_budget()?;
 
         let Some(func) = self
             .instance
@@ -440,6 +501,7 @@ impl PluginInstance {
                 MAX_EVENT_PAYLOAD_BYTES
             );
         }
+        self.reset_budget()?;
 
         if let Ok(func) = self
             .instance
@@ -548,5 +610,263 @@ fn default_manifest(name: &str) -> PluginManifest {
         optional_depends: Vec::new(),
         load_after: Vec::new(),
         services: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use crate::plugins::sandbox::{Capabilities, Capability, DEFAULT_EPOCH_TICK_MS, DEFAULT_FUEL_PER_CALL};
+
+    use super::*;
+
+    fn uleb(mut value: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        uleb(payload.len(), out);
+        out.extend_from_slice(payload);
+    }
+
+    fn encode_name(name: &str, out: &mut Vec<u8>) {
+        uleb(name.len(), out);
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    fn body(code: &[u8]) -> Vec<u8> {
+        let mut inner = vec![0x00];
+        inner.extend_from_slice(code);
+        inner.push(0x0b);
+        let mut out = Vec::new();
+        uleb(inner.len(), &mut out);
+        out.extend_from_slice(&inner);
+        out
+    }
+
+    fn encode_exports(exports: &[(&str, u8, usize)], out: &mut Vec<u8>) {
+        uleb(exports.len(), out);
+        for (name, kind, index) in exports {
+            encode_name(name, out);
+            out.push(*kind);
+            uleb(*index, out);
+        }
+    }
+
+    /// 导出 memory / qexed_plugin_alloc / qexed_plugin_init（死循环）的最小 WASM。
+    fn loop_wasm() -> Vec<u8> {
+        let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
+        let mut types = vec![0x02, 0x60, 0x00, 0x00, 0x60, 0x01, 0x7f, 0x01, 0x7f];
+        section(1, &types, &mut wasm);
+        types.clear();
+        types.extend_from_slice(&[0x02, 0x00, 0x01]);
+        section(3, &types, &mut wasm);
+        section(5, &[0x01, 0x00, 0x01], &mut wasm);
+        let mut exports = Vec::new();
+        encode_exports(
+            &[
+                ("memory", 2, 0),
+                ("qexed_plugin_alloc", 0, 1),
+                ("qexed_plugin_init", 0, 0),
+            ],
+            &mut exports,
+        );
+        section(7, &exports, &mut wasm);
+        let mut code = vec![0x02];
+        code.extend_from_slice(&body(&[0x03, 0x40, 0x0c, 0x00, 0x0b]));
+        code.extend_from_slice(&body(&[0x20, 0x00]));
+        section(10, &code, &mut wasm);
+        wasm
+    }
+
+    /// 导入一个 `qexed.<func>`（4 个 i32 参数、i64 返回），并导出 memory/alloc/init。
+    fn import_host_wasm(func: &str, call_in_init: bool) -> Vec<u8> {
+        let mut wasm = b"\x00asm\x01\x00\x00\x00".to_vec();
+        let types = [
+            0x03, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7e, 0x60, 0x00, 0x00, 0x60, 0x01,
+            0x7f, 0x01, 0x7f,
+        ];
+        section(1, &types, &mut wasm);
+        let mut imports = vec![0x01];
+        encode_name("qexed", &mut imports);
+        encode_name(func, &mut imports);
+        imports.extend_from_slice(&[0x00, 0x00]); // func, type 0
+        section(2, &imports, &mut wasm);
+        section(3, &[0x02, 0x01, 0x02], &mut wasm);
+        section(5, &[0x01, 0x00, 0x01], &mut wasm);
+        let mut exports = Vec::new();
+        encode_exports(
+            &[
+                ("memory", 2, 0),
+                ("qexed_plugin_alloc", 0, 2),
+                ("qexed_plugin_init", 0, 1),
+            ],
+            &mut exports,
+        );
+        section(7, &exports, &mut wasm);
+        let init_code: &[u8] = if call_in_init {
+            &[
+                0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x10, 0x00, 0x1a,
+            ]
+        } else {
+            &[]
+        };
+        let mut code = vec![0x02];
+        code.extend_from_slice(&body(init_code));
+        code.extend_from_slice(&body(&[0x20, 0x00]));
+        section(10, &code, &mut wasm);
+        wasm
+    }
+
+    fn test_sandbox() -> SandboxConfig {
+        SandboxConfig {
+            capabilities: Arc::new(Capabilities::compat_default()),
+            fuel_per_call: DEFAULT_FUEL_PER_CALL,
+            epoch_tick_ms: DEFAULT_EPOCH_TICK_MS,
+            epoch_deadline_ticks: 8,
+            epoch_enabled: false,
+        }
+    }
+
+    #[test]
+    fn fuel_trap_interrupts_infinite_loop_without_poisoning_store() {
+        let sandbox = SandboxConfig {
+            fuel_per_call: 10_000,
+            epoch_enabled: false,
+            ..test_sandbox()
+        };
+        let services = Arc::new(PluginHostServices::default());
+        let mut plugin = PluginInstance::from_wasm_bytes(
+            "spin",
+            &loop_wasm(),
+            services.clone(),
+            &sandbox,
+        )
+        .expect("spin plugin should load");
+        let first = plugin.call_event(PluginEvent::Init, &[]);
+        assert!(first.is_err(), "infinite loop must be stopped by fuel");
+        assert!(
+            format!("{:#}", first.unwrap_err())
+                .to_ascii_lowercase()
+                .contains("fuel"),
+            "expected fuel trap"
+        );
+        // 再次调用仍返回错误（而非崩溃或污染进程）。
+        assert!(plugin.call_event(PluginEvent::Init, &[]).is_err());
+        assert_eq!(services.counters().plugin_errors.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn epoch_deadline_interrupts_infinite_loop() {
+        let sandbox = SandboxConfig {
+            fuel_per_call: u64::MAX,
+            epoch_tick_ms: 10_000,
+            epoch_deadline_ticks: 1,
+            epoch_enabled: true,
+            ..test_sandbox()
+        };
+        let engine = sandbox.engine().unwrap();
+        let services = Arc::new(PluginHostServices::default());
+        let module = Module::new(&engine, loop_wasm()).unwrap();
+        let mut plugin = PluginInstance::build(
+            PathBuf::from("spin.wasm"),
+            module,
+            services,
+            &sandbox,
+        )
+        .unwrap();
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            engine.increment_epoch();
+        });
+        let result = plugin.call_event(PluginEvent::Init, &[]);
+        watchdog.join().unwrap();
+        let err = result.expect_err("infinite loop must be stopped by epoch");
+        let message = format!("{err:#}").to_ascii_lowercase();
+        assert!(
+            message.contains("epoch") || message.contains("interrupt"),
+            "expected epoch deadline trap, got: {message}"
+        );
+    }
+
+    #[test]
+    fn default_sandbox_budget_is_generous() {
+        let sandbox = SandboxConfig::compat_default();
+        assert!(sandbox.fuel_per_call >= 1_000_000_000);
+        assert!(DEFAULT_EPOCH_TICK_MS.saturating_mul(8) >= 5_000);
+        let sandbox = SandboxConfig::compat_default();
+        assert!(sandbox.capabilities.allows(Capability::Http));
+        assert!(sandbox.engine().is_ok());
+    }
+
+    #[test]
+    fn load_rejects_unauthorized_capability() {
+        let sandbox = SandboxConfig {
+            capabilities: Arc::new(Capabilities::empty()),
+            ..test_sandbox()
+        };
+        let services = Arc::new(PluginHostServices::default());
+        let err = match PluginInstance::from_wasm_bytes(
+            "http_user",
+            &import_host_wasm("http_request", false),
+            services,
+            &sandbox,
+        ) {
+            Ok(_) => panic!("unauthorized http_request should be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            format!("{err:#}").contains("http"),
+            "expected denied capability error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn load_allows_whitelisted_capability() {
+        let sandbox = SandboxConfig {
+            capabilities: Arc::new(Capabilities::from_allowed([Capability::Http])),
+            ..test_sandbox()
+        };
+        let services = Arc::new(PluginHostServices::default());
+        assert!(
+            PluginInstance::from_wasm_bytes(
+                "http_user",
+                &import_host_wasm("http_request", false),
+                services,
+                &sandbox
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn runtime_capability_gate_degrades_denied_host_call() {
+        let sandbox = test_sandbox();
+        let services = Arc::new(PluginHostServices::default());
+        let mut plugin = PluginInstance::from_wasm_bytes(
+            "config_reader",
+            &import_host_wasm("config_read", true),
+            services.clone(),
+            &sandbox,
+        )
+        .unwrap();
+        // 模拟加载后能力撤销，验证宿主函数运行期门禁兜底降级。
+        plugin.store.data_mut().capabilities = Arc::new(Capabilities::empty());
+        plugin
+            .call_event(PluginEvent::Init, &[])
+            .expect("denied host call should degrade, not trap the plugin");
+        assert_eq!(services.counters().capability_denials.load(Ordering::Relaxed), 1);
     }
 }

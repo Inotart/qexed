@@ -16,4 +16,6 @@ pub mod players;
 pub mod plugins;
 
 pub use bridge::install;
-pub use plugins::PluginManager;
+pub use plugins::{
+    Capabilities, Capability, DispatchStats, PluginManager, ReloadReport, SandboxConfig,
+};
