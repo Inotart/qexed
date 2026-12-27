@@ -120,7 +120,7 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
     if pattern.contains("**") {
         let pattern_segments: Vec<&str> = pattern.split('/').collect();
         let value_segments: Vec<&str> = value.split('/').collect();
-        if pattern_segments.iter().any(|segment| *segment == "**") {
+        if pattern_segments.contains(&"**") {
             return match_segments(&pattern_segments, &value_segments);
         }
         let pattern_chars: Vec<char> = pattern.chars().collect();
