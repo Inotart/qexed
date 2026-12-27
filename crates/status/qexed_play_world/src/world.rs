@@ -125,6 +125,25 @@ struct BlockEdit {
     state: u32,
 }
 
+/// 插件注册的运行时编辑区域（小游戏场馆保护，键 `(normalized_dimension, id)`）。
+#[derive(Debug, Clone)]
+struct EditRegion {
+    id: String,
+    dimension: String,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    min_z: i32,
+    max_z: i32,
+    allow_player_break: bool,
+    allow_player_place: bool,
+    allow_plugin_write: bool,
+    /// 仅运行时生效（不落盘），由 v4 协议提供；宿主区域本身为运行时状态。
+    #[allow(dead_code)]
+    runtime_only: bool,
+}
+
 /// 由 `CoreSdk` 当前区块引擎驱动的轻量 Play 世界。
 pub struct PlayWorld {
     core: CoreSdk,
@@ -146,6 +165,8 @@ pub struct PlayWorld {
     active_menu: Mutex<HashMap<Uuid, String>>,
     hidden_players: Mutex<HashSet<Uuid>>,
     entities: Mutex<HashMap<String, EntityRecord>>,
+    /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
+    edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
     last_step: Mutex<HashMap<Uuid, Option<(String, i32, i32, i32)>>>,
     on_ground: Mutex<HashMap<Uuid, bool>>,
 }
@@ -240,6 +261,7 @@ impl PlayWorld {
             active_menu: Mutex::new(HashMap::new()),
             hidden_players: Mutex::new(HashSet::new()),
             entities: Mutex::new(HashMap::new()),
+            edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
             on_ground: Mutex::new(HashMap::new()),
         });
@@ -376,8 +398,9 @@ impl PlayWorld {
         self.chunk_in(OVERWORLD, cx, cz)
     }
 
-    /// 读取或惰性生成指定维度区块：启用存档时优先读该维度 `.mca`，
-    /// 否则经 `CoreSdk::generate_chunk_in` 交给当前区块引擎/自定义世界。
+    /// 读取或惰性生成指定维度区块：启用存档时优先读该维度 `.mca`；
+    /// 原版三维度经 `CoreSdk::generate_chunk_in` 交给当前区块引擎/自定义世界，
+    /// 自定义维度直接使用纯空气 void 区块（插件自建场馆，不触发地形生成）。
     pub fn chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
         let dimension = dimension::normalize(dimension)
             .ok_or_else(|| format!("invalid dimension `{dimension}`"))?;
@@ -410,6 +433,18 @@ impl PlayWorld {
                 }
             }
         }
+        // 自定义维度为插件通过 `world_set_blocks` 自建的纯 void 场馆：不调用区块引擎，
+        // 避免回退 Overworld 地形生成（地下深板岩洞/临时生成区块超时）。
+        // 存档优先、按维度分隔的缓存与脏区块持久化路径保持原样。
+        if !dimension::is_vanilla(&dimension) {
+            let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(dimension)
+                .or_default()
+                .entry((cx, cz))
+                .or_insert_with(|| ChunkData::void(cx, cz, self.registry));
+            return Ok(());
+        }
         let nbt = self.core.generate_chunk_in(&dimension, cx, cz)?;
         let data = ChunkData::from_nbt(&nbt, self.registry)?;
         let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
@@ -419,6 +454,79 @@ impl PlayWorld {
             .entry((cx, cz))
             .or_insert(data);
         Ok(())
+    }
+
+    /// 注册/替换插件编辑区域（同维度同 id 覆盖，对齐 v4 `register_region`）。
+    fn register_edit_region(&self, region: EditRegion) {
+        let Some(dimension) = dimension::normalize(&region.dimension) else {
+            return;
+        };
+        let mut region = region;
+        region.dimension = dimension.clone();
+        self.edit_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((dimension, region.id.clone()), region);
+    }
+
+    fn regions_at(&self, dimension: &str, x: i32, y: i32, z: i32) -> Vec<EditRegion> {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        self.edit_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|region| {
+                region.dimension == normalized
+                    && x >= region.min_x
+                    && x <= region.max_x
+                    && y >= region.min_y
+                    && y <= region.max_y
+                    && z >= region.min_z
+                    && z <= region.max_z
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 玩家是否可破坏该坐标方块：自定义维度默认只读，仅允许显式 `allow_player_break=true` 区域；
+    /// 任一包含区域 `allow_player_break=false` 时一律拒绝（最保守）。
+    fn player_can_break(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let regions = self.regions_at(&normalized, x, y, z);
+        if regions.iter().any(|r| !r.allow_player_break) {
+            return false;
+        }
+        if !dimension::is_vanilla(&normalized) {
+            return regions.iter().any(|r| r.allow_player_break);
+        }
+        true
+    }
+
+    /// 玩家是否可在该坐标放置方块：与 `player_can_break` 对称，使用 `allow_player_place`。
+    fn player_can_place(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let regions = self.regions_at(&normalized, x, y, z);
+        if regions.iter().any(|r| !r.allow_player_place) {
+            return false;
+        }
+        if !dimension::is_vanilla(&normalized) {
+            return regions.iter().any(|r| r.allow_player_place);
+        }
+        true
+    }
+
+    /// 插件是否可写入该坐标方块：默认允许，仅当包含区域显式 `allow_plugin_write=false` 时拒绝。
+    fn plugin_can_write(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        !self
+            .regions_at(dimension, x, y, z)
+            .iter()
+            .any(|r| !r.allow_plugin_write)
     }
 
     fn persist_chunk_in(&self, dimension: &str, cx: i32, cz: i32) {
@@ -851,6 +959,53 @@ impl PlayWorld {
         frames
     }
 
+    /// 跨维度传送到指定坐标：切维度并直接以目标位置生成初始区块/玩家帧，
+    /// 避免先落到默认出生点 `(8.5, spawn_y, 8.5)` 再二次切中心导致客户端等待区块超时。
+    /// 与 [`Self::switch_dimension_for`] 相同，不重复派发 `PlayerJoin`。
+    pub fn switch_dimension_at_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: Option<f32>,
+        pitch: Option<f32>,
+    ) -> ReplyFrames {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let (mode, username) = {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            if session.dimension == normalized {
+                return Vec::new();
+            }
+            session.dimension = normalized.clone();
+            session.position = (x, y, z);
+            if let Some(yaw) = yaw.filter(|v| v.is_finite()) {
+                session.yaw = yaw;
+            }
+            if let Some(pitch) = pitch.filter(|v| v.is_finite()) {
+                session.pitch = pitch;
+            }
+            session.sent.clear();
+            session.pending_dig = None;
+            session.survival.fall_start_y = None;
+            session.death_notified = false;
+            session.last_health_sent = session.survival.snapshot();
+            (session.game_mode, session.username.clone())
+        };
+        let mut frames = vec![(
+            PACKET_RESPAWN,
+            respawn_payload_in(&normalized, mode.as_u8(), 3),
+        )];
+        frames.extend(self.spawn_frames_with(uuid, &username, false, false));
+        frames
+    }
+
     /// 取出后台已生成（nil UUID 玩家）的区块并批量下发。
     pub fn poll_ready(&self) -> ReplyFrames {
         self.poll_ready_for(&Uuid::nil())
@@ -1064,23 +1219,30 @@ impl PlayWorld {
                     if let Some(dig) = session.pending_dig {
                         if dig.can_finish(Instant::now()) {
                             session.pending_dig = None;
-                            if let Some(current) = self.get_block_in(
+                            if self.player_can_break(
                                 &dimension,
                                 dig.position.0,
                                 dig.position.1,
                                 dig.position.2,
                             ) {
-                                if current != AIR_STATE_ID as u32 && current == dig.state_id {
-                                    let before = frames.len();
-                                    self.apply_break(
-                                        session,
-                                        dig.position.0,
-                                        dig.position.1,
-                                        dig.position.2,
-                                        current,
-                                        &mut frames,
-                                    );
-                                    broadcast_batch.extend(frames[before..].iter().cloned());
+                                if let Some(current) = self.get_block_in(
+                                    &dimension,
+                                    dig.position.0,
+                                    dig.position.1,
+                                    dig.position.2,
+                                ) {
+                                    if current != AIR_STATE_ID as u32 && current == dig.state_id {
+                                        let before = frames.len();
+                                        self.apply_break(
+                                            session,
+                                            dig.position.0,
+                                            dig.position.1,
+                                            dig.position.2,
+                                            current,
+                                            &mut frames,
+                                        );
+                                        broadcast_batch.extend(frames[before..].iter().cloned());
+                                    }
                                 }
                             }
                         }
@@ -1507,6 +1669,20 @@ impl PlayWorld {
         };
         let dimension = session.dimension.clone();
 
+        // 编辑区域保护：拒绝破坏时回滚客户端预测，不修改真实方块，也不保留挖掘进度。
+        if matches!(action, 0 | 3) && !self.player_can_break(&dimension, x, y, z) {
+            session.pending_dig = None;
+            out.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            let state = self
+                .get_block_in(&dimension, x, y, z)
+                .unwrap_or(u32::from(AIR_STATE_ID));
+            out.push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), state)));
+            return out;
+        }
+
         match action {
             // START_DESTROY_BLOCK
             0 => {
@@ -1725,6 +1901,21 @@ impl PlayWorld {
             return Vec::new();
         };
         let dimension = session.dimension.clone();
+        // 编辑区域保护：拒绝放置时回滚客户端预测，不消耗物品/不触发放置广播。
+        if !self.player_can_place(&dimension, tx, ty, tz) {
+            out.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            let state = self
+                .get_block_in(&dimension, tx, ty, tz)
+                .unwrap_or(u32::from(AIR_STATE_ID));
+            out.push((
+                PACKET_BLOCK_UPDATE,
+                block_update_payload((tx, ty, tz), state),
+            ));
+            return out;
+        }
         let can_place = !session.survival.dead
             && matches!(session.game_mode, GameMode::Creative | GameMode::Survival);
         if can_place {
@@ -2386,6 +2577,9 @@ impl PlayWorld {
         let mut grouped: HashMap<(String, i32, i32), Vec<(i32, i32, i32, u32)>> = HashMap::new();
         let mut order: Vec<(String, i32, i32)> = Vec::new();
         for edit in edits {
+            if !self.plugin_can_write(&edit.dimension, edit.x, edit.y, edit.z) {
+                continue;
+            }
             let key = (edit.dimension, edit.x.div_euclid(16), edit.z.div_euclid(16));
             if !grouped.contains_key(&key) {
                 order.push(key.clone());
@@ -2448,27 +2642,65 @@ impl PlayWorld {
                 yaw,
                 pitch,
             } => {
-                if !dimension.trim().is_empty() {
-                    if let Some(target) = dimension::normalize(&dimension) {
-                        if self.dimension_of(uuid).as_deref() != Some(target.as_str()) {
-                            out.extend(self.switch_dimension_for(uuid, &target));
+                let normalized = if dimension.trim().is_empty() {
+                    None
+                } else {
+                    dimension::normalize(&dimension)
+                };
+                let cross_dimension = normalized
+                    .as_deref()
+                    .is_some_and(|target| self.dimension_of(uuid).as_deref() != Some(target));
+                if cross_dimension {
+                    // 跨维度传送直接在目标坐标切维度并生成初始区块，
+                    // 避免先发默认出生点区块再二次切中心导致客户端 30s 加载超时。
+                    if let Some(target) = normalized.as_deref() {
+                        out.extend(self.switch_dimension_at_for(
+                            uuid, target, x, y, z, yaw, pitch,
+                        ));
+                    }
+                } else {
+                    if yaw.is_some() || pitch.is_some() {
+                        if let Ok(mut players) = self.players.lock() {
+                            if let Some(session) = players.get_mut(uuid) {
+                                if let Some(yaw) = yaw {
+                                    session.yaw = yaw;
+                                }
+                                if let Some(pitch) = pitch {
+                                    session.pitch = pitch;
+                                }
+                            }
                         }
                     }
+                    out.extend(self.teleport_for(uuid, x, y, z));
                 }
-                if yaw.is_some() || pitch.is_some() {
-                    if let Ok(mut players) = self.players.lock() {
-                        if let Some(session) = players.get_mut(uuid) {
-                            if let Some(yaw) = yaw {
-                                session.yaw = yaw;
-                            }
-                            if let Some(pitch) = pitch {
-                                session.pitch = pitch;
-                            }
-                        }
-                    }
-                }
-                out.extend(self.teleport_for(uuid, x, y, z));
             }
+            ExternalAction::RegisterEditRegion {
+                id,
+                dimension,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                min_z,
+                max_z,
+                allow_player_break,
+                allow_player_place,
+                allow_plugin_write,
+                runtime_only,
+            } => self.register_edit_region(EditRegion {
+                id,
+                dimension,
+                min_x,
+                max_x,
+                min_y,
+                max_y,
+                min_z,
+                max_z,
+                allow_player_break,
+                allow_player_place,
+                allow_plugin_write,
+                runtime_only,
+            }),
             // r1 背包模型无自定义名/lore，忽略 name/lore 字段。
             ExternalAction::GiveItem { item, count, .. } => {
                 let name = commands::normalize_item_name(&item);
@@ -3517,6 +3749,319 @@ message = "正在跳转"
     }
 
     #[test]
+    fn cross_dimension_teleport_streams_target_chunks_without_default_spawn() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        let world = PlayWorld::with_menus(CoreSdk::default(), 1, None, Menus::default());
+        let alice = Uuid::from_u128(310);
+        world.spawn_frames_for(&alice, "Alice");
+        let dim = "qexed:tictactoe_game";
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+
+        // 在目标相邻区块 (128,128) 预放方块，验证后续 tick 能继续下发该缓存区块。
+        assert_eq!(
+            world.set_block_in(dim, 2048, -51, 2048, stone),
+            Some(u32::from(AIR_STATE_ID))
+        );
+
+        let frames = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::Teleport {
+                dimension: dim.into(),
+                x: 2049.5,
+                y: -51.0,
+                z: 2046.5,
+                yaw: Some(90.0),
+                pitch: Some(-5.0),
+            }],
+        );
+        assert_eq!(frame_count(&frames, PACKET_RESPAWN), 1);
+        assert_eq!(frame_count(&frames, PACKET_CHUNK_BATCH_START), 1);
+        assert_eq!(frame_count(&frames, PACKET_CHUNK_BATCH_FINISHED), 1);
+        assert_eq!(frame_count(&frames, PACKET_FORGET_LEVEL_CHUNK), 0);
+        assert_eq!(frame_count(&frames, PACKET_LEVEL_CHUNK_WITH_LIGHT), 1);
+        let chunk_coords: Vec<(i32, i32)> = frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_LEVEL_CHUNK_WITH_LIGHT)
+            .map(|(_, payload)| {
+                (
+                    i32::from_be_bytes(payload[0..4].try_into().unwrap()),
+                    i32::from_be_bytes(payload[4..8].try_into().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(chunk_coords, vec![(128, 127)]);
+        assert_eq!(
+            frames
+                .iter()
+                .find(|(name, _)| *name == PACKET_CHUNK_BATCH_FINISHED)
+                .map(|(_, payload)| payload.as_slice()),
+            Some(&[1][..])
+        );
+
+        let pos_payload = frames
+            .iter()
+            .find(|(name, _)| *name == PACKET_PLAYER_POSITION)
+            .map(|(_, payload)| payload.as_slice())
+            .unwrap();
+        let mut idx = 1; // teleportId varint
+        assert_eq!(read_f64_be(pos_payload, &mut idx), Some(2049.5));
+        assert_eq!(read_f64_be(pos_payload, &mut idx), Some(-51.0));
+        assert_eq!(read_f64_be(pos_payload, &mut idx), Some(2046.5));
+        for _ in 0..3 {
+            assert_eq!(read_f64_be(pos_payload, &mut idx), Some(0.0));
+        }
+        assert_eq!(read_f32_be(pos_payload, &mut idx), Some(90.0));
+        assert_eq!(read_f32_be(pos_payload, &mut idx), Some(-5.0));
+
+        let snap = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snap.dimension, dim);
+        assert_eq!(snap.center, (128, 127));
+        assert_eq!(snap.position, (2049.5, -51.0, 2046.5));
+        assert_eq!(snap.yaw, 90.0);
+        assert_eq!(snap.pitch, -5.0);
+        assert_eq!(snap.sent, HashSet::from([(128, 127)]));
+
+        // 后续 tick 从后台队列下发目标周围区块（含预编辑的 (128,128)），无 (0,0) 出生区块。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut streamed: Vec<(i32, i32)> = Vec::new();
+        loop {
+            for (name, payload) in world.on_tick_for(&alice, 1) {
+                if name == PACKET_LEVEL_CHUNK_WITH_LIGHT {
+                    streamed.push((
+                        i32::from_be_bytes(payload[0..4].try_into().unwrap()),
+                        i32::from_be_bytes(payload[4..8].try_into().unwrap()),
+                    ));
+                }
+            }
+            if world.pending_count() == 0 && world.ready_len() == 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "background chunk generation timed out");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(streamed.contains(&(128, 128)), "expected adjacent chunk: {streamed:?}");
+        assert!(!streamed.contains(&(0, 0)), "unexpected default spawn chunk: {streamed:?}");
+        assert_eq!(world.get_block_in(dim, 2048, -51, 2048), Some(stone));
+        external_bridge::clear_test_handler();
+    }
+
+    fn player_action(action: i32, pos: (i32, i32, i32), sequence: i32) -> BytesMut {
+        let mut body = Vec::new();
+        write_varint(&mut body, action);
+        body.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+        body.push(1);
+        write_varint(&mut body, sequence);
+        inbound(SERVERBOUND_PLAYER_ACTION, &body)
+    }
+
+    fn edit_region(
+        id: &str,
+        dimension: &str,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        allow_player_break: bool,
+        allow_player_place: bool,
+        allow_plugin_write: bool,
+    ) -> EditRegion {
+        EditRegion {
+            id: id.into(),
+            dimension: dimension.into(),
+            min_x: min.0,
+            max_x: max.0,
+            min_y: min.1,
+            max_y: max.1,
+            min_z: min.2,
+            max_z: max.2,
+            allow_player_break,
+            allow_player_place,
+            allow_plugin_write,
+            runtime_only: true,
+        }
+    }
+
+    fn block_update_state(payload: &[u8]) -> u32 {
+        let mut pos = 8;
+        read_varint(payload, &mut pos).unwrap() as u32
+    }
+
+    #[test]
+    fn edit_regions_protect_custom_dimension_players_and_plugins() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
+        let alice = Uuid::from_u128(311);
+        world.spawn_frames_for(&alice, "Alice");
+        let dim = "qexed:test_arena";
+        let _ = world.switch_dimension_for(&alice, dim);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        assert_eq!(world.set_block_in(dim, 8, -52, 8, stone), Some(air));
+
+        // 自定义维度默认只读：创造模式 START/STOP 破坏、UseItemOn 放置均被拒绝并回滚。
+        let frames = world.handle_inbound_for(&alice, &player_action(0, (8, -52, 8), 1));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        let update = frames
+            .iter()
+            .find(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .map(|(_, payload)| block_update_state(payload))
+            .unwrap();
+        assert_eq!(update, stone);
+        assert_eq!(world.get_block_in(dim, 8, -52, 8), Some(stone));
+        let frames = world.handle_inbound_for(&alice, &player_action(3, (8, -52, 8), 2));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(dim, 8, -52, 8), Some(stone));
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, -52, 8), 1, 3));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert_eq!(world.get_block_in(dim, 8, -51, 8), Some(air));
+
+        // 显式注册全禁止区域（allow_plugin_write=true）：玩家仍拒绝，插件可写。
+        world.register_edit_region(edit_region(
+            "arena", dim, (0, -60, 0), (16, -40, 16), false, false, true,
+        ));
+        let frames = world.handle_inbound_for(&alice, &player_action(0, (8, -52, 8), 4));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(dim, 8, -52, 8), Some(stone));
+        let frames = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetBlock {
+                dimension: dim.into(),
+                x: 8,
+                y: -51,
+                z: 8,
+                block: "minecraft:stone".into(),
+            }],
+        );
+        assert_eq!(world.get_block_in(dim, 8, -51, 8), Some(stone));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+
+        // allow_plugin_write=false 区域拒绝插件编辑；vs allow=true 区域最保守优先。
+        world.register_edit_region(edit_region(
+            "no_plugin", dim, (9, -60, 0), (9, -40, 16), false, false, false,
+        ));
+        let _ = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetBlock {
+                dimension: dim.into(),
+                x: 9,
+                y: -51,
+                z: 8,
+                block: "minecraft:stone".into(),
+            }],
+        );
+        assert_eq!(world.get_block_in(dim, 9, -51, 8), Some(air));
+
+        // 同维度同 id 覆盖更新为允许玩家破坏/放置后生效。
+        world.register_edit_region(edit_region(
+            "arena", dim, (0, -60, 0), (16, -40, 16), true, true, true,
+        ));
+        let frames = world.handle_inbound_for(&alice, &player_action(0, (8, -52, 8), 5));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(dim, 8, -52, 8), Some(air));
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, -54, 8), 1, 6));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(dim, 8, -53, 8), Some(stone));
+        // (9,-51,8) 仍受 no_plugin 保护，玩家与插件均不可写。
+        assert_eq!(world.player_can_break(dim, 9, -51, 8), false);
+        assert_eq!(world.plugin_can_write(dim, 9, -51, 8), false);
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn edit_regions_restrict_vanilla_dimension_without_breaking_defaults() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
+        let alice = Uuid::from_u128(312);
+        world.spawn_frames_for(&alice, "Alice");
+        // 注入原版主世界全空气区块（测试用 CoreSdk 无区块引擎）。
+        world
+            .chunks
+            .lock()
+            .unwrap()
+            .entry(OVERWORLD.to_string())
+            .or_default()
+            .insert((0, 0), ChunkData::void(0, 0, world.registry()));
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        // 原版维度默认允许玩家破坏/放置（无区域保护）。
+        assert_eq!(world.set_block_in(OVERWORLD, 8, -52, 8, stone), Some(air));
+        assert_eq!(world.player_can_break(OVERWORLD, 8, -52, 8), true);
+        assert_eq!(world.player_can_place(OVERWORLD, 8, -51, 8), true);
+        let frames = world.handle_inbound_for(&alice, &player_action(0, (8, -52, 8), 1));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -52, 8), Some(air));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, -53, 8), 1, 2));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -52, 8), Some(stone));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+
+        // 原版维度注册 allow=false 区域后拒绝玩家破坏/放置与插件写入。
+        world.register_edit_region(edit_region(
+            "protected", OVERWORLD, (8, -60, 8), (8, -40, 8), false, false, false,
+        ));
+        let frames = world.handle_inbound_for(&alice, &player_action(0, (8, -52, 8), 3));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -52, 8), Some(stone));
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, -53, 8), 1, 4));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -52, 8), Some(stone));
+        let _ = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::BreakBlock {
+                dimension: OVERWORLD.into(),
+                x: 8,
+                y: -52,
+                z: 8,
+            }],
+        );
+        assert_eq!(world.get_block_in(OVERWORLD, 8, -52, 8), Some(stone));
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn custom_dimension_void_chunks_work_without_chunk_source() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        // CoreSdk::default() 的 NoopChunkSource 对任何 generate_chunk_in 均报错。
+        let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
+        let air = u32::from(AIR_STATE_ID);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+
+        // 原版维度仍依赖引擎，失败时不产出区块帧。
+        assert!(world.chunk_in(OVERWORLD, 0, 0).is_err());
+        let alice = Uuid::from_u128(309);
+        let spawn = world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(frame_count(&spawn, PACKET_LEVEL_CHUNK_WITH_LIGHT), 0);
+
+        // 自定义维度即时 void 区块，无需引擎；负 y 场景与出生偏移 chunk 均为空气。
+        let dim = "qexed:test_lobby";
+        assert!(world.chunk_in(dim, 0, -1).is_ok());
+        assert_eq!(world.get_block_in(dim, 0, -52, -24), Some(air));
+        assert_eq!(world.get_block_in(dim, 8, 64, 8), Some(air));
+
+        // 插件 world_set_blocks 编辑可读且维度隔离，主世界仍无缓存。
+        assert_eq!(world.set_block_in(dim, 3, -52, -24, stone), Some(air));
+        assert_eq!(world.get_block_in(dim, 3, -52, -24), Some(stone));
+        assert_eq!(world.get_block_in("qexed:other_lobby", 3, -52, -24), Some(air));
+        assert!(world.chunk_in(OVERWORLD, 0, -1).is_err());
+
+        // 切维度/入服帧不依赖区块引擎，直接下发 void 初始区块。
+        let switch = world.switch_dimension_for(&alice, dim);
+        assert_eq!(frame_count(&switch, PACKET_RESPAWN), 1);
+        assert_eq!(frame_count(&switch, PACKET_LEVEL_CHUNK_WITH_LIGHT), 1);
+        let finished = switch
+            .iter()
+            .find(|(name, _)| *name == PACKET_CHUNK_BATCH_FINISHED)
+            .map(|(_, payload)| payload.as_slice())
+            .unwrap();
+        assert_eq!(finished, &[1]);
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
     fn spawn_frames_tolerate_chunk_generation_failure() {
         let _guard = TEST_LOCK.lock().unwrap();
         let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
@@ -3544,10 +4089,11 @@ message = "正在跳转"
             Some(ExternalEvent::PlayerJoin { .. })
         ));
 
-        // 切维度时若引擎失败同样不 panic，且不会补发 PlayerJoin。
+        // 切维度时若引擎失败同样不 panic，且不会补发 PlayerJoin；
+        // 自定义维度走 void 区块而不依赖引擎，因此仍可下发初始区块。
         let switch = world.switch_dimension_for(&alice, "qexed:chess_lobby");
         assert_eq!(frame_count(&switch, PACKET_RESPAWN), 1);
-        assert_eq!(frame_count(&switch, PACKET_LEVEL_CHUNK_WITH_LIGHT), 0);
+        assert_eq!(frame_count(&switch, PACKET_LEVEL_CHUNK_WITH_LIGHT), 1);
         assert_eq!(events.lock().unwrap().len(), 1);
         external_bridge::clear_test_handler();
     }

@@ -23,6 +23,22 @@ pub struct ChunkData {
 }
 
 impl ChunkData {
+    /// 自定义维度专用纯空气 void 区块：插件通过 `world_set_blocks` 自建场馆，
+    /// 无需 Overworld 地形生成；3 个客户端高度图按全空气打包（长度正确、值为 0）。
+    pub fn void(x: i32, z: i32, registry: &Registry) -> Self {
+        let plains_id = registry.biome_id("minecraft:plains").unwrap_or(42);
+        let mut data = Self {
+            x,
+            z,
+            blocks: vec![AIR_STATE_ID as u32; CHUNK_VOLUME],
+            biomes: vec![plains_id; CHUNK_VOLUME],
+            heightmaps: std::array::from_fn(|_| Vec::new()),
+            dirty: false,
+        };
+        data.recompute_heightmaps();
+        data
+    }
+
     pub fn from_nbt(nbt_bytes: &[u8], registry: &Registry) -> Result<Self, String> {
         let (_, tag) = qexed_nbt::from_slice(nbt_bytes).map_err(|e| e.to_string())?;
         let root = match tag {
@@ -454,5 +470,45 @@ fn palette_string(entry: &Tag) -> Option<String> {
             Some(s)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn void_chunk_is_all_air_with_zero_heightmaps_and_encodes_779() {
+        let registry = Registry::get();
+        let mut chunk = ChunkData::void(3, -4, registry);
+        assert_eq!((chunk.x, chunk.z), (3, -4));
+        assert!(!chunk.dirty);
+        assert_eq!(chunk.blocks.len(), CHUNK_VOLUME);
+        assert_eq!(chunk.biomes.len(), CHUNK_VOLUME);
+        assert!(chunk.blocks.iter().all(|&b| b == AIR_STATE_ID as u32));
+        let plains = registry.biome_id("minecraft:plains").unwrap_or(42);
+        assert!(chunk.biomes.iter().all(|&b| b == plains));
+        let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
+        let expected_len = (256 + (64 / bits as usize) - 1) / (64 / bits as usize);
+        for ordinal in [1usize, 4, 5] {
+            assert_eq!(chunk.heightmaps[ordinal].len(), expected_len);
+            assert!(chunk.heightmaps[ordinal].iter().all(|&w| w == 0));
+        }
+
+        // 779 载荷可生成；NBT 往返保持全空气。
+        let payload = chunk.level_chunk_with_light_payload();
+        assert!(!payload.is_empty());
+        let bytes = chunk.to_nbt_bytes(registry).expect("encode void NBT");
+        let parsed = ChunkData::from_nbt(&bytes, registry).expect("decode void NBT");
+        assert_eq!((parsed.x, parsed.z), (3, -4));
+        assert!(parsed.blocks.iter().all(|&b| b == AIR_STATE_ID as u32));
+        assert!(parsed.biomes.iter().all(|&b| b == plains));
+
+        // 插件编辑后重算高度图并标记 dirty。
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        assert!(chunk.set_block(7, -52, 9, stone));
+        assert!(chunk.dirty);
+        assert_eq!(chunk.block(7, -52, 9), Some(stone));
+        assert!(chunk.heightmaps[1].iter().any(|&w| w != 0));
     }
 }

@@ -9,7 +9,9 @@ use qexed_nbt::to_vec_canonical;
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_sdk_core::CoreSdk;
 use qexed_world::chunk::Chunk;
-use qexed_world::chunk::nbt::{chunk_to_nbt, decode_chunk_blocks};
+use qexed_world::chunk::nbt::{
+    chunk_to_nbt, decode_chunk_biomes, decode_chunk_blocks, decode_chunk_heightmaps,
+};
 use qexed_world::data::VanillaData;
 use qexed_world::density::ParsedDensityFunctions;
 use qexed_world::error::WorldResult;
@@ -240,13 +242,53 @@ fn vanilla_chunk_source_generates_all_three_vanilla_dimensions() {
     assert_eq!(tag_int(&batch_nbt, "DataVersion"), 5141);
     assert_eq!(tag_string(&batch_nbt, "status"), "minecraft:full");
 
-    // 自定义维度（未在原版数据包注册）回退 overworld 生成器，逐字节一致，
-    // 且按请求维度键隔离缓存（不同自定义维度持有独立 World 实例）。
+    // 自定义维度（未在原版数据包注册）生成纯空气 void 区块 NBT，而非 Overworld 地形；
+    // 26.4.1 合法 NBT，且按请求维度键隔离缓存（不构造 `World` 实例）。
     let overworld = source.generate_chunk_in("minecraft:overworld", 0, 0).expect("overworld chunk");
-    let arena = source.generate_chunk_in("acme:arena", 0, 0).expect("custom dimension fallback");
-    assert_eq!(arena, overworld);
-    let lobby = source.generate_chunk_in("qexed:xiangqi_lobby", 0, 0).expect("custom dimension fallback");
-    assert_eq!(lobby, overworld);
+    assert_eq!(overworld, direct_vanilla_nbt_in("minecraft:overworld"));
+    let data = source.vanilla_data().expect("vanilla data");
+    for (dimension, cx, cz) in [("acme:arena", 0, 0), ("qexed:xiangqi_lobby", 1, -2)] {
+        let bytes = source
+            .generate_chunk_in(dimension, cx, cz)
+            .expect("custom void chunk");
+        assert_ne!(bytes, overworld, "{dimension} must not fall back to overworld terrain");
+        let nbt = VanillaChunkSource::decode_chunk_nbt(&bytes).expect("decode void NBT");
+        assert_eq!(tag_int(&nbt, "DataVersion"), 5141);
+        assert_eq!(tag_int(&nbt, "xPos"), cx);
+        assert_eq!(tag_int(&nbt, "zPos"), cz);
+        assert_eq!(tag_string(&nbt, "status"), "minecraft:full");
+        let blocks = decode_chunk_blocks(data, &nbt, -64, 384).expect("decode void blocks");
+        assert!(
+            blocks.iter().all(|&state| state == 0),
+            "{dimension} sections must be all air"
+        );
+        let biomes = decode_chunk_biomes(&nbt, -64, 384).expect("decode void biomes");
+        assert!(
+            biomes.iter().all(|name| name == "minecraft:plains"),
+            "{dimension} biomes must be plains"
+        );
+        let heightmaps = decode_chunk_heightmaps(&nbt, 384).expect("decode void heightmaps");
+        for (name, values) in heightmaps {
+            assert!(
+                values.iter().all(|&v| v == 0),
+                "{dimension} heightmap {name} must be all zero"
+            );
+        }
+    }
+    // 批量生成自定义维度同样返回 void 区块，顺序与请求一致。
+    let batch = source
+        .generate_chunks_in("acme:arena", &[(2, 3), (4, 5)])
+        .expect("batch void chunks");
+    assert_eq!(batch.len(), 2);
+    for (bytes, (cx, cz)) in batch.iter().zip([(2, 3), (4, 5)]) {
+        let nbt = VanillaChunkSource::decode_chunk_nbt(bytes).expect("decode batch void NBT");
+        assert_eq!(tag_int(&nbt, "xPos"), cx);
+        assert_eq!(tag_int(&nbt, "zPos"), cz);
+        let blocks = decode_chunk_blocks(data, &nbt, -64, 384).expect("decode batch void blocks");
+        assert!(blocks.iter().all(|&state| state == 0));
+    }
+    // 非法短名仍报错，不得生成 void 区块。
+    assert!(source.generate_chunk_in("invalid", 0, 0).is_err());
     let cached = source.cached_dimensions();
     assert!(cached.contains(&"minecraft:overworld".to_string()));
     assert!(cached.contains(&"acme:arena".to_string()));
