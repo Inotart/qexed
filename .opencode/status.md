@@ -358,3 +358,6 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 
 ## 模型约束更新（2026-12-27 23:15）
 - 用户明确要求：**不要使用 deepseek v4 pro**。已中断 3 个 `Expert-Worker`（DeepSeek V4 Pro）会话；4 条工作流全面改用 `workbuddy/global:hy4.1-flash#xhigh`（用户此前指定的 global hy4.1-flash XHigh），通过 subagent 的 `model` 参数显式指定，已成功启动并在跑：W-A（ses_d47d08f3affe8xnApNVxDe1AuW）、W-B（ses_d47d05883ffejLDoDgbqn3PB3p）、W-C（ses_d47d0587fffeJWHE4rn9QBI6VC）、W-D（ses_d47d0587dffeaycYwmVbFwouDQ）。后续所有子 Agent 均不得再使用 `workbuddy/deepseek-v4-pro` / Expert-Worker；免费额度恢复后按免费优先策略回退免费模型。
+
+## 模型统一调整（2026-12-28 00:00）
+- 用户要求「子agent 模型统一使用 hy4.1-flash xHigh」；改用 `workbuddy/hy4.1-flash#xhigh`（此前 `global:hy4.1-flash#xhigh` 报 all accounts unavailable），4 条工作流全部重新启动并成功进入后台：W-A ses_d46ddba0fffeFMh87hMOA7040d、W-B ses_d46dd9c7fffewPm91aXPQrnjOB、W-C ses_d46dd7eabffezI77i1ha4uHoE3、W-D ses_d46dd6072ffeWUUN5XKNCoLrNN。绝不使用 deepseek v4 pro。
