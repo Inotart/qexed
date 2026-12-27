@@ -343,3 +343,11 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - PR #52 已合并（merge commit 4948f957a）：真实 PlayWorld 基准 suite `qexed-bench-playworld`（6 场景 chunk-encode/chunk-stream/block-edit-persist/play-tick/entity-sync/external-bridge，计数据分配器/MockPacketSink/MockRemoteService/JSON/strict/PLAYWORLD_BENCH.md）；CI no-println/clippy 全绿。
 - Docker release 真实基线（`--cpus 3`，独立 volume `qexed_r1_docker_target_bench`）：chunk-encode p99 0.619ms/119.75 allocs/55,930B；chunk-stream radius=3 p99 7.748ms、radius=4 p99 20.475ms（generated=749==unique）；block-edit-persist 10000 edits p99 2.514/2.595/2.682ms，写放大 3.46x/13.85x/117.22x（100 chunks 突出，P1 优化目标）；play-tick p20 p99 1.537ms/tps 20；entity-sync e1000 p99 7.078ms/duplicates=0；external-bridge 2ms 延迟 p99 2.196ms/475.9 rpc/s。注意：内存 MockSink/MockRemoteService，不含真实 TCP/子进程 IPC/wasmtime，不等同 5 服真服性能。
 - 下一步：M35 P1 按基线收紧阈值 + 优化写放大（区域文件增量/脏区块合并）、M33 P0-3..P0-5（KV/属性、物品扩展+真实 Title/ActionBar、双向 custom_payload）、T2-B 进程桥增强（fuel/epoch/EventBatch v2/批量 outbox），再进入 T3 JVM 子进程桥 MVP（需用户确认 U1/U2）。
+
+## 长线任务持续执行：4 条并发工作流（2026-12-27 23:00）
+用户明确「你是个长线任务，一直执行，直到结束」；按 M35/M33/T2/T3 路线图默认决策（接受 U1 子进程 JVM 桥、U2 B1→B2→B3 分批/NMS 拒绝）持续推进，不再等待确认：
+- W-A（M33 P0-3/4/5）：`qexed_plugin_api/bridge.rs`、`qexed_play_world/{world,player,codec,external_bridge}.rs`、`v4-compat/src/bridge.rs`；实现命名空间 KV+属性、物品扩展+真实 Title/ActionBar、双向 custom_payload（pyrpc 底座）。
+- W-B（D2 T2-B）：`plugins/v4-compat/src/**`（除 bridge.rs）；wasmtime fuel/epoch、能力门禁、EventBatch v2 兴趣过滤、热重载。
+- W-C（D1 T3-0/T3-1）：新建 `plugins/bukkit-bridge/`、`qexed-bukkit-bridge-tests/`（独立 workspace，零宿主依赖）；子进程 JVM 桥最小 Bukkit API 子集 + Java 测试插件集 + 真实 JVM 子进程往返测试。
+- W-D（M35 P1/M32 P0）：`crates/world/qexed_world/src/region.rs`、`crates/plugin/qexed_bench_plugins/**`；区块 `.mca` 写放大优化（PR #52 实测 100 chunks 117x）+ 基准阈值收紧。
+文件所有权互不重叠；Docker 独立 volume 分流；不触碰 5 服/用户游戏窗口。每批完成审查/Docker 验收/PR 合并后继续下一批。

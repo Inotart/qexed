@@ -380,8 +380,10 @@
 ### T33.2: 第一批 RPG 插件平台能力（战斗/事件链） | status: completed
 - [x] S33.2.1: 扩展 `qexed_plugin_api::bridge` / `qexed_play_world` / `plugins/v4-compat`：完整 PlayerAttack 事件链（目标实体 id/uuid/type、武器、伤害/击退/火焰，插件响应 cancel/damage/knockback/fire_ticks 应用）、受管实体运行时血量与死亡移除广播、BlockBreak/PlayerDeath 事件派发（commit `10e813d73`；`EntityAttackResult` 不提前 return，后续动作保持生效，含回归测试）
 - [x] S33.2.2: 单测（qexed_plugin_api 2、qexed_play_world host_tests 新增攻击/破坏/死亡/后续动作；v4-compat 16 lib/3 wasm）+ 本机 `cargo check --workspace --all-targets` / clippy 0 error；**Docker 验收通过**：`cargo test -p qexed_plugin_api -p qexed_play_world --locked` exit 0（qexed_plugin_api 2 passed、qexed_play_world 各套件通过，独立 volume/`--cpus 4`，未触碰 5 服/桌面）；PR 待创建合并
-### T33.3: RPG 后续批次（P0-2..5 与插件实现） | status: pending
-- [ ] S33.3.1: `MiningSpeed`/`BlockDrops` 宿主挂接、实体/玩家命名空间 KV + 属性模型、物品扩展数据 + 真实 Title/ActionBar、通用双向 custom_payload（pyrpc `floodgate:netease`）+ Docker 测试基线；再按 P1–P3 实现实体 AI/药水/展示实体与各 rpg1 插件
+### T33.3: RPG 后续批次（P0-2..5 与插件实现） | status: in_progress
+- [x] S33.3.1a: `MiningSpeed`/`BlockDrops` 宿主挂接（PR #50 已合并）
+- [ ] S33.3.1b: 实体/玩家命名空间 KV + 属性模型（PDC 等价）、物品扩展数据 + 真实 Title/ActionBar、通用双向 custom_payload（pyrpc `floodgate:netease`）
+- [ ] S33.3.2: 按 `rpg-first-batch-port-spec.md` 实现 rpg1 首批 5 插件等价能力；P1–P3 实体 AI/药水/展示实体与各 rpg1 插件
 
 ## M34: T1 原生动态库插件运行时（runtime = "native"） | status: completed
 ### T34.1: T1 版本化 Native ABI、Loader 与示例/测试 | status: completed
@@ -394,7 +396,7 @@
 ### T35.1: 对标能力矩阵与长期路线图 | status: completed
 - [x] S35.1.1: 对照本地参考源码（`E:\code\pumpkin-sparse`、`E:\code\paper-fork-qyxy\paper`、`E:\code\codes\地下世界服务器\Folia`、`E:\code\qexed-v4-merge`）与 qexed 现状，产出 `.opencode/docs/server-parity-roadmap.md`（283 行/51KB：参考源码可见性、对标框架、qexed 基线、8 组差距矩阵、P0–P4 阶段与量化验收、决策/风险、Top-10 下一步）；结论：差距集中在原版玩法纵深、插件生态（SI-1 57 插件 0 迁移）、并发模型（PlayWorld 全局锁/顺序 Scheduler/无区域所有权）；P0 优先：T1 Native 收口 → Docker+PlayWorld 真实基准 → RPG 战斗链/custom_payload → T31.2 v4 功能取舍 → T3 JVM 桥/T2 路径决策
 ### T35.2: 运行时分层补齐（对标插件完善度） | status: in_progress
-- [ ] S35.2.1: T1 原生 cdylib 插件运行时（M34 T34.1，进行中）：版本化 ABI、NativeLoader、示例、测试、文档
+- [x] S35.2.1: T1 原生 cdylib 插件运行时（PR #49 已合并，设计 §34 + readme 已更新）
 - [x] S35.2.2: T2 WASM 运行时评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：先统一 v4-compat 进程桥增强 + fuel/epoch/能力门禁/EventBatch v2/批量 outbox；门禁触发才做 MIT 宿主 qexed_wasm_core 直载 wasmtime）；T4 脚本/自定义注册表/资源包合并路线已列后续
 - [x] S35.2.3: T3 方案评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：外部子进程 JVM 桥为主 + Rust 等价底座 + Paper 回滚兜底；不做同进程 JNI、不兼容 NMS；B1→B2→B3 分批验收 SI-1；待用户决策 U1/U2 后于 M40 立项实现）
 ### T35.3: 原版玩法与引擎完整度（对标 Paper/Pumpkin） | status: pending
