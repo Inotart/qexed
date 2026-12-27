@@ -27,6 +27,7 @@ pub mod material;
 pub mod math;
 pub mod noise;
 pub mod region;
+mod region_cache;
 pub mod volume;
 
 use std::collections::{BTreeSet, HashMap};

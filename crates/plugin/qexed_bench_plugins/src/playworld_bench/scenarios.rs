@@ -15,6 +15,7 @@ use qexed_play_world::codec::{
 use qexed_play_world::external_bridge;
 use qexed_play_world::{ChunkData, PlayWorld, Registry};
 use qexed_plugin_api::{EventBatch, ExternalAction, ExternalEvent};
+use qexed_world::region::{self, RegionWriteMode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -137,7 +138,7 @@ pub fn chunk_encode(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioRepo
         chunk_count,
         encodes,
         &samples,
-        Some(5.0),
+        Some(2.0),
         invariants_ok,
         counters,
         format!("codec=level_chunk_with_light_payload variants=4 golden={golden_ok}"),
@@ -226,7 +227,7 @@ pub fn chunk_stream(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioRepo
             players,
             steps as u64,
             &step_samples,
-            Some(500.0),
+            Some(50.0),
             invariants_ok,
             counters,
             format!("generated={generated} unique={unique_needed} dedup={dedup_ok} sent_ok={sent_ok}"),
@@ -253,8 +254,33 @@ fn region_dir_bytes(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// 场景②：单方块编辑 → 同步 NBT 编码 + `.mca` 写盘，退出后重载一致性校验。
+const WRITE_AMPLIFICATION_LIMIT: f64 = 2.0;
+
+/// 保护 `qexed_world::region` 的全局写入模式，作用域结束自动恢复并清缓存。
+struct WriteModeGuard(RegionWriteMode);
+
+impl WriteModeGuard {
+    fn enter(mode: RegionWriteMode) -> Self {
+        region::invalidate_all();
+        region::set_write_mode(mode);
+        Self(region::write_mode())
+    }
+}
+
+impl Drop for WriteModeGuard {
+    fn drop(&mut self) {
+        region::set_write_mode(self.0);
+        region::invalidate_all();
+    }
+}
+
+/// 场景②：单方块编辑 → 同步 NBT 编码 + `.mca` 扇区级增量写盘，退出后重载一致性校验。
 pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let _mode_guard = WriteModeGuard::enter(if opt.vanilla {
+        RegionWriteMode::Legacy
+    } else {
+        RegionWriteMode::Cached
+    });
     let dirt = block_state("minecraft:dirt");
     let gravel = block_state("minecraft:gravel");
     let mut reports = Vec::new();
@@ -290,8 +316,9 @@ pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<Scenar
                 .len() as u64;
             let mut samples = Samples::default();
             let mut expected: HashMap<(i32, i32, i32), u32> = HashMap::new();
-            let mut write_bytes_estimate = 0_u64;
             let mut failed_edits = 0_usize;
+            let write_calls_before = region::region_write_calls();
+            let _ = region::reset_region_write_bytes();
             for i in 0..opt.edits {
                 let (cx, cz) = coords[i % chunk_count];
                 // 每区块内按 (x,z,y) 递增枚举唯一下标；单区块容量 16*16*384 = 98304。
@@ -311,9 +338,11 @@ pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<Scenar
                     failed_edits += 1;
                 }
                 expected.insert((x, y, z), state);
-                // `write_chunk` 每次重写整个 region 文件；按该次写入后的 region 文件大小估算写盘字节。
-                write_bytes_estimate += region_dir_bytes(&region_path);
             }
+            // 直接采集 `qexed_world::region` 的真实写盘字节计数（含扇区 + 头表 + 文件扩展）。
+            // PR #52 基线口径为每次编辑后 region 文件大小之和，对应 Legacy 模式。
+            let written_bytes = region::region_write_bytes();
+            let write_calls = region::region_write_calls() - write_calls_before;
             let region_end = region_dir_bytes(&region_path);
             world.on_exit(&uuid);
             drop(world);
@@ -329,12 +358,16 @@ pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<Scenar
                 }
             }
             let reload_ok = mismatches == 0 && !reload_drain.timed_out;
-            let invariants_ok =
-                failed_edits == 0 && reload_ok && expected.len() == opt.edits;
             let logical_bytes = opt.edits as u64 * nbt_bytes_per_chunk;
+            let write_amplification = written_bytes as f64 / logical_bytes.max(1) as f64;
+            let amp_ok = opt.vanilla || write_amplification <= WRITE_AMPLIFICATION_LIMIT;
+            let invariants_ok =
+                failed_edits == 0 && reload_ok && expected.len() == opt.edits && amp_ok;
+            let mode = if opt.vanilla { "vanilla" } else { "cached" };
             let counters = json!({
                 "edits": opt.edits,
                 "chunks": chunk_count,
+                "mode": mode,
                 "failed_edits": failed_edits,
                 "reload_checked": expected.len(),
                 "reload_mismatches": mismatches,
@@ -343,24 +376,28 @@ pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<Scenar
                 "region_bytes_end": region_end,
                 "region_delta_bytes": region_end as i64 - region_start as i64,
                 "nbt_bytes_per_chunk": nbt_bytes_per_chunk,
-                "written_bytes_estimate": write_bytes_estimate,
+                "written_bytes": written_bytes,
+                "written_bytes_estimate": written_bytes,
+                "write_calls": write_calls,
+                "bytes_per_edit": written_bytes as f64 / opt.edits.max(1) as f64,
                 "logical_nbt_bytes": logical_bytes,
-                "write_amplification": write_bytes_estimate as f64 / logical_bytes.max(1) as f64,
+                "write_amplification": write_amplification,
+                "write_amplification_limit": if opt.vanilla { Value::Null } else { json!(WRITE_AMPLIFICATION_LIMIT) },
+                "write_amplification_ok": amp_ok,
             });
             let report = sample_report(
                 "block-edit-persist",
                 opt.edits,
                 opt.edits as u64,
                 &samples,
-                Some(100.0),
+                Some(10.0),
                 invariants_ok,
                 counters,
                 format!(
-                    "chunks={chunk_count} edits={} failed={failed_edits} reload_mismatches={mismatches} amp={:.2}x",
-                    opt.edits,
-                    write_bytes_estimate as f64 / logical_bytes.max(1) as f64
+                    "mode={mode} chunks={chunk_count} edits={} failed={failed_edits} reload_mismatches={mismatches} amp={:.2}x",
+                    opt.edits, write_amplification
                 ),
-                meta_with(base_meta, json!({"edits": opt.edits, "chunks": chunk_count})),
+                meta_with(base_meta, json!({"edits": opt.edits, "chunks": chunk_count, "vanilla": opt.vanilla})),
             );
             Ok(report)
         };
@@ -462,7 +499,7 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
             players,
             ticks,
             &tick_samples,
-            Some(500.0),
+            Some(10.0),
             invariants_ok,
             counters,
             format!("mspt_p99={mspt:.3}ms tps~{tps:.2} frames={} edits={edits}", sink.frames),
@@ -616,7 +653,7 @@ pub fn entity_sync(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioRepor
             entity_count,
             ticks,
             &tick_samples,
-            Some(500.0),
+            Some(20.0),
             invariants_ok,
             counters,
             format!("entities={entity_count} players={players} teleports={} duplicates={duplicates}", sink.count(PACKET_TELEPORT_ENTITY)),
@@ -712,7 +749,7 @@ pub fn external_bridge_bench(opt: &Options, base_meta: &Value) -> Result<Vec<Sce
         "player_on_tick_p99_ms": player_samples.summary().p99_ms,
         "player_on_tick_p999_ms": player_samples.summary().p999_ms,
     });
-    let limit = opt.latency_ms as f64 + 100.0;
+    let limit = opt.latency_ms as f64 + 10.0;
     let report = sample_report(
         "external-bridge",
         players,

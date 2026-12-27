@@ -1,19 +1,78 @@
 //! Anvil region file (`.mca`) read/write.
+//!
+//! 默认通过进程内 `region_cache` 做 4KiB 扇区级增量写入（只更新目标区块的扇区与头表项），
+//! 与原有 `read_chunk` / `region_path` / `roundtrip` API 完全兼容，磁盘格式保持一致。
+//! `RegionWriteMode::Legacy` 保留原整文件重写路径，供 `--vanilla` 对照与故障回退使用。
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use flate2::Compression;
-use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 
 use crate::error::{WorldError, WorldResult};
+use crate::region_cache;
 
-const SECTOR: usize = 4096;
-const HEADER: usize = SECTOR * 2;
+const SECTOR: usize = region_cache::SECTOR;
+const HEADER: usize = region_cache::HEADER;
 
-pub fn region_path(dir: &Path, cx: i32, cz: i32) -> std::path::PathBuf {
+const MODE_CACHED: u8 = 0;
+const MODE_LEGACY: u8 = 1;
+static WRITE_MODE: AtomicU8 = AtomicU8::new(MODE_CACHED);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegionWriteMode {
+    /// 进程内区域缓存 + 扇区级增量写（默认）。
+    Cached,
+    /// 原有整文件重写路径（对照/回退）。
+    Legacy,
+}
+
+pub fn set_write_mode(mode: RegionWriteMode) {
+    WRITE_MODE.store(
+        match mode {
+            RegionWriteMode::Cached => MODE_CACHED,
+            RegionWriteMode::Legacy => MODE_LEGACY,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+pub fn write_mode() -> RegionWriteMode {
+    match WRITE_MODE.load(Ordering::Relaxed) {
+        MODE_LEGACY => RegionWriteMode::Legacy,
+        _ => RegionWriteMode::Cached,
+    }
+}
+
+/// 本进程通过 `region` 写入区域文件的累计字节数（含 `set_len` 扩展与头表更新）。
+pub fn region_write_bytes() -> u64 {
+    region_cache::region_write_bytes()
+}
+
+/// 清零并返回累计写盘字节计数，供基准前后采集。
+pub fn reset_region_write_bytes() -> u64 {
+    region_cache::reset_region_write_bytes()
+}
+
+/// 本进程通过 `region` 发起的区域写入次数。
+pub fn region_write_calls() -> u64 {
+    region_cache::region_write_calls()
+}
+
+/// 丢弃指定区域文件的进程内缓存（外部修改文件或测试重建目录后可显式调用）。
+pub fn invalidate_region(region: &Path) {
+    region_cache::invalidate_region(region);
+}
+
+/// 丢弃全部区域文件缓存。
+pub fn invalidate_all() {
+    region_cache::invalidate_all();
+}
+
+pub fn region_path(dir: &Path, cx: i32, cz: i32) -> PathBuf {
     dir.join(format!("r.{}.{}.mca", cx >> 5, cz >> 5))
 }
 
@@ -32,60 +91,45 @@ fn location(data: &[u8], i: usize) -> (usize, usize) {
 
 /// Reads and decompresses one chunk's NBT payload from a region file.
 pub fn read_chunk(region: &Path, local_x: i32, local_z: i32) -> WorldResult<Option<Vec<u8>>> {
-    if !region.is_file() {
+    let Some(handle) = region_cache::get_region(region, false)? else {
         return Ok(None);
-    }
-    let mut data = Vec::new();
-    File::open(region)?.read_to_end(&mut data)?;
-    let i = index(local_x, local_z);
-    if (i * 4 + 4) > data.len() {
-        return Ok(None);
-    }
-    let (offset, _) = location(&data, i);
-    if offset == 0 {
-        return Ok(None);
-    }
-    let start = offset * SECTOR;
-    if start + 5 > data.len() {
-        return Err(WorldError::Data("region chunk header out of bounds".into()));
-    }
-    let length = u32::from_be_bytes([
-        data[start],
-        data[start + 1],
-        data[start + 2],
-        data[start + 3],
-    ]) as usize;
-    let comp = data[start + 4] & 0x7F;
-    if length == 0 {
-        return Ok(None);
-    }
-    let end = start + 4 + length.min(data.len() - start - 4);
-    let payload = &data[start + 5..end];
-    match comp {
-        1 => Ok(Some(payload.to_vec())),
-        2 => {
-            let mut out = Vec::new();
-            ZlibDecoder::new(payload).read_to_end(&mut out)?;
-            Ok(Some(out))
-        }
-        3 => {
-            let mut out = Vec::new();
-            flate2::read::GzDecoder::new(payload).read_to_end(&mut out)?;
-            Ok(Some(out))
-        }
-        other => Err(WorldError::Data(format!(
-            "unsupported region compression {other}"
-        ))),
-    }
+    };
+    let mut guard = handle
+        .lock()
+        .map_err(|_| WorldError::Data("region file lock poisoned".into()))?;
+    guard.read_chunk(local_x, local_z)
 }
 
 /// Compresses and writes a chunk NBT payload into a region file, growing it as needed.
 pub fn write_chunk(region: &Path, local_x: i32, local_z: i32, nbt: &[u8]) -> WorldResult<()> {
+    // 先压缩并校验大小上限，避免超大区块创建空文件或触碰缓存。
+    let sector_bytes = region_cache::encode_sector_bytes(nbt)?;
+    if write_mode() == RegionWriteMode::Legacy {
+        return write_chunk_legacy(region, local_x, local_z, nbt);
+    }
+    if let Some(parent) = region.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let handle = region_cache::get_region(region, true)?
+        .ok_or_else(|| WorldError::Data("region cache failed to open region".into()))?;
+    let mut guard = handle
+        .lock()
+        .map_err(|_| WorldError::Data("region file lock poisoned".into()))?;
+    guard.write_chunk(index(local_x, local_z), &sector_bytes)
+}
+
+/// 原有整文件重写实现（兼容对照与回退路径）。
+pub fn write_chunk_legacy(
+    region: &Path,
+    local_x: i32,
+    local_z: i32,
+    nbt: &[u8],
+) -> WorldResult<()> {
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(nbt)?;
     let compressed = encoder.finish()?;
     let total = compressed.len() + 1; // 压缩类型字节 + zlib 载荷
-    let sectors_needed = (total + 4 + SECTOR - 1) / SECTOR;
+    let sectors_needed = (total + 4).div_ceil(SECTOR);
     if sectors_needed > 255 {
         return Err(WorldError::Data("chunk too large for region".into()));
     }
@@ -96,6 +140,7 @@ pub fn write_chunk(region: &Path, local_x: i32, local_z: i32, nbt: &[u8]) -> Wor
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(region)?;
     let file_len = file.metadata()?.len() as usize;
     let data_len = file_len.max(HEADER);
@@ -140,6 +185,8 @@ pub fn write_chunk(region: &Path, local_x: i32, local_z: i32, nbt: &[u8]) -> Wor
     file.set_len(data.len() as u64)?;
     file.write_all(&data)?;
     file.flush()?;
+    region_cache::invalidate_region(region);
+    region_cache::record_write_bytes(data.len() as u64);
     Ok(())
 }
 

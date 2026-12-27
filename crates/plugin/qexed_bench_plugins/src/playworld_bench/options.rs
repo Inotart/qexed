@@ -22,6 +22,7 @@ pub struct Options {
     pub view_radius_set: bool,
     pub latency_ms: u64,
     pub error_every: u64,
+    pub vanilla: bool,
     pub json: bool,
     pub strict: bool,
     pub out: Option<String>,
@@ -61,6 +62,7 @@ impl Options {
             view_radius_set: false,
             latency_ms: 0,
             error_every: 0,
+            vanilla: false,
             json: false,
             strict: false,
             out: None,
@@ -112,6 +114,7 @@ impl Options {
                 }
                 "--latency-ms" => options.latency_ms = value(&args, &mut i, arg, parse_u64),
                 "--error-every" => options.error_every = value(&args, &mut i, arg, parse_u64),
+                "--vanilla" => options.vanilla = true,
                 "--out" => {
                     i += 1;
                     options.out = Some(args.get(i).cloned().unwrap_or_else(|| {

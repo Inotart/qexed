@@ -25,6 +25,7 @@ fn opts() -> Options {
         view_radius_set: true,
         latency_ms: 0,
         error_every: 0,
+        vanilla: false,
         json: true,
         strict: true,
         out: None,

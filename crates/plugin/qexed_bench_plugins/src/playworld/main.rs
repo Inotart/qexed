@@ -14,6 +14,7 @@
 //!   --view-radius N      视距（chunk-stream 默认 3；其余默认 0）
 //!   --latency-ms N       mock 外部桥注入延迟（默认 0）
 //!   --error-every N      每 N 次 RPC 注入一次错误（默认 0，不注入）
+//!   --vanilla            block-edit-persist 使用原整文件重写路径做对照（跳过写放大门禁）
 //!   --strict             计数/行为不变量硬断言 + 宽松 smoke 时间门禁
 //!   --json               单行 JSON 输出（可配合 --out 落盘）
 //!   --out PATH           写入 JSON 行到指定文件
