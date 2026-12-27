@@ -310,3 +310,15 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - 实机：release `qexed_server.exe`（29,008,896B，17:08，含 t31_6 修复）已部署 5 服（lobby pid 27260、rpg1 54048、dungeon 66252、contract 36408、bossgame 61536、proxy 116596；sv1/sv2 paper 15268/87912）；26.1 GUI 经 Velocity `/xiangqi` 实测 32 棋子实体与 `config/plugins/xiangqi/config.toml` 一致：将=villager、士=wandering_trader、象=llama、马=horse、车=cow、炮=goat、兵=pig；证据截图 `E:\浅屿闲游\test_reports\2026-11-27\shots\mc_xiangqi_fixed_entities.png`、`mc_xiangqi_fixed_entities_zoom.jpg`（用户此前截图 `mc_xiangqi_void_before_break.png` 对照错误实体）。
 - 用户新增要求：后续测试一律在 Docker 中执行，禁止影响用户打游戏（不得停/启 5 服、不得操控用户客户端窗口）。Commander 自启 probe GUI 客户端（pid 22752）已终止；5 服未再重启，保持运行。
 - PR #46（clippy disallowed-macros + 编辑器配置）已合并（1dd2c3ab5）；PR #47 已合并（9653d8854）；upstream/r1 与本地对齐。
+
+## M33 T33.2 第一批（RPG 战斗/事件链）实现与审查（2026-12-27）
+- 已完成代码（未提交，待 Docker 验收 + PR）：`crates/plugin/qexed_plugin_api/src/bridge.rs`（`ExternalEvent::PlayerAttack` 扩展目标实体 id/uuid/player、weapon、damage/knockback/fire_ticks + 新 `ExternalAction::EntityAttackResult`，带旧 JSON 兼容测试）、`plugins/v4-compat/src/bridge.rs`（完整构造 `PlayerAttackQuery` 并回传 `EntityAttackResult`，新增单测）、`crates/status/qexed_play_world/src/world.rs`（`EntityRecord.health=20.0`；`EntityAttackResult` 扣血/归零移除并广播 `remove_entities`；`handle_attack_for` 先派发完整 `PlayerAttack` 再保留 `NpcInteract(attack)`；`apply_break` 返回 `BlockBreak` 事件并在释放 `players` 锁后派发；`prepare_survival_sync` 生成 `PlayerDeath` 并在锁外派发，覆盖 on_tick/移动摔落/DamagePlayer//kill；host_tests 注入测试）。
+- 子 Agent 自测：`cargo test -p qexed_plugin_api -p qexed_play_world` 54 passed；`cargo check --workspace --all-targets` 0 error；clippy 0 error；v4-compat `cargo test --lib` 16 passed/5 ignored、`--test wasm_plugins` 3 passed。
+- 复审发现：`apply_external_actions` 的 `EntityAttackResult` 分支 `return` 会中止后续 actions（cancel/找不到实体时），已发回同一子 Agent 修复并补测试（cancel→后续 SystemMessage 生效；攻击后 SystemMessage；SetBlock+攻击+SystemMessage 不丢动作）。
+- 已知限制（第一批范围）：knockback/fire_ticks 仅字段透传不落地（受管实体无速度/燃烧状态）；实体受击/死亡动画与 EntityDeath 掉落留给 P1；玩家/原版生物攻击（无受管实体匹配）暂不派发；v4-compat `SpawnProjectile`/`SendBedrockForm` 仍丢弃。
+- 路线图文档：`.opencode/docs/rpg-plugin-capabilities.md`（46 jar/43 自研；G1–G10 能力差距；P0–P3；第一批 5 项：PlayerAttack+实体血量/死亡、BlockBreak/PlayerDeath+MiningSpeed/BlockDrops、KV+属性、物品组件+Title/ActionBar、双向 custom_payload+Docker 基线；pyrpc `floodgate:netease` MessagePack+zlib 通道为客户端 HUD/名牌/任务等观感的关键）。
+
+## M33 T33.2 Docker 验收（2026-12-27）
+- Docker 验收通过：`docker run --rm --cpus 4 -v E:/code/qexed_r1:/workspace:ro -v qexed_r1_docker_target:/target -v qexed_r1_docker_cargo:/root/.cargo/registry -e CARGO_TARGET_DIR=/target <vsc-qexed_r1 镜像> cargo test -p qexed_plugin_api -p qexed_play_world --locked` → exit 0；qexed_plugin_api bridge 2 passed；qexed_play_world host_tests 3 passed 等各套件全部通过（不触碰 5 服/桌面）。
+- 代码 commit `10e813d73`（feat: route RPG combat events through v4 bridge）已推 origin/r1；本文档随 RPG 第一批 PR 提交（代码/文档分离提交）。
+- 下一阶段按用户指令：完善 T1 原生动态库插件运行时（M34，见 todo）。

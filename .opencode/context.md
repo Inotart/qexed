@@ -361,3 +361,14 @@
 - 实体修复完成并合并：PR #47（https://github.com/qexed/qexed/pull/47，merge commit 9653d8854），本地/upstream r1 对齐；PR #46（clippy disallowed-macros + VSCode/Zed 配置）已合并（1dd2c3ab5）。
 - 5 服保持运行最新 release（29,008,896B，17:08）；实机 `/xiangqi` 实体正确；不要停/重启 5 服或操作用户游戏客户端——用户要求后续测试在 Docker 执行（镜像 `vsc-qexed_r1`，独立 target/cargo volume，`--cpus 4`）。
 - 剩余：763 及以下旧协议实体包未投影（ProtocolStepLegacyPlay 白名单只 login/player_position/custom_payload）；M31 T31.2 v4 功能矩阵、S30.4.2 Paper 插件桥、SI-1/SI-3 阻塞仍待处理。
+
+## 上下文检查点 #16（2026-12-27 18:00）
+- 用户新要求：“我们把自己的rpg服的插件能力先实现吧”。方向：不追完整原版生存/MC 通用 API，优先实现浅屿闲游 rpg1 服自研插件（`E:\浅屿闲游\源码`：entity_level/entity_model/hudinfo/level_stats/nameplate/money/task/guild/QexedStory/QexedScene/QexedInstance/QexedSpawner/QexedVending/QexedElement/QexedDaoshi/QexedHolyGuard/QexedWraith/QexedSoulBanner/QexedRpgEncounter 等 Java 插件的功能）在 qexed 原生体系下的服务端插件能力（参考 `E:\code\qexed-v4-merge\crates\qexed\src` 的 v4 实现：entities/manager、play/gameplay、plugins、placeholders、scoreboard、permissions 等；r1 的 `v4-compat` 已定义/调度大部分 v4 PluginEvent/查询，但 `qexed_play_world` 只派发 12 类 ExternalEvent、ExternalAction 映射不全）。
+- 关键事实：rpg1 原服有 46 个 Paper 插件（自研 Qexed* + LuckPerms/Dominion/floodgate 等）；`E:\浅屿闲游\源码` 有全部自研插件 Java 源码；`E:\code\qexed-v4-merge`（v6 worktree 的 v4 分支）有完整 v4 服务端功能（entities/manager 8k+ 行、play/gameplay 18k+ 行、world 49k+ 行、placeholders/plugins/scoreboard/permissions 等）；r1 目标逐步移植/实现 RPG 插件所需能力。
+- 假设：不实现 Bukkit/Paper JVM 桥（SI-1），优先补齐 qexed 宿主/插件 API 能力与 v4 协议（ExternalEvent/Action + v4-compat 对接），后续按 rpg1 插件优先级用 qexed 原生插件实现；测试一律 Docker 或纯 cargo（禁止停/启 5 服、禁止操控用户游戏客户端窗口；用户当前可能在玩游戏）。
+- 用户要求在 Docker 中测试：已建 volume `qexed_r1_docker_target` / `qexed_r1_docker_cargo`，镜像 `vsc-qexed_r1-...:latest`；不触碰 5 服。
+
+## 上下文检查点 #17（2026-12-27 18:20）
+- RPG 第一批（S33.2）实现完成并通过 Docker 验收（exit 0）；代码 10e813d73 + docs 提交创建 PR。
+- 新指令：用户要求「T1 请完善」→ 已建 M34/T34.1：实现 `runtime="native"` 原生 cdylib 插件运行时（`qexed_native_abi` ABI v1 + `qexed_plugin::native` loader/NativePlugin + `qexed_native_example` cdylib 示例 + 集成测试 + 文档），保持默认行为与 5 服不受影响；所有编译/测试优先在 Docker（独立 target/cargo volume，`--cpus 4`），不触碰 5 服/用户游戏窗口。
+- 设计要点：版本化 C ABI（`NATIVE_ABI_VERSION=1`；导出 abi_version/describe/create/register/enable/disable/unload/destroy，可选 tick/call/entity_tick_batch/generate_chunk；Host API log/config_read/config_write/call_service/register_command/register_tick），`NativeLoader` 默认注册（PluginManager::new 与 ProcessLoader 并列），校验 abi/id、不 dlclose（进程级缓存/泄漏策略）、能力（fs.read/write）与路径安全检查、可选 ChunkSource/RemoteService/tick 集成与 PluginBudget 记录。
