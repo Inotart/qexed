@@ -12,9 +12,11 @@ pub mod codec;
 pub mod commands;
 pub mod dimension;
 pub mod hooks;
+pub mod menus;
 pub mod nbt_chunk;
 pub mod player;
 pub mod registry;
+pub mod external_bridge;
 pub mod world;
 
 pub use dimension::{OVERWORLD, THE_END, THE_NETHER};

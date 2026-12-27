@@ -42,6 +42,24 @@ Workspace 成员按目录分组（`crates/*/*`）：
 | `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包定义；协议测试库与 CLI（`headless_client/` 为 VanillaGradle Java 工程） |
 | `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
 
+## v4 示例插件
+
+29 个 v4 示例/玩法插件与 `qexed_plugin_sdk`、`qexed_plugin_api` 已迁至独立仓库
+<https://github.com/qexed/qexed-example-demo-plugins>。其中 `qexed_plugin_sdk` 与 `qexed_plugin_api`
+以 MIT 许可发布，其余插件按该仓库默认 MITNC 1.1 许可。
+
+构建 29 个 WASM 插件：
+
+```powershell
+git clone https://github.com/qexed/qexed-example-demo-plugins.git
+cd qexed-example-demo-plugins
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown
+```
+
+`plugins/v4-compat` 测试通过环境变量 `QEXED_V4_WASM_DIR` 指向上述仓库的
+`target/wasm32-unknown-unknown/release`；未设置且本地缺少 29 个 `.wasm` 时相关测试会优雅跳过。
+
 ## 日志规范（禁止 `println!` / `print!`）
 
 项目内禁止使用 `println!` / `print!`，由 `crates/log/qexed_log/tests/no_print_macros.rs` 随

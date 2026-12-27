@@ -116,6 +116,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         report.failures.len()
     );
 
+    // 中性外部事件桥接（opt-in）：仅当 `<QEXED_ROOT>/plugins/` 下的进程插件
+    // 声明提供 `qexed.play.events` 服务时启用；服务端本体不含任何具体插件实现或依赖。
+    let external_bridge_active = qexed_play_plugin::install_external_bridge(&manager.core());
+    if external_bridge_active {
+        log::info!("qexed_server external event bridge active");
+    }
+
     // 钩子聚合表：既交给 Door，也供 RCON 查询在线玩家。
     let hook_registry = manager.hooks();
     let hooks: Arc<dyn ConnectionHooks> = Arc::new(hook_registry.clone());

@@ -1,0 +1,1037 @@
+//! 独立进程插件中的 v4 WASM 事件桥接。
+//!
+//! 把宿主的 [`ExternalEvent`] 批量翻译成 v4 `PluginEvent` 查询，再把插件返回的
+//! `PlayerAction` 与世界编辑/实体控制请求翻译成 [`ExternalAction`] 由宿主 PlayWorld 落地。
+//! 本 crate 是完全隔离的 GPL 插件，不进入 qexed 服务端本体的依赖图。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use log::{debug, info};
+use qexed_packet::net_types::GameProfile;
+use qexed_plugin_api::{
+    ActionBatch, BlockDropPosition, BlockStepPosition, EventBatch, ExternalAction, ExternalEvent,
+    ExternalPlayer, ItemStackPayload, NpcEntityPayload, NpcMutationOp, PlayerAction,
+    PlayerAttackQuery, PlayerClientPayload, PlayerInputState, PluginCommandResponse,
+};
+
+use crate::players::{EntityPosition, OnlinePlayer, player_input_state, player_payload_owned};
+use crate::plugins::host::{EntityControlService, PathfindingService, WorldEditService};
+use crate::plugins::{PlayerBlockHitPayload, PluginManager};
+
+/// 处理宿主批量事件帧（`OP_CALL "dispatch"`）。
+pub fn dispatch_bytes(manager: &Arc<PluginManager>, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let batch = EventBatch::from_json(payload)?;
+    let host = V4BridgeHost::new(manager.clone());
+    let actions = host.dispatch_batch(batch.events);
+    Ok(ActionBatch { actions }.to_json())
+}
+
+/// 初始化并报告已加载的 v4 WASM 插件数量。
+///
+/// 世界编辑/实体控制服务必须在 `ensure_initialized` 之前安装，才能捕获插件
+/// `qexed_plugin_init` 阶段注册的编辑区域与大厅方块；这些动作在首次事件批次
+/// 开头连同 NPC 清单一起 drain 给宿主。
+pub fn install(manager: Arc<PluginManager>) -> bool {
+    let state = manager.bridge_state();
+    manager.set_world_edit_service(Arc::new(WorldEditBridge {
+        state: state.clone(),
+    }));
+    manager.set_entity_control_service(Arc::new(EntityControlBridge {
+        state: state.clone(),
+    }));
+    manager.set_pathfinding_service(Arc::new(PathfindingBridge));
+    manager.ensure_initialized("zh-CN");
+    let count = manager.plugin_count();
+    if count == 0 {
+        debug!("[qexed_v4_compat] no wasm plugins found, bridge inactive");
+        return false;
+    }
+    for operation in manager.query_npc_mutations("startup") {
+        match operation {
+            NpcMutationOp::Upsert { npc } => {
+                let events = (
+                    npc.main_hand_event.clone(),
+                    npc.off_hand_event.clone(),
+                    npc.attack_event.clone(),
+                );
+                state.track_entity(
+                    &npc.key,
+                    &npc.dimension,
+                    npc.x,
+                    npc.y,
+                    npc.z,
+                    npc.yaw,
+                    npc.pitch,
+                );
+                state.push(ExternalAction::EntityUpsert {
+                    key: npc.key,
+                    dimension: npc.dimension,
+                    entity_type: npc.entity_type,
+                    x: npc.x,
+                    y: npc.y,
+                    z: npc.z,
+                    yaw: npc.yaw,
+                    pitch: npc.pitch,
+                    display_name: npc.display_name,
+                    main_hand_event: events.0,
+                    off_hand_event: events.1,
+                    attack_event: events.2,
+                });
+            }
+            NpcMutationOp::Remove { key } => {
+                if state.untrack_entity(&key) {
+                    state.push(ExternalAction::EntityRemove { key });
+                }
+            }
+        }
+    }
+    info!(
+        "[qexed_v4_compat] loaded {count} wasm plugins: {:?}",
+        manager.plugin_summaries()
+    );
+    true
+}
+
+/// 跨批次持久化的桥接状态：插件初始化/配置重载阶段产生的世界编辑与实体动作
+/// 不会在下一次 `init` 覆盖服务时丢失，由宿主在每批事件前后 drain。
+#[derive(Debug, Default)]
+pub struct BridgeState {
+    pending: Mutex<Vec<ExternalAction>>,
+    tracked_entities: Mutex<HashMap<String, TrackedEntity>>,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedEntity {
+    dimension: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+}
+
+impl BridgeState {
+    pub fn push(&self, action: ExternalAction) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.push(action);
+        }
+    }
+
+    pub fn take_pending(&self) -> Vec<ExternalAction> {
+        self.pending
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default()
+    }
+
+    fn track_entity(
+        &self,
+        key: &str,
+        dimension: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) {
+        if let Ok(mut entities) = self.tracked_entities.lock() {
+            entities.insert(
+                key.to_string(),
+                TrackedEntity {
+                    dimension: dimension.to_string(),
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    pitch,
+                },
+            );
+        }
+    }
+
+    fn untrack_entity(&self, key: &str) -> bool {
+        self.tracked_entities
+            .lock()
+            .map(|mut entities| entities.remove(key).is_some())
+            .unwrap_or(false)
+    }
+
+    fn move_entity(
+        &self,
+        key: &str,
+        dimension: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) -> bool {
+        let Ok(mut entities) = self.tracked_entities.lock() else {
+            return false;
+        };
+        let Some(entity) = entities.get_mut(key) else {
+            return false;
+        };
+        entity.dimension = dimension.to_string();
+        entity.x = x;
+        entity.y = y;
+        entity.z = z;
+        entity.yaw = yaw;
+        entity.pitch = pitch;
+        true
+    }
+}
+
+pub struct V4BridgeHost {
+    manager: Arc<PluginManager>,
+}
+
+impl V4BridgeHost {
+    pub fn new(manager: Arc<PluginManager>) -> Self {
+        Self { manager }
+    }
+
+    /// 批量派发事件；世界编辑/实体动作与插件动作一起返回给宿主统一落地。
+    pub fn dispatch_batch(&self, events: Vec<ExternalEvent>) -> Vec<ExternalAction> {
+        let state = self.manager.bridge_state();
+        let mut actions = state.take_pending();
+        let bridge = V4Bridge {
+            manager: self.manager.clone(),
+        };
+        for event in events {
+            actions.extend(bridge.handle(&event));
+        }
+        actions.extend(state.take_pending());
+        actions
+    }
+}
+
+fn online(player: &ExternalPlayer) -> OnlinePlayer {
+    OnlinePlayer {
+        profile: GameProfile {
+            uuid: uuid::Uuid::parse_str(&player.uuid).unwrap_or_default(),
+            username: player.username.clone(),
+            properties: Vec::new(),
+        },
+        entity_id: player.entity_id,
+        game_mode: player.game_mode,
+        position: EntityPosition {
+            x: player.x,
+            y: player.y,
+            z: player.z,
+            yaw: player.yaw,
+            pitch: player.pitch,
+            on_ground: player.on_ground,
+        },
+        dimension: player.dimension.clone(),
+        language: player.language.clone(),
+    }
+}
+
+fn empty_input() -> PlayerInputState {
+    player_input_state(0)
+}
+
+fn empty_client() -> PlayerClientPayload {
+    PlayerClientPayload::default()
+}
+
+fn empty_item() -> ItemStackPayload {
+    ItemStackPayload {
+        item_id: 0,
+        item_name: String::new(),
+        display_name: String::new(),
+        count: 0,
+        damage: 0,
+        max_damage: 0,
+        enchantments: Vec::new(),
+        plugin_enchantments: Vec::new(),
+    }
+}
+
+fn actions_from(response: PluginCommandResponse) -> Vec<ExternalAction> {
+    response
+        .actions
+        .into_iter()
+        .filter_map(|action| match action {
+            PlayerAction::SystemMessage { text, translate, .. } => {
+                let message = if text.trim().is_empty() {
+                    translate
+                } else {
+                    text
+                };
+                (!message.trim().is_empty()).then(|| ExternalAction::SystemMessage(message))
+            }
+            PlayerAction::Teleport {
+                dimension,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            } => Some(ExternalAction::Teleport {
+                dimension,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            }),
+            PlayerAction::Transfer {
+                host,
+                port,
+                message,
+            } => Some(ExternalAction::Transfer {
+                host,
+                port,
+                message,
+            }),
+            PlayerAction::ProxyConnect { server, message } => {
+                Some(ExternalAction::ProxyConnect { server, message })
+            }
+            PlayerAction::OpenMenu { menu } => Some(ExternalAction::OpenMenu(menu)),
+            PlayerAction::GiveItem {
+                item,
+                count,
+                name,
+                lore,
+                ..
+            } => Some(ExternalAction::GiveItem {
+                item,
+                count,
+                name,
+                lore,
+            }),
+            PlayerAction::ResetInventory { .. } => Some(ExternalAction::ResetInventory),
+            PlayerAction::SetPlayersVisible { visible } => {
+                Some(ExternalAction::SetPlayersVisible { visible })
+            }
+            PlayerAction::Velocity { x, y, z, additive } => Some(ExternalAction::Velocity {
+                x,
+                y,
+                z,
+                additive,
+            }),
+            PlayerAction::DamagePlayer { amount, .. } => Some(ExternalAction::DamagePlayer(amount)),
+            PlayerAction::BossBar {
+                id,
+                title,
+                progress,
+                color,
+                overlay,
+            } => Some(ExternalAction::BossBar {
+                id,
+                title,
+                progress,
+                color,
+                overlay,
+            }),
+            PlayerAction::RemoveBossBar { id } => Some(ExternalAction::RemoveBossBar { id }),
+            PlayerAction::SpawnProjectile { .. } | PlayerAction::SendBedrockForm { .. } => None,
+        })
+        .collect()
+}
+
+struct V4Bridge {
+    manager: Arc<PluginManager>,
+}
+
+impl V4Bridge {
+    /// 对齐 v4 顺序：插件调用期间产生的世界编辑/实体动作（`pending`）先于
+    /// 该插件返回的 `PlayerAction` 落地（例如先铺棋盘再传送）。
+    fn handle(&self, event: &ExternalEvent) -> Vec<ExternalAction> {
+        let actions = self.handle_inner(event);
+        let mut pending = self.manager.bridge_state().take_pending();
+        pending.extend(actions);
+        pending
+    }
+
+    fn handle_inner(&self, event: &ExternalEvent) -> Vec<ExternalAction> {
+        match event {
+            ExternalEvent::PlayerJoin { player } => {
+                self.manager.emit_player_join(&online(player));
+                let mut actions = Vec::new();
+                for command in self.manager.plugin_commands() {
+                    actions.push(ExternalAction::SystemMessage(format!(
+                        "插件命令: /{}",
+                        command.name
+                    )));
+                }
+                actions
+            }
+            ExternalEvent::PlayerLeave { player } => {
+                self.manager.emit_player_leave(&online(player));
+                Vec::new()
+            }
+            ExternalEvent::PlayerTick { tick, player } => {
+                actions_from(self.manager.handle_player_tick(&online(player), *tick))
+            }
+            ExternalEvent::PlayerMove {
+                player,
+                previous,
+                block_name: _,
+            } => {
+                let current = online(player);
+                let previous_position = EntityPosition {
+                    x: previous.x,
+                    y: previous.y,
+                    z: previous.z,
+                    yaw: previous.yaw,
+                    pitch: previous.pitch,
+                    on_ground: previous.on_ground,
+                };
+                actions_from(
+                    self.manager
+                        .handle_player_move(&current, previous_position),
+                )
+            }
+            ExternalEvent::BlockStep {
+                player,
+                x,
+                y,
+                z,
+                block_state,
+                block_name,
+            } => {
+                let current = online(player);
+                actions_from(self.manager.handle_player_block_step(
+                    &current,
+                    *block_state as i32,
+                    block_name.clone(),
+                    BlockStepPosition {
+                        x: *x,
+                        y: *y,
+                        z: *z,
+                    },
+                ))
+            }
+            ExternalEvent::UseItemOn {
+                player,
+                x,
+                y,
+                z,
+                block_state,
+                block_name,
+                hand,
+                sequence,
+            } => {
+                let current = online(player);
+                actions_from(self.manager.handle_player_block_interact(
+                    &current,
+                    *block_state as i32,
+                    block_name.clone(),
+                    BlockDropPosition {
+                        x: *x,
+                        y: *y,
+                        z: *z,
+                    },
+                    hand.clone(),
+                    PlayerBlockHitPayload {
+                        sequence: *sequence,
+                        ..Default::default()
+                    },
+                    empty_input(),
+                    empty_client(),
+                ))
+            }
+            ExternalEvent::Chat { player, message } => {
+                let current = online(player);
+                let mut actions = Vec::new();
+                if message.starts_with('/') {
+                    actions
+                        .extend(self.dispatch_command(&current, message.trim_start_matches('/')));
+                }
+                actions
+            }
+            ExternalEvent::Command { player, command } => {
+                let current = online(player);
+                self.dispatch_command(&current, command.trim_start_matches('/'))
+            }
+            ExternalEvent::BlockBreak {
+                player,
+                x,
+                y,
+                z,
+                block_state,
+                block_name,
+            }
+            | ExternalEvent::BlockPlace {
+                player,
+                x,
+                y,
+                z,
+                block_state,
+                block_name,
+            } => {
+                let current = online(player);
+                actions_from(self.manager.handle_player_block_interact(
+                    &current,
+                    *block_state as i32,
+                    block_name.clone(),
+                    BlockDropPosition {
+                        x: *x,
+                        y: *y,
+                        z: *z,
+                    },
+                    "main_hand".to_string(),
+                    PlayerBlockHitPayload::default(),
+                    empty_input(),
+                    empty_client(),
+                ))
+            }
+            ExternalEvent::NpcInteract {
+                player,
+                key,
+                entity_id,
+                dimension,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+                action,
+                hand,
+                configured_event,
+            } => {
+                let current = online(player);
+                actions_from(self.manager.handle_npc_interact(
+                    &current,
+                    NpcEntityPayload {
+                        key: key.clone(),
+                        entity_id: *entity_id,
+                        dimension: dimension.clone(),
+                        x: *x,
+                        y: *y,
+                        z: *z,
+                        yaw: *yaw,
+                        pitch: *pitch,
+                    },
+                    action,
+                    hand,
+                    configured_event,
+                ))
+            }
+            ExternalEvent::ContainerClick {
+                player,
+                slot,
+                button,
+            } => {
+                let current = online(player);
+                let _ = (slot, button);
+                self.manager
+                    .emit_click_detected(&current, "container_click".to_string(), 1, 500);
+                Vec::new()
+            }
+            ExternalEvent::ContainerClose { .. } => Vec::new(),
+            ExternalEvent::PlayerDeath { player, cause } => {
+                let response = self.manager.handle_player_death(&online(player), cause.clone(), 0);
+                if response.cancel {
+                    Vec::new()
+                } else if !response.message.trim().is_empty() {
+                    vec![ExternalAction::SystemMessage(response.message)]
+                } else {
+                    Vec::new()
+                }
+            }
+            ExternalEvent::PlayerAttack { player, target } => {
+                let current = online(player);
+                let response = self.manager.apply_player_attack(PlayerAttackQuery {
+                    player: player_payload_owned(&current),
+                    dimension: current.dimension.clone(),
+                    position: crate::players::player_position_payload(current.position),
+                    target_entity_id: 0,
+                    target_uuid: [0; 16],
+                    target_player: None,
+                    target_type: target.clone(),
+                    weapon: empty_item(),
+                    damage: 1.0,
+                    knockback: 0.0,
+                    fire_ticks: 0,
+                });
+                actions_from(PluginCommandResponse {
+                    handled: !response.actions.is_empty(),
+                    actions: response.actions,
+                })
+            }
+        }
+    }
+
+    fn dispatch_command(&self, player: &OnlinePlayer, line: &str) -> Vec<ExternalAction> {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or_default().trim();
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let argument = parts.next().unwrap_or_default().trim().to_string();
+        let mut matched = false;
+        let mut actions = Vec::new();
+        for definition in self.manager.plugin_commands() {
+            if definition.name == name {
+                matched = true;
+                let response = self.manager.execute_command(player, &definition.name, &argument);
+                actions.extend(actions_from(response));
+            }
+        }
+        if !matched {
+            let response = self.manager.execute_command(player, name, &argument);
+            actions.extend(actions_from(response));
+        }
+        actions
+    }
+}
+
+/// 世界编辑服务：把 WASM 插件的方块编辑收集为宿主可执行动作，避免跨进程反向调用。
+#[derive(Debug)]
+struct WorldEditBridge {
+    state: Arc<BridgeState>,
+}
+
+impl WorldEditService for WorldEditBridge {
+    fn set_block(&self, query: &str) -> i32 {
+        let mut parts = query.split_whitespace();
+        let Some((dimension, x, y, z, block)) = (|| {
+            Some((
+                parts.next()?,
+                parts.next()?.parse::<i32>().ok()?,
+                parts.next()?.parse::<i32>().ok()?,
+                parts.next()?.parse::<i32>().ok()?,
+                parts.next()?,
+            ))
+        })() else {
+            return -1;
+        };
+        self.state.push(ExternalAction::SetBlock {
+            dimension: dimension.to_string(),
+            x,
+            y,
+            z,
+            block: block.to_string(),
+        });
+        0
+    }
+
+    fn set_blocks(&self, query: &str) -> i32 {
+        for line in query.lines() {
+            if !line.trim().is_empty() && self.set_block(line) != 0 {
+                return -1;
+            }
+        }
+        0
+    }
+
+    fn break_block(&self, query: &str) -> i32 {
+        let mut parts = query.split_whitespace();
+        let Some((dimension, x, y, z)) = (|| {
+            Some((
+                parts.next()?,
+                parts.next()?.parse::<i32>().ok()?,
+                parts.next()?.parse::<i32>().ok()?,
+                parts.next()?.parse::<i32>().ok()?,
+            ))
+        })() else {
+            return -1;
+        };
+        self.state.push(ExternalAction::BreakBlock {
+            dimension: dimension.to_string(),
+            x,
+            y,
+            z,
+        });
+        0
+    }
+
+    fn register_region(&self, query: &str) -> i32 {
+        let fields: Vec<&str> = query.split_whitespace().collect();
+        if fields.len() < 12 {
+            return -1;
+        }
+        let id = fields[0];
+        let dimension = fields[1];
+        if id.is_empty() || dimension.is_empty() {
+            return -1;
+        }
+        let Ok(min_x) = fields[2].parse::<i32>() else { return -1 };
+        let Ok(max_x) = fields[3].parse::<i32>() else { return -1 };
+        let Ok(min_y) = fields[4].parse::<i32>() else { return -1 };
+        let Ok(max_y) = fields[5].parse::<i32>() else { return -1 };
+        let Ok(min_z) = fields[6].parse::<i32>() else { return -1 };
+        let Ok(max_z) = fields[7].parse::<i32>() else { return -1 };
+        if min_x > max_x || min_y > max_y || min_z > max_z {
+            return -1;
+        }
+        0
+    }
+}
+
+/// 实体控制服务：解析 SDK 查询字符串（版本 + 制表符分隔字段），转为宿主实体动作。
+#[derive(Debug)]
+struct EntityControlBridge {
+    state: Arc<BridgeState>,
+}
+
+impl EntityControlBridge {
+    fn handle_upsert(&self, _plugin_name: &str, query: &str) -> i32 {
+        // SDK `entity_upsert` 12 字段 / `entity_upsert_with_events` 15 字段:
+        // key dimension entity_type x y z yaw pitch display_name ai ai_params_json auto_jump
+        // [main_hand_event off_hand_event attack_event]
+        let fields: Vec<&str> = query.split('\t').collect();
+        if fields.len() < 12 {
+            return -1;
+        }
+        let key = fields[0].trim();
+        let dimension = fields[1].trim();
+        let entity_type = fields[2].trim();
+        if key.is_empty() || dimension.is_empty() || entity_type.is_empty() {
+            return -1;
+        }
+        let Ok(x) = fields[3].parse::<f64>() else { return -1 };
+        let Ok(y) = fields[4].parse::<f64>() else { return -1 };
+        let Ok(z) = fields[5].parse::<f64>() else { return -1 };
+        let yaw = fields[6].parse::<f32>().unwrap_or(0.0);
+        let pitch = fields[7].parse::<f32>().unwrap_or(0.0);
+        let display_name = fields[8].trim().to_string();
+        let event = |index: usize| {
+            fields
+                .get(index)
+                .map(|value| value.trim().to_string())
+                .unwrap_or_default()
+        };
+        self.state
+            .track_entity(key, dimension, x, y, z, yaw, pitch);
+        self.state.push(ExternalAction::EntityUpsert {
+            key: key.to_string(),
+            dimension: dimension.to_string(),
+            entity_type: entity_type.to_string(),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            display_name,
+            main_hand_event: event(12),
+            off_hand_event: event(13),
+            attack_event: event(14),
+        });
+        0
+    }
+
+    fn handle_move(&self, _plugin_name: &str, query: &str) -> i32 {
+        // SDK `entity_move` 7 字段: key dimension x y z yaw pitch
+        let fields: Vec<&str> = query.split('\t').collect();
+        if fields.len() < 7 {
+            return -1;
+        }
+        let key = fields[0].trim();
+        let dimension = fields[1].trim();
+        let Ok(x) = fields[2].parse::<f64>() else { return -1 };
+        let Ok(y) = fields[3].parse::<f64>() else { return -1 };
+        let Ok(z) = fields[4].parse::<f64>() else { return -1 };
+        let yaw = fields[5].parse::<f32>().unwrap_or(0.0);
+        let pitch = fields[6].parse::<f32>().unwrap_or(0.0);
+        if !self
+            .state
+            .move_entity(key, dimension, x, y, z, yaw, pitch)
+        {
+            return -1;
+        }
+        self.state.push(ExternalAction::EntityMove {
+            key: key.to_string(),
+            dimension: dimension.to_string(),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        });
+        0
+    }
+
+    fn handle_remove(&self, _plugin_name: &str, query: &str) -> i32 {
+        let key = query.trim();
+        if key.is_empty() || !self.state.untrack_entity(key) {
+            return -1;
+        }
+        self.state.push(ExternalAction::EntityRemove {
+            key: key.to_string(),
+        });
+        0
+    }
+}
+
+impl EntityControlService for EntityControlBridge {
+    fn upsert(&self, plugin_name: &str, query: &str) -> i32 {
+        self.handle_upsert(plugin_name, query)
+    }
+
+    fn move_entity(&self, plugin_name: &str, query: &str) -> i32 {
+        self.handle_move(plugin_name, query)
+    }
+
+    fn remove(&self, plugin_name: &str, query: &str) -> i32 {
+        self.handle_remove(plugin_name, query)
+    }
+}
+
+#[derive(Debug)]
+struct PathfindingBridge;
+
+impl PathfindingService for PathfindingBridge {
+    fn find_path(&self, _query: &str) -> Option<String> {
+        None
+    }
+}
+
+/// 测试辅助：构造中性玩家。
+#[cfg(test)]
+pub fn test_player() -> ExternalPlayer {
+    ExternalPlayer {
+        uuid: uuid::Uuid::new_v4().to_string(),
+        username: "Steve".to_string(),
+        entity_id: 1,
+        dimension: "minecraft:overworld".to_string(),
+        language: "zh-CN".to_string(),
+        game_mode: 0,
+        x: 8.5,
+        y: 64.0,
+        z: 8.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: true,
+    }
+}
+
+/// 测试辅助：构造中性姿态。
+#[cfg(test)]
+pub fn test_pose() -> qexed_plugin_api::ExternalPose {
+    qexed_plugin_api::ExternalPose {
+        x: 8.5,
+        y: 64.0,
+        z: 8.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_control_bridge_parses_sdk_tab_fields_and_tracks_state() {
+        let state = Arc::new(BridgeState::default());
+        let bridge = EntityControlBridge {
+            state: state.clone(),
+        };
+        let query = "chess_piece\tqexed:xiangqi\tminecraft:villager\t10.5\t64.0\t11.5\t90.0\t10.0\t棋手\tnone\t{}\t0\tmain_ev\toff_ev\tattack_ev";
+        assert_eq!(bridge.upsert("chess", query), 0);
+        let pending = state.take_pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0],
+            ExternalAction::EntityUpsert {
+                key: "chess_piece".into(),
+                dimension: "qexed:xiangqi".into(),
+                entity_type: "minecraft:villager".into(),
+                x: 10.5,
+                y: 64.0,
+                z: 11.5,
+                yaw: 90.0,
+                pitch: 10.0,
+                display_name: "棋手".into(),
+                main_hand_event: "main_ev".into(),
+                off_hand_event: "off_ev".into(),
+                attack_event: "attack_ev".into(),
+            }
+        );
+        assert_eq!(bridge.upsert("chess", "too\tshort"), -1);
+
+        assert_eq!(
+            bridge.move_entity("chess", "chess_piece\tqexed:xiangqi\t20.5\t65.0\t21.5\t180.0\t0.0"),
+            0
+        );
+        assert_eq!(
+            state.take_pending(),
+            vec![ExternalAction::EntityMove {
+                key: "chess_piece".into(),
+                dimension: "qexed:xiangqi".into(),
+                x: 20.5,
+                y: 65.0,
+                z: 21.5,
+                yaw: 180.0,
+                pitch: 0.0,
+            }]
+        );
+        assert_eq!(bridge.move_entity("chess", "unknown\tqexed:xiangqi\t1\t2\t3\t0\t0"), -1);
+
+        assert_eq!(bridge.remove("chess", "chess_piece"), 0);
+        assert_eq!(
+            state.take_pending(),
+            vec![ExternalAction::EntityRemove {
+                key: "chess_piece".into()
+            }]
+        );
+        assert_eq!(bridge.remove("chess", "chess_piece"), -1);
+    }
+
+    #[test]
+    fn bridge_state_pending_persists_across_batches() {
+        let state = BridgeState::default();
+        state.push(ExternalAction::SystemMessage("init".into()));
+        state.push(ExternalAction::SetBlock {
+            dimension: "minecraft:overworld".into(),
+            x: 1,
+            y: 64,
+            z: 2,
+            block: "minecraft:stone".into(),
+        });
+        let first = state.take_pending();
+        assert_eq!(first.len(), 2);
+        assert!(state.take_pending().is_empty());
+        state.push(ExternalAction::OpenMenu("xiangqi_select".into()));
+        assert_eq!(
+            state.take_pending(),
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())]
+        );
+    }
+
+    #[test]
+    fn actions_from_maps_all_supported_player_actions() {
+        let response = PluginCommandResponse {
+            handled: true,
+            actions: vec![
+                PlayerAction::SystemMessage {
+                    text: "hello".into(),
+                    translate: String::new(),
+                    with: Vec::new(),
+                    overlay: false,
+                },
+                PlayerAction::Teleport {
+                    dimension: "qexed:xiangqi".into(),
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                    yaw: Some(90.0),
+                    pitch: None,
+                },
+                PlayerAction::Transfer {
+                    host: "127.0.0.1".into(),
+                    port: 25566,
+                    message: "go".into(),
+                },
+                PlayerAction::ProxyConnect {
+                    server: "lobby".into(),
+                    message: String::new(),
+                },
+                PlayerAction::OpenMenu {
+                    menu: "xiangqi_select".into(),
+                },
+                PlayerAction::GiveItem {
+                    item: "minecraft:paper".into(),
+                    count: 3,
+                    name: "Ticket".into(),
+                    lore: vec!["L1".into()],
+                    enchantments: Vec::new(),
+                    plugin_enchantments: Vec::new(),
+                },
+                PlayerAction::ResetInventory {
+                    restore_menu_items: false,
+                },
+                PlayerAction::SetPlayersVisible { visible: false },
+                PlayerAction::Velocity {
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                    additive: true,
+                },
+                PlayerAction::DamagePlayer {
+                    amount: 2.0,
+                    uuid: String::new(),
+                    username: String::new(),
+                    kind: String::new(),
+                    source_entity_id: 0,
+                    source_x: 0.0,
+                    source_y: 0.0,
+                    source_z: 0.0,
+                    knockback: 0.0,
+                },
+                PlayerAction::BossBar {
+                    id: "timer".into(),
+                    title: "Time".into(),
+                    progress: 0.5,
+                    color: "red".into(),
+                    overlay: "progress".into(),
+                },
+                PlayerAction::RemoveBossBar { id: "timer".into() },
+                PlayerAction::SpawnProjectile {
+                    kind: String::new(),
+                    configured_event: String::new(),
+                    tag: String::new(),
+                    dimension: String::new(),
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    velocity_x: 0.0,
+                    velocity_y: 0.0,
+                    velocity_z: 0.0,
+                    source_entity_id: 0,
+                    damage: 0.0,
+                    knockback: 0.0,
+                    gravity_per_tick: 0.0,
+                    hit_radius: 0.0,
+                    lifetime_ticks: 0,
+                },
+                PlayerAction::SendBedrockForm {
+                    uuid: String::new(),
+                    username: String::new(),
+                    form_id: None,
+                    plugin_form_id: String::new(),
+                    form_type: String::new(),
+                    json: "{}".into(),
+                },
+            ],
+        };
+        let mapped = actions_from(response);
+        assert_eq!(mapped.len(), 12);
+        assert_eq!(mapped[0], ExternalAction::SystemMessage("hello".into()));
+        assert!(matches!(
+            &mapped[1],
+            ExternalAction::Teleport { dimension, x, .. }
+                if dimension == "qexed:xiangqi" && *x == 1.0
+        ));
+        assert_eq!(
+            mapped[2],
+            ExternalAction::Transfer {
+                host: "127.0.0.1".into(),
+                port: 25566,
+                message: "go".into(),
+            }
+        );
+        assert_eq!(
+            mapped[3],
+            ExternalAction::ProxyConnect {
+                server: "lobby".into(),
+                message: String::new(),
+            }
+        );
+        assert_eq!(mapped[4], ExternalAction::OpenMenu("xiangqi_select".into()));
+        assert_eq!(
+            mapped[5],
+            ExternalAction::GiveItem {
+                item: "minecraft:paper".into(),
+                count: 3,
+                name: "Ticket".into(),
+                lore: vec!["L1".into()],
+            }
+        );
+        assert_eq!(mapped[6], ExternalAction::ResetInventory);
+        assert_eq!(mapped[7], ExternalAction::SetPlayersVisible { visible: false });
+        assert_eq!(
+            mapped[9],
+            ExternalAction::DamagePlayer(2.0)
+        );
+        assert!(matches!(&mapped[10], ExternalAction::BossBar { id, .. } if id == "timer"));
+        assert_eq!(mapped[11], ExternalAction::RemoveBossBar { id: "timer".into() });
+    }
+}

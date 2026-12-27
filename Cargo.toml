@@ -13,6 +13,10 @@ members = [
     "crates/kernel/*",
     "crates/plugin/*",
 ]
+# 独立插件工作区（plugins/v4-compat）不纳入本体 workspace，
+# 避免 mongodb/wasmtime 等插件依赖进入服务端本体构建图。
+# 29 个 v4 示例/玩法插件与 SDK/API 已迁至 https://github.com/qexed/qexed-example-demo-plugins
+# （qexed_plugin_sdk / qexed_plugin_api 为 MIT，其余插件按该仓库默认 MITNC 1.1）。
 [workspace.package]
 version = "0.0.1"
 authors = ["InotArt"]
@@ -60,6 +64,7 @@ qexed_kernel.path = "crates/kernel/qexed_kernel"
 qexed_plugin.path = "crates/plugin/qexed_plugin"
 qexed_plugin_example.path = "crates/plugin/qexed_plugin_example"
 qexed_sdk_core.path = "crates/plugin/qexed_sdk_core"
+qexed_plugin_api.path = "crates/plugin/qexed_plugin_api"
 qexed_play_plugin.path = "crates/plugin/qexed_play_plugin"
 qexed_world_plugin.path = "crates/plugin/qexed_world_plugin"
 

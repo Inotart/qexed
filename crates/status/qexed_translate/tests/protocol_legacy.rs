@@ -1739,6 +1739,195 @@ fn container_packets_and_cursor_item_project_item_ids_for_all_protocols() {
     }
 }
 
+/// Probe6 `stack_all`：779 `minecraft:paper` ×1，带 custom_data=0 + item_name=9 + lore=11。
+fn probe6_named_menu_paper_779() -> Vec<u8> {
+    hex_bytes(
+        "0191090300000a08000f71657865645f6d656e755f6974656d000f6d696e6563726166743a7061706572000908000548656c6c6f0b010800024c31",
+    )
+}
+
+fn write_item_stack_779_patched(
+    buf: &mut Vec<u8>,
+    item: u32,
+    count: u8,
+    added: &[(i32, &[u8])],
+    removed: &[i32],
+) {
+    write_varint(buf, count as i32);
+    write_varint(buf, item as i32);
+    write_varint(buf, added.len() as i32);
+    write_varint(buf, removed.len() as i32);
+    for (id, payload) in added {
+        write_varint(buf, *id);
+        buf.extend_from_slice(payload);
+    }
+    for id in removed {
+        write_varint(buf, *id);
+    }
+}
+
+fn static_component_id(p: i32, src: i32) -> Option<i32> {
+    use qexed_translate::mappings_generated::{identifier_to_id, id_to_identifier};
+    let ident = id_to_identifier(779, "data_component_type", src)?;
+    identifier_to_id(p, "data_component_type", ident)
+}
+
+#[test]
+fn container_set_content_with_menu_item_components_projects_for_all_protocols() {
+    let named = probe6_named_menu_paper_779();
+    let mut content = Vec::new();
+    write_varint(&mut content, 2); // window_id
+    write_varint(&mut content, 0); // state_id
+    write_varint(&mut content, 2); // slots
+    content.extend_from_slice(&named); // slot 0: 带组件补丁的菜单纸张
+    write_varint(&mut content, 0); // slot 1: 空栈
+    write_varint(&mut content, 0); // carried: 空栈
+
+    let custom_data = &named[6..43]; // 0a 08 00 0f ... 00 0f ... 00
+    let item_name = &named[44..52]; // 08 00 05 "Hello"
+    let lore = &named[53..59]; // 01 08 00 02 "L1"
+    assert_eq!(custom_data[0], 0x0a);
+    assert_eq!(item_name[0], 0x08);
+    assert_eq!(lore[0], 0x01);
+
+    for &protocol in LEGACY_PROTOCOLS {
+        let mut expected = Vec::new();
+        if protocol <= 765 {
+            expected.push(2);
+        } else {
+            write_varint(&mut expected, 2);
+        }
+        write_varint(&mut expected, 0);
+        write_varint(&mut expected, 2);
+
+        if protocol <= 765 {
+            expected.push(1);
+            write_varint(&mut expected, static_item_id(protocol, 1169) as i32);
+            expected.push(1);
+            expected.push(0); // TAG_End，组件补丁被丢弃
+        } else {
+            assert_eq!(static_component_id(protocol, 0), Some(0));
+            if protocol == 775 || protocol == 777 {
+                // 775/777 与 779 组件 ID 一致（Probe6/Probe7）
+                assert_eq!(static_component_id(protocol, 6), Some(6));
+                assert_eq!(static_component_id(protocol, 9), Some(9));
+                assert_eq!(static_component_id(protocol, 11), Some(11));
+            }
+            expected.push(1); // count
+            write_varint(&mut expected, static_item_id(protocol, 1169) as i32);
+            write_varint(&mut expected, 3); // added_count
+            write_varint(&mut expected, 0); // removed_count
+            for (id, payload) in [(0, custom_data), (9, item_name), (11, lore)] {
+                let mapped_id = static_component_id(protocol, id).unwrap_or_else(|| {
+                    panic!("protocol {protocol} 缺少组件 {id} 的映射")
+                });
+                write_varint(&mut expected, mapped_id);
+                expected.extend_from_slice(payload);
+            }
+        }
+        expected.push(0); // slot 1
+        expected.push(0); // carried
+
+        let name = "minecraft:container_set_content";
+        let id_779 = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, name).unwrap();
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(id_779, &content))
+            .unwrap_or_else(|e| panic!("protocol {protocol} {name} translate error: {e}"))
+            .unwrap();
+        assert_eq!(
+            out[0] as i32,
+            id_of(protocol, Stage::Play, Direction::Clientbound, name).unwrap()
+        );
+        assert_eq!(&out[1..], &expected[..], "protocol {protocol} {name}");
+    }
+}
+
+#[test]
+fn container_slot_and_cursor_item_project_component_patches_and_removed_ids() {
+    let item_name = hex_bytes("08000548656c6c6f");
+    let mut stack = Vec::new();
+    write_item_stack_779_patched(&mut stack, 1169, 1, &[(9, &item_name)], &[6, 9]);
+
+    let mut slot = Vec::new();
+    write_varint(&mut slot, 2);
+    write_varint(&mut slot, 0);
+    slot.extend_from_slice(&10_i16.to_be_bytes());
+    slot.extend_from_slice(&stack);
+
+    for &protocol in LEGACY_PROTOCOLS {
+        let mut expected_stack = Vec::new();
+        if protocol <= 765 {
+            expected_stack.push(1);
+            write_varint(&mut expected_stack, static_item_id(protocol, 1169) as i32);
+            expected_stack.push(1);
+            expected_stack.push(0);
+        } else {
+            expected_stack.push(1);
+            write_varint(&mut expected_stack, static_item_id(protocol, 1169) as i32);
+            write_varint(&mut expected_stack, 1); // added
+            write_varint(&mut expected_stack, 2); // removed
+            write_varint(&mut expected_stack, static_component_id(protocol, 9).unwrap());
+            expected_stack.extend_from_slice(&item_name);
+            write_varint(&mut expected_stack, static_component_id(protocol, 6).unwrap());
+            write_varint(&mut expected_stack, static_component_id(protocol, 9).unwrap());
+        }
+
+        let cursor_name = "minecraft:set_cursor_item";
+        let id_779 =
+            protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, cursor_name).unwrap();
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(id_779, &stack))
+            .unwrap();
+        if protocol <= 767 {
+            assert!(out.is_none(), "protocol {protocol} must drop {cursor_name}");
+        } else {
+            let out = out.unwrap();
+            assert_eq!(
+                out[0] as i32,
+                id_of(protocol, Stage::Play, Direction::Clientbound, cursor_name).unwrap()
+            );
+            assert_eq!(&out[1..], &expected_stack[..], "protocol {protocol} {cursor_name}");
+        }
+
+        let slot_name = "minecraft:container_set_slot";
+        let id_779 =
+            protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, slot_name).unwrap();
+        let out = translator_for(protocol, Stage::Play)
+            .translate_outbound(frame_of(id_779, &slot))
+            .unwrap_or_else(|e| panic!("protocol {protocol} {slot_name} translate error: {e}"))
+            .unwrap();
+        assert_eq!(
+            out[0] as i32,
+            id_of(protocol, Stage::Play, Direction::Clientbound, slot_name).unwrap()
+        );
+        let mut expected_slot = Vec::new();
+        if protocol <= 765 {
+            expected_slot.push(2);
+        } else {
+            write_varint(&mut expected_slot, 2);
+        }
+        write_varint(&mut expected_slot, 0);
+        expected_slot.extend_from_slice(&10_i16.to_be_bytes());
+        expected_slot.extend_from_slice(&expected_stack);
+        assert_eq!(&out[1..], &expected_slot[..], "protocol {protocol} {slot_name}");
+    }
+}
+
+#[test]
+fn unsupported_779_component_type_reports_explicit_error() {
+    let mut stack = Vec::new();
+    write_item_stack_779_patched(&mut stack, 1169, 1, &[(99, &[0x00])], &[]);
+    let name = "minecraft:set_cursor_item";
+    let id_779 = protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, name).unwrap();
+    let err = translator_for(777, Stage::Play)
+        .translate_outbound(frame_of(id_779, &stack))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("不支持的 779 数据组件类型: 99"),
+        "unexpected error: {err}"
+    );
+}
+
 #[test]
 fn respawn_and_chat_component_project_for_legacy_protocols() {
     let mut respawn = Vec::new();

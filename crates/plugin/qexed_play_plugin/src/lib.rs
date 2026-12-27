@@ -166,6 +166,13 @@ impl PlayWorldPlugin {
     }
 }
 
+/// 在所有进程插件注册完成后，按清单发现并启用中性外部事件桥接。
+/// 未安装对应进程插件时返回 `false`，服务端保持默认原版行为。
+pub fn install_external_bridge(core: &CoreSdk) -> bool {
+    let service = std::env::var("QEXED_PLAY_EVENT_SERVICE").ok();
+    qexed_play_world::external_bridge::install(core.clone(), service.as_deref())
+}
+
 impl Plugin for PlayWorldPlugin {
     fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
         let id = ctx.id().clone();

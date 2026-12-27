@@ -24,6 +24,249 @@ const SECTION_VOLUME: usize = 4096;
 const BIOME_VOLUME: usize = 64;
 const MAX_PALETTE_LEN: i32 = 4096;
 const MAX_ENTRIES: i32 = 65_536;
+const MAX_COMPONENTS: i32 = 256;
+const MAX_NBT_DEPTH: usize = 64;
+const MAX_NBT_ITEMS: i32 = 65_536;
+
+/// 779 `ItemStack.OPTIONAL_STREAM_CODEC` 的非空栈（含数据组件补丁原始字节）。
+struct ItemStack779 {
+    item: i32,
+    count: i32,
+    added: Vec<(i32, Vec<u8>)>,
+    removed: Vec<i32>,
+}
+
+/// 跳过网络 NBT 匿名根标签（779 `writeAnyTag`：1 字节 tagId + 无名称内容）。
+fn skip_nbt(reader: &mut WireCursor<'_>, depth: usize) -> Result<(), TranslateError> {
+    if depth > MAX_NBT_DEPTH {
+        return Err(TranslateError::FrameDecode("NBT 递归深度超限".into()));
+    }
+    let tag = reader.read_u8()?;
+    skip_nbt_payload(reader, tag, depth)
+}
+
+fn skip_nbt_payload(
+    reader: &mut WireCursor<'_>,
+    tag: u8,
+    depth: usize,
+) -> Result<(), TranslateError> {
+    match tag {
+        0x00 => Ok(()), // TAG_End
+        0x01 => {
+            reader.read_bytes(1)?;
+            Ok(())
+        }
+        0x02 => {
+            reader.read_bytes(2)?;
+            Ok(())
+        }
+        0x03 | 0x05 => {
+            reader.read_bytes(4)?;
+            Ok(())
+        }
+        0x04 | 0x06 => {
+            reader.read_bytes(8)?;
+            Ok(())
+        }
+        0x07 | 0x0b | 0x0c => {
+            let elem_size = match tag {
+                0x07 => 1, // ByteArray
+                0x0b => 4, // IntArray
+                _ => 8,    // LongArray
+            };
+            let len = reader.read_i32()?;
+            if !(0..=MAX_NBT_ITEMS).contains(&len) {
+                return Err(TranslateError::FrameDecode(format!("NBT 数组长度非法: {len}")));
+            }
+            reader.read_bytes(len as usize * elem_size)?;
+            Ok(())
+        }
+        0x08 => {
+            // String：u16 BE 长度 + UTF-8 字节（Java DataOutput.writeUTF）。
+            let len = u16::from_be_bytes([reader.read_u8()?, reader.read_u8()?]);
+            reader.read_bytes(len as usize)?;
+            Ok(())
+        }
+        0x09 => {
+            // List：元素 tag 类型 + i32 BE 长度 + 逐元素内容。
+            let child = reader.read_u8()?;
+            let len = reader.read_i32()?;
+            if !(0..=MAX_NBT_ITEMS).contains(&len) {
+                return Err(TranslateError::FrameDecode(format!("NBT List 长度非法: {len}")));
+            }
+            if len > 0 && child == 0x00 {
+                return Err(TranslateError::FrameDecode(
+                    "NBT List 非空却声明 TAG_End 元素".into(),
+                ));
+            }
+            for _ in 0..len {
+                skip_nbt_payload(reader, child, depth + 1)?;
+            }
+            Ok(())
+        }
+        0x0a => {
+            // Compound：逐字段 (tag 类型 + u16 BE 名称长度 + 名称 + 内容)，以 TAG_End 结束。
+            loop {
+                let child = reader.read_u8()?;
+                if child == 0x00 {
+                    break;
+                }
+                let name_len = u16::from_be_bytes([reader.read_u8()?, reader.read_u8()?]);
+                reader.read_bytes(name_len as usize)?;
+                skip_nbt_payload(reader, child, depth + 1)?;
+            }
+            Ok(())
+        }
+        other => Err(TranslateError::FrameDecode(format!(
+            "未知 NBT tag: {other:#04x}"
+        ))),
+    }
+}
+
+/// 跳过 779 数据组件载荷；仅支持已确认网络布局的组件类型，其余明确报错。
+fn skip_component_779(
+    reader: &mut WireCursor<'_>,
+    component_type: i32,
+) -> Result<(), TranslateError> {
+    match component_type {
+        // custom_data=0：网络 NBT Compound；custom_name=6 / item_name=9：Component 网络 NBT。
+        0 | 6 | 9 => skip_nbt(reader, 0),
+        // lore=11：VarInt 行数 + 每行 Component 网络 NBT。
+        11 => {
+            let len = reader.read_varint()?;
+            if !(0..=MAX_COMPONENTS).contains(&len) {
+                return Err(TranslateError::FrameDecode(format!("lore 行数非法: {len}")));
+            }
+            for _ in 0..len {
+                skip_nbt(reader, 0)?;
+            }
+            Ok(())
+        }
+        other => Err(TranslateError::FrameDecode(format!(
+            "不支持的 779 数据组件类型: {other}"
+        ))),
+    }
+}
+
+/// 779 `ItemStack.OPTIONAL_STREAM_CODEC`（空栈 VarInt 0；非空 count + item + added + removed）。
+fn read_item_stack_779(
+    reader: &mut WireCursor<'_>,
+) -> Result<Option<ItemStack779>, TranslateError> {
+    let count = reader.read_varint()?;
+    if count <= 0 {
+        return Ok(None);
+    }
+    if count > 64 {
+        return Err(TranslateError::FrameDecode(format!("ItemStack 数量非法: {count}")));
+    }
+    let item = reader.read_varint()?;
+    if !(0..=1_686).contains(&item) {
+        return Err(TranslateError::FrameDecode(format!("ItemStack 物品 ID 越界: {item}")));
+    }
+    let added = reader.read_varint()?;
+    let removed = reader.read_varint()?;
+    // 官方 26.4.1 DataComponentPatch.STREAM_CODEC：先写 added_count 与 removed_count，
+    // 再依次写 added 条目 (id + payload) 和 removed 的 id。
+    if !(0..=MAX_COMPONENTS).contains(&added) {
+        return Err(TranslateError::FrameDecode(format!(
+            "ItemStack added 组件数非法: {added}"
+        )));
+    }
+    if !(0..=MAX_COMPONENTS).contains(&removed) {
+        return Err(TranslateError::FrameDecode(format!(
+            "ItemStack removed 组件数非法: {removed}"
+        )));
+    }
+    let mut added_components = Vec::with_capacity(added as usize);
+    for _ in 0..added {
+        let component_type = reader.read_varint()?;
+        if component_type < 0 {
+            return Err(TranslateError::FrameDecode(format!(
+                "ItemStack 组件类型 ID 非法: {component_type}"
+            )));
+        }
+        let start = reader.position();
+        skip_component_779(reader, component_type)?;
+        let payload = reader.slice_from(start).to_vec();
+        added_components.push((component_type, payload));
+    }
+    let mut removed_components = Vec::with_capacity(removed as usize);
+    for _ in 0..removed {
+        let component_type = reader.read_varint()?;
+        if component_type < 0 {
+            return Err(TranslateError::FrameDecode(format!(
+                "ItemStack 组件类型 ID 非法: {component_type}"
+            )));
+        }
+        removed_components.push(component_type);
+    }
+    Ok(Some(ItemStack779 {
+        item,
+        count,
+        added: added_components,
+        removed: removed_components,
+    }))
+}
+
+/// 779 数据组件类型 ID → 目标协议组件 ID；映射不到时返回 `None`（丢弃该组件）。
+fn mapped_component(ctx: &TranslationContext, id: i32) -> Option<i32> {
+    let ident = crate::mappings_generated::id_to_identifier(779, "data_component_type", id)
+        .or_else(|| crate::mappings_generated::id_to_identifier(778, "data_component_type", id))?;
+    crate::mappings_generated::identifier_to_id(
+        ctx.client_protocol,
+        "data_component_type",
+        ident,
+    )
+}
+
+fn write_item_stack_target(
+    out: &mut BytesMut,
+    stack: Option<&ItemStack779>,
+    map: &LegacyMappings,
+    ctx: &TranslationContext,
+) {
+    match stack {
+        None => {
+            if map.old_item_stack {
+                out.extend_from_slice(&[0]);
+            } else {
+                write_varint(out, 0);
+            }
+        }
+        Some(stack) => {
+            let mapped = mapped_item(ctx, map, stack.item as u32);
+            if map.old_item_stack {
+                out.extend_from_slice(&[1]);
+                write_varint(out, mapped);
+                out.extend_from_slice(&[stack.count as u8, 0x00]); // count + TAG_End（无 NBT）
+            } else {
+                write_varint(out, stack.count);
+                write_varint(out, mapped);
+                let added: Vec<(i32, &[u8])> = stack
+                    .added
+                    .iter()
+                    .filter_map(|(id, payload)| {
+                        mapped_component(ctx, *id).map(|mapped_id| (mapped_id, payload.as_slice()))
+                    })
+                    .collect();
+                let removed: Vec<i32> = stack
+                    .removed
+                    .iter()
+                    .filter_map(|&id| mapped_component(ctx, id))
+                    .collect();
+                write_varint(out, added.len() as i32);
+                write_varint(out, removed.len() as i32);
+                for (mapped_id, payload) in added {
+                    write_varint(out, mapped_id);
+                    out.extend_from_slice(payload);
+                }
+                for mapped_id in removed {
+                    write_varint(out, mapped_id);
+                }
+            }
+        }
+    }
+}
 
 const HEIGHTMAP_NAMES: [&str; 6] = [
     "WORLD_SURFACE_WG",
@@ -543,59 +786,6 @@ pub(crate) fn project_block_update(
     Ok(())
 }
 
-/// 779 `ItemStack.OPTIONAL_STREAM_CODEC`（空栈 VarInt 0；非空 count + item + added + removed）。
-fn read_item_stack_779(reader: &mut WireCursor<'_>) -> Result<Option<(i32, i32)>, TranslateError> {
-    let count = reader.read_varint()?;
-    if count <= 0 {
-        return Ok(None);
-    }
-    if count > 64 {
-        return Err(TranslateError::FrameDecode(format!("ItemStack 数量非法: {count}")));
-    }
-    let item = reader.read_varint()?;
-    if !(0..=1_686).contains(&item) {
-        return Err(TranslateError::FrameDecode(format!("ItemStack 物品 ID 越界: {item}")));
-    }
-    let added = reader.read_varint()?;
-    let removed = reader.read_varint()?;
-    if added != 0 || removed != 0 {
-        return Err(TranslateError::FrameDecode(
-            "不支持带数据组件补丁的 ItemStack 投影".into(),
-        ));
-    }
-    Ok(Some((item, count)))
-}
-
-fn write_item_stack_target(
-    out: &mut BytesMut,
-    stack: Option<(i32, i32)>,
-    map: &LegacyMappings,
-    ctx: &TranslationContext,
-) {
-    match stack {
-        None => {
-            if map.old_item_stack {
-                out.extend_from_slice(&[0]);
-            } else {
-                write_varint(out, 0);
-            }
-        }
-        Some((item, count)) => {
-            let mapped = mapped_item(ctx, map, item as u32);
-            if map.old_item_stack {
-                out.extend_from_slice(&[1]);
-                write_varint(out, mapped);
-                out.extend_from_slice(&[count as u8, 0x00]); // count + TAG_End（无 NBT）
-            } else {
-                write_varint(out, count);
-                write_varint(out, mapped);
-                write_varint(out, 0); // added components
-                write_varint(out, 0); // removed components
-            }
-        }
-    }
-}
-
 fn project_item_stack_payload(
     packet: &mut TranslatedPacket,
     ctx: &TranslationContext,
@@ -612,7 +802,7 @@ fn project_item_stack_payload(
     out.extend_from_slice(prefix);
     let stack = read_item_stack_779(&mut reader)?;
     reader.ensure_consumed()?;
-    write_item_stack_target(&mut out, stack, map, ctx);
+    write_item_stack_target(&mut out, stack.as_ref(), map, ctx);
     packet.payload = out;
     Ok(())
 }
@@ -645,9 +835,9 @@ fn project_container_content(
     write_varint(&mut out, state_id);
     write_varint(&mut out, slots);
     for stack in &stacks {
-        write_item_stack_target(&mut out, *stack, map, ctx);
+        write_item_stack_target(&mut out, stack.as_ref(), map, ctx);
     }
-    write_item_stack_target(&mut out, carried, map, ctx);
+    write_item_stack_target(&mut out, carried.as_ref(), map, ctx);
     packet.payload = out;
     Ok(())
 }
@@ -672,7 +862,7 @@ fn project_container_slot(
     }
     write_varint(&mut out, state_id);
     out.extend_from_slice(&slot.to_be_bytes());
-    write_item_stack_target(&mut out, stack, map, ctx);
+    write_item_stack_target(&mut out, stack.as_ref(), map, ctx);
     packet.payload = out;
     Ok(())
 }
@@ -940,5 +1130,46 @@ mod tests {
                 assert_eq!(decoded, entries);
             }
         }
+    }
+
+    #[test]
+    fn skip_nbt_covers_all_vanilla_tags_and_rejects_unknown() {
+        let mut bytes = Vec::new();
+        bytes.push(0x0a); // TAG_Compound 根
+        let field = |tag: u8, payload: &[u8], bytes: &mut Vec<u8>| {
+            bytes.push(tag);
+            bytes.extend_from_slice(&[0x00, 0x00]); // 空字段名 u16 BE
+            bytes.extend_from_slice(payload);
+        };
+        field(0x01, &[0x7f], &mut bytes); // Byte
+        field(0x02, &[0x00, 0x02], &mut bytes); // Short
+        field(0x03, &[0, 0, 0, 3], &mut bytes); // Int
+        field(0x04, &[0; 8], &mut bytes); // Long
+        field(0x05, &[0x3f, 0x80, 0, 0], &mut bytes); // Float
+        field(0x06, &[0x3f, 0xf0, 0, 0, 0, 0, 0, 0], &mut bytes); // Double
+        field(0x07, &[0, 0, 0, 3, 1, 2, 3], &mut bytes); // ByteArray
+        field(0x08, &[0x00, 0x02, b'h', b'i'], &mut bytes); // String
+        field(0x09, &[0x03, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2], &mut bytes); // List<Int>
+        field(
+            0x0a,
+            &[0x08, 0x00, 0x01, b'k', 0x00, 0x01, b'v', 0x00],
+            &mut bytes,
+        ); // Compound
+        field(0x0b, &[0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2], &mut bytes); // IntArray
+        field(0x0c, &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9], &mut bytes); // LongArray
+        bytes.push(0x00); // TAG_End
+
+        let mut reader = WireCursor::new(&bytes);
+        skip_nbt(&mut reader, 0).unwrap();
+        reader.ensure_consumed().unwrap();
+
+        let mut end = WireCursor::new(&[0x00]);
+        skip_nbt(&mut end, 0).unwrap();
+        end.ensure_consumed().unwrap();
+
+        let mut unknown = WireCursor::new(&[0x0d]);
+        assert!(skip_nbt(&mut unknown, 0).is_err());
+        let mut truncated = WireCursor::new(&[0x0a, 0x03, 0x00, 0x00]);
+        assert!(skip_nbt(&mut truncated, 0).is_err());
     }
 }

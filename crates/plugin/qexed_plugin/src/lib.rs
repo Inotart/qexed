@@ -30,7 +30,8 @@ pub use loader::{
 pub use manager::{LoadReport, PluginManager};
 pub use process::{
     DEFAULT_TIMEOUT_MS, ENV_PROCESS_TIMEOUT, ProcessChunkConfig, ProcessChunkPlugin,
-    ProcessChunkSource, ProcessEventHandler, ProcessLoader, ProcessPluginEvent, STATUS_PUSH,
+    ProcessChunkSource, ProcessEventHandler, ProcessLoader, ProcessPluginEvent, ProcessRemotePlugin,
+    STATUS_PUSH,
     decode_method_list, decode_process_response, decode_push_event, encode_call_request,
     encode_describe_request, encode_generate_request, encode_notify_request, encode_ping_request,
     encode_process_response, encode_push_event, encode_shutdown_request, read_process_frame,

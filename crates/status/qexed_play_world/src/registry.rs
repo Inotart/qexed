@@ -11,6 +11,8 @@ use std::io::Read;
 use std::sync::OnceLock;
 
 const REGISTRY_GZ: &[u8] = include_bytes!("../data/779/registry_779.gz");
+/// 26.4.1 `BuiltInRegistries.ENTITY_TYPE` 导出表：`id\tminecraft:name`。
+const ENTITY_TYPES_TSV: &[u8] = include_bytes!("../data/779/entity_types.tsv");
 
 #[derive(Debug, Clone, Copy)]
 pub struct ItemInfo {
@@ -29,6 +31,8 @@ pub struct Registry {
     biome_ids: HashMap<String, u32>,
     fluid_states: Vec<bool>,
     heightmap_send_to_client: [bool; 6],
+    entity_types: Vec<String>,
+    entity_type_ids: HashMap<String, i32>,
 }
 
 impl Registry {
@@ -107,6 +111,34 @@ impl Registry {
             .map(|(id, name)| (name.clone(), id as u32))
             .collect();
 
+        let entity_text = std::str::from_utf8(ENTITY_TYPES_TSV).expect("entity_types.tsv utf8");
+        let mut entity_types: Vec<(i32, String)> = Vec::new();
+        for line in entity_text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((id, name)) = line.split_once('\t') else {
+                continue;
+            };
+            if let Ok(id) = id.trim().parse::<i32>() {
+                entity_types.push((id, name.trim().to_string()));
+            }
+        }
+        let max_entity_id = entity_types
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(-1);
+        let mut entity_type_names = vec![String::new(); (max_entity_id + 1).max(0) as usize];
+        let mut entity_type_ids = HashMap::new();
+        for (id, name) in entity_types {
+            if id >= 0 {
+                entity_type_names[id as usize] = name.clone();
+            }
+            entity_type_ids.insert(name, id);
+        }
+
         Self {
             block_states,
             block_state_ids,
@@ -116,6 +148,8 @@ impl Registry {
             biome_ids,
             fluid_states,
             heightmap_send_to_client,
+            entity_types: entity_type_names,
+            entity_type_ids,
         }
     }
 
@@ -166,6 +200,28 @@ impl Registry {
             .copied()
             .unwrap_or(false)
     }
+
+    /// 26.4.1 实体类型注册表 ID（`minecraft:villager` → 145）。
+    pub fn entity_type_id(&self, name: &str) -> Option<i32> {
+        let normalized = if name.contains(':') {
+            name.trim().to_string()
+        } else {
+            format!("minecraft:{}", name.trim())
+        };
+        self.entity_type_ids.get(&normalized).copied()
+    }
+
+    pub fn entity_type_name(&self, id: i32) -> Option<&str> {
+        (id >= 0)
+            .then(|| self.entity_types.get(id as usize))
+            .flatten()
+            .filter(|name| !name.is_empty())
+            .map(String::as_str)
+    }
+
+    pub fn entity_type_count(&self) -> usize {
+        self.entity_type_ids.len()
+    }
 }
 
 /// 26.4.1 `minecraft:air` 的方块状态 ID。
@@ -202,6 +258,10 @@ mod tests {
         assert_eq!(r.biome_count(), 68);
         assert!(r.heightmap_send_to_client(1)); // WORLD_SURFACE
         assert!(!r.heightmap_send_to_client(2)); // OCEAN_FLOOR_WG
+        assert_eq!(r.entity_type_id("minecraft:villager"), Some(145));
+        assert_eq!(r.entity_type_id("horse"), Some(68));
+        assert_eq!(r.entity_type_name(145), Some("minecraft:villager"));
+        assert_eq!(r.entity_type_count(), 163);
     }
 
     #[test]

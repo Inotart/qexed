@@ -14,10 +14,15 @@ qexed_packet.workspace = true
 qexed_play.workspace = true
 qexed_properties.workspace = true
 qexed_sdk_core.workspace = true
+qexed_plugin_api.workspace = true
 qexed_world.workspace = true
+log.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 qexed_kernel.workspace = true

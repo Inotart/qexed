@@ -199,7 +199,9 @@ fn vanilla_chunk_source_generates_all_three_vanilla_dimensions() {
     );
     assert!(source.supports_dimension("the_nether"));
     assert!(source.supports_dimension("minecraft:the_end"));
-    assert!(!source.supports_dimension("acme:arena"));
+    assert!(source.supports_dimension("acme:arena"));
+    assert!(source.supports_dimension("qexed:xiangqi_lobby"));
+    assert!(!source.supports_dimension("invalid"));
 
     // 旧接口 generate_chunk 仍使用配置的默认维度（主世界）。
     assert_eq!(
@@ -238,8 +240,19 @@ fn vanilla_chunk_source_generates_all_three_vanilla_dimensions() {
     assert_eq!(tag_int(&batch_nbt, "DataVersion"), 5141);
     assert_eq!(tag_string(&batch_nbt, "status"), "minecraft:full");
 
-    // 未知维度在初始化 World 时失败。
-    assert!(source.generate_chunk_in("acme:arena", 0, 0).is_err());
+    // 自定义维度（未在原版数据包注册）回退 overworld 生成器，逐字节一致，
+    // 且按请求维度键隔离缓存（不同自定义维度持有独立 World 实例）。
+    let overworld = source.generate_chunk_in("minecraft:overworld", 0, 0).expect("overworld chunk");
+    let arena = source.generate_chunk_in("acme:arena", 0, 0).expect("custom dimension fallback");
+    assert_eq!(arena, overworld);
+    let lobby = source.generate_chunk_in("qexed:xiangqi_lobby", 0, 0).expect("custom dimension fallback");
+    assert_eq!(lobby, overworld);
+    let cached = source.cached_dimensions();
+    assert!(cached.contains(&"minecraft:overworld".to_string()));
+    assert!(cached.contains(&"acme:arena".to_string()));
+    assert!(cached.contains(&"qexed:xiangqi_lobby".to_string()));
+    let _ = source.generate_chunk_in("acme:arena", 1, 0).expect("cached custom dimension");
+    assert_eq!(source.cached_dimensions(), cached);
 }
 
 struct EditHook;

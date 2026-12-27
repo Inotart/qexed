@@ -828,11 +828,81 @@ impl Plugin for ProcessChunkPlugin {
         // 仅切换主引擎；原版等插件提供的回退引擎保持不变，禁用时自动回退。
         core.switch_chunk(&id, source, EngineMode::Optimized);
 
+        let cleanup_core = core;
+        let cleanup_source = self.source.clone();
+        ctx.on_cleanup(move || {
+            cleanup_core.remove_plugin(&id);
+            cleanup_source.shutdown();
+        });
+        Ok(())
+    }
+}
+
+/// `runtime = "process"` 插件实现的 [`Plugin`]：仅注册远程服务，不切换主区块源。
+///
+/// 适用于外部事件/数据库/AI 等进程插件：宿主经 `CoreSdk::call_remote` 以粗粒度、
+/// 带超时方式调用，不接管区块引擎，默认原版链路零变化。
+pub struct ProcessRemotePlugin {
+    source: Arc<ProcessChunkSource>,
+    services: Vec<String>,
+}
+
+impl ProcessRemotePlugin {
+    /// 按配置与对外暴露的服务名创建插件实例。
+    #[must_use]
+    pub fn with_services(
+        config: ProcessChunkConfig,
+        timeout: Duration,
+        services: Vec<String>,
+    ) -> Self {
+        Self {
+            source: Arc::new(ProcessChunkSource::new(config).with_timeout(timeout)),
+            services,
+        }
+    }
+
+    /// 共享进程源句柄（供健康检查/测试）。
+    #[must_use]
+    pub fn source(&self) -> Arc<ProcessChunkSource> {
+        self.source.clone()
+    }
+}
+
+impl Plugin for ProcessRemotePlugin {
+    fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
+        let id = ctx.id().clone();
+        let core = ctx.require::<CoreSdk>()?;
+        // 先做健康检查：子进程不可用时不允许注册远程服务。
+        self.source.ping().map_err(|err| {
+            KernelError::Plugin(format!("process plugin `{id}` ping failed: {err}"))
+        })?;
+        let remote: Arc<dyn RemoteService> = self.source.clone();
+        core.register_remote_service(&id, id.to_string(), remote.clone())?;
+        let mut registered = vec![id.to_string()];
+        for name in &self.services {
+            if name.trim().is_empty() || registered.iter().any(|existing| existing == name) {
+                continue;
+            }
+            core.register_remote_service(&id, name.clone(), remote.clone())?;
+            registered.push(name.clone());
+        }
+        let events = ctx.events().clone();
+        let plugin_id = id.as_str().to_string();
+        self.source.set_event_handler(move |event, payload| {
+            let mut pushed = ProcessPluginEvent {
+                plugin: plugin_id.clone(),
+                event: event.to_string(),
+                payload: payload.to_vec(),
+            };
+            events.publish(&mut pushed);
+        });
         let cleanup_id = id;
         let cleanup_core = core;
         let cleanup_source = self.source.clone();
         ctx.on_cleanup(move || {
-            cleanup_core.remove_plugin(&cleanup_id);
+            for name in registered {
+                cleanup_core.unregister_remote_service(&name);
+            }
             cleanup_source.shutdown();
         });
         Ok(())
@@ -986,6 +1056,16 @@ impl PluginLoader for ProcessLoader {
             .filter(|value| *value > 0)
             .map(Duration::from_millis)
             .unwrap_or_else(|| Duration::from_millis(DEFAULT_TIMEOUT_MS));
+        // 未声明 provides.services 的旧清单保持「区块源」语义（协议 v1 向后兼容）；
+        // 声明了服务名且不含 `qexed.chunk_source` 的清单按纯远程服务插件加载。
+        let services = &candidate.manifest.provides.services;
+        if !services.is_empty() && !services.iter().any(|s| s == "qexed.chunk_source") {
+            return Ok(Box::new(ProcessRemotePlugin::with_services(
+                config,
+                timeout,
+                services.clone(),
+            )));
+        }
         Ok(Box::new(ProcessChunkPlugin::with_timeout(config, timeout)))
     }
 }

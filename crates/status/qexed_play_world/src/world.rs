@@ -15,31 +15,39 @@ use qexed_sdk_core::CoreSdk;
 use uuid::Uuid;
 
 use crate::codec::{
-    MIN_Y, PACKET_BLOCK_CHANGED_ACK, PACKET_BLOCK_UPDATE, PACKET_CHUNK_BATCH_FINISHED,
-    PACKET_CHUNK_BATCH_START, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
-    PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT, PACKET_LEVEL_CHUNK_WITH_LIGHT,
-    PACKET_PLAYER_ABILITIES, PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_POSITION, PACKET_RESPAWN,
-    PACKET_CUSTOM_PAYLOAD, PACKET_SET_CHUNK_CACHE_CENTER, PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM,
-    PACKET_SET_DEFAULT_SPAWN_POSITION, PACKET_SET_EXPERIENCE, PACKET_SET_HEALTH,
-    PACKET_SET_HELD_SLOT, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, BUNGEECORD_CHANNEL_MODERN, SERVERBOUND_CHANGE_GAME_MODE,
-    SERVERBOUND_CHAT_COMMAND, SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT,
-    SERVERBOUND_CLIENT_COMMAND, SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_MOVE_PLAYER_POS,
-    SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
+    BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
+    PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
+    PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
+    PACKET_CUSTOM_PAYLOAD, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_PLAYER_ABILITIES,
+    PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
+    PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
+    PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM, PACKET_SET_DEFAULT_SPAWN_POSITION,
+    PACKET_SET_ENTITY_DATA, PACKET_SET_EXPERIENCE, PACKET_SET_HEALTH, PACKET_SET_HELD_SLOT,
+    PACKET_SET_TIME, PACKET_SYSTEM_CHAT, PACKET_TELEPORT_ENTITY, PACKET_TRANSFER,
+    SERVERBOUND_ATTACK, SERVERBOUND_CHANGE_GAME_MODE, SERVERBOUND_CHAT_COMMAND,
+    SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT, SERVERBOUND_CLIENT_COMMAND,
+    SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE, SERVERBOUND_INTERACT,
+    SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_SET_CARRIED_ITEM,
-    SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM_ON,
-    block_changed_ack_payload, block_update_payload, bungeecord_connect_payload,
-    chunk_batch_finished_payload,
-    chunk_batch_start_payload, container_set_content_payload, container_set_slot_payload,
-    custom_payload_payload,
-    forget_level_chunk_payload, game_event_payload, inventory_to_menu_slot, menu_slot_to_inventory,
-    player_abilities_payload_for, player_combat_kill_payload, player_position_payload, read_f32_be,
-    read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, respawn_payload_in,
-    set_chunk_cache_center_payload, set_chunk_cache_radius_payload, set_cursor_item_payload,
-    set_default_spawn_position_payload, set_experience_payload, set_health_payload_values,
-    set_held_slot_payload, set_time_payload, split_inbound, system_chat_payload, unpack_block_pos,
+    SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM_ON, add_entity_payload,
+    block_changed_ack_payload, block_update_payload, boss_event_add_payload,
+    boss_event_remove_payload, bungeecord_connect_payload, chunk_batch_finished_payload,
+    chunk_batch_start_payload, container_close_payload, container_set_content_payload,
+    container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
+    entity_custom_name_payload, forget_level_chunk_payload, game_event_payload,
+    inventory_to_menu_slot, menu_slot_to_inventory, player_abilities_payload_for, player_combat_kill_payload,
+    player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
+    read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, remove_entities_payload,
+    respawn_payload_in, set_chunk_cache_center_payload, set_chunk_cache_radius_payload,
+    set_cursor_item_payload, set_default_spawn_position_payload, set_experience_payload,
+    set_health_payload_values, set_held_slot_payload, set_time_payload, split_inbound,
+    stable_uuid_bytes, system_chat_payload, teleport_entity_payload, transfer_payload,
+    unpack_block_pos, MenuItemStack,
 };
 use crate::commands::{self, Command};
 use crate::dimension::{self, OVERWORLD};
+use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
     GameMode, Inventory, ItemStack, MAX_HEALTH, PendingDig, PlayerSession, block_hardness,
@@ -47,6 +55,7 @@ use crate::player::{
     xp_state_for_total,
 };
 use crate::registry::{AIR_STATE_ID, Registry};
+use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
 
 pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
 
@@ -81,6 +90,41 @@ struct SpawnSnapshot {
     inventory: Vec<(u32, i32)>,
 }
 
+/// 受管实体（NPC/小游戏棋子）的宿主记录；`key` 与桥接侧一致，稳定映射到实体 ID。
+#[derive(Debug, Clone)]
+struct EntityRecord {
+    entity_id: i32,
+    uuid: [u8; 16],
+    key: String,
+    dimension: String,
+    entity_type: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    display_name: String,
+    main_hand_event: String,
+    off_hand_event: String,
+    attack_event: String,
+}
+
+/// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
+fn entity_id_for_key(key: &str) -> i32 {
+    let bytes = stable_uuid_bytes(key);
+    let low = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    0x4000_0000_i32 | ((low & 0x3fff_ffff) as i32)
+}
+
+/// 一批同维度方块编辑在落盘前的暂存项。
+struct BlockEdit {
+    dimension: String,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+}
+
 /// 由 `CoreSdk` 当前区块引擎驱动的轻量 Play 世界。
 pub struct PlayWorld {
     core: CoreSdk,
@@ -97,6 +141,13 @@ pub struct PlayWorld {
     broadcasts: Mutex<HashMap<Uuid, VecDeque<ReplyFrames>>>,
     world_time: AtomicI64,
     seed: i64,
+    /// 配置驱动的箱子菜单（默认关闭，未配置时零行为变化）。
+    menus: Menus,
+    active_menu: Mutex<HashMap<Uuid, String>>,
+    hidden_players: Mutex<HashSet<Uuid>>,
+    entities: Mutex<HashMap<String, EntityRecord>>,
+    last_step: Mutex<HashMap<Uuid, Option<(String, i32, i32, i32)>>>,
+    on_ground: Mutex<HashMap<Uuid, bool>>,
 }
 
 fn env_save_dir() -> Option<PathBuf> {
@@ -158,6 +209,15 @@ impl PlayWorld {
 
     /// 指定存档目录（`<save>/playerdata` 与 `<save>/region`）；`None` 为纯内存模式。
     pub fn with_save_dir(core: CoreSdk, view_radius: i32, save_dir: Option<PathBuf>) -> Arc<Self> {
+        Self::with_menus(core, view_radius, save_dir, Menus::load())
+    }
+
+    fn with_menus(
+        core: CoreSdk,
+        view_radius: i32,
+        save_dir: Option<PathBuf>,
+        menus: Menus,
+    ) -> Arc<Self> {
         let registry = Registry::get();
         let seed = std::env::var("QEXED_WORLD_SEED")
             .ok()
@@ -176,6 +236,12 @@ impl PlayWorld {
             broadcasts: Mutex::new(HashMap::new()),
             world_time: AtomicI64::new(0),
             seed,
+            menus,
+            active_menu: Mutex::new(HashMap::new()),
+            hidden_players: Mutex::new(HashSet::new()),
+            entities: Mutex::new(HashMap::new()),
+            last_step: Mutex::new(HashMap::new()),
+            on_ground: Mutex::new(HashMap::new()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
         let weak = Arc::downgrade(&world);
@@ -455,6 +521,25 @@ impl PlayWorld {
         prev
     }
 
+    /// 将 v4 WASM 插件的世界编辑广播给当前维度在线玩家（不回环给插件）。
+    pub fn broadcast_external_block_update(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) {
+        let Some(dimension) = crate::dimension::normalize(dimension) else {
+            return;
+        };
+        let frame = (
+            PACKET_BLOCK_UPDATE,
+            crate::codec::block_update_payload((x, y, z), state_id),
+        );
+        self.broadcast_except_in(&Uuid::nil(), Some(&dimension), &[frame]);
+    }
+
     /// 主世界出生点地面高度。
     pub fn spawn_y(&self, x: i32, z: i32) -> i32 {
         self.spawn_y_in(OVERWORLD, x, z)
@@ -564,7 +649,7 @@ impl PlayWorld {
     /// 为指定玩家生成入服帧；若启用存档则从 `<save>/playerdata` 恢复状态
     /// （含维度）。存档维度非主世界时先附加 `respawn` 帧切换客户端维度。
     pub fn spawn_frames_for(&self, uuid: &Uuid, username: &str) -> ReplyFrames {
-        self.spawn_frames_with(uuid, username, true)
+        self.spawn_frames_with(uuid, username, true, true)
     }
 
     fn spawn_frames_with(
@@ -572,6 +657,7 @@ impl PlayWorld {
         uuid: &Uuid,
         username: &str,
         emit_dimension_respawn: bool,
+        emit_join: bool,
     ) -> ReplyFrames {
         let mut frames = ReplyFrames::new();
         frames.push((
@@ -640,8 +726,14 @@ impl PlayWorld {
             PACKET_SET_CHUNK_CACHE_CENTER,
             set_chunk_cache_center_payload(snap.cx, snap.cz),
         ));
-        self.chunk_in(&snap.dimension, snap.cx, snap.cz)
-            .expect("generate spawn chunk");
+        if let Err(err) = self.chunk_in(&snap.dimension, snap.cx, snap.cz) {
+            log::warn!(
+                "[qexed_play_world] generate spawn chunk {} ({}, {}) failed: {err}",
+                snap.dimension,
+                snap.cx,
+                snap.cz
+            );
+        }
         let (chunk_frames, loaded) =
             self.cached_chunk_frames(&snap.dimension, &[(snap.cx, snap.cz)]);
         frames.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
@@ -663,6 +755,48 @@ impl PlayWorld {
             .collect();
         self.enqueue_for(uuid, &snap.dimension, &pending);
         frames.extend(self.join_tail_frames(&snap, spawn_y));
+        // 客户端 respawn 会清空实体表，因此入服/切维度/重生均补发当前维度已有实体。
+        frames.extend(self.entity_spawn_frames_in(&snap.dimension));
+        if emit_join && external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerJoin { player });
+                frames.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
+        frames
+    }
+
+    /// 当前维度已有受管实体的 `add_entity` + `set_entity_data` 帧。
+    fn entity_spawn_frames_in(&self, dimension: &str) -> ReplyFrames {
+        let entities = self
+            .entities
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut frames = ReplyFrames::new();
+        for record in entities.values().filter(|e| e.dimension == dimension) {
+            let type_id = self
+                .registry
+                .entity_type_id(&record.entity_type)
+                .unwrap_or(145);
+            frames.push((
+                PACKET_ADD_ENTITY,
+                add_entity_payload(
+                    record.entity_id,
+                    &record.uuid,
+                    type_id,
+                    record.x,
+                    record.y,
+                    record.z,
+                    record.yaw,
+                    record.pitch,
+                    record.yaw,
+                ),
+            ));
+            frames.push((
+                PACKET_SET_ENTITY_DATA,
+                entity_custom_name_payload(record.entity_id, &record.display_name),
+            ));
+        }
         frames
     }
 
@@ -676,14 +810,11 @@ impl PlayWorld {
     }
 
     /// 切换玩家维度：清空客户端区块状态、把玩家放到该维度出生点，并返回
-    /// `respawn` 帧 + 新维度初始世界帧。维度名非法或当前引擎不支持时返回空。
+    /// `respawn` 帧 + 新维度初始世界帧。维度名非法或未找到会话时返回空。
     pub fn switch_dimension_for(&self, uuid: &Uuid, dimension: &str) -> ReplyFrames {
         let Some(normalized) = dimension::normalize(dimension) else {
             return Vec::new();
         };
-        if !self.core.supports_dimension(&normalized) && !dimension::is_vanilla(&normalized) {
-            return Vec::new();
-        }
         let (mode, username, previous) = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
@@ -716,7 +847,7 @@ impl PlayWorld {
             PACKET_RESPAWN,
             respawn_payload_in(&normalized, mode.as_u8(), 3),
         )];
-        frames.extend(self.spawn_frames_with(uuid, &username, false));
+        frames.extend(self.spawn_frames_with(uuid, &username, false, false));
         frames
     }
 
@@ -878,6 +1009,9 @@ impl PlayWorld {
             SERVERBOUND_USE_ITEM_ON => self.handle_use_item_on_for(uuid, payload),
             SERVERBOUND_SET_CARRIED_ITEM => self.handle_set_carried_item_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLICK => self.handle_container_click_for(uuid, payload),
+            SERVERBOUND_CONTAINER_CLOSE => self.handle_container_close_for(uuid, payload),
+            SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
+            SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
             SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
                 self.handle_set_creative_mode_slot_for(uuid, payload)
             }
@@ -974,11 +1108,18 @@ impl PlayWorld {
                 set_time_payload(time, Some((0, time, 0.0, 1.0))),
             ));
         }
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerTick { tick, player });
+                frames.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
         frames
     }
 
     /// 玩家退出：保存玩家数据与脏区块，并清理会话与广播队列。
     pub fn on_exit(&self, uuid: &Uuid) {
+        let v4_leave = self.external_player(uuid);
         let session = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             players.remove(uuid)
@@ -1007,6 +1148,21 @@ impl PlayWorld {
         }
         if let Ok(mut map) = self.broadcasts.lock() {
             map.remove(uuid);
+        }
+        if let Ok(mut active) = self.active_menu.lock() {
+            active.remove(uuid);
+        }
+        if let Ok(mut hidden) = self.hidden_players.lock() {
+            hidden.remove(uuid);
+        }
+        if let Ok(mut last) = self.last_step.lock() {
+            last.remove(uuid);
+        }
+        if let Ok(mut ground) = self.on_ground.lock() {
+            ground.remove(uuid);
+        }
+        if let Some(player) = v4_leave {
+            let _ = external_bridge::dispatch(ExternalEvent::PlayerLeave { player });
         }
     }
 
@@ -1043,6 +1199,43 @@ impl PlayWorld {
         for target in targets {
             let queue = map.entry(target).or_default();
             queue.push_back(frames.to_vec());
+        }
+    }
+
+    /// 把帧投递给同维度玩家：actor 若在该维度则直接追加到 `out`，其余玩家入广播队列。
+    fn deliver_frames_in_dimension(
+        &self,
+        actor: &Uuid,
+        dimension: &str,
+        frames: &ReplyFrames,
+        out: &mut ReplyFrames,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let (actor_in_dim, targets) = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let actor_in_dim = players
+                .get(actor)
+                .is_some_and(|session| session.dimension == dimension);
+            let targets: Vec<Uuid> = players
+                .iter()
+                .filter(|(u, session)| **u != *actor && session.dimension == dimension)
+                .map(|(u, _)| *u)
+                .collect();
+            (actor_in_dim, targets)
+        };
+        if actor_in_dim {
+            out.extend(frames.iter().cloned());
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in targets {
+            map.entry(target)
+                .or_default()
+                .push_back(frames.to_vec());
         }
     }
 
@@ -1142,6 +1335,9 @@ impl PlayWorld {
         };
         let flags = read_u8(payload, &mut idx).unwrap_or(0);
         let on_ground = flags & 0x01 != 0;
+        if let Ok(mut ground) = self.on_ground.lock() {
+            ground.insert(*uuid, on_ground);
+        }
         let cx = match i32::try_from((x.floor() as i64).div_euclid(16)) {
             Ok(v) => v,
             Err(_) => return Vec::new(),
@@ -1151,10 +1347,19 @@ impl PlayWorld {
             Err(_) => return Vec::new(),
         };
         let mut out = ReplyFrames::new();
+        let previous: ExternalPose;
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
+            };
+            previous = ExternalPose {
+                x: session.position.0,
+                y: session.position.1,
+                z: session.position.2,
+                yaw: session.yaw,
+                pitch: session.pitch,
+                on_ground,
             };
             session.position = (x, y, z);
             if let Some(yaw) = yaw {
@@ -1175,7 +1380,73 @@ impl PlayWorld {
             }
         }
         out.extend(self.update_center_for(uuid, cx, cz));
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let block_name = self
+                    .get_block_in(&player.dimension, player.x.floor() as i32, player.y.floor() as i32, player.z.floor() as i32)
+                    .and_then(|state| self.registry.block_state_name(state).map(str::to_string))
+                    .unwrap_or_default();
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerMove {
+                    player,
+                    previous,
+                    block_name,
+                });
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+            if on_ground {
+                self.dispatch_block_step_for(uuid, &mut out);
+            }
+        }
         out
+    }
+
+    /// 脚下方块位置变化时派发 `BlockStep`（对齐 v4 `stepped_plugin_block`）。
+    fn dispatch_block_step_for(&self, uuid: &Uuid, out: &mut ReplyFrames) {
+        let Some(player) = self.external_player(uuid) else {
+            return;
+        };
+        let sx = player.x.floor() as i32;
+        let sy = (player.y - 0.0001).floor() as i32;
+        let sz = player.z.floor() as i32;
+        let step = self
+            .get_block_in(&player.dimension, sx, sy, sz)
+            .filter(|&state| state != AIR_STATE_ID as u32)
+            .map(|state| (player.dimension.clone(), sx, sy, sz, state));
+        let should_dispatch = {
+            let mut last = self.last_step.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((dim, sx, sy, sz, _)) = &step {
+                let key = (dim.clone(), *sx, *sy, *sz);
+                if last.get(uuid).is_some_and(|prev| prev.as_ref() == Some(&key)) {
+                    false
+                } else {
+                    last.insert(*uuid, Some(key));
+                    true
+                }
+            } else {
+                last.insert(*uuid, None);
+                false
+            }
+        };
+        if !should_dispatch {
+            return;
+        }
+        let Some((_, sx, sy, sz, state)) = step else {
+            return;
+        };
+        let block_name = self
+            .registry
+            .block_state_name(state)
+            .unwrap_or_default()
+            .to_string();
+        let actions = external_bridge::dispatch(ExternalEvent::BlockStep {
+            player,
+            x: sx,
+            y: sy,
+            z: sz,
+            block_state: state,
+            block_name,
+        });
+        out.extend(self.apply_external_actions(uuid, actions));
     }
 
     /// `ServerboundMovePlayerPacket$Rot`：yaw f32 + pitch f32 + flags。
@@ -1200,7 +1471,12 @@ impl PlayWorld {
     }
 
     /// `ServerboundMovePlayerPacket$StatusOnly`：flags 字节。
-    fn handle_move_status_for(&self, _uuid: &Uuid, _payload: &[u8]) -> ReplyFrames {
+    fn handle_move_status_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        if let Some(&flags) = payload.first() {
+            if let Ok(mut ground) = self.on_ground.lock() {
+                ground.insert(*uuid, flags & 0x01 != 0);
+            }
+        }
         Vec::new()
     }
 
@@ -1380,9 +1656,12 @@ impl PlayWorld {
     /// `hand:VarInt + BlockHitResult(pos:i64, direction:u8, 3×f32, 2×bool) + sequence:VarInt`。
     fn handle_use_item_on_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
         let mut idx = 0;
-        if read_varint(payload, &mut idx).is_none() {
-            return Vec::new();
-        }
+        let hand_id = read_varint(payload, &mut idx);
+        let hand = if hand_id == Some(1) {
+            "off_hand"
+        } else {
+            "main_hand"
+        };
         let Some(packed) = read_i64_be(payload, &mut idx) else {
             return Vec::new();
         };
@@ -1405,6 +1684,39 @@ impl PlayWorld {
             return Vec::new();
         };
         let (tx, ty, tz) = (x + dx, y + dy, z + dz);
+
+        // 先派发 UseItemOn：插件返回动作时取消原版放置（对齐 v4 方块交互）。
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let dimension = player.dimension.clone();
+                let state = self
+                    .get_block_in(&dimension, x, y, z)
+                    .unwrap_or(u32::from(AIR_STATE_ID));
+                let block_name = self
+                    .registry
+                    .block_state_name(state)
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let actions = external_bridge::dispatch(ExternalEvent::UseItemOn {
+                    player,
+                    x,
+                    y,
+                    z,
+                    block_state: state,
+                    block_name,
+                    hand: hand.to_string(),
+                    sequence,
+                });
+                if !actions.is_empty() {
+                    let mut out = self.apply_external_actions(uuid, actions);
+                    out.push((
+                        PACKET_BLOCK_CHANGED_ACK,
+                        block_changed_ack_payload(sequence),
+                    ));
+                    return out;
+                }
+            }
+        }
 
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
@@ -1459,6 +1771,27 @@ impl PlayWorld {
         ));
         drop(players);
         self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
+        if !block_broadcast.is_empty() && external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let state = self
+                    .get_block_in(&dimension, tx, ty, tz)
+                    .unwrap_or(u32::from(AIR_STATE_ID));
+                let block_name = self
+                    .registry
+                    .block_state_name(state)
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let actions = external_bridge::dispatch(ExternalEvent::BlockPlace {
+                    player,
+                    x: tx,
+                    y: ty,
+                    z: tz,
+                    block_state: state,
+                    block_name,
+                });
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
         out
     }
 
@@ -1485,7 +1818,7 @@ impl PlayWorld {
         let Some(container_id) = read_varint(payload, &mut idx) else {
             return Vec::new();
         };
-        if container_id != 0 {
+        if container_id != 0 && container_id != menu_window_id() {
             return Vec::new();
         }
         let Some(_state_id) = read_varint(payload, &mut idx) else {
@@ -1500,6 +1833,9 @@ impl PlayWorld {
         let Some(input) = read_varint(payload, &mut idx) else {
             return Vec::new();
         };
+        if container_id == menu_window_id() {
+            return self.handle_menu_click_for(uuid, slot, button);
+        }
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
@@ -1508,7 +1844,294 @@ impl PlayWorld {
         if !session.inventory.click(slot, button as i8, input, creative) {
             return Vec::new();
         }
-        Self::inventory_frames(&session.inventory)
+        let mut out = Self::inventory_frames(&session.inventory);
+        drop(players);
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::ContainerClick {
+                    player,
+                    slot,
+                    button: button as i8,
+                });
+                out.extend(self.apply_external_actions(uuid, actions));
+            }
+        }
+        out
+    }
+
+    /// 配置箱子菜单点击：清光标、重同步内容、执行槽位动作。
+    fn handle_menu_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let active = self
+            .active_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid);
+        let mut out = vec![(
+            PACKET_CONTAINER_SET_SLOT,
+            container_set_slot_payload_for(-1, 0, -1, &MenuItemStack::empty()),
+        )];
+        let action = if self.menus.enabled() {
+            active
+                .as_deref()
+                .and_then(|id| self.menus.resolve_menu(id))
+                .map(|menu| {
+                    out.push((
+                        PACKET_CONTAINER_SET_CONTENT,
+                        self.menus.content_payload(self.registry, menu),
+                    ));
+                    menu.items
+                        .iter()
+                        .find(|item| i32::from(item.slot) == i32::from(slot))
+                        .map(|item| item.action.clone())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        } else {
+            MenuAction::default()
+        };
+        let _ = button;
+        if self.run_menu_action(uuid, action, &mut out).is_none() {
+            out.push((
+                PACKET_CONTAINER_CLOSE,
+                container_close_payload(menu_window_id()),
+            ));
+        }
+        out
+    }
+
+    /// `ServerboundContainerClosePacket`：window_id VarInt。
+    fn handle_container_close_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(window_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        if window_id == menu_window_id() {
+            self.active_menu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+        }
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let _ = external_bridge::dispatch(ExternalEvent::ContainerClose {
+                    player,
+                    window_id,
+                });
+            }
+        }
+        Vec::new()
+    }
+
+    /// 执行菜单配置动作；返回新打开的菜单 id（无则返回 `None`，由调用方关闭窗口）。
+    fn run_menu_action(
+        &self,
+        uuid: &Uuid,
+        action: MenuAction,
+        out: &mut ReplyFrames,
+    ) -> Option<String> {
+        match action.kind {
+            MenuActionKind::None => None,
+            MenuActionKind::OpenMenu => self.open_menu_for(uuid, &action.target, out),
+            MenuActionKind::Transfer => {
+                let message = action.message.trim();
+                if !message.is_empty() {
+                    Self::system_msg(out, message);
+                }
+                let target = action.target.trim();
+                if let Some((host, port)) = target.rsplit_once(':') {
+                    if !host.is_empty() {
+                        if let Ok(port) = port.parse::<u16>() {
+                            out.push((PACKET_TRANSFER, transfer_payload(host, port)));
+                            return None;
+                        }
+                    }
+                }
+                if commands::validate_server_name(target).is_ok() {
+                    out.push((
+                        PACKET_CUSTOM_PAYLOAD,
+                        custom_payload_payload(
+                            BUNGEECORD_CHANNEL_MODERN,
+                            &bungeecord_connect_payload(target),
+                        ),
+                    ));
+                }
+                None
+            }
+            MenuActionKind::Command => {
+                let line = action
+                    .target
+                    .trim()
+                    .trim_start_matches('/')
+                    .trim()
+                    .to_string();
+                if !line.is_empty() {
+                    out.extend(self.execute_command_for(uuid, &line));
+                }
+                self.active_menu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(uuid)
+                    .cloned()
+            }
+            MenuActionKind::Message => {
+                let text = if action.message.trim().is_empty() {
+                    action.target.trim()
+                } else {
+                    action.message.trim()
+                };
+                if !text.is_empty() {
+                    Self::system_msg(out, text);
+                }
+                None
+            }
+            MenuActionKind::HidePlayers => {
+                out.extend(self.set_players_visible(uuid, false));
+                None
+            }
+            MenuActionKind::ShowPlayers => {
+                out.extend(self.set_players_visible(uuid, true));
+                None
+            }
+            MenuActionKind::TogglePlayers => {
+                let hidden = self
+                    .hidden_players
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(uuid);
+                out.extend(self.set_players_visible(uuid, hidden));
+                None
+            }
+        }
+    }
+
+    /// 打开配置菜单；未启用或未命中时返回 `None` 且不发任何帧。
+    fn open_menu_for(&self, uuid: &Uuid, menu_id: &str, out: &mut ReplyFrames) -> Option<String> {
+        if !self.menus.enabled() {
+            return None;
+        }
+        let menu = self.menus.resolve_menu(menu_id)?;
+        out.extend(self.menus.open_frames(self.registry, menu));
+        self.active_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, menu.id.clone());
+        Some(menu.id.clone())
+    }
+
+    /// 隐藏/显示其他玩家：隐藏时移除其 PlayerInfo，显示时重新 ADD_LOAD。
+    fn set_players_visible(&self, uuid: &Uuid, visible: bool) -> ReplyFrames {
+        {
+            let mut hidden = self
+                .hidden_players
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if visible {
+                hidden.remove(uuid);
+            } else {
+                hidden.insert(*uuid);
+            }
+        }
+        let online: Vec<(Uuid, [u8; 16], String)> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .iter()
+                .filter(|(u, _)| **u != *uuid)
+                .map(|(u, session)| {
+                    let mut bytes = [0u8; 16];
+                    bytes.copy_from_slice(u.as_bytes());
+                    (*u, bytes, session.username.clone())
+                })
+                .collect()
+        };
+        if visible {
+            online
+                .into_iter()
+                .map(|(_, bytes, name)| {
+                    (
+                        PACKET_PLAYER_INFO_UPDATE,
+                        player_info_latency_payload(&bytes, &name, 0),
+                    )
+                })
+                .collect()
+        } else {
+            let uuids: Vec<[u8; 16]> = online.into_iter().map(|(_, bytes, _)| bytes).collect();
+            if uuids.is_empty() {
+                Vec::new()
+            } else {
+                vec![(
+                    PACKET_PLAYER_INFO_REMOVE,
+                    player_info_remove_payload(&uuids),
+                )]
+            }
+        }
+    }
+
+    /// `ServerboundAttackPacket`：entityId VarInt。
+    fn handle_attack_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(entity_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        self.handle_npc_interact_for(uuid, entity_id, "attack")
+    }
+
+    /// `ServerboundInteractPacket`：entityId VarInt + hand VarInt + 其余忽略。
+    fn handle_interact_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(entity_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(hand_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let hand = if hand_id == 1 { "off_hand" } else { "main_hand" };
+        self.handle_npc_interact_for(uuid, entity_id, hand)
+    }
+
+    /// 反查受管实体并按配置事件派发 `NpcInteract`。
+    fn handle_npc_interact_for(&self, uuid: &Uuid, entity_id: i32, hand: &str) -> ReplyFrames {
+        if !external_bridge::has_sink() {
+            return Vec::new();
+        }
+        let Some(player) = self.external_player(uuid) else {
+            return Vec::new();
+        };
+        let record = {
+            let entities = self
+                .entities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            entities
+                .values()
+                .find(|record| record.entity_id == entity_id)
+                .cloned()
+        };
+        let Some(record) = record else {
+            return Vec::new();
+        };
+        let configured_event = match hand {
+            "main_hand" => record.main_hand_event.clone(),
+            "off_hand" => record.off_hand_event.clone(),
+            _ => record.attack_event.clone(),
+        };
+        if configured_event.trim().is_empty() {
+            return Vec::new();
+        }
+        let actions = external_bridge::dispatch(ExternalEvent::NpcInteract {
+            player,
+            key: record.key,
+            entity_id,
+            dimension: record.dimension,
+            x: record.x,
+            y: record.y,
+            z: record.z,
+            yaw: record.yaw,
+            pitch: record.pitch,
+            action: configured_event.clone(),
+            hand: hand.to_string(),
+            configured_event,
+        });
+        self.apply_external_actions(uuid, actions)
     }
 
     /// `ServerboundSetCreativeModeSlotPacket`：slot i16 BE + ItemStack（count VarInt...）。
@@ -1578,6 +2201,21 @@ impl PlayWorld {
         } else {
             username.as_str()
         };
+        let actions = if external_bridge::has_sink() {
+            self.external_player(uuid)
+                .map(|player| {
+                    external_bridge::dispatch(ExternalEvent::Chat {
+                        player,
+                        message: text.to_string(),
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !actions.is_empty() {
+            return self.apply_external_actions(uuid, actions);
+        }
         let line = format!("<{display}> {text}");
         let frame = (PACKET_SYSTEM_CHAT, system_chat_payload(&line, false));
         self.broadcast_except(uuid, &[frame.clone()]);
@@ -1624,7 +2262,7 @@ impl PlayWorld {
             PACKET_RESPAWN,
             respawn_payload_in(&dimension, mode.as_u8(), 3),
         )];
-        frames.extend(self.spawn_frames_with(uuid, &username, false));
+        frames.extend(self.spawn_frames_with(uuid, &username, false, false));
         frames
     }
 
@@ -1657,11 +2295,479 @@ impl PlayWorld {
         ]
     }
 
+    /// 当前玩家快照（供 v4 WASM 插件事件载荷使用）。
+    fn external_player(&self, uuid: &Uuid) -> Option<ExternalPlayer> {
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let session = players.get(uuid)?;
+        Some(ExternalPlayer {
+            uuid: uuid.to_string(),
+            username: session.username.clone(),
+            entity_id: (uuid.as_u128().wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64) as i32,
+            dimension: session.dimension.clone(),
+            language: "zh-CN".to_string(),
+            game_mode: session.game_mode.as_u8() as i32,
+            x: session.position.0,
+            y: session.position.1,
+            z: session.position.2,
+            yaw: session.yaw,
+            pitch: session.pitch,
+            on_ground: self
+                .on_ground
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(uuid)
+                .copied()
+                .unwrap_or(false),
+        })
+    }
+
+    /// 将外部事件插件返回的动作在 r1 PlayWorld 中落地。
+    ///
+    /// `SetBlock`/`BreakBlock` 按连续批次收集并按区块批量写入，遇到其他动作前先 flush，
+    /// 保证“先铺棋盘再传送”这类顺序语义。
+    fn apply_external_actions(&self, uuid: &Uuid, actions: Vec<ExternalAction>) -> ReplyFrames {
+        let mut out = ReplyFrames::new();
+        let mut edits: Vec<BlockEdit> = Vec::new();
+        for action in actions {
+            match action {
+                ExternalAction::SetBlock {
+                    dimension,
+                    x,
+                    y,
+                    z,
+                    block,
+                } => {
+                    let state = self
+                        .registry
+                        .block_state_id(&block)
+                        .unwrap_or(u32::from(AIR_STATE_ID));
+                    if let Some(dimension) = dimension::normalize(&dimension) {
+                        edits.push(BlockEdit {
+                            dimension,
+                            x,
+                            y,
+                            z,
+                            state,
+                        });
+                    }
+                }
+                ExternalAction::BreakBlock {
+                    dimension,
+                    x,
+                    y,
+                    z,
+                } => {
+                    if let Some(dimension) = dimension::normalize(&dimension) {
+                        edits.push(BlockEdit {
+                            dimension,
+                            x,
+                            y,
+                            z,
+                            state: u32::from(AIR_STATE_ID),
+                        });
+                    }
+                }
+                other => {
+                    self.flush_block_edits(uuid, &mut edits, &mut out);
+                    self.apply_single_external_action(uuid, other, &mut out);
+                }
+            }
+        }
+        self.flush_block_edits(uuid, &mut edits, &mut out);
+        out
+    }
+
+    /// 按 `(dimension, cx, cz)` 去重加载/落盘，并把 `block_update` 按维度投递。
+    fn flush_block_edits(&self, uuid: &Uuid, edits: &mut Vec<BlockEdit>, out: &mut ReplyFrames) {
+        if edits.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(edits);
+        let mut grouped: HashMap<(String, i32, i32), Vec<(i32, i32, i32, u32)>> = HashMap::new();
+        let mut order: Vec<(String, i32, i32)> = Vec::new();
+        for edit in edits {
+            let key = (edit.dimension, edit.x.div_euclid(16), edit.z.div_euclid(16));
+            if !grouped.contains_key(&key) {
+                order.push(key.clone());
+            }
+            grouped.entry(key).or_default().push((
+                edit.x.rem_euclid(16),
+                edit.y,
+                edit.z.rem_euclid(16),
+                edit.state,
+            ));
+        }
+        let mut by_dimension: HashMap<String, ReplyFrames> = HashMap::new();
+        for (dimension, cx, cz) in order {
+            let Some(local_edits) = grouped.remove(&(dimension.clone(), cx, cz)) else {
+                continue;
+            };
+            if self.chunk_in(&dimension, cx, cz).is_err() {
+                continue;
+            }
+            let changed = {
+                let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(chunk) = guard
+                    .get_mut(&dimension)
+                    .and_then(|chunks| chunks.get_mut(&(cx, cz)))
+                else {
+                    continue;
+                };
+                chunk.set_blocks(&local_edits)
+            };
+            if changed.iter().any(|c| *c) {
+                self.persist_chunk_in(&dimension, cx, cz);
+            }
+            for (&did_change, &(lx, y, lz, state)) in changed.iter().zip(local_edits.iter()) {
+                if did_change {
+                    by_dimension.entry(dimension.clone()).or_default().push((
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((cx * 16 + lx, y, cz * 16 + lz), state),
+                    ));
+                }
+            }
+        }
+        for (dimension, frames) in by_dimension {
+            self.deliver_frames_in_dimension(uuid, &dimension, &frames, out);
+        }
+    }
+
+    fn apply_single_external_action(
+        &self,
+        uuid: &Uuid,
+        action: ExternalAction,
+        out: &mut ReplyFrames,
+    ) {
+        match action {
+            ExternalAction::SystemMessage(text) => Self::system_msg(out, &text),
+            ExternalAction::Teleport {
+                dimension,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            } => {
+                if !dimension.trim().is_empty() {
+                    if let Some(target) = dimension::normalize(&dimension) {
+                        if self.dimension_of(uuid).as_deref() != Some(target.as_str()) {
+                            out.extend(self.switch_dimension_for(uuid, &target));
+                        }
+                    }
+                }
+                if yaw.is_some() || pitch.is_some() {
+                    if let Ok(mut players) = self.players.lock() {
+                        if let Some(session) = players.get_mut(uuid) {
+                            if let Some(yaw) = yaw {
+                                session.yaw = yaw;
+                            }
+                            if let Some(pitch) = pitch {
+                                session.pitch = pitch;
+                            }
+                        }
+                    }
+                }
+                out.extend(self.teleport_for(uuid, x, y, z));
+            }
+            // r1 背包模型无自定义名/lore，忽略 name/lore 字段。
+            ExternalAction::GiveItem { item, count, .. } => {
+                let name = commands::normalize_item_name(&item);
+                if let Some(id) = self.registry.item_id(&name) {
+                    if let Ok(mut players) = self.players.lock() {
+                        if let Some(session) = players.get_mut(uuid) {
+                            session.inventory.add_item(id, count.max(1));
+                            out.extend(Self::inventory_frames(&session.inventory));
+                        }
+                    }
+                }
+            }
+            ExternalAction::ResetInventory => {
+                if let Ok(mut players) = self.players.lock() {
+                    if let Some(session) = players.get_mut(uuid) {
+                        session.inventory.clear();
+                        out.extend(Self::inventory_frames(&session.inventory));
+                    }
+                }
+            }
+            ExternalAction::Velocity { x, y, z, additive } => {
+                let base = self
+                    .external_player(uuid)
+                    .map(|p| (p.x, p.y, p.z))
+                    .unwrap_or((8.5, 64.0, 8.5));
+                let (nx, ny, nz) = if additive {
+                    (base.0 + x, base.1 + y, base.2 + z)
+                } else {
+                    (x, y, z)
+                };
+                out.extend(self.teleport_for(uuid, nx, ny, nz));
+            }
+            ExternalAction::DamagePlayer(amount) => {
+                if let Ok(mut players) = self.players.lock() {
+                    if let Some(session) = players.get_mut(uuid) {
+                        if session.survival.damage(amount) {
+                            Self::system_msg(out, &format!("{} died", session.username));
+                            out.extend(Self::prepare_survival_sync(session));
+                        }
+                    }
+                }
+            }
+            ExternalAction::SetTitle(text) => Self::system_msg(out, &text),
+            ExternalAction::OpenMenu(menu) => {
+                self.open_menu_for(uuid, &menu, out);
+            }
+            ExternalAction::BossBar {
+                id,
+                title,
+                progress,
+                color,
+                overlay,
+            } => {
+                let uuid_bytes = stable_uuid_bytes(&id);
+                out.push((
+                    PACKET_BOSS_EVENT,
+                    boss_event_add_payload(&uuid_bytes, &title, progress, &color, &overlay),
+                ));
+            }
+            ExternalAction::RemoveBossBar { id } => {
+                let uuid_bytes = stable_uuid_bytes(&id);
+                out.push((
+                    PACKET_BOSS_EVENT,
+                    boss_event_remove_payload(&uuid_bytes),
+                ));
+            }
+            ExternalAction::SetPlayersVisible { visible } => {
+                out.extend(self.set_players_visible(uuid, visible));
+            }
+            ExternalAction::Transfer { host, port, message } => {
+                if !message.trim().is_empty() {
+                    Self::system_msg(out, message.trim());
+                }
+                if !host.trim().is_empty() {
+                    out.push((PACKET_TRANSFER, transfer_payload(host.trim(), port)));
+                }
+            }
+            ExternalAction::ProxyConnect { server, message } => {
+                if !message.trim().is_empty() {
+                    Self::system_msg(out, message.trim());
+                }
+                let target = server.trim();
+                if commands::validate_server_name(target).is_ok() {
+                    out.push((
+                        PACKET_CUSTOM_PAYLOAD,
+                        custom_payload_payload(
+                            BUNGEECORD_CHANNEL_MODERN,
+                            &bungeecord_connect_payload(target),
+                        ),
+                    ));
+                }
+            }
+            ExternalAction::EntityUpsert {
+                key,
+                dimension,
+                entity_type,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+                display_name,
+                main_hand_event,
+                off_hand_event,
+                attack_event,
+            } => {
+                let Some(dimension) = dimension::normalize(&dimension) else {
+                    return;
+                };
+                let record = EntityRecord {
+                    entity_id: entity_id_for_key(&key),
+                    uuid: stable_uuid_bytes(&key),
+                    key,
+                    dimension,
+                    entity_type,
+                    x,
+                    y,
+                    z,
+                    yaw,
+                    pitch,
+                    display_name,
+                    main_hand_event,
+                    off_hand_event,
+                    attack_event,
+                };
+                self.apply_entity_upsert(uuid, record, out);
+            }
+            ExternalAction::EntityMove {
+                key,
+                dimension,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            } => {
+                let Some(dimension) = dimension::normalize(&dimension) else {
+                    return;
+                };
+                let updated = {
+                    let mut entities = self
+                        .entities
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let Some(record) = entities.get_mut(&key) else {
+                        return;
+                    };
+                    let previous = record.clone();
+                    record.dimension = dimension;
+                    record.x = x;
+                    record.y = y;
+                    record.z = z;
+                    record.yaw = yaw;
+                    record.pitch = pitch;
+                    Some((previous, record.clone()))
+                };
+                if let Some((previous, record)) = updated {
+                    if previous.dimension != record.dimension {
+                        let remove = vec![(
+                            PACKET_REMOVE_ENTITIES,
+                            remove_entities_payload(&[record.entity_id]),
+                        )];
+                        self.deliver_frames_in_dimension(uuid, &previous.dimension, &remove, out);
+                        let add = self.entity_add_frames(&record);
+                        self.deliver_frames_in_dimension(uuid, &record.dimension, &add, out);
+                    } else {
+                        let frames = vec![(
+                            PACKET_TELEPORT_ENTITY,
+                            teleport_entity_payload(
+                                record.entity_id,
+                                x,
+                                y,
+                                z,
+                                yaw,
+                                pitch,
+                                true,
+                            ),
+                        )];
+                        self.deliver_frames_in_dimension(uuid, &record.dimension, &frames, out);
+                    }
+                }
+            }
+            ExternalAction::EntityRemove { key } => {
+                let removed = {
+                    let mut entities = self
+                        .entities
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    entities.remove(&key)
+                };
+                if let Some(record) = removed {
+                    let frames = vec![(
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[record.entity_id]),
+                    )];
+                    self.deliver_frames_in_dimension(uuid, &record.dimension, &frames, out);
+                }
+            }
+            ExternalAction::SetBlock { .. } | ExternalAction::BreakBlock { .. } => {}
+        }
+    }
+
+    fn entity_add_frames(&self, record: &EntityRecord) -> ReplyFrames {
+        let type_id = self
+            .registry
+            .entity_type_id(&record.entity_type)
+            .unwrap_or(145);
+        vec![
+            (
+                PACKET_ADD_ENTITY,
+                add_entity_payload(
+                    record.entity_id,
+                    &record.uuid,
+                    type_id,
+                    record.x,
+                    record.y,
+                    record.z,
+                    record.yaw,
+                    record.pitch,
+                    record.yaw,
+                ),
+            ),
+            (
+                PACKET_SET_ENTITY_DATA,
+                entity_custom_name_payload(record.entity_id, &record.display_name),
+            ),
+        ]
+    }
+
+    fn apply_entity_upsert(&self, uuid: &Uuid, record: EntityRecord, out: &mut ReplyFrames) {
+        let previous = {
+            let mut entities = self
+                .entities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            entities.insert(record.key.clone(), record.clone())
+        };
+        let Some(previous) = previous else {
+            let add = self.entity_add_frames(&record);
+            self.deliver_frames_in_dimension(uuid, &record.dimension, &add, out);
+            return;
+        };
+        let respawn = previous.dimension != record.dimension
+            || previous.entity_type != record.entity_type;
+        if respawn {
+            let remove = vec![(
+                PACKET_REMOVE_ENTITIES,
+                remove_entities_payload(&[previous.entity_id]),
+            )];
+            self.deliver_frames_in_dimension(uuid, &previous.dimension, &remove, out);
+            let add = self.entity_add_frames(&record);
+            self.deliver_frames_in_dimension(uuid, &record.dimension, &add, out);
+            return;
+        }
+        let mut frames = ReplyFrames::new();
+        if previous.x != record.x
+            || previous.y != record.y
+            || previous.z != record.z
+            || previous.yaw != record.yaw
+            || previous.pitch != record.pitch
+        {
+            frames.push((
+                PACKET_TELEPORT_ENTITY,
+                teleport_entity_payload(
+                    record.entity_id,
+                    record.x,
+                    record.y,
+                    record.z,
+                    record.yaw,
+                    record.pitch,
+                    true,
+                ),
+            ));
+        }
+        if previous.display_name != record.display_name {
+            frames.push((
+                PACKET_SET_ENTITY_DATA,
+                entity_custom_name_payload(record.entity_id, &record.display_name),
+            ));
+        }
+        self.deliver_frames_in_dimension(uuid, &record.dimension, &frames, out);
+    }
+
     fn system_msg(out: &mut ReplyFrames, text: &str) {
         out.push((PACKET_SYSTEM_CHAT, system_chat_payload(text, false)));
     }
 
     fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
+        if external_bridge::has_sink() {
+            if let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::Command {
+                    player,
+                    command: command.to_string(),
+                });
+                if !actions.is_empty() {
+                    return self.apply_external_actions(uuid, actions);
+                }
+            }
+        }
         let parsed = commands::parse(command);
         let mut out = ReplyFrames::new();
         match parsed {
@@ -1715,10 +2821,6 @@ impl PlayWorld {
                         let current = self.dimension_of(uuid);
                         if current.as_deref() == Some(target.as_str()) {
                             Self::system_msg(&mut out, &format!("当前已在维度 {target}"));
-                        } else if !self.core.supports_dimension(&target)
-                            && !dimension::is_vanilla(&target)
-                        {
-                            Self::system_msg(&mut out, &format!("当前引擎不支持维度：{target}"));
                         } else {
                             let frames = self.switch_dimension_for(uuid, &target);
                             if frames.is_empty() {
@@ -1731,7 +2833,7 @@ impl PlayWorld {
                     }
                     None => Self::system_msg(
                         &mut out,
-                        "用法：/dimension <overworld|nether|end>",
+                        "用法：/dimension <overworld|nether|end|命名空间:维度>",
                     ),
                 },
                 None => {
@@ -1950,6 +3052,571 @@ fn direction_offset(direction: u8) -> Option<(i32, i32, i32)> {
         4 => Some((-1, 0, 0)),
         5 => Some((1, 0, 0)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use crate::codec::{PACKET_OPEN_SCREEN, SERVERBOUND_MOVE_PLAYER_POS, pack_block_pos, write_varint};
+    use crate::menus::MenuActionKind;
+    use crate::registry::AIR_STATE_ID;
+    use std::sync::Mutex as StdMutex;
+
+    static TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
+    /// 仅含 `xPos/zPos/sections` 的全空气 779 区块 NBT，供无插件引擎单元测试使用。
+    fn air_chunk_nbt(cx: i32, cz: i32) -> Vec<u8> {
+        let mut root = HashMap::new();
+        root.insert("xPos".to_string(), qexed_nbt::Tag::Int(cx));
+        root.insert("zPos".to_string(), qexed_nbt::Tag::Int(cz));
+        root.insert(
+            "sections".to_string(),
+            qexed_nbt::Tag::List(
+                qexed_nbt::ListHeader {
+                    tag_id: 0x0a,
+                    length: 0,
+                },
+                Vec::new().into(),
+            ),
+        );
+        qexed_nbt::named::to_vec("", &qexed_nbt::Tag::Compound(root.into())).unwrap()
+    }
+
+    fn test_world(menus: Menus) -> Arc<PlayWorld> {
+        let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, menus);
+        for dim in [OVERWORLD, "qexed:xiangqi_lobby"] {
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    let data =
+                        ChunkData::from_nbt(&air_chunk_nbt(cx, cz), world.registry()).unwrap();
+                    world
+                        .chunks
+                        .lock()
+                        .unwrap()
+                        .entry(dim.to_string())
+                        .or_default()
+                        .insert((cx, cz), data);
+                }
+            }
+        }
+        world
+    }
+
+    fn inbound(id: i32, body: &[u8]) -> BytesMut {
+        let mut out = Vec::new();
+        write_varint(&mut out, id);
+        out.extend_from_slice(body);
+        BytesMut::from(&out[..])
+    }
+
+    fn container_click(container_id: i32, slot: i16, button: u8) -> BytesMut {
+        let mut body = Vec::new();
+        write_varint(&mut body, container_id);
+        write_varint(&mut body, 0);
+        body.extend_from_slice(&slot.to_be_bytes());
+        body.push(button);
+        write_varint(&mut body, 0);
+        inbound(SERVERBOUND_CONTAINER_CLICK, &body)
+    }
+
+    fn move_player(x: f64, y: f64, z: f64, on_ground: bool) -> BytesMut {
+        let mut body = Vec::new();
+        body.extend_from_slice(&x.to_be_bytes());
+        body.extend_from_slice(&y.to_be_bytes());
+        body.extend_from_slice(&z.to_be_bytes());
+        body.push(u8::from(on_ground));
+        inbound(SERVERBOUND_MOVE_PLAYER_POS, &body)
+    }
+
+    fn use_item_on(hand: i32, pos: (i32, i32, i32), direction: u8, sequence: i32) -> BytesMut {
+        let mut body = Vec::new();
+        write_varint(&mut body, hand);
+        body.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+        body.push(direction);
+        for _ in 0..3 {
+            body.extend_from_slice(&0.5_f32.to_bits().to_be_bytes());
+        }
+        body.push(0);
+        body.push(0);
+        write_varint(&mut body, sequence);
+        inbound(SERVERBOUND_USE_ITEM_ON, &body)
+    }
+
+    fn frame_count(frames: &ReplyFrames, name: &'static str) -> usize {
+        frames.iter().filter(|(id, _)| *id == name).count()
+    }
+
+    fn system_texts(frames: &ReplyFrames) -> Vec<String> {
+        frames
+            .iter()
+            .filter(|(id, _)| *id == PACKET_SYSTEM_CHAT)
+            .filter_map(|(_, payload)| {
+                let mut pos = 2;
+                let len = read_varint(payload, &mut pos)? as usize;
+                std::str::from_utf8(&payload[pos..pos + len])
+                    .ok()
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    fn first_varint(payload: &[u8]) -> i32 {
+        let mut pos = 0;
+        read_varint(payload, &mut pos).unwrap()
+    }
+
+    fn menu_config() -> Menus {
+        Menus::from_toml(
+            r#"
+[menus]
+enable = true
+
+[[menus.chests]]
+id = "xiangqi_select"
+title = "中国象棋"
+rows = 3
+
+[[menus.chests.items]]
+slot = 10
+item = "red_concrete"
+name = "开始人机对弈"
+[menus.chests.items.action]
+kind = "command"
+target = "/xiangqi bot"
+
+[[menus.chests.items]]
+slot = 14
+item = "paper"
+name = "更多"
+[menus.chests.items.action]
+kind = "open_menu"
+target = "sub_menu"
+
+[[menus.chests]]
+id = "sub_menu"
+title = "子菜单"
+rows = 3
+
+[[menus.chests.items]]
+slot = 10
+item = "paper"
+name = "返回"
+[menus.chests.items.action]
+kind = "transfer"
+target = "127.0.0.1:25566"
+message = "正在跳转"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn menu_open_click_actions_and_close() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            match event {
+                ExternalEvent::Command { command, .. } => {
+                    vec![ExternalAction::SystemMessage(format!("cmd:{command}"))]
+                }
+                _ => Vec::new(),
+            }
+        });
+        let world = test_world(menu_config());
+        let alice = Uuid::from_u128(301);
+        world.spawn_frames_for(&alice, "Alice");
+
+        // OpenMenu 命中配置：open_screen + container_set_content，无占位文本。
+        let open = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())],
+        );
+        assert_eq!(frame_count(&open, PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&open, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert!(system_texts(&open).is_empty());
+        assert_eq!(
+            world.active_menu.lock().unwrap().get(&alice).map(String::as_str),
+            Some("xiangqi_select")
+        );
+
+        // 点击槽位 10：清光标 + 重同步内容 + 执行命令 + 关闭窗口。
+        let click = world.handle_inbound_for(&alice, &container_click(2, 10, 0));
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_SLOT), 1);
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_CLOSE), 1);
+        assert!(system_texts(&click).contains(&"cmd:xiangqi bot".to_string()));
+        assert!(world.active_menu.lock().unwrap().get(&alice).is_none());
+
+        // OpenMenu kind 打开子菜单并保留 active_menu；Transfer 发 transfer 帧与消息。
+        let _ = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())],
+        );
+        let sub = world.handle_inbound_for(&alice, &container_click(2, 14, 0));
+        assert_eq!(frame_count(&sub, PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&sub, PACKET_CONTAINER_CLOSE), 0);
+        assert_eq!(
+            world.active_menu.lock().unwrap().get(&alice).map(String::as_str),
+            Some("sub_menu")
+        );
+        let transfer = world.handle_inbound_for(&alice, &container_click(2, 10, 0));
+        assert_eq!(frame_count(&transfer, PACKET_TRANSFER), 1);
+        assert!(system_texts(&transfer).contains(&"正在跳转".to_string()));
+
+        // 入站 ContainerClose 清 active_menu 并派发事件，不返回帧。
+        let _ = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())],
+        );
+        let mut close_body = Vec::new();
+        write_varint(&mut close_body, 2);
+        let close = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close_body));
+        assert!(close.is_empty());
+        assert!(world.active_menu.lock().unwrap().get(&alice).is_none());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            ExternalEvent::ContainerClose { window_id: 2, .. }
+        )));
+        assert_eq!(menu_config().chests[0].items[0].action.kind, MenuActionKind::Command);
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn teleport_with_custom_dimension_switches_without_player_join() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            Vec::new()
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(302);
+        world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(events.lock().unwrap().len(), 1); // 仅 PlayerJoin
+
+        let frames = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::Teleport {
+                dimension: "qexed:xiangqi_lobby".into(),
+                x: 12.0,
+                y: 70.0,
+                z: 13.0,
+                yaw: Some(90.0),
+                pitch: Some(10.0),
+            }],
+        );
+        assert_eq!(frame_count(&frames, PACKET_RESPAWN), 1);
+        assert_eq!(world.dimension_of(&alice).as_deref(), Some("qexed:xiangqi_lobby"));
+        let snap = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snap.position, (12.0, 70.0, 13.0));
+        assert_eq!(snap.yaw, 90.0);
+        assert_eq!(snap.pitch, 10.0);
+        // 切维度不得重复触发 PlayerJoin。
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ExternalEvent::PlayerJoin { .. }))
+                .count(),
+            1
+        );
+        assert!(world.switch_dimension_for(&alice, "qexed:xiangqi_lobby").is_empty());
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn entity_upsert_move_remove_emit_dimension_frames() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(303);
+        let bob = Uuid::from_u128(304);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+
+        let upsert = ExternalAction::EntityUpsert {
+            key: "npc_chess".into(),
+            dimension: OVERWORLD.into(),
+            entity_type: "minecraft:villager".into(),
+            x: 10.5,
+            y: 64.0,
+            z: 11.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            display_name: "棋手".into(),
+            main_hand_event: "main_click".into(),
+            off_hand_event: "off_click".into(),
+            attack_event: "attack_hit".into(),
+        };
+        let frames = world.apply_external_actions(&alice, vec![upsert.clone()]);
+        assert_eq!(frame_count(&frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&frames, PACKET_SET_ENTITY_DATA), 1);
+        let entity_id = frames
+            .iter()
+            .find(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .map(|(_, payload)| first_varint(payload))
+            .unwrap();
+        assert!((0x4000_0000..=0x7fff_ffff).contains(&entity_id));
+        let bob_tick = world.on_tick_for(&bob, 1);
+        assert_eq!(frame_count(&bob_tick, PACKET_ADD_ENTITY), 1);
+
+        // 幂等 upsert 不发帧。
+        assert!(world.apply_external_actions(&alice, vec![upsert.clone()]).is_empty());
+        // 重生/切维度补发当前维度实体。
+        let respawn_frames = world.spawn_frames_with(&alice, "Alice", false, false);
+        assert_eq!(frame_count(&respawn_frames, PACKET_ADD_ENTITY), 1);
+
+        let moved = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityMove {
+                key: "npc_chess".into(),
+                dimension: OVERWORLD.into(),
+                x: 20.5,
+                y: 65.0,
+                z: 21.5,
+                yaw: 90.0,
+                pitch: 0.0,
+            }],
+        );
+        assert_eq!(frame_count(&moved, PACKET_TELEPORT_ENTITY), 1);
+        assert_eq!(world.entities.lock().unwrap()["npc_chess"].x, 20.5);
+
+        let removed = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityRemove {
+                key: "npc_chess".into(),
+            }],
+        );
+        assert_eq!(frame_count(&removed, PACKET_REMOVE_ENTITIES), 1);
+        assert!(world.entities.lock().unwrap().is_empty());
+        // 未知实体 remove 忽略。
+        assert!(world
+            .apply_external_actions(
+                &alice,
+                vec![ExternalAction::EntityRemove {
+                    key: "missing".into()
+                }]
+            )
+            .is_empty());
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn block_step_use_item_on_and_npc_interact_route_to_bridge() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            match event {
+                ExternalEvent::BlockStep { .. } => {
+                    vec![ExternalAction::SystemMessage("stepped".into())]
+                }
+                ExternalEvent::UseItemOn { hand, .. } => {
+                    vec![ExternalAction::SystemMessage(format!("used:{hand}"))]
+                }
+                ExternalEvent::NpcInteract { configured_event, .. } => {
+                    vec![ExternalAction::SystemMessage(format!("npc:{configured_event}"))]
+                }
+                _ => Vec::new(),
+            }
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(305);
+        world.spawn_frames_for(&alice, "Alice");
+        events.lock().unwrap().clear();
+
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 8, -64, 8, stone).unwrap();
+
+        let step = world.handle_inbound_for(&alice, &move_player(8.5, -63.0, 8.5, true));
+        assert!(system_texts(&step).contains(&"stepped".to_string()));
+        let step_events: Vec<_> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, ExternalEvent::BlockStep { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(step_events.len(), 1);
+        assert!(matches!(
+            &step_events[0],
+            ExternalEvent::BlockStep { x: 8, y: -64, z: 8, block_state, .. }
+                if *block_state == stone
+        ));
+        // 同一格不重复触发。
+        let repeat = world.handle_inbound_for(&alice, &move_player(8.5, -63.0, 8.5, true));
+        assert!(!system_texts(&repeat).contains(&"stepped".to_string()));
+
+        // UseItemOn：插件返回动作时取消原版放置并补 block_changed_ack。
+        let click = world.handle_inbound_for(&alice, &use_item_on(1, (8, -64, 8), 1, 7));
+        assert!(system_texts(&click).contains(&"used:off_hand".to_string()));
+        assert_eq!(frame_count(&click, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert_eq!(frame_count(&click, PACKET_BLOCK_UPDATE), 0);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            ExternalEvent::UseItemOn { hand, sequence: 7, .. } if hand == "off_hand"
+        )));
+
+        // 实体交互：main_hand / off_hand / attack 分别按配置事件派发。
+        let upsert = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityUpsert {
+                key: "npc_token".into(),
+                dimension: OVERWORLD.into(),
+                entity_type: "minecraft:villager".into(),
+                x: 9.5,
+                y: 64.0,
+                z: 9.5,
+                yaw: 0.0,
+                pitch: 0.0,
+                display_name: "Token".into(),
+                main_hand_event: "main_click".into(),
+                off_hand_event: "off_click".into(),
+                attack_event: "attack_hit".into(),
+            }],
+        );
+        let entity_id = upsert
+            .iter()
+            .find(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .map(|(_, payload)| first_varint(payload))
+            .unwrap();
+
+        let interact_frame = |entity_id: i32, hand: i32| {
+            let mut body = Vec::new();
+            write_varint(&mut body, entity_id);
+            write_varint(&mut body, hand);
+            body.extend_from_slice(&[0u8; 24]);
+            inbound(SERVERBOUND_INTERACT, &body)
+        };
+        let main = world.handle_inbound_for(&alice, &interact_frame(entity_id, 0));
+        assert!(system_texts(&main).contains(&"npc:main_click".to_string()));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            ExternalEvent::NpcInteract { action, hand, configured_event, .. }
+                if action == "main_click" && hand == "main_hand" && configured_event == "main_click"
+        )));
+
+        let off = world.handle_inbound_for(&alice, &interact_frame(entity_id, 1));
+        assert!(system_texts(&off).contains(&"npc:off_click".to_string()));
+
+        let mut attack = Vec::new();
+        write_varint(&mut attack, entity_id);
+        let hit = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &attack));
+        assert!(system_texts(&hit).contains(&"npc:attack_hit".to_string()));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            ExternalEvent::NpcInteract { hand, .. } if hand == "attack"
+        )));
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn spawn_frames_tolerate_chunk_generation_failure() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event);
+            Vec::new()
+        });
+        // CoreSdk::default() 的 NoopChunkSource 会在 chunk_in 时返回错误。
+        let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
+        let alice = Uuid::from_u128(308);
+        let frames = world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(frame_count(&frames, PACKET_LEVEL_CHUNK_WITH_LIGHT), 0);
+        assert_eq!(frame_count(&frames, PACKET_CHUNK_BATCH_START), 1);
+        let finished = frames
+            .iter()
+            .find(|(name, _)| *name == PACKET_CHUNK_BATCH_FINISHED)
+            .map(|(_, payload)| payload.as_slice())
+            .unwrap();
+        assert_eq!(finished, &[0]);
+        assert_eq!(frame_count(&frames, PACKET_PLAYER_POSITION), 1);
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert!(matches!(
+            events.lock().unwrap().first(),
+            Some(ExternalEvent::PlayerJoin { .. })
+        ));
+
+        // 切维度时若引擎失败同样不 panic，且不会补发 PlayerJoin。
+        let switch = world.switch_dimension_for(&alice, "qexed:chess_lobby");
+        assert_eq!(frame_count(&switch, PACKET_RESPAWN), 1);
+        assert_eq!(frame_count(&switch, PACKET_LEVEL_CHUNK_WITH_LIGHT), 0);
+        assert_eq!(events.lock().unwrap().len(), 1);
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn batch_block_edits_flush_before_teleport_and_set_players_visible() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(306);
+        let bob = Uuid::from_u128(307);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+
+        let mut actions = Vec::new();
+        for x in 0..32 {
+            for z in 0..8 {
+                actions.push(ExternalAction::SetBlock {
+                    dimension: OVERWORLD.into(),
+                    x,
+                    y: 64,
+                    z,
+                    block: "minecraft:stone".into(),
+                });
+            }
+        }
+        actions.push(ExternalAction::Teleport {
+            dimension: String::new(),
+            x: 1.5,
+            y: 65.0,
+            z: 1.5,
+            yaw: None,
+            pitch: None,
+        });
+        let frames = world.apply_external_actions(&alice, actions);
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 256);
+        let last_update = frames
+            .iter()
+            .rposition(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .unwrap();
+        let teleport = frames
+            .iter()
+            .position(|(name, _)| *name == PACKET_PLAYER_POSITION)
+            .unwrap();
+        assert!(last_update < teleport, "block edits must precede teleport");
+        assert_eq!(
+            world.get_block_in(OVERWORLD, 31, 64, 7),
+            Some(world.registry.block_state_id("minecraft:stone").unwrap())
+        );
+        assert_ne!(
+            world.get_block_in(OVERWORLD, 0, 64, 0),
+            Some(u32::from(AIR_STATE_ID))
+        );
+        let bob_tick = world.on_tick_for(&bob, 1);
+        assert_eq!(frame_count(&bob_tick, PACKET_BLOCK_UPDATE), 256);
+
+        let hidden = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetPlayersVisible { visible: false }],
+        );
+        assert_eq!(frame_count(&hidden, PACKET_PLAYER_INFO_REMOVE), 1);
+        assert!(world.hidden_players.lock().unwrap().contains(&alice));
+        let shown = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::SetPlayersVisible { visible: true }],
+        );
+        assert_eq!(frame_count(&shown, PACKET_PLAYER_INFO_UPDATE), 1);
+        assert!(!world.hidden_players.lock().unwrap().contains(&alice));
+        external_bridge::clear_test_handler();
     }
 }
 
