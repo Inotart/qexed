@@ -44,5 +44,6 @@ fn generated_impl_targets_real_crate() {
 fn local_shadowing_trait_still_usable() {
     // 本地 trait 与真 crate 共存，互不干扰
     let c = HygieneConfig { name: "x".into() };
+    assert_eq!(c.name, "x");
     assert!(qexed_config::Config::not_the_real_trait(&c));
 }

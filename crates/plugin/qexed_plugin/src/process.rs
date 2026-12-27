@@ -896,7 +896,6 @@ impl Plugin for ProcessRemotePlugin {
             };
             events.publish(&mut pushed);
         });
-        let cleanup_id = id;
         let cleanup_core = core;
         let cleanup_source = self.source.clone();
         ctx.on_cleanup(move || {

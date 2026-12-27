@@ -80,7 +80,6 @@ proc-macro2 = "1"
 quote = "1"
 syn = "2"
 flate2 = "1"
-byteorder = "1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
 tokio-stream = "0.1"
