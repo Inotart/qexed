@@ -64,11 +64,29 @@ cargo build --release --target wasm32-unknown-unknown
 
 Rust 源码中**禁止使用标准库 `println!` / `print!` 输出到 stdout**：不得出现
 `println!(...)`、`std::println!(...)`、`print!(...)`、`std::print!(...)`。
-由以下两道检查强制保证：
+由以下三道检查强制保证：
 
 - `cargo test --workspace` 中的 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫；
 - GitHub Actions workflow `.github/workflows/no-println.yml`，在 `push` / `pull_request` 到 `r1`
-  （以及手动 `workflow_dispatch`）时扫描 `crates/` 与 `plugins/` 下所有 `.rs` 源码（跳过 `target/`）。
+  （以及手动 `workflow_dispatch`）时扫描 `crates/` 与 `plugins/` 下所有 `.rs` 源码（跳过 `target/`）；
+- Clippy 编译期检查：根 `clippy.toml` 与 `plugins/v4-compat/clippy.toml` 中的 `disallowed-macros`
+  （`std::println`、`std::print`）配合根 `[workspace.lints.clippy] disallowed_macros = "deny"`
+  及各成员 `[lints] workspace = true`（`plugins/v4-compat/Cargo.toml` 为 `[lints.clippy]`），
+  本地运行：
+
+```powershell
+cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros
+cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D clippy::disallowed_macros
+```
+
+### 编辑器提示
+
+使用 rust-analyzer（需先 `rustup component add clippy`）：VSCode 已配置 `.vscode/settings.json`
+（推荐扩展见 `.vscode/extensions.json`），Zed 已配置 `.zed/settings.json`，均将
+`check.command` 设为 `clippy` 并关联根与 `plugins/v4-compat` 两个 Cargo 项目；
+Neovim / Helix / RustRover 等请在 rust-analyzer 初始化选项中设置 `check.command = "clippy"`。
+由于 `clippy.toml` 的 `disallowed-macros` 与 `deny` lint，输入 `println!` / `std::println!` /
+`print!` / `std::print!` 时编辑器会立即显示红色 **error** 诊断。
 
 替代方案：
 
