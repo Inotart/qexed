@@ -1,0 +1,77 @@
+name: 代码检查 · 禁止标准库 println!
+
+on:
+  push:
+    branches: [r1]
+  pull_request:
+    branches: [r1]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  no-println:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 扫描 crates/ 与 plugins/ 中禁止的 println!/print!
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          pattern = re.compile(r'(?<![A-Za-z0-9_])(?:std::)?(?:println|print)!\s*\(')
+
+          def strip_line_comment(line: str) -> str:
+              in_string = False
+              escaped = False
+              for i, ch in enumerate(line):
+                  if escaped:
+                      escaped = False
+                      continue
+                  if ch == '\\' and in_string:
+                      escaped = True
+                      continue
+                  if ch == '"':
+                      in_string = not in_string
+                      continue
+                  if ch == '/' and not in_string and line[i + 1 : i + 2] == '/':
+                      return line[:i]
+              return line
+
+          roots = [Path('crates'), Path('plugins')]
+          violations = []
+          checked = 0
+          for root in roots:
+              if not root.is_dir():
+                  continue
+              for dirpath, dirnames, filenames in os.walk(root):
+                  dirnames[:] = [d for d in dirnames if d != 'target']
+                  for filename in filenames:
+                      if not filename.endswith('.rs'):
+                          continue
+                      path = Path(dirpath) / filename
+                      checked += 1
+                      try:
+                          lines = path.read_text(encoding='utf-8').splitlines()
+                      except UnicodeDecodeError:
+                          continue
+                      for lineno, line in enumerate(lines, 1):
+                          code = strip_line_comment(line)
+                          if pattern.search(code):
+                              violations.append(f'{path}:{lineno}: {line.strip()}')
+
+          if violations:
+              print('禁止使用标准库 println!/print!（请用 log::* 或 qexed_log::stdout_line / stdout_write）：')
+              for item in violations:
+                  print(item)
+              sys.exit(1)
+          print(f'代码检查通过：{checked} 个 .rs 文件未发现标准库 println!/print!')
+          PY
