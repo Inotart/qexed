@@ -373,3 +373,18 @@
 - [x] S31.6.2: 单测覆盖实体映射 / add_entity（含 movement 保留与移除）/ teleport_entity（764..767 转换、768+ 透传、角度打包与截断）/ armor_stand 兜底；本机 `cargo test -p qexed_translate` 99 passed、`cargo check --workspace --all-targets` 0 error、`cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros` 0 error；**Docker**（`vsc-qexed_r1` 镜像 + 独立 target/cargo volume，CPU 限 4）`cargo test -p qexed_translate --locked` 99 passed（不触碰 5 服）；Docker clippy 进行中
 - [x] S31.6.3: release `qexed_server.exe`（29,008,896B，17:08）已部署 5 服并启动；26.1 GUI 经 Velocity `/xiangqi` 实测棋子实体与配置一致（将=villager、士=wandering_trader、象=llama、马=horse、车=cow、炮=goat、兵=pig），截图 `test_reports/2026-11-27/shots/mc_xiangqi_fixed_entities.png` 与 `_zoom.jpg`；PR #47 已合并（merge commit `9653d8854`，https://github.com/qexed/qexed/pull/47），Docker clippy exit 0
 - [x] S31.6.4: 用户新增要求：后续测试在 Docker 中执行，不停止/重启 5 服、不操控用户游戏客户端/窗口（本次实机验证后已关闭 Commander 自启 GUI 客户端 pid 22752，5 服保持运行；Docker 测试使用 `vsc-qexed_r1` 镜像 + 独立 target/cargo volume + `--cpus 4`，未触碰 5 服）
+
+## M33: 浅屿闲游 RPG 服（rpg1）插件能力实现 | status: in_progress
+### T33.1: RPG 服插件能力矩阵与差距分析（v4 → r1） | status: completed
+- [x] S33.1.1: 基于 `E:\浅屿闲游\源码` rpg1 自研插件清单（46 jar/43 自研）与 `E:\code\qexed-v4-merge\crates\qexed\src` v4 实现、r1 现状，输出 `.opencode/docs/rpg-plugin-capabilities.md`（353 行：插件能力矩阵、10 组能力差距、v4 参考/ r1 现状、P0–P3 路线图、第一批 5 项、风险）；关键发现：pyrpc `floodgate:netease` MessagePack+zlib 约 90 个 `qexed_*` 客户端通道需通用双向 `custom_payload`，核心缺口在宿主派发（v4-compat 40 个事件/查询已就绪）
+### T33.2: 第一批 RPG 插件平台能力（战斗/事件链） | status: completed
+- [x] S33.2.1: 扩展 `qexed_plugin_api::bridge` / `qexed_play_world` / `plugins/v4-compat`：完整 PlayerAttack 事件链（目标实体 id/uuid/type、武器、伤害/击退/火焰，插件响应 cancel/damage/knockback/fire_ticks 应用）、受管实体运行时血量与死亡移除广播、BlockBreak/PlayerDeath 事件派发（commit `10e813d73`；`EntityAttackResult` 不提前 return，后续动作保持生效，含回归测试）
+- [x] S33.2.2: 单测（qexed_plugin_api 2、qexed_play_world host_tests 新增攻击/破坏/死亡/后续动作；v4-compat 16 lib/3 wasm）+ 本机 `cargo check --workspace --all-targets` / clippy 0 error；**Docker 验收通过**：`cargo test -p qexed_plugin_api -p qexed_play_world --locked` exit 0（qexed_plugin_api 2 passed、qexed_play_world 各套件通过，独立 volume/`--cpus 4`，未触碰 5 服/桌面）；PR 待创建合并
+### T33.3: RPG 后续批次（P0-2..5 与插件实现） | status: pending
+- [ ] S33.3.1: `MiningSpeed`/`BlockDrops` 宿主挂接、实体/玩家命名空间 KV + 属性模型、物品扩展数据 + 真实 Title/ActionBar、通用双向 custom_payload（pyrpc `floodgate:netease`）+ Docker 测试基线；再按 P1–P3 实现实体 AI/药水/展示实体与各 rpg1 插件
+
+## M34: T1 原生动态库插件运行时（runtime = "native"） | status: in_progress
+### T34.1: T1 版本化 Native ABI、Loader 与示例/测试 | status: in_progress
+- [ ] S34.1.1: 新增 `qexed_native_abi`（ABI v1：版本/describe/create/register/enable/disable/unload/destroy、可选 tick/call/entity_tick_batch/generate_chunk；Host API：log/config_read/config_write/call_service/register_command/register_tick、能力与路径安全）；`qexed_plugin::native`（NativeLoader 默认注册、版本与 id/version 校验、不 dlclose 泄漏策略、NativePlugin 生命周期、NativeChunkSource/NativeRemoteService/NativeEntityBehavior、tick 预算计时）
+- [ ] S34.1.2: 新增 `qexed_native_example` cdylib 示例/fixture（plugin.toml + 导出符号 + 测试方法）；`qexed_plugin/tests/native_plugin.rs` 覆盖加载/错误/命令/远程调用/tick/配置能力/区块源/卸载生命周期
+- [ ] S34.1.3: 文档（设计文档 §34、readme 目录/运行时说明、crate 文档）+ Docker 测试与 clippy + 本机 `cargo check --workspace --all-targets` 验证；提交 PR 合并；不触碰 5 服/用户游戏
