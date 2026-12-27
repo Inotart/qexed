@@ -355,3 +355,6 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 ## 升级原因与执行状态（2026-12-27 23:10）
 - 免费层全面耗尽：OpenCode Free 4 条并发工作流均报 `Free usage limit reached`；WorkBuddy 免费池（`global:hy4flash-free`/`global:deepseek-v4.1-flash`/`global:hy4.1-flash` Lead 与 `Free-WB-HyGlobal` 叶节点）连续报 `all accounts are temporarily unavailable` 或 `Free usage limit reached`（远超免费尝试 ≥2 次）。按 `.opencode/../commander-model-policy.md` 第三优先级升级到 `Expert-Worker`（DeepSeek V4 Pro，高难度实现/编码/调试），仅覆盖当前受阻的 4 个具体批次；后续常规工作回到免费模型。
 - 4 条 Expert-Worker 并发工作流已启动（文件所有权互不重叠）：W-A（M33 P0-3/4/5）、W-B（T2-B v4-compat 增强）、W-C（T3 JVM 子进程桥 MVP）、W-D（区块写放大优化+基准收紧）；Docker 独立 volume 分流；不启停 5 服/不动桌面。
+
+## 模型约束更新（2026-12-27 23:15）
+- 用户明确要求：**不要使用 deepseek v4 pro**。已中断 3 个 `Expert-Worker`（DeepSeek V4 Pro）会话；4 条工作流全面改用 `workbuddy/global:hy4.1-flash#xhigh`（用户此前指定的 global hy4.1-flash XHigh），通过 subagent 的 `model` 参数显式指定，已成功启动并在跑：W-A（ses_d47d08f3affe8xnApNVxDe1AuW）、W-B（ses_d47d05883ffejLDoDgbqn3PB3p）、W-C（ses_d47d0587fffeJWHE4rn9QBI6VC）、W-D（ses_d47d0587dffeaycYwmVbFwouDQ）。后续所有子 Agent 均不得再使用 `workbuddy/deepseek-v4-pro` / Expert-Worker；免费额度恢复后按免费优先策略回退免费模型。
