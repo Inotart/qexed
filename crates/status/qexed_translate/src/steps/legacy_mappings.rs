@@ -1,11 +1,11 @@
 //! 764..=777 目标协议的稠密 ID 映射缓存（一次性冷构建，热路径仅 Vec 下标）。
 //!
-//! 权威源为 779（26.4.1）静态注册表：778 的 `blockstates`/`items`/`blockentities`
-//! 表与 779 逐项语义一致（仅 `minecraft:` 前缀与 blockstate 属性顺序差异），
+//! 权威源为 779（26.4.1）静态注册表：778 的 `blockstates`/`items`/`entities`/
+//! `blockentities` 表与 779 逐项语义一致（仅 `minecraft:` 前缀与 blockstate 属性顺序差异），
 //! 779 生物群系名单由 `qexed_configuration/data/779/registries.json` 固定嵌入。
 //! 沿 `DIFF_ENTRIES` 逐跳下行把 778 标识符桥接到目标协议并反查数值 ID；
 //! 缺失项走确定性 fallback（方块状态→air 0、物品→0、生物群系→plains、
-//! block entity→-1 丢弃）。每连接覆盖层在帧投影时优先于本缓存。
+//! block entity→-1 丢弃、实体→目标协议 armor_stand）。每连接覆盖层在帧投影时优先于本缓存。
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -22,6 +22,8 @@ pub(crate) const SOURCE_ITEMS: usize = 1_686;
 #[cfg(test)]
 pub(crate) const SOURCE_BLOCKENTITIES: usize = 49;
 pub(crate) const SOURCE_BIOMES: usize = 68;
+#[cfg(test)]
+pub(crate) const SOURCE_ENTITIES: usize = 163;
 
 /// 779 `minecraft:worldgen/biome` 注册表顺序（ID = 下标，`minecraft:plains` = 42）。
 const SOURCE_BIOME_NAMES: [&str; SOURCE_BIOMES] = [
@@ -50,6 +52,8 @@ pub(crate) struct LegacyMappings {
     pub items: Vec<i32>,
     pub biomes: Vec<i32>,
     pub blockentities: Vec<i32>,
+    pub entities: Vec<i32>,
+    pub entity_fallback: i32,
     pub is_fluid: Vec<bool>,
     pub plains_biome_id: i32,
     pub dimension_type_names: Vec<String>,
@@ -180,6 +184,10 @@ fn source_index(registry: &str) -> &'static HashMap<String, i32> {
             static BE: OnceLock<HashMap<String, i32>> = OnceLock::new();
             BE.get_or_init(|| identifier_index(778, "blockentities").0)
         }
+        "entities" => {
+            static EN: OnceLock<HashMap<String, i32>> = OnceLock::new();
+            EN.get_or_init(|| identifier_index(778, "entities").0)
+        }
         _ => {
             static EMPTY: OnceLock<HashMap<String, i32>> = OnceLock::new();
             EMPTY.get_or_init(HashMap::new)
@@ -200,6 +208,10 @@ fn source_names(registry: &str) -> &'static [String] {
         "blockentities" => {
             static BE: OnceLock<Vec<String>> = OnceLock::new();
             BE.get_or_init(|| identifier_index(778, "blockentities").1)
+        }
+        "entities" => {
+            static EN: OnceLock<Vec<String>> = OnceLock::new();
+            EN.get_or_init(|| identifier_index(778, "entities").1)
         }
         _ => &[],
     }
@@ -246,9 +258,12 @@ impl LegacyMappings {
         let (bs_index, _bs_names) = identifier_index(protocol, "blockstates");
         let (item_index, _) = identifier_index(protocol, "items");
         let (be_index, _) = identifier_index(protocol, "blockentities");
+        let (entity_index, _) = identifier_index(protocol, "entities");
+        let entity_fallback = entity_index.get("armor_stand").copied().unwrap_or(0);
         let blockstates = build_simple_vec("blockstates", protocol, &bs_index, 0);
         let items = build_simple_vec("items", protocol, &item_index, 0);
         let blockentities = build_simple_vec("blockentities", protocol, &be_index, -1);
+        let entities = build_simple_vec("entities", protocol, &entity_index, entity_fallback);
         // 流体判定基于权威源 779（=778 语义）方块状态表，不能按目标协议的 ID 下标索引。
         let is_fluid = source_names("blockstates")
             .iter()
@@ -278,6 +293,8 @@ impl LegacyMappings {
             items,
             biomes,
             blockentities,
+            entities,
+            entity_fallback,
             is_fluid,
             plains_biome_id,
             dimension_type_names,
@@ -313,6 +330,14 @@ impl LegacyMappings {
     }
 
     #[inline]
+    pub(crate) fn entity(&self, id: i32) -> i32 {
+        self.entities
+            .get(id as usize)
+            .copied()
+            .unwrap_or(self.entity_fallback)
+    }
+
+    #[inline]
     pub(crate) fn fluid(&self, id: i32) -> bool {
         self.is_fluid.get(id as usize).copied().unwrap_or(false)
     }
@@ -324,6 +349,7 @@ pub(crate) fn assert_source_table_sizes() {
     assert_eq!(source_names("blockstates").len(), SOURCE_BLOCKSTATES);
     assert_eq!(source_names("items").len(), SOURCE_ITEMS);
     assert_eq!(source_names("blockentities").len(), SOURCE_BLOCKENTITIES);
+    assert_eq!(source_names("entities").len(), SOURCE_ENTITIES);
     assert!(source_index("blockstates").contains_key("air"));
     assert!(source_index("blockstates").contains_key("stone"));
 }

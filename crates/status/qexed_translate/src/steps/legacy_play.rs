@@ -1023,6 +1023,80 @@ fn project_json_component_packet(
     Ok(())
 }
 
+/// 跳过 779 `Vec3.LP_STREAM_CODEC` 低精度向量；`0x00` 为零向量（1 字节），
+/// 否则 `first u8 + second u8 + u32 BE remaining`（5 字节），
+/// 且 `first & 0x04 != 0` 时再跟一个 VarInt 扩展。
+fn skip_lp_vec3(reader: &mut WireCursor<'_>) -> Result<(), TranslateError> {
+    let first = reader.read_u8()?;
+    if first != 0 {
+        reader.read_u8()?;
+        reader.read_u32()?;
+        if first & 0x04 != 0 {
+            reader.read_varint()?;
+        }
+    }
+    Ok(())
+}
+
+/// 779 `add_entity` → 764..=777：按稠密实体表改写 `type`；
+/// 1.21.9（773）起新增的 `movement: Vec3.LP_STREAM_CODEC` 在 764..=772 必须移除。
+fn project_add_entity(
+    packet: &mut TranslatedPacket,
+    ctx: &TranslationContext,
+) -> Result<(), TranslateError> {
+    let map = mappings_for(ctx.client_protocol);
+    let mut reader = WireCursor::new(&packet.payload);
+    let entity_id = reader.read_varint()?;
+    let uuid = reader.read_bytes(16)?;
+    let type_id = reader.read_varint()?;
+    let mapped = map.entity(type_id);
+
+    let mut out = BytesMut::with_capacity(packet.payload.len());
+    write_varint(&mut out, entity_id);
+    out.extend_from_slice(uuid);
+    write_varint(&mut out, mapped);
+
+    if ctx.client_protocol >= 773 {
+        out.extend_from_slice(&reader.full_slice()[reader.position()..]);
+    } else {
+        out.extend_from_slice(reader.read_bytes(24)?); // x/y/z f64 原样透传
+        skip_lp_vec3(&mut reader)?;
+        out.extend_from_slice(&reader.full_slice()[reader.position()..]);
+    }
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `ClientboundTeleportEntityPacket` → 764..=767 的 PositionRotation 布局。
+/// 779（及 768..=777 同形）：entityId VarInt、x/y/z 3×f64、dx/dy/dz 3×f64、
+/// yRot f32、xRot f32、Relative u32 BE、onGround bool。
+/// 旧协议 764..=767：entityId VarInt、x/y/z 3×f64、yRot i8、xRot i8、onGround bool。
+fn project_teleport_entity(packet: &mut TranslatedPacket) -> Result<(), TranslateError> {
+    let mut reader = WireCursor::new(&packet.payload);
+    let entity_id = reader.read_varint()?;
+    let xyz = reader.read_bytes(24)?; // x/y/z f64 原样保留
+    reader.read_bytes(24)?; // dx/dy/dz f64 丢弃
+    let yaw = reader.read_f32()?;
+    let pitch = reader.read_f32()?;
+    reader.read_u32()?; // Relative 位集丢弃（宿主始终发 0）
+    let on_ground = reader.read_bool()?;
+    reader.ensure_consumed()?;
+
+    let mut out = BytesMut::with_capacity(32);
+    write_varint(&mut out, entity_id);
+    out.extend_from_slice(xyz);
+    // Mth.packDegrees，与 qexed_play_world::codec::pack_degrees 一致：
+    // `(deg * 256.0 / 360.0) as i32 as u8`（向零截断后取低 8 位）。
+    // 旧协议字节顺序为 yRot（yaw）在前、xRot（pitch）在后。
+    out.extend_from_slice(&[
+        (yaw * 256.0 / 360.0) as i32 as u8,
+        (pitch * 256.0 / 360.0) as i32 as u8,
+        u8::from(on_ground),
+    ]);
+    packet.payload = out;
+    Ok(())
+}
+
 /// 统一 Play Clientbound 投影入口；返回是否由本模块接管。
 pub(crate) fn project_play_clientbound(
     packet: &mut TranslatedPacket,
@@ -1059,6 +1133,16 @@ pub(crate) fn project_play_clientbound(
         }
         "minecraft:respawn" => {
             project_respawn(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:add_entity" => {
+            project_add_entity(packet, ctx)?;
+            Ok(true)
+        }
+        "minecraft:teleport_entity" => {
+            if ctx.client_protocol <= 767 {
+                project_teleport_entity(packet)?;
+            }
             Ok(true)
         }
         "minecraft:system_chat" if ctx.client_protocol == 764 => {
@@ -1171,5 +1255,272 @@ mod tests {
         assert!(skip_nbt(&mut unknown, 0).is_err());
         let mut truncated = WireCursor::new(&[0x0a, 0x03, 0x00, 0x00]);
         assert!(skip_nbt(&mut truncated, 0).is_err());
+    }
+
+    #[test]
+    fn entity_dense_mapping_bridges_779_ids_to_targets() {
+        assert_eq!(mappings_for(777).entity(145), 143); // villager
+        assert_eq!(mappings_for(777).entity(68), 67); // horse
+        assert_eq!(mappings_for(777).entity(103), 101); // pig
+        assert_eq!(mappings_for(777).entity(147), 145); // wandering_trader
+        assert_eq!(mappings_for(777).entity(156), 154); // zombie
+        assert_eq!(mappings_for(777).entity(57), 154); // 778→777 diff: frostbite → zombie
+        assert_eq!(mappings_for(777).entity(70), 123); // 778→777 diff: ice_ball → snowball
+        assert_eq!(mappings_for(776).entity(145), 140);
+        assert_eq!(mappings_for(775).entity(145), 139);
+        assert_eq!(mappings_for(764).entity(145), 108);
+        assert_eq!(mappings_for(764).entity(156), 118);
+        assert_eq!(mappings_for(764).entity(57), 118);
+        assert_eq!(mappings_for(764).entity(70), 92);
+        for protocol in 764..=779 {
+            assert!(
+                qexed_packet_id_table::protocol_id_of_packet(
+                    protocol as u32,
+                    qexed_packet_id_table::Stage::Play,
+                    qexed_packet_id_table::Direction::Clientbound,
+                    "minecraft:add_entity"
+                )
+                .is_some(),
+                "协议 {protocol} 必须存在 add_entity 包 ID，否则帧会被丢弃"
+            );
+        }
+    }
+
+    /// 构造 779 `add_entity` 载荷：entityId VarInt + uuid 16B + type VarInt(=145 villager)
+    /// + x/y/z f64 + movement LP 向量 + xRot/yRot/yHeadRot + data VarInt。
+    fn add_entity_779(movement: &[u8]) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        write_varint(&mut buf, 42);
+        buf.extend_from_slice(&[
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff,
+        ]);
+        write_varint(&mut buf, 145);
+        for value in [1.5_f64, 64.0, 2.5] {
+            buf.extend_from_slice(&value.to_be_bytes());
+        }
+        buf.extend_from_slice(movement);
+        buf.extend_from_slice(&[0x00, 0x80, 0x80]); // xRot, yRot, yHeadRot
+        write_varint(&mut buf, 0); // data
+        buf.to_vec()
+    }
+
+    fn project_packet_for(
+        protocol: i32,
+        name: &str,
+        payload: &[u8],
+    ) -> Result<BytesMut, TranslateError> {
+        let ctx = TranslationContext::new(protocol);
+        let mut packet = TranslatedPacket::new(
+            name,
+            qexed_packet_id_table::Stage::Play,
+            qexed_packet_id_table::Direction::Clientbound,
+            BytesMut::from(payload),
+        );
+        assert!(project_play_clientbound(&mut packet, &ctx)?);
+        Ok(packet.payload)
+    }
+
+    fn project_for(protocol: i32, payload: &[u8]) -> Result<BytesMut, TranslateError> {
+        project_packet_for(protocol, "minecraft:add_entity", payload)
+    }
+
+    #[test]
+    fn add_entity_maps_type_and_strips_movement_for_764_to_772() {
+        let input = add_entity_779(&[0x00]);
+        assert_eq!(input.len(), 48);
+        let head = &input[..17]; // entityId + uuid；779 type(145 = 0x91 0x01) 位于 17..19
+        let xyz = &input[19..43];
+        let tail = &[0x00_u8, 0x80, 0x80, 0x00];
+
+        // 773..=777 保留 movement：仅替换 type VarInt。
+        let mut expected_777 = head.to_vec();
+        expected_777.extend_from_slice(&[0x8f, 0x01]); // villager 777=143
+        expected_777.extend_from_slice(xyz);
+        expected_777.extend_from_slice(&[0x00]); // movement 零向量
+        expected_777.extend_from_slice(tail);
+        assert_eq!(project_for(777, &input).unwrap().as_ref(), expected_777.as_slice());
+        assert_eq!(project_for(777, &input).unwrap().len(), input.len());
+
+        let mut expected_773 = head.to_vec();
+        expected_773.extend_from_slice(&[0x88, 0x01]); // villager 773=136
+        expected_773.extend_from_slice(&input[19..]);
+        assert_eq!(project_for(773, &input).unwrap().as_ref(), expected_773.as_slice());
+
+        // 764..=772 移除 movement：772 保留 2 字节 type VarInt，764 缩为 1 字节。
+        let mut expected_772 = head.to_vec();
+        expected_772.extend_from_slice(&[0x86, 0x01]); // villager 772=134
+        expected_772.extend_from_slice(xyz);
+        expected_772.extend_from_slice(tail);
+        assert_eq!(project_for(772, &input).unwrap().as_ref(), expected_772.as_slice());
+
+        let mut expected_764 = head.to_vec();
+        expected_764.push(0x6c); // villager 764=108
+        expected_764.extend_from_slice(xyz);
+        expected_764.extend_from_slice(tail);
+        let out_764 = project_for(764, &input).unwrap();
+        assert_eq!(out_764.as_ref(), expected_764.as_slice());
+        assert_eq!(out_764.len(), input.len() - 2);
+        assert_eq!(&out_764[out_764.len() - 4..], tail);
+    }
+
+    #[test]
+    fn add_entity_strips_nonzero_lp_vec3_variants() {
+        for movement in [
+            &[0x02_u8, 0x00, 0x00, 0x00, 0x00, 0x00][..], // first & 0x04 == 0
+            &[0x04_u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03][..], // 带 VarInt 扩展
+        ] {
+            let input = add_entity_779(movement);
+            let mut expected = input[..17].to_vec();
+            expected.push(0x6c); // 764 villager
+            expected.extend_from_slice(&input[19..43]); // x/y/z
+            expected.extend_from_slice(&input[43 + movement.len()..]); // xRot/yRot/yHeadRot/data
+            assert_eq!(project_for(764, &input).unwrap().as_ref(), expected.as_slice());
+
+            let mut expected_777 = input[..17].to_vec();
+            expected_777.extend_from_slice(&[0x8f, 0x01]);
+            expected_777.extend_from_slice(&input[19..]);
+            assert_eq!(project_for(777, &input).unwrap().as_ref(), expected_777.as_slice());
+        }
+    }
+
+    #[test]
+    fn add_entity_truncated_payload_is_frame_decode_error() {
+        let input = add_entity_779(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        for end in [0, 10, 18, 30, 43, 45, 48] {
+            assert!(matches!(
+                project_for(764, &input[..end]),
+                Err(TranslateError::FrameDecode(_))
+            ), "764 truncated at {end}");
+        }
+        assert!(matches!(
+            project_for(777, &input[..18]),
+            Err(TranslateError::FrameDecode(_))
+        ));
+        // 带扩展 VarInt 的 movement 后续字节被截断（无扩展 VarInt）必须报错。
+        let ext = add_entity_779(&[0x04, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(matches!(
+            project_for(764, &ext[..17 + 2 + 24 + 6]),
+            Err(TranslateError::FrameDecode(_))
+        ));
+    }
+
+    #[test]
+    fn entity_fallback_uses_target_armor_stand_id() {
+        // 目标协议 entities 表中的 armor_stand ID（来自 mappings_generated.rs REGISTRY_TABLES）：
+        // 764/765=2，766/767=3，768..=778=5；用于 778→目标协议无法桥接的实体与越界 ID 兜底。
+        assert_eq!(mappings_for(764).entity_fallback, 2);
+        assert_eq!(mappings_for(765).entity_fallback, 2);
+        assert_eq!(mappings_for(766).entity_fallback, 3);
+        assert_eq!(mappings_for(767).entity_fallback, 3);
+        assert_eq!(mappings_for(777).entity_fallback, 5);
+        // 越界 ID 返回 armor_stand，而非 acacia_boat(0)。
+        assert_eq!(mappings_for(764).entity(163), 2);
+        assert_eq!(mappings_for(766).entity(9999), 3);
+        assert_eq!(mappings_for(777).entity(9999), 5);
+        // 构建期兜底：778 的 poplar_boat(108)/poplar_chest_boat(109) 在旧协议无对应项。
+        assert_eq!(mappings_for(764).entity(108), 2);
+        assert_eq!(mappings_for(764).entity(109), 2);
+        assert_eq!(mappings_for(766).entity(108), 3);
+        assert_eq!(mappings_for(776).entity(108), 5);
+        // 777 已收录 poplar_boat(106)，不发生兜底。
+        assert_eq!(mappings_for(777).entity(108), 106);
+        // 表内可映射项不受兜底影响。
+        assert_eq!(mappings_for(777).entity(0), 0); // acacia_boat
+        assert_eq!(mappings_for(777).entity(5), 5); // armor_stand
+        assert_eq!(mappings_for(777).entity(145), 143); // villager
+    }
+
+    /// 构造 779 `teleport_entity` 载荷（与 qexed_play_world::codec::teleport_entity_payload 同形）：
+    /// entityId VarInt + x/y/z 3×f64 + dx/dy/dz 3×f64 + yRot f32 + xRot f32 + Relative u32 BE + onGround bool。
+    fn teleport_entity_779(yaw: f32, pitch: f32, on_ground: bool) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        write_varint(&mut buf, 42);
+        for value in [1.5_f64, 64.0, 2.5, 0.0, 0.0, 0.0] {
+            buf.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        buf.extend_from_slice(&yaw.to_bits().to_be_bytes());
+        buf.extend_from_slice(&pitch.to_bits().to_be_bytes());
+        buf.extend_from_slice(&0_u32.to_be_bytes());
+        buf.extend_from_slice(&[u8::from(on_ground)]);
+        buf.to_vec()
+    }
+
+    #[test]
+    fn teleport_entity_projects_old_layout_for_764_to_767_and_passthrough_for_768_plus() {
+        let input = teleport_entity_779(90.0, 10.0, true);
+        assert_eq!(input.len(), 62);
+        for protocol in 764..=779 {
+            assert!(
+                qexed_packet_id_table::protocol_id_of_packet(
+                    protocol as u32,
+                    qexed_packet_id_table::Stage::Play,
+                    qexed_packet_id_table::Direction::Clientbound,
+                    "minecraft:teleport_entity"
+                )
+                .is_some(),
+                "协议 {protocol} 必须存在 teleport_entity 包 ID"
+            );
+        }
+
+        let expected_old: &[u8] = &[
+            0x2a, // entityId = 42
+            0x3f, 0xf8, 0, 0, 0, 0, 0, 0, // x = 1.5
+            0x40, 0x50, 0, 0, 0, 0, 0, 0, // y = 64.0
+            0x40, 0x04, 0, 0, 0, 0, 0, 0, // z = 2.5
+            0x40, // yRot = (90*256/360) as i32 as u8 = 64
+            0x07, // xRot = (10*256/360) as i32 as u8 = 7
+            0x01, // onGround
+        ];
+        assert_eq!(expected_old.len(), 28);
+        for protocol in 764..=767 {
+            let out = project_packet_for(protocol, "minecraft:teleport_entity", &input).unwrap();
+            assert_eq!(out.as_ref(), expected_old, "protocol {protocol}");
+        }
+
+        // 768..=777 与 779 同形，原样透传。
+        for protocol in 768..=777 {
+            let out = project_packet_for(protocol, "minecraft:teleport_entity", &input).unwrap();
+            assert_eq!(out.as_ref(), input.as_slice(), "protocol {protocol} passthrough");
+        }
+    }
+
+    #[test]
+    fn teleport_entity_packs_signed_and_boundary_degrees() {
+        for (yaw, pitch, on_ground, y_rot, x_rot) in [
+            (-90.0_f32, 180.0_f32, false, 0xc0_u8, 0x80_u8),
+            (360.0_f32, 0.0_f32, true, 0x00_u8, 0x00_u8),
+            (-180.0_f32, -90.0_f32, true, 0x80_u8, 0xc0_u8),
+        ] {
+            let input = teleport_entity_779(yaw, pitch, on_ground);
+            let mut expected = input[..25].to_vec(); // entityId + x/y/z 原样
+            expected.extend_from_slice(&[y_rot, x_rot, u8::from(on_ground)]);
+            let out = project_packet_for(764, "minecraft:teleport_entity", &input).unwrap();
+            assert_eq!(out.as_ref(), expected.as_slice(), "yaw={yaw}, pitch={pitch}");
+            assert_eq!(out.len(), 28);
+        }
+    }
+
+    #[test]
+    fn teleport_entity_truncated_or_invalid_payload_is_frame_decode_error() {
+        let input = teleport_entity_779(90.0, 10.0, true);
+        for end in 0..input.len() {
+            assert!(matches!(
+                project_packet_for(764, "minecraft:teleport_entity", &input[..end]),
+                Err(TranslateError::FrameDecode(_))
+            ), "764 truncated at {end}");
+        }
+        let mut bad_bool = input.clone();
+        *bad_bool.last_mut().unwrap() = 0x02;
+        assert!(matches!(
+            project_packet_for(764, "minecraft:teleport_entity", &bad_bool),
+            Err(TranslateError::FrameDecode(_))
+        ));
+        let mut trailing = input;
+        trailing.push(0x00);
+        assert!(matches!(
+            project_packet_for(764, "minecraft:teleport_entity", &trailing),
+            Err(TranslateError::FrameDecode(_))
+        ));
     }
 }
