@@ -1,176 +1,398 @@
-# Qexed 
-基于Rust的一个MC服务端
+# Qexed
 
-> 目前的版本命名规划是根据重做次数的，R1是V6的下一次重做版本，V1是第7个版本。
-> 旧版本 Qexed 在归档仓库里面 [qexed/qexed-archive](https://github.com/qexed/qexed-archive)
+基于 Rust 的 Minecraft 服务端，当前开发分支 `r1`。
 
-Qexed 是一个 Rust Cargo workspace（`edition = 2024`，version `0.0.1`，MIT，作者 InotArt），
-以「协议 779（26.4.1）为权威语义层 + 多版本网络协议测试/转译」为主要方向，
-提供可运行的 `qexed_door` 协议入口与 `qexed_protocol_test` 测试工具；**目前尚不可用于正式游玩**。
-> QQ交流群：1139174607
+> 版本命名按重做次数规划：R1 是 V6 的下一次重做版本，V1 是第 7 个版本。旧版本归档于 [qexed/qexed-archive](https://github.com/qexed/qexed-archive)。
 
-目前目标:
-| 目标 | 描述 | 备注 | 已完成 |
-| --- | --- | --- | --- | 
-| Config | 配置文件系统 | `qexed_toml` / `qexed_config` / `qexed_config_macros` 已实现（默认值合并、保注释、机密拆分、`app_config` 宏），由 `qexed_doc`、`qexed_language`、`qexed_network` 使用；`qexed_door` 启动仍以环境变量为主 | [√] |
-| Config | 配置文件系统API | 基础 API（`qexed_config::Config`、`*_at` 方法、`app_config` 宏）已具备；面向插件的配置 API 待插件系统 | [-] |
-| NetWork-Api | 网络APi | `qexed_network` 已实现 TCP 绑定、VarInt 帧读写、协议版本协商、连接状态与 `PacketTranslator` 转译钩子，并已被 status 层使用；面向插件的网络 API 待插件系统 | [-] |
-| Packet | 数据包结构定义器 | `qexed_packet` / `qexed_packet_macros` / `qexed_nbt` / `qexed_packet_id_table` / `qexed_version`，含基础编解码与 54 协议全版本包 ID 表 | [√] |
-| Protocol | 各版本的MC数据包协议 | `qexed_protocol` 覆盖协议 `4..=779`（1.7.2..26.4.1）共 54 协议、305 个 `(name, stage, direction)` 组合；复杂包部分为 OPAQUE 字节透传，仅作协议测试基准 | [-] |
-| Protocol-Test | 使用原版客户端测试服务端网络协议正确性 | `qexed_protocol_test` 提供 54 协议自研真实 TCP 客户端；34 个具备 Mojang 官方映射的协议（498..=779，1.14.4..26.4.1）全部以官方映射无头原版客户端端到端实测进服（39 个版本名逐版全扫），其余 20 个协议（1.7.2–1.14.3）全部以社区 Yarn 映射无头原版客户端实测进服（20 个版本逐版全扫，标注 `community-yarn`） | [√] |
-| Protocol-Translate | 各版本网络数据包翻译器 | `qexed_translate` 以 779 为权威语义层提供增量转译链与静态映射表，已接入 `qexed_door`；仍处极早期，主要覆盖登录/配置与部分 Play 帧，`759..=763`（1.19–1.20）已换用对应版本官方 codec 生成的注册表 NBT 并通过官方映射无头原版客户端进服验证 | [-] |
-| Protocol-Api | MC数据包协议API | 未开始，需配套 `插件系统` 设计 | [] |
-| Language | 多语言输出日志(i18n) | `qexed_language` 库已实现（内嵌 zh-CN/en 兜底、本地缓存与语言服务器拉取、schema 汉化），尚未接入服务端启动与日志输出 | [-] |
-| ChunkSummon | 区块生成功能 | 规划中，尚未完成 | [] |
-| Plugin-Core | 插件核心系统 | 未开始 | [] |
-| Plugin-Manager | 插件管理器 | 未开始 | [] |
-| Doc | 配置文档与 schema 生成 | `qexed_doc` / `qexed_doc_macros` 已实现 autodoc schema、TypeScript 与值校验导出 | [√] |
-| 其他已有功能 | / | 暂未规划，优先旧版本已有目标 | [] |
+Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT、作者 InotArt）。它以 **协议 779（Minecraft 26.4.1）为权威语义层**，把 1.7.2–26.4.1 共 54 个协议的客户端帧按代际投影到该层（旧协议保留最小 Play 基线）；在此之上是「万物皆插件」的内核与运行时、官方数据包驱动的原版世界生成，以及以真实原版客户端为基准的端到端测试体系。
 
-## 仓库结构
+- 文档：<https://doc.qexed.com>
+- 仓库：<https://github.com/qexed/qexed>
+- QQ 交流群：1139174607
 
-Workspace 成员按目录分组（`crates/*/*`）：
+---
 
-| 目录 | 主要 crate | 用途 |
+## 现在的 Qexed 能做什么
+
+| 入口 | 定位 | 关键能力 |
 | --- | --- | --- |
-| `crates/config/` | `qexed_toml`、`qexed_config`、`qexed_config_macros` | TOML 保格式合并、机密字段拆分、声明式配置框架与属性宏 |
-| `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 读写、包编解码与宏、全版本包 ID / 版本数据表 |
-| `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | 配置文档 schema、TypeScript 与值校验 |
-| `crates/language/` | `qexed_language` | 多语言翻译与 schema 汉化 |
-| `crates/log/` | `qexed_log` | 全局日志服务（tklog + `log` 门面）、CLI stdout 通道、禁用 `println!`/`print!` 守卫 |
-| `crates/network/` | `qexed_network` | TCP 绑定、帧读写、协议版本协商与转译钩子 |
-| `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包定义；协议测试库与 CLI（`headless_client/` 为 VanillaGradle Java 工程） |
-| `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
+| `qexed_door` | 纯协议/转译入口 | 54 协议的 Status / Login / Configuration / Play 流程编排与转译链，环境变量配置，不含插件与世界生成 |
+| `qexed_server` | **推荐的服务端入口** | 在 `qexed_door` 上叠加插件运行时、`server.properties`、Source RCON、Velocity modern forwarding、原版地形、可玩 Play 世界与持久化 |
 
-## v4 示例插件
+`qexed_server` 的启动流程（见 `crates/plugin/qexed_server/src/main.rs`）：读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml` → 注册内建 T0 插件和加载器 → `PluginManager::load_all` 发现/依赖拓扑启用 → 把 `HookRegistry` 交给 `Door::bind_with_hooks` → 按需启动 RCON 与全局 20 TPS tick 驱动 → 输出 `Done (Xs)!`，退出时逆序卸载插件。
 
-29 个 v4 示例/玩法插件与 `qexed_plugin_sdk`、`qexed_plugin_api` 已迁至独立仓库
-<https://github.com/qexed/qexed-example-demo-plugins>。其中 `qexed_plugin_sdk` 与 `qexed_plugin_api`
-以 MIT 许可发布，其余插件按该仓库默认 MITNC 1.1 许可。
+### 能力快照
 
-构建 29 个 WASM 插件：
+| 方向 | 现状 |
+| --- | --- |
+| 协议覆盖 | `4..=779`（1.7.2–26.4.1）共 **54 个协议**；`qexed_packet_id_table` 编译期生成 9312 个包条目，`qexed_protocol` 声明 305 个 `(name, stage, direction)` 组合、260 个模块 |
+| 权威层与转译 | 779 为权威语义层；`qexed_translate` 提供增量转译链、764..=777 通用投影跳、340 专属跳与 37 个旧协议的 Play 白名单投影；服务端主 MC 版本可由插件通过 `CoreSdk` 动态切换 |
+| 原生可玩世界 | `qexed_play_world` 为 `764..=779` 提供 779 线格式的真实区块、方块破坏/放置、聊天/命令、背包/挖掘/生存数值、多世界维度、动态流式加载/卸载、KeepAlive、配置驱动菜单与外部事件桥 |
+| 世界生成 | `qexed_world` 用内嵌的官方 26.4.1 JSON 数据包驱动噪声/密度函数/材质规则/生物群系/雕刻/特征，输出 `DataVersion=5141` 命名 NBT 与 Anvil `.mca`；默认插件 `qexed.world.vanilla` 惰性接入 |
+| 插件系统 | T0 静态 Rust 插件、T1 原生 `cdylib`（版本化 C ABI v1）、`runtime = "process"` 外部进程插件均已实现加载器；WASM 玩法由独立进程 `qexed_v4_compat` 承载；内核提供清单/生命周期、服务注册表、冷热事件、调度器、引擎槽、多世界与远程服务 |
+| 兼容底座 | Paper 语义 `server.properties`、Source RCON（`list`/`version`/`plugins`/`tps` + 插件命令）、Velocity modern forwarding（HMAC-SHA256 验签）、`bungeecord:main` 插件消息与 `/server <name>` |
+| 测试与验证 | 源码含 1296 个 `#[test]` / `#[tokio::test]` 标记、83 个集成测试文件；`--all-versions-parallel` 54/54 通过；34 个协议用 Mojang 官方映射无头原版客户端、20 个协议用社区 Yarn 映射无头原版客户端端到端进服；真实 `Main` 进程 + Java Agent 钩子复验 |
+| 日志规范 | `qexed_log`（tklog + `log` 门面 + i18n 模块名汉化），全仓库禁止 `println!`/`print!`，由测试守卫、CI 与 Clippy 三重强制 |
 
-```powershell
+---
+
+## 快速开始
+
+### 环境
+
+- 支持 `edition = 2024` 的 Rust 工具链（Cargo workspace，根 `Cargo.toml` 使用 `resolver = "3"`）。
+- 仅 `qexed_protocol_test` 的**映射版无头原版客户端**测试需要 **JDK >= 25**（可用 `QEXED_JAVA_HOME` 指定）与 Gradle；社区 Yarn 映射运行库由 `crates/protocol/qexed_protocol_test/headless_client/tools/community/prepare.ps1` 准备。
+- 普通构建、单元测试与服务端运行不需要 Java。
+
+### 构建与测试
+
+```bash
+cargo check --workspace --all-targets
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros
+
+cargo build -p qexed_server
+cargo build -p qexed_protocol_test --bin qexed_protocol_test
+```
+
+### 启动服务端
+
+```bash
+# 插件化入口（推荐）
+cargo run -p qexed_server
+
+# 纯协议/转译入口
+cargo run -p qexed_door
+```
+
+`qexed_server` 默认监听 `0.0.0.0:25565`，根目录 `<QEXED_ROOT>` 默认为当前目录，插件目录默认为 `<root>/plugins`。就绪日志为 `Done (Xs)! For help, type "help"`（兼容 Paper / `stack_ctl.py` 的就绪判定），运行日志同时输出控制台与 `./log/qexed.log`。
+
+一个最小的 `server.properties`（`<QEXED_ROOT>/server.properties`）：
+
+```properties
+server-port=25565
+motd=A Qexed Server
+online-mode=false
+max-players=20
+network-compression-threshold=256
+level-name=world
+enable-rcon=true
+rcon.port=25575
+rcon.password=change-me
+```
+
+启用 RCON 后可用任意 Source RCON 客户端执行 `list`、`version`、`plugins`、`tps`；其它命令由插件命令钩子（`CoreSdk::invoke_server_command`）处理。
+
+Velocity modern forwarding 由 `<QEXED_ROOT>/config/paper-global.yml` 的 `proxies.velocity` 段提供（仅支持 `forwarding-mode: modern`，`secret` 必填）：
+
+```yaml
+proxies:
+  velocity:
+    enabled: true
+    forwarding-mode: modern
+    secret: "..."
+```
+
+密钥优先级：`QEXED_VELOCITY_SECRET` > `QEXED_VELOCITY_SECRET_FILE`（相对 root）> `paper-global.yml` 的 `secret`。
+
+---
+
+## 配置
+
+`qexed_server` 以 `server.properties` 为默认值，`QEXED_*` 环境变量优先覆盖（映射表见 `crates/plugin/qexed_server/src/server_config.rs` 与 `src/main.rs`）。
+
+| 配置项 | `server.properties` | 环境变量（优先） | 默认值 |
+| --- | --- | --- | --- |
+| 监听地址 | `server-ip` + `server-port` | `QEXED_BIND` | `0.0.0.0:25565` |
+| MOTD | `motd` | `QEXED_MOTD` | `A Qexed Server` |
+| 正版验证 | `online-mode` | `QEXED_ONLINE_MODE` | `false` |
+| 压缩阈值 | `network-compression-threshold` | `QEXED_COMPRESSION_THRESHOLD` | `256`（负数关闭） |
+| 最大玩家数 | `max-players` | `QEXED_MAX_PLAYERS` | `20` |
+| 协议号范围 | — | `QEXED_MIN_PROTOCOL` / `QEXED_MAX_PROTOCOL` | `4` / `779` |
+| 兜底断开文案 | — | `QEXED_KICK_MESSAGE` | `This server is not accepting players yet.` |
+| 根目录 | — | `QEXED_ROOT` | `.` |
+| 插件清单目录 | — | `QEXED_PLUGINS_DIR` | `<root>/plugins` |
+| RCON 开关 | `enable-rcon` | `QEXED_RCON_ENABLED` | `false` |
+| RCON 地址 | `server-ip` | `QEXED_RCON_HOST` | 空（= `0.0.0.0`） |
+| RCON 端口 | `rcon.port` | `QEXED_RCON_PORT` | `25575` |
+| RCON 密码 | `rcon.password` | `QEXED_RCON_PASSWORD` | 空（空密码时不启动 RCON） |
+| Velocity 转发 | `config/paper-global.yml` | `QEXED_VELOCITY_ENABLED` / `QEXED_VELOCITY_SECRET` / `QEXED_VELOCITY_SECRET_FILE` | 关闭 |
+| 实时 tick 间隔（ms） | — | `QEXED_TICK_INTERVAL_MS` | `50`（20 TPS，`<=0` 关闭） |
+| 日志配置根 | — | `QEXED_CONFIG_ROOT` | 当前工作目录（`log.toml` / `./log/qexed.log`） |
+| 进程插件请求超时（ms） | — | `QEXED_PROCESS_TIMEOUT_MS` | `30000` |
+
+世界、Play 与插件相关变量：
+
+| 环境变量 | 作用 | 默认值 |
+| --- | --- | --- |
+| `QEXED_WORLD_SEED` | 原版世界种子 | `12345` |
+| `QEXED_WORLD_PRESET` | 世界预设 | `minecraft:normal` |
+| `QEXED_WORLD_DIMENSION` | 默认维度 | `minecraft:overworld` |
+| `QEXED_WORLD_DATA` | 覆盖内嵌官方 26.4.1 数据包根目录 | 内嵌 `VanillaData::bundled()` |
+| `QEXED_PLAY_SPAWN_RADIUS` / `QEXED_PLAY_VIEW_RADIUS` | 出生区块半径 / Play 视距半径（`0..=3`） | `0` / `3` |
+| `QEXED_PLAY_SAVE_DIR` / `QEXED_SAVE_DIR` | 玩家数据与 `.mca` 存档目录 | 未设置且显式设置了 `QEXED_ROOT` 时用 `<root>/<level-name 或 world>`；否则纯内存 |
+| `QEXED_PLAY_WORLD_DUMP_DIR` | 导出 Play 帧供离线校验 | 关闭 |
+| `QEXED_PLAY_EVENT_SERVICE` | 外部事件插件服务名 | `qexed.play.events` |
+| `QEXED_V4_WASM_DIR` | v4 WASM 插件目录（`qexed_v4_compat` 与测试） | 可执行文件附近 `wasm/` |
+| `QEXED_PROCESS_TIMEOUT_MS` | 进程插件单次请求超时 | `30000` |
+
+测试工具专用：`QEXED_JAVA_HOME`、`QEXED_HEADLESS_CLIENT_DIR`、`QEXED_REAL_CLIENT_MC_DIR`、`QEXED_VELOCITY_JAR`、`QEXED_NATIVE_TEST_LIB`、`QEXED_TEST_PROCESS_CHUNK_BIN`、`QEXED_MC_VERSION`（VanillaGradle 版本门控）等。
+
+---
+
+## 仓库结构与架构
+
+Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成员 crate，`plugins/v4-compat` 为独立工作区；共 605 个 Rust 源文件（约 18 万行）。
+
+| 目录 | crate | 用途 |
+| --- | --- | --- |
+| `crates/config/` | `qexed_toml`、`qexed_config`、`qexed_config_macros`、`qexed_properties` | TOML 保格式合并与机密拆分、声明式配置框架与 `#[app_config]`、Java `.properties` 解析（Paper 兼容） |
+| `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 编解码（含 canonical 序列化）、包编解码与宏、54 协议包 ID 表、版本查询表 |
+| `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | autodoc schema、TypeScript 与值校验导出 |
+| `crates/language/` | `qexed_language` | 多语言翻译、schema 汉化；已接入 `qexed_log` 的模块名汉化 |
+| `crates/log/` | `qexed_log` | 全局日志服务、`log.toml` 配置、CLI stdout 通道、禁用 `println!` 守卫 |
+| `crates/network/` | `qexed_network` | TCP 绑定、VarInt 帧读写、协议版本协商、连接状态、`PacketHook` 与 `PacketTranslator` 钩子 |
+| `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包类型/协议目录与 `ServerVersion`；真实 TCP 客户端、映射版无头原版客户端、Java Agent、并行矩阵 CLI |
+| `crates/status/` | `qexed_door`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_play_world`、`qexed_rcon`、`qexed_translate` | 连接编排、认证（RSA / X25519-HKDF / Velocity 转发）、各阶段处理、779 原生可玩世界、Source RCON、779 权威层转译链 |
+| `crates/world/` | `qexed_world` | 官方 26.4.1 JSON 数据包驱动地形：密度函数、噪声、材质规则、生物群系、雕刻、特征、区块 NBT 与 Anvil 区域文件；含 `qexed-world` CLI |
+| `crates/kernel/` | `qexed_kernel` | 「万物皆插件」最小内核契约：`plugin.toml` 清单、生命周期与宿主、服务注册表、冷热事件总线、调度器、注册表、引擎槽、多世界契约、预算与插件路径 |
+| `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_plugin_api`、`qexed_server`、`qexed_plugin_example`、`qexed_play_plugin`、`qexed_world_plugin`、`qexed_bench_plugins`、`qexed_native_abi`、`qexed_native_example` | 加载器/钩子聚合/生命周期、Core SDK、中性外部事件协议、插件化入口、内建与示例插件、基准与原生 ABI |
+| `plugins/v4-compat/` | `qexed_v4_compat`（**独立工作区**） | 独立进程承载 v4 WASM 玩法插件（wasmtime 48、事件/宿主 API、经济与存储），不进入本体构建图 |
+| `.opencode/docs/` | — | 插件系统设计草案（§0–§33）、RPG 插件能力矩阵、引擎参考分析等研发记录 |
+| `.github/workflows/`、`scripts/` | — | 禁止 `println!` 的 CI 扫描、PR 合并 QQ 群通知与配套脚本 |
+
+分层关系：`qexed_network` 收发 `BytesMut` 帧 → `qexed_translate` 的 `NetworkTranslator` 把客户端帧升级到 779 权威语义、把 779 出站帧投影回客户端协议 → 各阶段 crate 处理状态机 → `qexed_door` 编排连接 → `qexed_plugin`/`qexed_server` 把插件钩子聚合表与运行时接入 → `qexed_play_world`（经 `qexed_play_plugin`）与 `qexed_world`（经 `qexed_world_plugin`）提供可玩世界。
+
+### 协议族与转译
+
+| 协议范围 | 登录加密 | 压缩 | Configuration | Play |
+| --- | --- | --- | --- | --- |
+| `4..=5` | 在线：RSA + AES-128-CFB8 | 表内无 `login_compression` | 无 | 直接进入 Play |
+| `47..=763` | 在线：RSA + AES-128-CFB8 | `login_compression` | 无 | 直接进入 Play（340 为 13 帧专属投影；其余 37 个旧协议走 3 个包名的 Play 白名单投影） |
+| `764..=777` | 在线：RSA + AES-128-CFB8 | `login_compression` | 764/765 单帧旧 NBT；766..=777 `select_known_packs` + 逐注册表帧 | `minecraft:login`，可使用 779 原生世界 |
+| `778..=779` | X25519/HKDF 分方向 AES | `setup_compression` | 779 基准配置 | `minecraft:login`，779 原生世界 |
+
+转译链以 `qexed_translate` 的 `TranslationChain` 组织（默认 779 权威 + 相邻增量跳）：
+
+- `764..=777`：`ProtocolStepLegacy` + `legacy_mappings`（按 778→目标协议的 diff 链预建 blockstate / item / biome / block entity / entity 稠密 ID 表）+ `legacy_play` 按字段语义投影 `level_chunk_with_light`、容器/物品栈、时间、重生、实体包等；
+- `340`（1.12.2）：`ProtocolStep340` 专属 13 帧出站 / 6 帧入站白名单；
+- `4..=763` 的 37 个协议：`ProtocolStepLegacyPlay` 只投影 `minecraft:login`、`minecraft:player_position`、`minecraft:custom_payload`，其余 779 帧丢弃；
+- 服务端主版本 `ServerVersion`（默认 779）由 `qexed_protocol::version` 提供，`CoreSdk` 暴露 `set_primary_protocol` / `set_primary_game_version` / `reset_primary_protocol`，Status 响应与 `qexed_play_plugin` 的门控同步反映。
+
+**原生可玩世界只覆盖 `764..=779`**（`supports_native_world`）；更老协议保持最小 Play 基线，以保证 54 协议矩阵零回归。`qexed_protocol` 中无法从 minecraft-data 可靠映射的复杂包仍以 OPAQUE `RestBuffer` 字节透传，分档见 `packets_manifest::PACKET_TIERS`。
+
+---
+
+## 插件系统：万物皆插件
+
+### 运行时分层
+
+`qexed_kernel::PluginRuntime` 定义六层；当前代码落地的加载器如下：
+
+| 层 | 值 | 状态 |
+| --- | --- | --- |
+| T0 静态 Rust | `static` | `StaticLoader`：内建清单 + `plugins/<dir>/plugin.toml` 按 id 注册工厂 |
+| T1 原生 `cdylib` | `native` | `NativeLoader`：`qexed_native_abi` C ABI v1，默认注册 |
+| T2 WASM | `wasm` | 清单声明；实际由独立进程 `qexed_v4_compat`（wasmtime）承载，非本体内加载器 |
+| T3 JVM / Bukkit 桥 | `jvm` | **未实现**（不能加载 `plugin.yml` / `org.bukkit.*` 的 jar） |
+| T4 脚本 | `script` | 清单声明，无加载器 |
+| 外部进程 | `process` | `ProcessLoader`：长度前缀帧协议 v1，默认注册 |
+
+`PluginManager::new` 默认注册 `ProcessLoader` 与 `NativeLoader`；`qexed_server` 再追加 `StaticLoader` 并注册三个内建插件：
+
+| 插件 id | 作用 |
+| --- | --- |
+| `qexed.world.vanilla` | 把 `qexed_world` 包装为 `ChunkSource`，安装为默认/回退区块引擎；多维度与自定义维度 void 区块 |
+| `qexed.play.26_4_1` | 把 `PlayWorld`/`PlayWorldHooks` 包装为 `PlayHooks`，`PrimaryProtocolGate` 按主版本门控 |
+| `qexed.example` | 示例插件：连接/Status/Login/Play 统计、Status JSON 追加字段、品牌改写、`TickEvent` 订阅 |
+
+### 清单 `plugin.toml`
+
+```toml
+id = "acme.worldgen"
+version = "0.1.0"
+api = "0.1"                 # 内核 API 版本 KERNEL_API_VERSION
+runtime = "process"         # static | native | process | wasm | jvm | script
+entry = "acme-worldgen"     # 相对插件目录的可执行文件/动态库路径
+
+[dependencies]
+"qexed.world.vanilla" = "^0.1"
+
+[provides]
+services = ["qexed.chunk_source"]
+
+[capabilities]
+"registry.write" = ["acme:*"]
+"fs.read" = ["data/**"]
+"fs.write" = ["config/**"]
+env = ["QEXED_WORLD_SEED"]
+net = false
+tick_budget_ms = 50.0
+```
+
+发现、清单解析、依赖拓扑、单插件失败隔离与失败回滚均由 `StaticLoader` / `PluginManager` / `PluginHost` 完成；插件在 `on_register` 中通过 `ctx.require::<HookRegistry>()`、`ctx.require::<CoreSdk>()` 取服务，并用 `ctx.on_cleanup` 注册回滚。`HookRegistry` 聚合 Status / Login / Configuration / Play / Connection / `PacketHook` 多插件钩子，发布统一冷事件（连接开关、握手、登录成败、Play 进出、`TickEvent`）。
+
+### 内核与 Core SDK
+
+- `qexed_kernel`：清单与生命周期状态机、类型化服务注册表、冷事件总线（优先级/取消）+ 热事件批量表（`RawId` 稠密索引）、tick 阶段调度器与系统描述符、只追加 `RawId` 注册表、可替换引擎槽（兼容/差分/回退）、`WorldDescriptor`/`WorldSource` 多世界契约、每插件预算与路径。
+- `qexed_sdk_core::CoreSdk`：行为槽（replace/wrap/add/disable + 解析期拍平 `FlatBehaviorTable`）、批量 ABI v1（16B header + 96B 实体 / 20B 方块记录）、确定性命令缓冲、能力校验的注册表写、`FurnaceBatch`、`EngineHub`（区块/红石/寻路引擎热切换与回退）、临时/持久世界生命周期、`RemoteService` 远程互调、`ServerCommand` 注册表、服务端主版本门面。
+- 服务端按 `QEXED_TICK_INTERVAL_MS`（默认 50ms）驱动 `run_live_tick`，发布 `TickEvent`，与每连接 Play 循环解耦。
+
+### 外部进程插件（帧协议 v1）
+
+任何语言/许可证的独立进程，只要在 `plugins/<dir>/` 放 `plugin.toml`（`runtime = "process"`）与可执行文件即可被自动发现、启用、禁用与回退到原版区块引擎：
+
+- 帧 = `u32 body_len`（小端，上限 64 MiB）+ body；请求 body = `u8 version` + `u32 seq` + `u8 op` + 负载；响应 = `u8 version` + `u32 seq` + `u8 status` + 负载。
+- op：`1` Ping、`2` GenerateChunk（seed + 维度 + 区块坐标，返回 26.4.1 命名 NBT）、`3` Shutdown、`4` Describe、`5` Call、`6` Notify；`status`：`0` 成功、`1` 失败（UTF-8 错误）、`255` 插件主动推送（`STATUS_PUSH`，转发为内核冷事件）。
+- stdin/stdout 只承载帧，日志写 stderr；单连接串行、请求回显 `seq`，默认 30s 超时（超时杀进程并在下次调用重启），扩展 op 对旧 v1 插件向后兼容。
+- 现成的实现：`qexed_v4_compat`（v4 WASM 玩法宿主，声明 `qexed.play.events` 服务）与可选的 GPL 世界生成插件 [qexed/qexed-pumpkin-worldgen](https://github.com/qexed/qexed-pumpkin-worldgen)。
+
+### T1 原生 `cdylib` 插件（ABI v1）
+
+`qexed_native_abi` 只依赖 `core`，所有跨边界结构体 `#[repr(C)]`，字符串为 UTF-8 `(ptr, len)`，输出缓冲采用两段式（先查询长度再写入）。`NativeLoader` 扫描 `runtime = "native"` 清单，自动补平台后缀（`.dll` / `.so` / `.dylib`）与 Unix `lib` 前缀，校验 `NATIVE_ABI_VERSION == 1`、`describe` 的 id/version 与清单一致、必需符号齐全，并把 `Library` 存入进程级缓存**永不 dlclose**。
+
+必需符号：`qexed_native_abi_version`、`qexed_native_describe`、`qexed_native_create`、`qexed_native_register`、`qexed_native_enable`、`qexed_native_disable`、`qexed_native_unload`、`qexed_native_destroy`；可选：`qexed_native_tick`、`qexed_native_call`、`qexed_native_entity_tick_batch`、`qexed_native_generate_chunk`。
+
+生命周期 `create(host_api) → register → enable → tick/call/... → disable → unload → destroy`；`NativeHostApi` 提供 log、config 读写、`call_service`、`register_command`、`register_tick`，并受清单能力约束。示例见 `qexed_native_example`（含 `plugin/plugin.toml` 与 README），端到端测试见 `qexed_plugin/tests/native_plugin.rs`。
+
+### v4 WASM 玩法插件
+
+29 个 v4 示例/玩法插件与 `qexed_plugin_sdk`、`qexed_plugin_api` 已迁至 [qexed/qexed-example-demo-plugins](https://github.com/qexed/qexed-example-demo-plugins)（SDK/API 为 MIT，其余按该仓库默认 MITNC 1.1）。
+
+```bash
 git clone https://github.com/qexed/qexed-example-demo-plugins.git
 cd qexed-example-demo-plugins
 rustup target add wasm32-unknown-unknown
 cargo build --release --target wasm32-unknown-unknown
 ```
 
-`plugins/v4-compat` 测试通过环境变量 `QEXED_V4_WASM_DIR` 指向上述仓库的
-`target/wasm32-unknown-unknown/release`；未设置且本地缺少 29 个 `.wasm` 时相关测试会优雅跳过。
+用 `QEXED_V4_WASM_DIR` 指向 `target/wasm32-unknown-unknown/release`；`plugins/v4-compat` 的测试在缺少 wasm 时优雅跳过。宿主侧通过 `qexed_plugin_api::bridge`（`ExternalEvent` / `ExternalAction` 批量 JSON）与 `qexed_play_world::external_bridge` 中性桥接，仅在进程插件声明 `qexed.play.events` 服务时启用，未安装时零开销。
 
-## 日志规范（禁止使用标准库 `println!` / `print!`）
+---
 
-Rust 源码中**禁止使用标准库 `println!` / `print!` 输出到 stdout**：不得出现
-`println!(...)`、`std::println!(...)`、`print!(...)`、`std::print!(...)`。
-由以下三道检查强制保证：
+## 世界生成与 Play 玩法
 
-- `cargo test --workspace` 中的 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫；
-- GitHub Actions workflow `.github/workflows/no-println.yml`，在 `push` / `pull_request` 到 `r1`
-  （以及手动 `workflow_dispatch`）时扫描 `crates/` 与 `plugins/` 下所有 `.rs` 源码（跳过 `target/`）；
-- Clippy 编译期检查：根 `clippy.toml` 与 `plugins/v4-compat/clippy.toml` 中的 `disallowed-macros`
-  （`std::println`、`std::print`）配合根 `[workspace.lints.clippy] disallowed_macros = "deny"`
-  及各成员 `[lints] workspace = true`（`plugins/v4-compat/Cargo.toml` 为 `[lints.clippy]`），
-  本地运行：
+### `qexed_world`
 
-```powershell
-cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros
-cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D clippy::disallowed_macros
+`VanillaData::bundled()` 加载内嵌的官方 26.4.1 注册表与数据包（可由 `QEXED_WORLD_DATA` 覆盖）；`World::new` 按世界预设选择维度噪声设置，`generate_chunk` 产出地形（群系、噪声/密度、含水层、材质规则、雕刻、高度图），`generate_chunks` 额外执行 3×3 邻域的群系特征装饰（树、植被、矿石等）。`chunk::nbt` 序列化 `DataVersion=5141` 的 section，`region` 读写 Anvil `.mca`；`ChunkGenerationHook` 允许插件介入生成。结构放置与部分版本专属地表扩展尚未纳入管线。
+
+`qexed-world` CLI 提供 `vanilla-data`、`parity`、`selfcheck`、`region-roundtrip` 四个子命令，用于数据包校验、与原版向量对齐和区域文件往返验证。项目验证记录中，优化后的地形生成在同机对比原版 26.4.1 Java 约 **2.0–2.2× 吞吐**（52 块 canonical NBT 指纹零差异）。
+
+### `qexed_play_world`
+
+按玩家 UUID 维护 `PlayerSession`，共享区块缓存与后台（`Weak` 工作线程 + 批量 `poll_ready_for`）流式加载/卸载队列，脏区块保留玩家改动。主要能力：
+
+- 779 线格式编解码（`PalettedContainer`、光照 BitSet、区块 NBT → `level_chunk_with_light`），官方 `joined-26.4.1.jar` 导出的 `registry_779.gz`（block_states 37840 / items 1686 / heightmap_types 6 / biomes 68）；
+- 创造即时破坏与 `use_item_on` 放置、`block_update` / `block_changed_ack`；生存模式计时挖掘、掉落、生命/饥饿/饱和/自然回复/摔落与虚空伤害、经验与时间同步；
+- 聊天回显与广播、死亡 `player_combat_kill` 与重生 `respawn`、`keep_alive` RTT 与 `player_info_update` 延迟；
+- 多世界：`dimension` 别名/类型 ID、按维度区块缓存与 `/dimension` 切换、跨维度 `Teleport`、自定义维度 void 区块与编辑区域保护；
+- 配置驱动箱子菜单（`qexed_menus.toml`，默认关闭）、实体/NPC/BossBar/批量方块同步等宿主动作，以及经外部事件桥的 `PlayerAttack` / `BlockBreak` / `PlayerDeath` 等事件链；
+- 持久化（仅显式存档目录启用）：`<save>/playerdata/<uuid>.dat` 与 `<save>/region/r.x.z.mca`；否则纯内存，不污染工作目录。
+
+内置聊天命令（`/help` 可见）：
+
+```
+/help /list /version /plugins /seed /spawn /gamemode|/gm /tp|/teleport /give
+/time set|add|query /kill /clear /xp|/experience /dimension|/dim|/world /server <name>
 ```
 
-### 编辑器提示
+`/server <name>` 经 `bungeecord:main` 插件消息切换子服，目标名有非空/长度/控制字符校验。未声明的命令会回退给插件命令钩子。
 
-使用 rust-analyzer（需先 `rustup component add clippy`）：VSCode 已配置 `.vscode/settings.json`
-（推荐扩展见 `.vscode/extensions.json`），Zed 已配置 `.zed/settings.json`，均将
-`check.command` 设为 `clippy` 并关联根与 `plugins/v4-compat` 两个 Cargo 项目；
-Neovim / Helix / RustRover 等请在 rust-analyzer 初始化选项中设置 `check.command = "clippy"`。
-由于 `clippy.toml` 的 `disallowed-macros` 与 `deny` lint，输入 `println!` / `std::println!` /
-`print!` / `std::print!` 时编辑器会立即显示红色 **error** 诊断。
+---
 
-替代方案：
+## 测试工具与验证口径
 
-- 服务端与库运行日志：入口先 `qexed_log::init().await?`（读取 `<QEXED_CONFIG_ROOT>/log.toml`，
-  默认 `./log/qexed.log`，控制台与轮转文件同时输出），代码统一用
-  `log::{trace,debug,info,warn,error}!`；
-- CLI 结构化 stdout（JSON、协议行、benchmark 输出）：用 `qexed_log::stdout_line` /
-  `qexed_log::stdout_write`，保持机器可解析格式；
-- `build.rs` 的 Cargo 指令（`cargo:rerun-if-changed=...`）：通过
-  `writeln!(std::io::stdout().lock(), ...)` 输出。
+### `qexed_protocol_test`
 
-## 构建与测试
+以真实客户端身份探测服务器，覆盖 `qexed_packet_id_table::all_protocols()` 的 54 个协议：
 
-```powershell
-cargo check --workspace --all-targets
-cargo test --workspace
-cargo build -p qexed_protocol_test --bin qexed_protocol_test
-```
-
-运行协议入口 `qexed_door`（配置通过环境变量，如 `QEXED_BIND` 默认 `0.0.0.0:25565`、
-`QEXED_ONLINE_MODE` 默认 `false`、`QEXED_COMPRESSION_THRESHOLD` 默认 `256`，
-完整列表见 `crates/status/qexed_door/src/main.rs`）：
-
-```powershell
-cargo run -p qexed_door
-```
-
-## 协议测试用法
-
-`qexed_protocol_test` 覆盖数据表中的全部 54 个协议（`4..=779`，1.7.2..26.4.1）：
-
-```powershell
-# 内置 qexed_door 全版本离线自测（Status + Login，54 协议）与在线模式自测
+```bash
+# 内置 qexed_door 全版本自测（Status + Login）与在线模式自测
 cargo run -p qexed_protocol_test -- --self-test
 cargo run -p qexed_protocol_test -- --self-test --online
 
-# 探测外部服务器（可用 --version 游戏版本或 --protocol 协议号）
+# 探测外部服务器（--version 游戏版本或 --protocol 协议号）
 cargo run -p qexed_protocol_test -- --addr 127.0.0.1:25565 --version 26.4.1 --username Steve
 cargo run -p qexed_protocol_test -- --addr 127.0.0.1:25565 --all-protocols --mode status
 
-# 映射版无头原版客户端（默认 26.4.1；--headless-version 支持 39 个官方映射版本名与 20 个社区 Yarn 映射版本名）
+# 映射版无头原版客户端（默认 26.4.1；支持 39 个官方映射版本名 + 20 个社区 Yarn 版本名）
 cargo run -p qexed_protocol_test -- --headless-self-test
 cargo run -p qexed_protocol_test -- --headless-self-test --headless-version 1.18.2
-cargo run -p qexed_protocol_test -- --headless-self-test --headless-version 1.17.1
-cargo run -p qexed_protocol_test -- --headless-self-test --headless-version 1.9.1
-cargo run -p qexed_protocol_test -- --headless --addr 127.0.0.1:25566 --headless-version 1.18.2 --mode login --username Steve
+cargo run -p qexed_protocol_test -- --headless --addr 127.0.0.1:25566 --mode login --username Steve
 
-# 一次性并行全版本矩阵：54 协议真实客户端 + 34 协议官方映射 + 20 协议社区 Yarn 映射无头原版客户端（oracle 诊断默认关闭）
-cargo run -p qexed_protocol_test -- --all-versions-parallel
+# 一次性并行全版本矩阵：54 协议真实 TCP 客户端 + 34 官方映射 + 20 社区映射无头原版客户端
 cargo run -p qexed_protocol_test -- --all-versions-parallel --jobs 8 --json
-# 可选诊断（默认关闭，较慢）：ASM 反射帧解码 oracle
+# 可选辅助诊断（默认关闭，较慢）
 cargo run -p qexed_protocol_test -- --vanilla-oracle --self-test
 cargo run -p qexed_protocol_test -- --all-versions-parallel --matrix-oracle
 ```
 
-无头原版客户端对 1.14.4+ 通过 `org.spongepowered.gradle.vanilla` 拉取 Mojang 官方映射运行库，
-需要 JDK >= 25（可用 `QEXED_JAVA_HOME` 指定）与 Gradle；首次运行由 Rust 侧自动执行
-`gradle installRuntimeLibs`，可用 `QEXED_HEADLESS_CLIENT_DIR` 覆盖工程目录。
-1.7.2–1.14.3 无 Mojang 官方映射，使用 Mojang 官方混淆 client jar + Legacy Fabric Yarn / Fabric Yarn
-扁平化社区映射（`headless_client/tools/community/prepare.ps1` 与 TinyRemapper 生成
-`build/community-libs/<V>/flat-named-<V>.jar`），由 `HeadlessVanillaClientCommunity.java` 纯反射驱动原版
-`ClientConnection` 与包 codec；报告明确标注 `mapping="community-yarn"`，不冒充官方映射。
+主要选项：`--mode status|login|all`、`--compression`、`--timeout`、`--idle-ms`、`--no-strict-play`、`--no-keep-alive`、`--json`、`--quiet`、`--headless-version <V>`；完整列表见 `--help` 或 `crates/protocol/qexed_protocol_test/README.md`。
 
-驱动分工：`HeadlessVanillaClientAny.java` 通用反射驱动加载对应版本官方映射 `joined-<V>.jar`
-的原版 `Connection`、Netty 管线、加密/压缩与包 codec（Mode A `setProtocol` 1.14.4..1.20.1、
-Mode C `ConnectionProtocol` channel attributes 1.20.2/1.20.3、Mode B `ProtocolInfo` 1.20.5+）；
-26.4 / 26.4.1（X25519/HKDF）、1.18.2、1.17.1 使用强类型版本专属驱动
-`HeadlessVanillaClient.java` / `HeadlessVanillaClient118.java` / `HeadlessVanillaClient117.java`。
-Join Game 注册表 NBT 由官方 joined jar 经 `gen_codec.py` / `GenCodecForVersion.java` 生成到
-`crates/status/qexed_translate/assets/codec/<V>.nbt`。
+验证体系分两层：**自研全版本真实 TCP 客户端**（逐帧按 `(protocol, stage, direction, name)` 查表反查）与**映射版无头原版客户端**（运行该版本原版 `Connection` / `ClientConnection`、Netty 管线与 `STREAM_CODEC`）。34 个具备 Mojang 官方映射的协议（`498..=779`）以官方映射客户端进服，逐版扫过 39 个官方映射版本名；其余 20 个协议（1.7.2–1.14.3）走 Legacy Fabric Yarn / Fabric Yarn 扁平化社区映射，报告明确标注 `mapping="community-yarn"`，与 `mojang-official` 严格区分。`headless_client/` 下还有 `client_agent/`（ASM 9.9 Java Agent，真实 `Main` 进程 + `--quickPlayMultiplayer`、窗口探针、包事件与崩溃捕获）和 `VerifyPlayPacket` / `VerifyChunkSection` / `DecodeChunk` 等官方 codec 逐字节校验工具。
 
-`--headless-self-test --headless-version <V>` 支持 `official_mapped_version_names()` 中的 39 个官方映射版本名
-（实测 39/39 Play，26.4（778）亦以 `ModernX25519` 进服成功）及 `community_mapped_versions()` 中的
-20 个社区 Yarn 映射版本名（实测 20/20 Play）。`--all-versions-parallel --jobs 8` 实测
-`54/54 passed (jobs=8, elapsed=74939ms)`：34 个官方映射 `headless=Play`、20 个社区映射
-`headless=Play[community-yarn]`、`no-headless=0`。
-更多参数（`--mode`、`--compression`、`--no-strict-play` 等）可运行
-`cargo run -p qexed_protocol_test -- --help` 或查阅 `crates/protocol/qexed_protocol_test/README.md`。
+`--vanilla-oracle` / `--matrix-oracle` 的 ASM 反射帧解码仅作辅助诊断，不代表完整无头原版客户端连接证明。项目记录的矩阵实测：`54/54 passed (jobs=8, elapsed=74939ms)`、`no-headless=0`。
 
-## 已知限制与支持边界
+### `qexed_bench`
 
-- **服务端尚不可用于正式游玩**：`qexed_door` 是协议流程入口（默认断开文案 `This server is not accepting players yet.`），没有世界、区块生成与玩法逻辑。
-- **协议与翻译层极早期**：779 为权威语义层，部分复杂包以 OPAQUE 尾字段字节透传；转译链主要覆盖登录/Configuration 与部分 Play 帧，`759..=763`（1.19–1.20）已换用对应版本官方 codec 生成的注册表 NBT 并通过官方映射无头原版客户端进服验证。
-- **映射覆盖边界**：54 协议中 **34 个（498..=779，1.14.4..26.4.1）具备 Mojang 官方映射**，已全部以官方映射无头原版客户端端到端实测进服（`outcome=Play ok=true`）；39 个官方映射版本名逐版全扫 39/39 Play，26.4（778）亦以 `ModernX25519` 进服成功。其余 **20 个协议**（4, 5, 47, 107, 108, 109, 110, 210, 315, 316, 335, 338, 340, 393, 401, 404, 477, 480, 485, 490；1.7.2–1.14.3）无 Mojang 官方映射，按用户要求走社区 Yarn 映射方案：以 Legacy Fabric Yarn / Fabric Yarn 扁平化映射无头原版客户端实测进服，20 个代表版本逐版全扫 20/20 Play，报告与矩阵均明确标注 `community-yarn`，与 `mojang-official` 严格区分。Mojang 官方映射自 1.14.4 起发布；VanillaGradle 0.2.x 最低 `19w36a`（特例 `1.14.4`），0.3.x 最低 `26.1-snapshot-1`。`--vanilla-oracle` / `--matrix-oracle` 的 ASM 反射帧解码仅作辅助诊断；`--all-versions-parallel` 覆盖 54 协议映射版无头原版客户端（34 官方 + 20 社区），但不代表 54 协议全部为官方映射覆盖。
-- **未开始的部分**：插件系统（`Plugin-Core` / `Plugin-Manager` / `Protocol-Api`）、区块生成（`ChunkSummon`）；`qexed_language` 尚未接入服务端日志输出。
+Core SDK 批量基准工具（`crates/plugin/qexed_bench_plugins`）：
 
-文档：<https://doc.qexed.com> · 仓库：<https://github.com/qexed/qexed>
+```bash
+cargo run -p qexed_bench_plugins --bin qexed_bench -- all --strict --json
+# 场景：all|zombies|furnaces|redstone|hot-events|registry|tick|empty-tick|plugin-call
+# 选项：--count --ticks --active --idle --regions --entries --strict --json
+```
+
+`--strict` 使用保守的 smoke 门禁阈值做回归报警，不等同于设计文档的硬件验收目标；`plugin-call` 场景会输出 `plugin-call`、`plugin-call-sdk`、`plugin-call-require` 三条调用路径的开销。三个基准插件（`qexed.bench.zombies` / `qexed.bench.furnaces` / `qexed.bench.redstone`）同时也是 T0 清单与行为槽/引擎中间件的示例。
+
+### 其它验证入口
+
+- `cargo test --workspace`：单测 + 集成测试（含 `qexed_server/tests/play_break_place.rs` 真实官方映射客户端进服破坏/放置、`velocity_proxy.rs` 真实 Velocity 代理 + RCON、`live_tick.rs`、`paper_config_rcon.rs`、`native_plugin.rs`、`process_call.rs` 等）。
+- `qexed_log/tests/no_print_macros.rs`：`cargo test --workspace` 内强制的日志规范守卫。
+- 测试相关环境变量：`QEXED_TEST_PROCESS_CHUNK_BIN`（进程插件 fixture 二进制）、`QEXED_V4_WASM_DIR`、`QEXED_REAL_CLIENT_MC_DIR`（真实客户端 Agent E2E）、`QEXED_NATIVE_TEST_LIB`。
+
+---
+
+## 日志与代码规范
+
+Rust 源码中**禁止使用标准库 `println!` / `print!`**（含 `std::` 前缀形式）。三道强制检查：
+
+1. `cargo test --workspace` 中的 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫；
+2. GitHub Actions `.github/workflows/no-println.yml`，在 push / PR 到 `r1`（及 `workflow_dispatch`）时扫描 `crates/` 与 `plugins/` 下所有 `.rs`；
+3. Clippy：根 `clippy.toml` 与 `plugins/v4-compat/clippy.toml` 的 `disallowed-macros` + `[workspace.lints.clippy] disallowed_macros = "deny"` 及各成员 `[lints] workspace = true`：
+
+```bash
+cargo clippy --workspace --all-targets -- -D clippy::disallowed_macros
+cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D clippy::disallowed_macros
+```
+
+替代方案：
+
+- 运行日志：入口先 `qexed_log::init().await?`（读取 `<QEXED_CONFIG_ROOT>/log.toml`，默认 `./log/qexed.log`，控制台 + 轮转文件，模块名经 `qexed_language` 汉化），代码统一用 `log::{trace,debug,info,warn,error}!`；
+- CLI 结构化 stdout：用 `qexed_log::stdout_line` / `qexed_log::stdout_write`，保持机器可解析格式；
+- `build.rs` 的 Cargo 指令：通过 `writeln!(std::io::stdout().lock(), ...)` 输出。
+
+编辑器：VSCode（`.vscode/settings.json` + `extensions.json`）、Zed（`.zed/settings.json`）已把 rust-analyzer 的 `check.command` 设为 `clippy` 并关联根与 `plugins/v4-compat` 两个 Cargo 项目；Neovim / Helix / RustRover 等请同样设置 `check.command = "clippy"`（需 `rustup component add clippy`）。此外 `.github/workflows/qqbot-pr-message.yml` 在 PR 合并时向 QQ 群发送 Markdown 通知（`scripts/qq_group_md.sh`，见 `docs/github/warning-about-qqbot.md`）。
+
+---
+
+## 已知限制与边界
+
+- **项目仍处早期研发**：`version 0.0.1`，API 与线格式实现持续演进；两个入口的定位不同，`qexed_door` 单独运行时不含插件、世界与玩法逻辑。
+- **原生可玩世界仅 `764..=779`**：763 及以下旧协议只保留最小 Play 基线（3 帧出站白名单），`ProtocolStepLegacyPlay` 不投影实体包；转译层对复杂包仍有 OPAQUE 字节透传与部分覆盖。
+- **没有 Bukkit/Paper JVM 桥（T3）**：不能加载 `plugin.yml` / `org.bukkit.*` 的 Java jar；现有 Paper 插件生态需重写为 Rust T0 / 原生 / 进程插件。WASM 玩法由独立的 GPL 进程 `qexed_v4_compat` 承载，不是本体 WASM 加载器。
+- **玩法是轻量实现，不是完整原版**：合成/熔炉/红石/实体 AI 等尚未纳入 Play 循环；仅生存模式放置消耗物品，掉落、死亡消息、伤害来源、放置目标等有明确简化（见 `.opencode/docs/plugin-system-design.md` §26.6 与 `.opencode/docs/rpg-plugin-capabilities.md` 的 P0–P3 路线图）。
+- **持久化默认关闭**：只有显式存档目录（`QEXED_PLAY_SAVE_DIR` / `QEXED_SAVE_DIR` 或显式 `QEXED_ROOT`）才写 `playerdata` 与 `.mca`，否则纯内存。
+- **无头原版客户端测试有外部前置**：需要 JDK >= 25、Gradle、对应版本的官方映射运行库或社区 Yarn 映射运行库；社区映射方案不冒充 Mojang 官方映射，1.9/1.9.1/1.9.2/1.9.3 还使用 1.9.4 Yarn 回退 + 结构发现。
+- 结构放置、下界地形约 0.92% 方块差异、部分多插件并发传送与菜单配置细节等仍是已知待办，记录于 `.opencode/status.md`、`.opencode/todo.md` 与 `.opencode/sync-issues.md`。
+
+---
+
+## 许可
+
+- 本体 workspace：MIT（根 `LICENSE`；`qexed_config` / `qexed_toml` / `qexed_config_macros` / `qexed_nbt` 各自附带 MIT `LICENSE`）。
+- `plugins/v4-compat`：GPL-3.0-or-later（独立工作区，不进入服务端本体构建图）。
+- [qexed-example-demo-plugins](https://github.com/qexed/qexed-example-demo-plugins)：仓库默认 MITNC 1.1，其中 `qexed_plugin_sdk` / `qexed_plugin_api` 为 MIT。
+- [qexed-pumpkin-worldgen](https://github.com/qexed/qexed-pumpkin-worldgen)：GPL-3.0-only 的独立进程世界生成插件。
+
+协议数据、注册表与 codec 依据 minecraft-data、Mojang 官方映射 jar、VanillaGradle 与 Legacy Fabric Yarn / Fabric Yarn 社区映射；设计取舍与验证记录见 `.opencode/docs/plugin-system-design.md`、`.opencode/status.md` 及各 crate 的模块文档。
