@@ -44,198 +44,198 @@ pub(super) struct PluginInstance {
 fn register_host_apis(linker: &mut Linker<PluginState>) -> Result<()> {
     linker
         .func_wrap("qexed", "config_exists", host_config_exists)
-        .context("register plugin config_exists API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin config_exists API: {err}"))?;
     linker
         .func_wrap("qexed", "config_read", host_config_read)
-        .context("register plugin config_read API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin config_read API: {err}"))?;
     linker
         .func_wrap("qexed", "config_write", host_config_write)
-        .context("register plugin config_write API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin config_write API: {err}"))?;
     linker
         .func_wrap("qexed", "storage_exists", host_storage_exists)
-        .context("register plugin storage_exists API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin storage_exists API: {err}"))?;
     linker
         .func_wrap("qexed", "storage_get", host_storage_get)
-        .context("register plugin storage_get API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin storage_get API: {err}"))?;
     linker
         .func_wrap("qexed", "storage_set", host_storage_set)
-        .context("register plugin storage_set API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin storage_set API: {err}"))?;
     linker
         .func_wrap("qexed", "storage_delete", host_storage_delete)
-        .context("register plugin storage_delete API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin storage_delete API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_exists",
             host_structured_storage_exists,
         )
-        .context("register plugin structured_storage_exists API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_exists API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_get",
             host_structured_storage_get,
         )
-        .context("register plugin structured_storage_get API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_get API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_set",
             host_structured_storage_set,
         )
-        .context("register plugin structured_storage_set API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_set API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_delete",
             host_structured_storage_delete,
         )
-        .context("register plugin structured_storage_delete API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_delete API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_exists_async",
             host_structured_storage_exists_async,
         )
-        .context("register plugin structured_storage_exists_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_exists_async API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_get_async",
             host_structured_storage_get_async,
         )
-        .context("register plugin structured_storage_get_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_get_async API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_set_async",
             host_structured_storage_set_async,
         )
-        .context("register plugin structured_storage_set_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_set_async API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_delete_async",
             host_structured_storage_delete_async,
         )
-        .context("register plugin structured_storage_delete_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_delete_async API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_async_poll",
             host_structured_storage_async_poll,
         )
-        .context("register plugin structured_storage_async_poll API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_async_poll API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "structured_storage_async_forget",
             host_structured_storage_async_forget,
         )
-        .context("register plugin structured_storage_async_forget API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin structured_storage_async_forget API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "economy_register_currency",
             host_economy_register_currency,
         )
-        .context("register plugin economy_register_currency API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_register_currency API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_currency_info", host_economy_currency_info)
-        .context("register plugin economy_currency_info API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_currency_info API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_storage", host_economy_storage)
-        .context("register plugin economy_storage API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_storage API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_balance", host_economy_balance)
-        .context("register plugin economy_balance API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_balance API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_set_balance", host_economy_set_balance)
-        .context("register plugin economy_set_balance API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_set_balance API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_deposit", host_economy_deposit)
-        .context("register plugin economy_deposit API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_deposit API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_withdraw", host_economy_withdraw)
-        .context("register plugin economy_withdraw API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_withdraw API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_balance_async", host_economy_balance_async)
-        .context("register plugin economy_balance_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_balance_async API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "economy_set_balance_async",
             host_economy_set_balance_async,
         )
-        .context("register plugin economy_set_balance_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_set_balance_async API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_deposit_async", host_economy_deposit_async)
-        .context("register plugin economy_deposit_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_deposit_async API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "economy_withdraw_async",
             host_economy_withdraw_async,
         )
-        .context("register plugin economy_withdraw_async API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_withdraw_async API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_async_poll", host_economy_async_poll)
-        .context("register plugin economy_async_poll API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_async_poll API: {err}"))?;
     linker
         .func_wrap("qexed", "economy_async_forget", host_economy_async_forget)
-        .context("register plugin economy_async_forget API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin economy_async_forget API: {err}"))?;
     linker
         .func_wrap("qexed", "lottery_roll", host_lottery_roll)
-        .context("register plugin lottery_roll API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin lottery_roll API: {err}"))?;
     linker
         .func_wrap("qexed", "pathfinding_find", host_pathfinding_find)
-        .context("register plugin pathfinding_find API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin pathfinding_find API: {err}"))?;
     linker
         .func_wrap("qexed", "geyser_player_info", host_geyser_player_info)
-        .context("register plugin geyser_player_info API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin geyser_player_info API: {err}"))?;
     linker
         .func_wrap("qexed", "world_set_block", host_world_set_block)
-        .context("register plugin world_set_block API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin world_set_block API: {err}"))?;
     linker
         .func_wrap("qexed", "world_set_blocks", host_world_set_blocks)
-        .context("register plugin world_set_blocks API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin world_set_blocks API: {err}"))?;
     linker
         .func_wrap("qexed", "world_break_block", host_world_break_block)
-        .context("register plugin world_break_block API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin world_break_block API: {err}"))?;
     linker
         .func_wrap(
             "qexed",
             "world_register_edit_region",
             host_world_register_edit_region,
         )
-        .context("register plugin world_register_edit_region API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin world_register_edit_region API: {err}"))?;
     linker
         .func_wrap("qexed", "random_pool_roll", host_random_pool_roll)
-        .context("register plugin random_pool_roll API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin random_pool_roll API: {err}"))?;
     linker
         .func_wrap("qexed", "entity_upsert", host_entity_upsert)
-        .context("register plugin entity_upsert API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin entity_upsert API: {err}"))?;
     linker
         .func_wrap("qexed", "entity_move", host_entity_move)
-        .context("register plugin entity_move API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin entity_move API: {err}"))?;
     linker
         .func_wrap("qexed", "entity_remove", host_entity_remove)
-        .context("register plugin entity_remove API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin entity_remove API: {err}"))?;
     linker
         .func_wrap("qexed", "time_millis", host_time_millis)
-        .context("register plugin time_millis API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin time_millis API: {err}"))?;
     linker
         .func_wrap("qexed", "plugin_service_exists", host_plugin_service_exists)
-        .context("register plugin_service_exists API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin_service_exists API: {err}"))?;
     linker
         .func_wrap("qexed", "plugin_call", host_plugin_call)
-        .context("register plugin_call API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin_call API: {err}"))?;
     linker
         .func_wrap("qexed", "http_request", host_http_request)
-        .context("register http_request API")?;
+        .map_err(|err| anyhow::anyhow!("register http_request API: {err}"))?;
     linker
         .func_wrap("qexed", "localize", host_localize)
-        .context("register plugin localize API")?;
+        .map_err(|err| anyhow::anyhow!("register plugin localize API: {err}"))?;
     Ok(())
 }
 
@@ -251,7 +251,7 @@ impl PluginInstance {
             .unwrap_or("plugin")
             .to_string();
         let module = Module::from_file(engine, &path)
-            .with_context(|| format!("编译插件 {}", path.display()))?;
+            .map_err(|err| anyhow::anyhow!("编译插件 {}: {err}", path.display()))?;
         let exported_names = module
             .exports()
             .map(|export| export.name().to_string())
@@ -271,17 +271,17 @@ impl PluginInstance {
         let mut linker = Linker::new(engine);
         linker
             .func_wrap("qexed", "log", host_log)
-            .context("注册插件宿主日志 API")?;
+            .map_err(|err| anyhow::anyhow!("注册插件宿主日志 API: {err}"))?;
         register_host_apis(&mut linker)?;
         let instance = linker
             .instantiate(&mut store, &module)
-            .with_context(|| format!("实例化插件 {}", path.display()))?;
+            .map_err(|err| anyhow::anyhow!("实例化插件 {}: {err}", path.display()))?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .with_context(|| format!("插件 {name} 缺少导出 memory"))?;
         let alloc = instance
             .get_typed_func::<i32, i32>(&mut store, "qexed_plugin_alloc")
-            .with_context(|| format!("插件 {name} 缺少导出 qexed_plugin_alloc"))?;
+            .map_err(|err| anyhow::anyhow!("插件 {name} 缺少导出 qexed_plugin_alloc: {err}"))?;
         let dealloc = instance
             .get_typed_func::<(i32, i32), ()>(&mut store, "qexed_plugin_dealloc")
             .ok();
@@ -290,7 +290,7 @@ impl PluginInstance {
             .ok()
             .map(|priority| priority.call(&mut store, ()))
             .transpose()
-            .with_context(|| format!("读取插件 {name} 优先级失败"))?
+            .map_err(|err| anyhow::anyhow!("读取插件 {name} 优先级失败: {err}"))?
             .unwrap_or(0);
         let manifest = read_manifest(
             &instance,

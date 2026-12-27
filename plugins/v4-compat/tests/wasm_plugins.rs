@@ -114,6 +114,68 @@ fn loads_all_v4_wasm_plugins_and_dispatches_creature_game_command() {
 }
 
 #[test]
+fn undeclared_commands_do_not_leak_skyblock_help() {
+    isolate_config_root();
+    let Some(dir) = require_wasm_dir() else {
+        return;
+    };
+    let manager = Arc::new(PluginManager::load_from_dir(&dir));
+    assert_eq!(manager.plugin_count(), 29);
+    assert!(bridge::install(manager.clone()));
+    let p = player();
+    // 先 drain `qexed_plugin_init` 阶段入队的场馆方块/实体 pending 动作。
+    let drain = EventBatch {
+        events: vec![ExternalEvent::PlayerLeave { player: p.clone() }],
+    };
+    let _ = bridge::dispatch_bytes(&manager, &drain.to_json()).unwrap();
+
+    let dispatch = |command: &str| -> Vec<ExternalAction> {
+        let batch = EventBatch {
+            events: vec![ExternalEvent::Command {
+                player: p.clone(),
+                command: command.to_string(),
+            }],
+        };
+        let bytes = bridge::dispatch_bytes(&manager, &batch.to_json()).unwrap();
+        ActionBatch::from_json(&bytes).unwrap().actions
+    };
+    let skyblock_messages = |actions: &[ExternalAction]| -> Vec<String> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                ExternalAction::SystemMessage(text) if text.contains("Skyblock") => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // /help 与未知命令未由任何插件声明，应交给宿主内置处理，不产生插件动作。
+    assert!(dispatch("help").is_empty(), "/help must not be handled by plugins");
+    assert!(dispatch("totally_unknown_command").is_empty());
+    // 已声明命令也不应收到 Skyblock 的垃圾回复。
+    assert!(
+        skyblock_messages(&dispatch("xiangqi")).is_empty(),
+        "/xiangqi must not leak Skyblock help"
+    );
+    // 声明命令的插件仍正常响应。
+    let help = dispatch("skyblock");
+    assert!(
+        skyblock_messages(&help)
+            .iter()
+            .any(|text| text.contains("/skyblock help")),
+        "expected skyblock help: {help:?}"
+    );
+    let island = dispatch("island");
+    assert!(
+        island.iter().any(|action| matches!(
+            action,
+            ExternalAction::SystemMessage(text) if text.contains("Island")
+        )),
+        "expected island info: {island:?}"
+    );
+}
+
+#[test]
 fn player_move_event_reaches_plugins_without_world_access() {
     isolate_config_root();
     let Some(dir) = require_wasm_dir() else {

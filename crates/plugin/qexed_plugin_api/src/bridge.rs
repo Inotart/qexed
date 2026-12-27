@@ -135,6 +135,25 @@ pub enum ExternalAction {
     OpenMenu(String),
     SetBlock { dimension: String, x: i32, y: i32, z: i32, block: String },
     BreakBlock { dimension: String, x: i32, y: i32, z: i32 },
+    /// 注册/替换插件编辑区域（运行时保护小游戏场馆，避免玩家破坏/放置）。
+    RegisterEditRegion {
+        id: String,
+        dimension: String,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+        min_z: i32,
+        max_z: i32,
+        #[serde(default)]
+        allow_player_break: bool,
+        #[serde(default)]
+        allow_player_place: bool,
+        #[serde(default)]
+        allow_plugin_write: bool,
+        #[serde(default)]
+        runtime_only: bool,
+    },
     BossBar {
         id: String,
         title: String,

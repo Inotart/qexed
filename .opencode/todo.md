@@ -361,3 +361,9 @@
 ### T32.1: 拉取源码并输出可落地的引擎优化分析报告 | status: completed
 - [x] S32.1.1: 克隆 `Almamu/gtasa-windows-matching` 至 `E:\code\gtasa-windows-matching`（commit `ea41f44e753c5fc22fce41bf5ec6ef0f038582de`，GPL-3.0 仅参考），分析其流式资源/区块与扇区网格、实体池、空间索引/四叉树、可见性与 LOD、负载监控、任务调度、存档等机制并对照 r1 引擎现状（11 条瓶颈假设）
 - [x] S32.1.2: 产出 `.opencode/docs/gtasa-windows-matching-analysis.md`（730 行，含机制对照表、不适用项、P0/P1/P2 路线图、7 个专题设计草案、参考文件地图；未复制 GPL 代码）
+
+### T31.5: 实机问题修复（自定义维度 void 区块 / 跨维度加载 / 编辑区域保护 / 命令路由） | status: completed
+- [x] S31.5.1: 自定义维度改用纯空气 void 区块（ChunkData::void + PlayWorld::chunk_in 不走引擎 + qexed_world_plugin void NBT），消除负 y 地下昏暗与 Overworld 地形开销；测试 qexed_play_world 41 lib + multiworld 3 等、qexed_world_plugin 5 passed
+- [x] S31.5.2: 跨维度 Teleport 直接以目标坐标切维度（switch_dimension_at_for）并同步下发目标中心区块，不再先落默认出生点；修复 tictactoe 进场 30s chunk 加载超时
+- [x] S31.5.3: 贯通 world_register_edit_region 到宿主（ExternalAction::RegisterEditRegion + PlayWorld 区域表），自定义维度默认只读、破坏/放置被拒时回滚 block_update + ACK，插件写入按 llow_plugin_write；小游戏内不再误破坏方块
+- [x] S31.5.4: 修复 /help 被 Skyblock 插件劫持：dispatch_command 未声明命令早退回退内置帮助；示例仓库 skyblock 命令处理按声明过滤（commit a86b86 已推送）并兼容 Vec 命令声明；v4-compat 15 lib + 3 wasm_plugins 通过；新 release qexed_server.exe/qexed_v4_compat.exe 与 29 wasm 已部署 5 服并复测 /help、/xiangqi、void 象棋棋盘正常

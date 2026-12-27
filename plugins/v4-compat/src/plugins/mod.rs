@@ -699,8 +699,18 @@ impl PluginManager {
     }
 
     pub fn plugin_commands(&self) -> Vec<PluginCommandDefinition> {
-        let mut commands =
-            self.query_empty_encoded::<PluginCommandDefinition>(PluginEvent::Commands);
+        // 兼容单条 `PluginCommandDefinition` 与 `Vec<PluginCommandDefinition>` 两种响应。
+        let mut commands = Vec::new();
+        for (plugin_name, encoded) in self.query_raw(PluginEvent::Commands, &()) {
+            if let Ok(definition) = decode_plugin_response::<PluginCommandDefinition>(&encoded) {
+                commands.push(definition);
+            } else if let Ok(list) = decode_plugin_response::<Vec<PluginCommandDefinition>>(&encoded)
+            {
+                commands.extend(list);
+            } else {
+                log::warn!("WASM plugin commands response decode failed: plugin={plugin_name}");
+            }
+        }
         commands.retain(|command| {
             let name = command.name.trim();
             !name.is_empty() && !name.chars().any(char::is_whitespace)
@@ -1244,11 +1254,8 @@ impl PluginManager {
         }
     }
 
-    fn query_encoded<T, R>(&self, event: PluginEvent, payload: &T) -> Vec<R>
-    where
-        T: Serialize,
-        R: DeserializeOwned,
-    {
+    /// 原始查询响应 `(plugin_name, bytes)`，供同一事件允许多种响应格式时复用。
+    fn query_raw<T: Serialize>(&self, event: PluginEvent, payload: &T) -> Vec<(String, Vec<u8>)> {
         if !self.supports_event(event) {
             return Vec::new();
         }
@@ -1285,6 +1292,18 @@ impl PluginManager {
                     continue;
                 }
             };
+            responses.push((plugin_name, response));
+        }
+        responses
+    }
+
+    fn query_encoded<T, R>(&self, event: PluginEvent, payload: &T) -> Vec<R>
+    where
+        T: Serialize,
+        R: DeserializeOwned,
+    {
+        let mut responses = Vec::new();
+        for (plugin_name, response) in self.query_raw(event, payload) {
             match decode_plugin_response(&response) {
                 Ok(response) => responses.push(response),
                 Err(err) => log::warn!(

@@ -574,8 +574,9 @@ impl V4Bridge {
             }
         }
         if !matched {
-            let response = self.manager.execute_command(player, name, &argument);
-            actions.extend(actions_from(response));
+            // 没有插件声明该命令时直接交给宿主内置处理（如 /help 或未知命令提示），
+            // 避免广播 CommandExecute 给不检查命令名的插件产生垃圾回复。
+            return Vec::new();
         }
         actions
     }
@@ -660,6 +661,32 @@ impl WorldEditService for WorldEditBridge {
         if min_x > max_x || min_y > max_y || min_z > max_z {
             return -1;
         }
+        // SDK `bool_flag` 输出 "1"/"0"，同时兼容 "true"/"false"。
+        let parse_flag = |raw: &str| -> Option<bool> {
+            match raw.trim() {
+                "1" | "true" | "TRUE" | "True" => Some(true),
+                "0" | "false" | "FALSE" | "False" => Some(false),
+                _ => None,
+            }
+        };
+        let Some(allow_player_break) = parse_flag(fields[8]) else { return -1 };
+        let Some(allow_player_place) = parse_flag(fields[9]) else { return -1 };
+        let Some(allow_plugin_write) = parse_flag(fields[10]) else { return -1 };
+        let Some(runtime_only) = parse_flag(fields[11]) else { return -1 };
+        self.state.push(ExternalAction::RegisterEditRegion {
+            id: id.to_string(),
+            dimension: dimension.to_string(),
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            min_z,
+            max_z,
+            allow_player_break,
+            allow_player_place,
+            allow_plugin_write,
+            runtime_only,
+        });
         0
     }
 }
@@ -817,6 +844,66 @@ pub fn test_pose() -> qexed_plugin_api::ExternalPose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_edit_bridge_register_region_pushes_action() {
+        let state = Arc::new(BridgeState::default());
+        let bridge = WorldEditBridge {
+            state: state.clone(),
+        };
+        // SDK bool_flag 输出 "1"/"0"
+        let query = "arena\tqexed:tictactoe_game\t2048\t2063\t-60\t-40\t2032\t2047\t0\t0\t1\t1";
+        assert_eq!(bridge.register_region(query), 0);
+        assert_eq!(
+            state.take_pending(),
+            vec![ExternalAction::RegisterEditRegion {
+                id: "arena".into(),
+                dimension: "qexed:tictactoe_game".into(),
+                min_x: 2048,
+                max_x: 2063,
+                min_y: -60,
+                max_y: -40,
+                min_z: 2032,
+                max_z: 2047,
+                allow_player_break: false,
+                allow_player_place: false,
+                allow_plugin_write: true,
+                runtime_only: true,
+            }]
+        );
+        // 兼容 "true"/"false" 布尔写法
+        assert_eq!(
+            bridge.register_region("lobby\tqexed:xiangqi_lobby\t0\t16\t-64\t64\t0\t16\ttrue\tfalse\ttrue\tfalse"),
+            0
+        );
+        assert_eq!(
+            state.take_pending(),
+            vec![ExternalAction::RegisterEditRegion {
+                id: "lobby".into(),
+                dimension: "qexed:xiangqi_lobby".into(),
+                min_x: 0,
+                max_x: 16,
+                min_y: -64,
+                max_y: 64,
+                min_z: 0,
+                max_z: 16,
+                allow_player_break: true,
+                allow_player_place: false,
+                allow_plugin_write: true,
+                runtime_only: false,
+            }]
+        );
+        // 非法字段不推送
+        assert_eq!(
+            bridge.register_region("bad\tqexed:arena\t10\t5\t0\t10\t0\t10\t1\t1\t1\t1"),
+            -1
+        );
+        assert_eq!(
+            bridge.register_region("bad\tqexed:arena\t0\t10\t0\t10\t0\t10\tmaybe\t1\t1\t1"),
+            -1
+        );
+        assert!(state.take_pending().is_empty());
+    }
 
     #[test]
     fn entity_control_bridge_parses_sdk_tab_fields_and_tracks_state() {

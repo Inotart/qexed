@@ -6,9 +6,10 @@
 //! - 默认配置：`minecraft:normal` 世界预设、`minecraft:overworld` 维度、
 //!   seed `12345`、随 crate 内嵌的官方 26.4.1 数据包（`VanillaData::bundled`）；
 //! - 多维度：`ChunkSource::generate_chunk` 使用 `WorldConfig.dimension`（默认主世界），
-//!   `ChunkSource::generate_chunk_in` 按请求维度惰性创建并缓存 `World`
+//!   `ChunkSource::generate_chunk_in` 对原版维度按请求惰性创建并缓存 `World`
 //!   （`minecraft:overworld` / `minecraft:the_nether` / `minecraft:the_end`，短名自动补
-//!   `minecraft:` 前缀）；`worlds()` 声明三维度描述；
+//!   `minecraft:` 前缀），合法 `namespace:path` 自定义维度直接生成纯空气 void 区块 NBT
+//!   （插件自建场馆，不走 Overworld 地形生成）；`worlds()` 声明三维度描述；
 //! - 可通过 `QEXED_WORLD_SEED` / `QEXED_WORLD_PRESET` / `QEXED_WORLD_DIMENSION` /
 //!   `QEXED_WORLD_DATA` 覆盖；
 //! - 生成的区块载荷为 26.4.1 命名 NBT（`DataVersion=5141`，`status=minecraft:full`），
@@ -18,7 +19,7 @@
 //!   本插件提供的原版地形；本插件也可通过 [`VanillaChunkSource::set_hook`] 安装
 //!   `qexed_world::ChunkGenerationHook`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -30,6 +31,7 @@ use qexed_sdk_core::CoreSdk;
 use qexed_world::chunk::Chunk;
 use qexed_world::chunk::nbt::{DATA_VERSION, chunk_to_nbt};
 use qexed_world::data::VanillaData;
+use qexed_world::decoration::level_view::HeightmapType;
 use qexed_world::density::ParsedDensityFunctions;
 use qexed_world::{ChunkGenerationHook, World};
 
@@ -115,8 +117,10 @@ struct VanillaState {
     data: &'static VanillaData,
     /// 解析后的密度函数，首次创建任意维度 `World` 时复用。
     parsed: ParsedDensityFunctions,
-    /// 维度 id -> 该维度的原版世界生成器（首次请求时创建）。
+    /// 维度 id -> 该维度的原版世界生成器（首次请求时创建；仅原版三维度）。
     worlds: Mutex<HashMap<String, World<'static>>>,
+    /// 已请求过的合法自定义维度键（void 区块，不创建 `World` 实例）。
+    void_dimensions: Mutex<HashSet<String>>,
 }
 
 /// `qexed_world` 的 `ChunkSource` 适配器（`Clone` 共享同一份世界状态）。
@@ -175,7 +179,7 @@ impl VanillaChunkSource {
         *self.hook.write().unwrap_or_else(|err| err.into_inner()) = None;
     }
 
-    /// 已惰性创建的维度生成器键（只读诊断，供测试验证按维度隔离缓存）。
+    /// 已惰性创建的维度生成器键（只读诊断；含原版维度与 void 自定义维度）。
     pub fn cached_dimensions(&self) -> Vec<String> {
         let Ok(state) = self.state() else {
             return Vec::new();
@@ -187,7 +191,16 @@ impl VanillaChunkSource {
             .keys()
             .cloned()
             .collect();
+        dims.extend(
+            state
+                .void_dimensions
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .iter()
+                .cloned(),
+        );
         dims.sort();
+        dims.dedup();
         dims
     }
 
@@ -215,6 +228,7 @@ impl VanillaChunkSource {
                     data,
                     parsed,
                     worlds: Mutex::new(HashMap::new()),
+                    void_dimensions: Mutex::new(HashSet::new()),
                 })
             })
             .as_ref()
@@ -231,11 +245,9 @@ impl VanillaChunkSource {
         }
     }
 
-    /// 按维度取（或惰性创建）世界生成器并在同一把锁内执行生成。
-    ///
-    /// 未在原版数据包中注册的自定义维度（如 `qexed:xiangqi_lobby`）回退使用
-    /// `minecraft:overworld` 生成器，但缓存仍按请求维度键隔离，使不同自定义维度
-    /// 的插件方块编辑互不串扰。
+    /// 按维度取（或惰性创建）原版世界生成器并在同一把锁内执行生成。
+    /// 仅用于原版三维度/配置默认维度；合法自定义维度在 `generate_chunk_in` 前
+    /// 分流到 [`Self::void_chunk`]，不在此处构造 Overworld `World`。
     fn with_world<R>(
         &self,
         dimension: &str,
@@ -245,26 +257,14 @@ impl VanillaChunkSource {
         let dimension = Self::normalize_dimension(dimension);
         let mut worlds = state.worlds.lock().unwrap_or_else(|err| err.into_inner());
         if !worlds.contains_key(&dimension) {
-            let world = match World::new(
+            let world = World::new(
                 state.data,
                 &state.parsed,
                 self.config.seed,
                 &self.config.preset,
                 &dimension,
-            ) {
-                Ok(world) => world,
-                Err(err) if Self::is_custom_dimension(&dimension) => World::new(
-                    state.data,
-                    &state.parsed,
-                    self.config.seed,
-                    &self.config.preset,
-                    DEFAULT_DIMENSION,
-                )
-                .map_err(|fallback| {
-                    format!("init vanilla world `{dimension}`: {err}; fallback overworld: {fallback}")
-                })?,
-                Err(err) => return Err(format!("init vanilla world `{dimension}`: {err}")),
-            };
+            )
+            .map_err(|err| format!("init vanilla world `{dimension}`: {err}"))?;
             worlds.insert(dimension.clone(), world);
         }
         let world = worlds
@@ -274,11 +274,46 @@ impl VanillaChunkSource {
         f(world, state.data)
     }
 
-    fn is_custom_dimension(dimension: &str) -> bool {
+    /// 合法 `namespace:path` 自定义维度（未在原版数据包注册）生成纯空气 void 区块 NBT。
+    /// 不构造 `World`，避免为插件自建场馆付出地形生成与缓存开销。
+    fn void_chunk(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        let state = self.state()?;
+        let mut chunk = Chunk {
+            chunk_x: x,
+            chunk_z: z,
+            min_y: -64,
+            height: 384,
+            sections: vec![vec![0u32; 4096]; 24],
+            biome_palette: vec!["minecraft:plains".to_string()],
+            biome_cells: vec![0u16; 384 * 256],
+            heightmaps: std::array::from_fn(|_| None),
+        };
+        chunk.prime_heightmaps(
+            state.data,
+            &[
+                HeightmapType::WorldSurface,
+                HeightmapType::OceanFloor,
+                HeightmapType::MotionBlocking,
+                HeightmapType::MotionBlockingNoLeaves,
+            ],
+        );
+        state
+            .void_dimensions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(dimension.to_string());
+        encode_chunk(state.data, &chunk)
+    }
+
+    /// 是否属于合法 `namespace:path` 自定义维度（排除原版三维度）。
+    fn is_valid_custom_dimension(dimension: &str) -> bool {
+        let raw = dimension.trim();
+        let normalized = Self::normalize_dimension(raw);
         !matches!(
-            dimension,
+            normalized.as_str(),
             "minecraft:overworld" | "minecraft:the_nether" | "minecraft:the_end"
-        )
+        ) && raw.contains(':')
+            && is_valid_dimension_key(&normalized)
     }
 
     fn apply_hook(&self, world: &mut World<'_>) {
@@ -306,21 +341,33 @@ impl ChunkSource for VanillaChunkSource {
         self.generate_chunks_in(&self.config.dimension, targets)
     }
 
-    /// 按请求维度生成单个区块；维度在首次使用时惰性初始化并缓存。
+    /// 按请求维度生成单个区块；原版维度惰性初始化并缓存 `World`，
+    /// 合法自定义维度直接生成纯空气 void 区块 NBT。
     fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
-        self.with_world(dimension, |world, data| {
+        let normalized = Self::normalize_dimension(dimension);
+        if Self::is_valid_custom_dimension(dimension) {
+            return self.void_chunk(&normalized, x, z);
+        }
+        self.with_world(&normalized, |world, data| {
             let chunk = world.generate_chunk(x, z).map_err(|err| err.to_string())?;
             encode_chunk(data, &chunk)
         })
     }
 
-    /// 按请求维度批量生成区块（完整原版流水线）。
+    /// 按请求维度批量生成区块（原版维度走完整流水线；自定义维度逐块返回 void NBT）。
     fn generate_chunks_in(
         &self,
         dimension: &str,
         targets: &[(i32, i32)],
     ) -> Result<Vec<Vec<u8>>, String> {
-        self.with_world(dimension, |world, data| {
+        let normalized = Self::normalize_dimension(dimension);
+        if Self::is_valid_custom_dimension(dimension) {
+            return targets
+                .iter()
+                .map(|&(x, z)| self.void_chunk(&normalized, x, z))
+                .collect();
+        }
+        self.with_world(&normalized, |world, data| {
             let chunks = world
                 .generate_chunks(targets)
                 .map_err(|err| err.to_string())?;

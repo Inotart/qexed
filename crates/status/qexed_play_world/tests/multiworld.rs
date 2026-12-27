@@ -257,3 +257,66 @@ fn dimension_chunks_persist_in_vanilla_dir_layout_and_broadcast_isolated() {
     let _ = manager2.shutdown();
     let _ = std::fs::remove_dir_all(&save);
 }
+
+#[test]
+fn custom_dimension_void_chunks_bypass_engine_and_persist_edits() {
+    let save = test_root("void_save");
+    let alice = Uuid::from_u128(31);
+    let registry = Registry::get();
+    let air = registry.block_state_id("minecraft:air").unwrap();
+    let stone = registry.block_state_id("minecraft:stone").unwrap();
+    let dim = "qexed:tictactoe_game";
+
+    // 启用原版地形引擎时，自定义维度仍由 host 直接给出 void 区块，不走 Overworld 地形。
+    let mut manager1 = manager_with_vanilla("void_world1");
+    let world1 = PlayWorld::with_save_dir(manager1.core(), 0, Some(save.clone()));
+    world1.spawn_frames_for(&alice, "Alice");
+    // 原版维度仍调用区块引擎且地形非空，自定义维度由 host 直接给出 void 区块。
+    let core_bytes = manager1
+        .core()
+        .generate_chunk(0, 0)
+        .expect("overworld engine chunk");
+    let data = qexed_world::data::VanillaData::bundled().expect("bundled data");
+    let nbt = qexed_world_plugin::VanillaChunkSource::decode_chunk_nbt(&core_bytes)
+        .expect("decode overworld NBT");
+    let blocks = qexed_world::chunk::nbt::decode_chunk_blocks(&data, &nbt, -64, 384)
+        .expect("decode overworld blocks");
+    assert!(blocks.iter().any(|&b| b != 0), "overworld must still use vanilla terrain");
+    assert!(world1.chunk_in(OVERWORLD, 0, 0).is_ok());
+    assert_eq!(world1.get_block_in(dim, 8, -52, 8), Some(air));
+    assert_eq!(world1.get_block_in(dim, 0, 64, -24), Some(air));
+
+    let frames = world1.handle_inbound_for(&alice, &command("/dimension qexed:tictactoe_game"));
+    assert_eq!(respawn_frames(&frames), vec![(0, dim.to_string())]);
+    assert!(
+        frames
+            .iter()
+            .any(|(name, _)| *name == PACKET_LEVEL_CHUNK_WITH_LIGHT),
+        "custom dimension spawn must send void chunks immediately"
+    );
+    // 插件 world_set_blocks 编辑写入独立存档目录并可读。
+    assert_eq!(world1.set_block_in(dim, 8, -52, 8, stone), Some(air));
+    assert_eq!(world1.get_block_in(dim, 8, -52, 8), Some(stone));
+    assert_ne!(world1.get_block_in(OVERWORLD, 8, -52, 8), Some(stone));
+    let region = save.join("dimensions").join("qexed").join("tictactoe_game").join("region");
+    assert!(region.is_dir(), "custom dimension region dir must exist");
+    assert!(
+        std::fs::read_dir(&region)
+            .unwrap()
+            .filter_map(Result::ok)
+            .next()
+            .is_some(),
+        "edited custom dimension chunk must be persisted"
+    );
+    world1.on_exit(&alice);
+    let _ = manager1.shutdown();
+
+    // 重载后编辑保留，未编辑区域仍为空气。
+    let mut manager2 = manager_with_vanilla("void_world2");
+    let world2 = PlayWorld::with_save_dir(manager2.core(), 0, Some(save.clone()));
+    assert_eq!(world2.get_block_in(dim, 8, -52, 8), Some(stone));
+    assert_eq!(world2.get_block_in(dim, 9, -52, 8), Some(air));
+    assert_eq!(world2.get_block_in("qexed:xiangqi_lobby", 8, -52, 8), Some(air));
+    let _ = manager2.shutdown();
+    let _ = std::fs::remove_dir_all(&save);
+}
