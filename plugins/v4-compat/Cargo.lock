@@ -2876,6 +2876,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "qexed_network",
+ "qexed_packet",
  "qexed_packet_id_table",
  "serde_json",
  "thiserror 2.0.24",
