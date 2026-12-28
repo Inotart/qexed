@@ -8,7 +8,6 @@
 //!   以及「声明了但 JSON 并集里查不到」的编译期报错。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, ToTokens};
@@ -17,14 +16,6 @@ use syn::{parse_quote, GenericArgument, Ident, PathArguments, Type, Visibility};
 
 use crate::parse::{Decl, FieldDecl, NewPacketDecl, PacketDecl, TypeDecl, VersionedInput};
 use crate::tables;
-
-/// 记录此前宏调用中声明过的版本化类型名，用于诊断跨块引用。
-static KNOWN_VERSIONED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
-
-/// 新式包声明的组合覆盖表：(包名, stage, direction) -> 声明它的 struct 名。
-/// 用于「两个 struct 不得覆盖同一个组合」的编译期互斥检查。
-static DECLARED_COMBOS: Mutex<BTreeMap<(String, String, String), String>> =
-    Mutex::new(BTreeMap::new());
 
 struct TypeInfo {
     vis: Visibility,
@@ -191,54 +182,48 @@ pub fn expand(input: VersionedInput) -> TokenStream {
         }
     }
 
-    // 跨块引用诊断：先注册本块，再检查外部引用。
-    {
-        let mut known = KNOWN_VERSIONED.lock().unwrap();
-        for name in types.keys() {
-            known.insert(name.clone());
-        }
-        for p in &packets {
-            known.insert(p.name.clone());
-        }
-        let current: BTreeSet<String> = types
-            .keys()
-            .cloned()
-            .chain(packets.iter().map(|p| p.name.clone()))
-            .collect();
-        for info in types.values() {
-            for field in &info.fields {
-                let mut refs = Vec::new();
-                collect_refs(&field.ty, &mut refs);
-                for r in refs {
-                    if !current.contains(&r) && known.contains(&r) {
-                        errors.push(syn::Error::new(
-                            field.ty.span(),
-                            format!(
-                                "cross-block reference to versioned type `{}` is not supported; \
-                                 declare it in the same versioned! block",
-                                r
-                            ),
-                        ));
-                    }
+    // 新式包 struct 不能作为字段类型（布局键含 stage/direction，无法静态解析）。
+    // 注意：不使用进程级全局状态做跨宏调用诊断——rust-analyzer 的 proc-macro server 进程
+    // 会被同工作区多个 crate 与多次重展开共用，全局累积状态会产生跨 crate 假报错。
+    for p in &packets {
+        for field in &p.fields {
+            let mut refs = Vec::new();
+            collect_refs(&field.ty, &mut refs);
+            for r in refs {
+                if packets.iter().any(|q| q.name == r) {
+                    errors.push(syn::Error::new(
+                        field.ty.span(),
+                        format!(
+                            "packet struct `{}` cannot be used as a field type; \
+                             its layout depends on (version, stage, direction)",
+                            r
+                        ),
+                    ));
                 }
             }
         }
-        // 新式包 struct 不能作为字段类型（布局键含 stage/direction，无法静态解析）。
+    }
+
+    // 组合覆盖互斥（当前 versioned! 块内）：两个 struct 不得覆盖同一个 (name, stage, direction)。
+    // 跨文件的重复组合由 `packet_glue!` 扫描源码时检测，不依赖进程级全局表。
+    {
+        let mut declared: BTreeMap<(String, String, String), String> = BTreeMap::new();
         for p in &packets {
-            for field in &p.fields {
-                let mut refs = Vec::new();
-                collect_refs(&field.ty, &mut refs);
-                for r in refs {
-                    if packets.iter().any(|q| q.name == r) {
+            for ((s, d), _) in &p.combos {
+                let key = (p.packet_name.clone(), s.clone(), d.clone());
+                if let Some(other) = declared.get(&key) {
+                    if *other != p.name {
                         errors.push(syn::Error::new(
-                            field.ty.span(),
+                            Span::call_site(),
                             format!(
-                                "packet struct `{}` cannot be used as a field type; \
-                                 its layout depends on (version, stage, direction)",
-                                r
+                                "packet combination `{}` ({}/{}) is already covered by struct `{}`; \
+                                 two structs must not cover the same combination",
+                                p.packet_name, s, d, other
                             ),
                         ));
                     }
+                } else {
+                    declared.insert(key, p.name.clone());
                 }
             }
         }
@@ -513,28 +498,6 @@ fn build_new_packet(decl: NewPacketDecl, errors: &mut Vec<syn::Error>) -> Option
                 continue;
             }
             combos.push(((s.clone(), d.clone()), versions));
-        }
-    }
-
-    // 组合覆盖互斥：两个 struct 不得覆盖同一个 (name, stage, direction)。
-    {
-        let mut declared = DECLARED_COMBOS.lock().unwrap();
-        for ((s, d), _) in &combos {
-            let key = (packet_name.clone(), s.clone(), d.clone());
-            if let Some(other) = declared.get(&key) {
-                if *other != name.to_string() {
-                    errors.push(syn::Error::new(
-                        name.span(),
-                        format!(
-                            "packet combination `{}` ({}/{}) is already covered by struct `{}`; \
-                             two structs must not cover the same combination",
-                            packet_name, s, d, other
-                        ),
-                    ));
-                }
-            } else {
-                declared.insert(key, name.to_string());
-            }
         }
     }
 

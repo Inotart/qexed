@@ -1,4 +1,4 @@
-﻿//! Vanilla noise primitives (26.4.1): `GradientNoise` / `PerlinNoise`,
+//! Vanilla noise primitives (26.4.1): `GradientNoise` / `PerlinNoise`,
 //! `SmearedPerlinNoise` and `NoiseStack`.
 //!
 //! The arithmetic intentionally mirrors the Java source instruction-for-

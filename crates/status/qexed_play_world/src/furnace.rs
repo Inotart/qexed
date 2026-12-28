@@ -1,0 +1,413 @@
+//! 26.4.1（协议 779）熔炉配方、燃料时长与 200 tick 熔炼推进。
+//!
+//! 状态与 [`crate::block_entities::BlockEntity`] 的 `Items`/`BurnTime`/`CookTime`/
+//! `BurnTimeTotal`/`CookTimeTotal` NBT 字段一一对应，保证 `.mca` 存档往返不丢进度。
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use qexed_packet::net_types::VarInt;
+use qexed_packet::{PacketCodec as _, PacketWriter};
+
+use crate::codec::{
+    PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_DATA, PACKET_OPEN_SCREEN,
+    container_set_content_window_payload, open_screen_payload,
+};
+use crate::player::{Inventory, ItemStack, MAX_STACK};
+use crate::registry::Registry;
+
+/// 原版熔炉标准熔炼时长（20 TPS × 10s）。
+pub const COOK_TIME_TICKS: i32 = 200;
+/// 熔炉菜单窗口 ID（与 21 号工作台不冲突）。
+pub const FURNACE_WINDOW_ID: i32 = 22;
+/// 26.4.1 `minecraft:furnace` 菜单注册表 ID。
+pub const FURNACE_MENU_TYPE: i32 = 15;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FurnaceState {
+    /// `Items[0]`：输入槽。
+    pub input: ItemStack,
+    /// `Items[1]`：燃料槽。
+    pub fuel: ItemStack,
+    /// `Items[2]`：产物槽。
+    pub output: ItemStack,
+    /// 剩余燃料刻数（`BurnTime` NBT）。
+    pub burn_time: i32,
+    /// 本次燃料总刻数（`BurnTimeTotal` NBT，供客户端进度条）。
+    pub burn_time_total: i32,
+    /// 当前熔炼进度（`CookTime` NBT）。
+    pub cook_time: i32,
+    /// 当前配方所需刻数（`CookTimeTotal` NBT）。
+    pub cook_time_total: i32,
+}
+
+impl Default for FurnaceState {
+    fn default() -> Self {
+        Self {
+            input: ItemStack::empty(),
+            fuel: ItemStack::empty(),
+            output: ItemStack::empty(),
+            burn_time: 0,
+            burn_time_total: 0,
+            cook_time: 0,
+            cook_time_total: COOK_TIME_TICKS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecipeDef {
+    input: &'static str,
+    output: &'static str,
+    count: i32,
+    cook_time: i32,
+    experience: f32,
+}
+
+const fn smelting(input: &'static str, output: &'static str, count: i32) -> RecipeDef {
+    RecipeDef {
+        input,
+        output,
+        count,
+        cook_time: COOK_TIME_TICKS,
+        experience: 0.0,
+    }
+}
+
+/// 原木 → 木炭、矿石/粗矿 → 锭、沙 → 玻璃、生肉 → 熟肉等基础熔炼配方。
+const RECIPE_DEFS: &[RecipeDef] = &[
+    smelting("minecraft:oak_log", "minecraft:charcoal", 1),
+    smelting("minecraft:birch_log", "minecraft:charcoal", 1),
+    smelting("minecraft:spruce_log", "minecraft:charcoal", 1),
+    smelting("minecraft:jungle_log", "minecraft:charcoal", 1),
+    smelting("minecraft:acacia_log", "minecraft:charcoal", 1),
+    smelting("minecraft:dark_oak_log", "minecraft:charcoal", 1),
+    smelting("minecraft:mangrove_log", "minecraft:charcoal", 1),
+    smelting("minecraft:cherry_log", "minecraft:charcoal", 1),
+    smelting("minecraft:coal_ore", "minecraft:coal", 1),
+    smelting("minecraft:deepslate_coal_ore", "minecraft:coal", 1),
+    smelting("minecraft:iron_ore", "minecraft:iron_ingot", 1),
+    smelting("minecraft:deepslate_iron_ore", "minecraft:iron_ingot", 1),
+    smelting("minecraft:raw_iron", "minecraft:iron_ingot", 1),
+    smelting("minecraft:gold_ore", "minecraft:gold_ingot", 1),
+    smelting("minecraft:deepslate_gold_ore", "minecraft:gold_ingot", 1),
+    smelting("minecraft:raw_gold", "minecraft:gold_ingot", 1),
+    smelting("minecraft:copper_ore", "minecraft:copper_ingot", 1),
+    smelting("minecraft:deepslate_copper_ore", "minecraft:copper_ingot", 1),
+    smelting("minecraft:raw_copper", "minecraft:copper_ingot", 1),
+    smelting("minecraft:sand", "minecraft:glass", 1),
+    smelting("minecraft:red_sand", "minecraft:glass", 1),
+    smelting("minecraft:cobblestone", "minecraft:stone", 1),
+    smelting("minecraft:cobbled_deepslate", "minecraft:deepslate", 1),
+    smelting("minecraft:beef", "minecraft:cooked_beef", 1),
+    smelting("minecraft:porkchop", "minecraft:cooked_porkchop", 1),
+    smelting("minecraft:chicken", "minecraft:cooked_chicken", 1),
+    smelting("minecraft:mutton", "minecraft:cooked_mutton", 1),
+    smelting("minecraft:cod", "minecraft:cooked_cod", 1),
+    smelting("minecraft:salmon", "minecraft:cooked_salmon", 1),
+    smelting("minecraft:rabbit", "minecraft:cooked_rabbit", 1),
+];
+
+#[derive(Debug, Clone)]
+pub struct SmeltingRecipe {
+    pub id: &'static str,
+    pub input: &'static str,
+    pub output: &'static str,
+    pub output_id: u32,
+    pub count: i32,
+    pub cook_time: i32,
+    pub experience: f32,
+}
+
+impl SmeltingRecipe {
+    pub fn result(&self) -> ItemStack {
+        ItemStack::new(self.output_id, self.count.max(1))
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct FurnaceRegistry {
+    recipes: Vec<SmeltingRecipe>,
+    by_input: HashMap<String, usize>,
+}
+
+impl FurnaceRegistry {
+    fn recipe_for(&self, input_name: &str) -> Option<&SmeltingRecipe> {
+        self.by_input
+            .get(input_name)
+            .and_then(|idx| self.recipes.get(*idx))
+    }
+}
+
+pub(crate) fn furnace_registry() -> &'static FurnaceRegistry {
+    static REGISTRY: OnceLock<FurnaceRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(build_registry)
+}
+
+fn build_registry() -> FurnaceRegistry {
+    let registry = Registry::get();
+    let mut built = FurnaceRegistry::default();
+    for def in RECIPE_DEFS {
+        let (Some(_), Some(output_id)) =
+            (registry.item_id(def.input), registry.item_id(def.output))
+        else {
+            continue;
+        };
+        let idx = built.recipes.len();
+        built.recipes.push(SmeltingRecipe {
+            id: def.input,
+            input: def.input,
+            output: def.output,
+            output_id,
+            count: def.count,
+            cook_time: def.cook_time.max(1),
+            experience: def.experience,
+        });
+        built.by_input.insert(def.input.to_string(), idx);
+    }
+    built
+}
+
+/// 物品名取自 `Registry`（26.4.1 `BuiltInRegistries.ITEM`）。
+pub fn item_name(registry: &Registry, item_id: u32) -> &'static str {
+    registry
+        .item(item_id)
+        .map(|info| info.name)
+        .unwrap_or("minecraft:air")
+}
+
+/// 按输入物品查询熔炼配方。
+pub fn recipe_for_input_name(input_name: &str) -> Option<&'static SmeltingRecipe> {
+    furnace_registry().recipe_for(input_name)
+}
+
+pub fn recipe_for_input(item_id: u32) -> Option<&'static SmeltingRecipe> {
+    recipe_for_input_name(item_name(Registry::get(), item_id))
+}
+
+/// 原版燃料值（tick）；不可燃返回 0。
+pub fn fuel_ticks(stack: &ItemStack) -> i32 {
+    if stack.is_empty() {
+        return 0;
+    }
+    let name = item_name(Registry::get(), stack.item);
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    match short {
+        "coal" | "charcoal" => 1600,
+        "coal_block" => 16000,
+        "lava_bucket" => 20000,
+        "blaze_rod" => 2400,
+        "dried_kelp_block" => 4000,
+        "bamboo" => 50,
+        _ if short.ends_with("_planks")
+            || short.ends_with("_log")
+            || short.ends_with("_wood")
+            || short.ends_with("_stem")
+            || short.ends_with("_hyphae") =>
+        {
+            300
+        }
+        _ if short.ends_with("_slab") => 150,
+        _ if short.ends_with("_sapling") || short.ends_with("_button") => 100,
+        _ => 0,
+    }
+}
+
+impl FurnaceState {
+    pub fn current_recipe(&self) -> Option<&'static SmeltingRecipe> {
+        if self.input.is_empty() {
+            return None;
+        }
+        recipe_for_input(self.input.item)
+    }
+
+    pub fn content_slots(&self) -> [ItemStack; 3] {
+        [self.input.clone(), self.fuel.clone(), self.output.clone()]
+    }
+
+    /// 客户端 `ContainerSetData` 的 4 个属性：burn/cook 进度与总量。
+    pub fn container_properties(&self) -> [(i32, i16); 4] {
+        [
+            (0, clamp_i16(self.burn_time)),
+            (1, clamp_i16(self.burn_time_total)),
+            (2, clamp_i16(self.cook_time)),
+            (3, clamp_i16(self.cook_time_total)),
+        ]
+    }
+
+    pub fn is_burning(&self) -> bool {
+        self.burn_time > 0
+    }
+
+    fn can_accept_output(&self, result: &ItemStack) -> bool {
+        self.output.is_empty()
+            || (self.output.item == result.item
+                && self.output.name == result.name
+                && self.output.lore == result.lore
+                && self.output.enchantments == result.enchantments
+                && self.output.custom_model_data == result.custom_model_data
+                && self.output.damage == result.damage
+                && self.output.count + result.count <= MAX_STACK)
+    }
+
+    fn merge_output(&mut self, result: &ItemStack) {
+        if self.output.is_empty() {
+            self.output = result.clone();
+        } else {
+            self.output.count += result.count;
+        }
+    }
+
+    fn decrement_slot(slot: &mut ItemStack) {
+        slot.count -= 1;
+        if slot.count <= 0 {
+            *slot = ItemStack::empty();
+        }
+    }
+
+    /// 使用插件覆盖的熔炼配方推进 1 tick（对应 `FurnaceRecipeQuery` 钩子）。
+    pub fn tick_with_override(&mut self, result: &ItemStack, cook_time: i32) -> bool {
+        let cook_time = cook_time.max(1);
+        let blocked = !self.can_accept_output(result);
+        if self.burn_time <= 0 {
+            if blocked {
+                self.cook_time = 0;
+                return false;
+            }
+            let ticks = fuel_ticks(&self.fuel);
+            if ticks <= 0 {
+                self.cook_time = 0;
+                return false;
+            }
+            self.burn_time = ticks;
+            self.burn_time_total = ticks;
+            Self::decrement_slot(&mut self.fuel);
+        }
+        let before = self.clone();
+        self.burn_time = (self.burn_time - 1).max(0);
+        self.cook_time_total = cook_time;
+        if self.cook_time < self.cook_time_total {
+            self.cook_time += 1;
+        }
+        if self.cook_time >= self.cook_time_total && self.can_accept_output(result) {
+            Self::decrement_slot(&mut self.input);
+            self.merge_output(result);
+            self.cook_time = 0;
+        }
+        self != &before
+    }
+
+    /// 推进 1 tick；返回是否发生状态变化（用于 NBT 同步与持久化）。
+    pub fn tick(&mut self) -> bool {
+        let recipe = self.current_recipe();
+        let blocked = recipe
+            .as_ref()
+            .is_some_and(|recipe| !self.can_accept_output(&recipe.result()));
+        if self.burn_time <= 0 {
+            if blocked {
+                self.cook_time = 0;
+                return false;
+            }
+            let ticks = fuel_ticks(&self.fuel);
+            if ticks <= 0 || recipe.is_none() {
+                self.cook_time = 0;
+                return false;
+            }
+            self.burn_time = ticks;
+            self.burn_time_total = ticks;
+            Self::decrement_slot(&mut self.fuel);
+        }
+        let before = self.clone();
+        self.burn_time = (self.burn_time - 1).max(0);
+        if let Some(recipe) = recipe {
+            self.cook_time_total = recipe.cook_time;
+            if self.cook_time < self.cook_time_total {
+                self.cook_time += 1;
+            }
+            if self.cook_time >= self.cook_time_total && self.can_accept_output(&recipe.result()) {
+                let result = recipe.result();
+                Self::decrement_slot(&mut self.input);
+                self.merge_output(&result);
+                self.cook_time = 0;
+            }
+        } else {
+            self.cook_time = 0;
+        }
+        self != &before
+    }
+}
+
+fn clamp_i16(value: i32) -> i16 {
+    value.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// `ClientboundOpenScreenPacket`：熔炉菜单。
+pub fn furnace_open_frames() -> Vec<(&'static str, Vec<u8>)> {
+    vec![(
+        PACKET_OPEN_SCREEN,
+        open_screen_payload(FURNACE_WINDOW_ID, FURNACE_MENU_TYPE, "Furnace"),
+    )]
+}
+
+/// `ClientboundContainerSetContentPacket`（熔炉 39 槽：0 输入、1 燃料、2 产物、3..29 主背包、30..38 快捷栏）。
+pub fn furnace_content_payload(state: &FurnaceState, inventory: &Inventory) -> Vec<u8> {
+    let empty = ItemStack::empty();
+    let mut slots = vec![empty.clone(); 39];
+    slots[0] = state.input.clone();
+    slots[1] = state.fuel.clone();
+    slots[2] = state.output.clone();
+    for i in 0..27 {
+        slots[3 + i] = inventory.get(9 + i);
+    }
+    for i in 0..9 {
+        slots[30 + i] = inventory.get(i);
+    }
+    container_set_content_window_payload(FURNACE_WINDOW_ID, 0, &slots, &empty)
+}
+
+/// `ClientboundContainerSetDataPacket`：单条属性帧（window_id VarInt + property i16 + value i16，BE）。
+pub fn container_set_data_payload(window_id: i32, property: i32, value: i16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    let mut writer = PacketWriter::new(&mut out);
+    let _ = VarInt(window_id).serialize(&mut writer);
+    let _ = (property as i16).serialize(&mut writer);
+    let _ = value.serialize(&mut writer);
+    out
+}
+
+/// 熔炉全部 4 条进度条帧。
+pub fn furnace_data_frames(state: &FurnaceState) -> Vec<(&'static str, Vec<u8>)> {
+    state
+        .container_properties()
+        .into_iter()
+        .map(|(property, value)| {
+            (
+                PACKET_CONTAINER_SET_DATA,
+                container_set_data_payload(FURNACE_WINDOW_ID, property, value),
+            )
+        })
+        .collect()
+}
+
+/// 熔炉内容帧（包裹为 `ReplyFrames` 形式）。
+pub fn furnace_content_frame(state: &FurnaceState, inventory: &Inventory) -> (&'static str, Vec<u8>) {
+    (PACKET_CONTAINER_SET_CONTENT, furnace_content_payload(state, inventory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_furnace_recipes_resolve_against_779_registry() {
+        let registry = Registry::get();
+        assert!(furnace_registry().recipes.len() >= 25);
+        for def in RECIPE_DEFS {
+            assert!(registry.item_id(def.input).is_some(), "unknown input {}", def.input);
+            assert!(registry.item_id(def.output).is_some(), "unknown output {}", def.output);
+        }
+        assert_eq!(fuel_ticks(&ItemStack::new(registry.item_id("minecraft:coal").unwrap(), 1)), 1600);
+        assert_eq!(fuel_ticks(&ItemStack::new(registry.item_id("minecraft:oak_planks").unwrap(), 1)), 300);
+        assert_eq!(fuel_ticks(&ItemStack::new(registry.item_id("minecraft:stone").unwrap(), 1)), 0);
+    }
+}

@@ -1,7 +1,8 @@
 //! 将 `CoreSdk::generate_chunk` 返回的 26.4.1 命名 NBT 转为 779 区块载荷。
 
-use qexed_nbt::Tag;
+use qexed_nbt::{ListHeader, Tag, tag_id};
 
+use crate::block_entities::BlockEntity;
 use crate::codec::{
     CHUNK_HEIGHT, CHUNK_VOLUME, ChunkPacketInput, MIN_Y, SECTION_VOLUME, ceil_log2,
     chunk_index, level_chunk_with_light_payload,
@@ -20,6 +21,8 @@ pub struct ChunkData {
     pub heightmaps: [Vec<i64>; 6],
     /// 是否发生过玩家方块改动（卸载时保留脏区块，避免丢失改动）。
     pub dirty: bool,
+    /// Anvil `block_entities` 列表（按 `(x, y, z)` 排序）。
+    pub block_entities: Vec<BlockEntity>,
 }
 
 impl ChunkData {
@@ -34,6 +37,7 @@ impl ChunkData {
             biomes: vec![plains_id; CHUNK_VOLUME],
             heightmaps: std::array::from_fn(|_| Vec::new()),
             dirty: false,
+            block_entities: Vec::new(),
         };
         data.recompute_heightmaps();
         data
@@ -175,6 +179,8 @@ impl ChunkData {
             }
         }
 
+        let block_entities = parse_block_entities(root.get("block_entities"), x, z);
+
         Ok(Self {
             x,
             z,
@@ -182,11 +188,44 @@ impl ChunkData {
             biomes,
             heightmaps,
             dirty: false,
+            block_entities,
         })
     }
 
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
         chunk_index(x, y, z).map(|i| self.blocks[i])
+    }
+
+    pub fn block_entity_at(&self, x: i32, y: i32, z: i32) -> Option<&BlockEntity> {
+        self.block_entities
+            .iter()
+            .find(|entity| entity.x == x && entity.y == y && entity.z == z)
+    }
+
+    pub fn block_entity_at_mut(&mut self, x: i32, y: i32, z: i32) -> Option<&mut BlockEntity> {
+        self.block_entities
+            .iter_mut()
+            .find(|entity| entity.x == x && entity.y == y && entity.z == z)
+    }
+
+    /// 插入/替换指定坐标的方块实体并标记区块脏。
+    pub fn set_block_entity(&mut self, entity: BlockEntity) {
+        self.block_entities
+            .retain(|existing| !(existing.x == entity.x && existing.y == entity.y && existing.z == entity.z));
+        self.block_entities.push(entity);
+        self.block_entities.sort_by_key(|e| (e.x, e.y, e.z));
+        self.dirty = true;
+    }
+
+    /// 移除指定坐标的方块实体；存在时标记区块脏。
+    pub fn remove_block_entity(&mut self, x: i32, y: i32, z: i32) -> Option<BlockEntity> {
+        let pos = self
+            .block_entities
+            .iter()
+            .position(|entity| entity.x == x && entity.y == y && entity.z == z)?;
+        let removed = self.block_entities.remove(pos);
+        self.dirty = true;
+        Some(removed)
     }
 
     /// 修改方块并同步重算 3 个发往客户端的高度图。
@@ -199,6 +238,13 @@ impl ChunkData {
         }
         self.blocks[idx] = state_id;
         self.dirty = true;
+        if state_id == AIR_STATE_ID as u32 {
+            let abs_x = self.x * 16 + x.rem_euclid(16);
+            let abs_z = self.z * 16 + z.rem_euclid(16);
+            self.block_entities.retain(|entity| {
+                !(entity.x == abs_x && entity.y == y && entity.z == abs_z)
+            });
+        }
         self.recompute_heightmaps();
         true
     }
@@ -217,6 +263,12 @@ impl ChunkData {
             }
             self.blocks[idx] = state_id;
             self.dirty = true;
+            if state_id == AIR_STATE_ID as u32 {
+                let abs_x = self.x * 16 + lx.rem_euclid(16);
+                let abs_z = self.z * 16 + lz.rem_euclid(16);
+                self.block_entities
+                    .retain(|entity| !(entity.x == abs_x && entity.y == y && entity.z == abs_z));
+            }
             changed.push(true);
         }
         if changed.iter().any(|c| *c) {
@@ -272,6 +324,7 @@ impl ChunkData {
                 (5, &self.heightmaps[5]),
             ],
             registry: Registry::get(),
+            block_entities: &self.block_entities,
         })
     }
 
@@ -414,6 +467,8 @@ impl ChunkData {
             }
         }
 
+        let block_entities: Vec<Tag> = self.block_entities.iter().map(BlockEntity::to_nbt).collect();
+
         compound(vec![
             ("DataVersion", Tag::Int(5141)),
             ("xPos", Tag::Int(self.x)),
@@ -423,6 +478,16 @@ impl ChunkData {
             ("LastUpdate", Tag::Int(0)),
             ("sections", int_list(10, sections)),
             ("Heightmaps", compound(hm_entries)),
+            (
+                "block_entities",
+                Tag::List(
+                    ListHeader {
+                        tag_id: tag_id::COMPOUND,
+                        length: block_entities.len() as i32,
+                    },
+                    Arc::from(block_entities),
+                ),
+            ),
         ])
     }
 
@@ -471,6 +536,27 @@ fn palette_string(entry: &Tag) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// 解析 Anvil `block_entities` 列表，仅保留坐标落在本区块内的条目。
+fn parse_block_entities(tag: Option<&Tag>, chunk_x: i32, chunk_z: i32) -> Vec<BlockEntity> {
+    let Some(Tag::List(_, entries)) = tag else {
+        return Vec::new();
+    };
+    let chunk_min_x = chunk_x * 16;
+    let chunk_min_z = chunk_z * 16;
+    let mut out: Vec<BlockEntity> = entries
+        .iter()
+        .filter_map(BlockEntity::from_nbt)
+        .filter(|entity| {
+            (0..16).contains(&(entity.x - chunk_min_x))
+                && (0..16).contains(&(entity.z - chunk_min_z))
+                && (MIN_Y..MIN_Y + CHUNK_HEIGHT).contains(&entity.y)
+        })
+        .collect();
+    out.sort_by_key(|e| (e.x, e.y, e.z));
+    out.dedup_by_key(|e| (e.x, e.y, e.z));
+    out
 }
 
 #[cfg(test)]

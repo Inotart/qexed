@@ -1058,6 +1058,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_bukkit_host"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_kernel",
+ "qexed_plugin_api",
+ "qexed_sdk_core",
+ "serde_json",
+]
+
+[[package]]
 name = "qexed_config"
 version = "0.3.0"
 dependencies = [
@@ -1452,6 +1463,7 @@ version = "0.0.1"
 dependencies = [
  "log",
  "qexed_auth",
+ "qexed_bukkit_host",
  "qexed_hand",
  "qexed_kernel",
  "qexed_log",
@@ -1501,6 +1513,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "qexed_network",
+ "qexed_packet",
  "qexed_packet_id_table",
  "serde_json",
  "thiserror",

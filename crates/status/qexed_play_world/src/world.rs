@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use bytes::BytesMut;
 use qexed_sdk_core::CoreSdk;
 use uuid::Uuid;
 
+use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
 use crate::codec::{
     BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
     PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
@@ -51,7 +52,12 @@ use crate::codec::{
     unpack_block_pos, MenuItemStack,
 };
 use crate::commands::{self, Command};
+use crate::crafting::{
+    self, CRAFTING_TABLE_WINDOW_ID, CraftingGrid, table_crafting_content_payload,
+    table_slot_to_inventory,
+};
 use crate::dimension::{self, OVERWORLD};
+use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
@@ -63,6 +69,55 @@ use crate::registry::{AIR_STATE_ID, Registry};
 use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
 
 pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
+
+/// 宿主玩法事件回调上下文（字段对齐 `qexed_plugin_api::payload` 的查询/动作类型）。
+/// 后续接入 `ExternalEvent::CraftingRecipe/CraftItem/FurnaceTick` 时只需把这里转成对应 payload。
+#[derive(Debug, Clone)]
+pub struct CraftingRecipeContext {
+    pub player: Uuid,
+    pub width: usize,
+    pub height: usize,
+    pub ingredients: Vec<ItemStack>,
+    pub vanilla_result: Option<ItemStack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CraftItemContext {
+    pub player: Uuid,
+    pub recipe_id: String,
+    pub result: ItemStack,
+    pub ingredients: Vec<ItemStack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FurnaceTickContext {
+    pub player: Option<Uuid>,
+    pub dimension: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub input: Option<ItemStack>,
+    pub fuel: Option<ItemStack>,
+    pub output: Option<ItemStack>,
+    pub burn_time: i32,
+    pub cook_time: i32,
+    pub cook_time_total: i32,
+}
+
+/// 玩法钩子：未安装时为空，默认原版行为零变化。
+#[derive(Clone, Default)]
+pub struct GameplayHooks {
+    /// `CraftingRecipeQuery` 对应：返回 `Some(stack)` 替换/禁用结果，`None` 使用原版配方表。
+    pub crafting_recipe:
+        Option<Arc<dyn Fn(CraftingRecipeContext) -> Option<ItemStack> + Send + Sync>>,
+    /// `CraftItemQuery` 对应：返回 `false` 取消本次合成。
+    pub craft_item: Option<Arc<dyn Fn(CraftItemContext) -> bool + Send + Sync>>,
+    /// `FurnaceRecipeQuery` 对应：返回 `Some((产物, cook_time))` 替换原版熔炼配方。
+    pub furnace_recipe:
+        Option<Arc<dyn Fn(ItemStack) -> Option<(ItemStack, i32)> + Send + Sync>>,
+    /// `FurnaceTickPayload` 对应：熔炉每 tick 状态通知。
+    pub furnace_tick: Option<Arc<dyn Fn(FurnaceTickContext) + Send + Sync>>,
+}
 
 /// 内存中保留的区块缓存上限，避免走遍大地图时无限增长。
 const MAX_DIRTY_CHUNKS: usize = 512;
@@ -182,6 +237,14 @@ pub struct PlayWorld {
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
     last_step: Mutex<HashMap<Uuid, Option<(String, i32, i32, i32)>>>,
     on_ground: Mutex<HashMap<Uuid, bool>>,
+    /// 玩家合成网格：`uuid -> (2×2 背包网格, 3×3 工作台网格)`。
+    crafting_grids: Mutex<HashMap<Uuid, (CraftingGrid, CraftingGrid)>>,
+    /// 当前打开的熔炉方块实体坐标：`uuid -> (dimension, x, y, z)`。
+    active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_furnace_tick: AtomicU64,
+    /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
+    gameplay_hooks: Mutex<GameplayHooks>,
 }
 
 fn env_save_dir() -> Option<PathBuf> {
@@ -277,6 +340,10 @@ impl PlayWorld {
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
             on_ground: Mutex::new(HashMap::new()),
+            crafting_grids: Mutex::new(HashMap::new()),
+            active_furnace: Mutex::new(HashMap::new()),
+            last_furnace_tick: AtomicU64::new(u64::MAX),
+            gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
         let weak = Arc::downgrade(&world);
@@ -631,6 +698,9 @@ impl PlayWorld {
             let lz = z.rem_euclid(16);
             let prev = chunk.block(lx, y, lz)?;
             if chunk.set_block(lx, y, lz, state_id) {
+                if state_id == AIR_STATE_ID as u32 {
+                    chunk.remove_block_entity(x, y, z);
+                }
                 Some(prev)
             } else {
                 None
@@ -640,6 +710,356 @@ impl PlayWorld {
             self.persist_chunk_in(&dimension, cx, cz);
         }
         prev
+    }
+
+    /// 安装宿主玩法钩子（供后续 `ExternalEvent::CraftingRecipe/CraftItem/FurnaceTick` 桥接）。
+    pub fn install_gameplay_hooks(&self, hooks: GameplayHooks) {
+        *self.gameplay_hooks.lock().unwrap_or_else(|e| e.into_inner()) = hooks;
+    }
+
+    pub fn gameplay_hooks(&self) -> GameplayHooks {
+        self.gameplay_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 读取指定坐标的方块实体（不触发区块生成以外的副作用）。
+    pub fn block_entity(&self, dimension: &str, x: i32, y: i32, z: i32) -> Option<BlockEntity> {
+        let dimension = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        self.chunk_in(&dimension, cx, cz).ok()?;
+        let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&dimension)?
+            .get(&(cx, cz))?
+            .block_entity_at(x, y, z)
+            .cloned()
+    }
+
+    /// 写入方块实体并立即持久化；返回需下发的 `minecraft:block_entity_data` 帧。
+    pub fn set_block_entity(&self, dimension: &str, entity: BlockEntity) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let cx = entity.x.div_euclid(16);
+        let cz = entity.z.div_euclid(16);
+        if self.chunk_in(&dimension, cx, cz).is_err() {
+            return Vec::new();
+        }
+        {
+            let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(chunk) = guard.get_mut(&dimension).and_then(|c| c.get_mut(&(cx, cz))) else {
+                return Vec::new();
+            };
+            chunk.set_block_entity(entity.clone());
+        }
+        self.persist_chunk_in(&dimension, cx, cz);
+        vec![block_entity_data_frame(&entity)]
+    }
+
+    /// 指定区块内所有方块实体的 779 `block_entity_data` 同步帧。
+    pub fn block_entity_frames_for(&self, dimension: &str, coord: (i32, i32)) -> ReplyFrames {
+        let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(chunk) = guard.get(dimension).and_then(|chunks| chunks.get(&coord)) else {
+            return Vec::new();
+        };
+        chunk
+            .block_entities
+            .iter()
+            .map(block_entity_data_frame)
+            .collect()
+    }
+
+    pub fn furnace_state_at(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<FurnaceState> {
+        let entity = self.block_entity(dimension, x, y, z)?;
+        if !matches!(entity.entity_type, block_entities::TYPE_FURNACE | block_entities::TYPE_BLAST_FURNACE | block_entities::TYPE_SMOKER) {
+            return None;
+        }
+        Some(entity.furnace_state(self.registry))
+    }
+
+    pub fn set_furnace_state_at(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state: &FurnaceState,
+    ) -> ReplyFrames {
+        let Some(mut entity) = self.block_entity(dimension, x, y, z) else {
+            return Vec::new();
+        };
+        entity.set_furnace_state(state, self.registry);
+        self.set_block_entity(dimension, entity)
+    }
+
+    /// 推进指定坐标熔炉 1 tick（含 `FurnaceRecipe`/`FurnaceTick` 钩子），返回是否变化。
+    pub fn tick_furnace_at(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(mut entity) = self.block_entity(dimension, x, y, z) else {
+            return false;
+        };
+        if !matches!(entity.entity_type, block_entities::TYPE_FURNACE | block_entities::TYPE_BLAST_FURNACE | block_entities::TYPE_SMOKER) {
+            return false;
+        }
+        let hooks = self.gameplay_hooks();
+        let mut state = entity.furnace_state(self.registry);
+        if !state.input.is_empty()
+            && let Some(override_fn) = hooks.furnace_recipe.as_ref()
+            && let Some((result, cook_time)) = override_fn(state.input.clone())
+        {
+            let _ = state.tick_with_override(&result, cook_time);
+        } else {
+            let _ = state.tick();
+        }
+        if let Some(notify) = hooks.furnace_tick.as_ref() {
+            notify(FurnaceTickContext {
+                player: None,
+                dimension: dimension.to_string(),
+                x,
+                y,
+                z,
+                input: (!state.input.is_empty()).then(|| state.input.clone()),
+                fuel: (!state.fuel.is_empty()).then(|| state.fuel.clone()),
+                output: (!state.output.is_empty()).then(|| state.output.clone()),
+                burn_time: state.burn_time,
+                cook_time: state.cook_time,
+                cook_time_total: state.cook_time_total,
+            });
+        }
+        let before = entity.clone();
+        entity.set_furnace_state(&state, self.registry);
+        if entity == before {
+            return false;
+        }
+        let _ = self.set_block_entity(dimension, entity);
+        true
+    }
+
+    /// 世界每 tick 推进已加载区块中的熔炉；同一 `tick` 只推进一次。
+    pub fn tick_furnaces_for(&self, tick: u64) -> ReplyFrames {
+        if self.last_furnace_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let hooks = self.gameplay_hooks();
+        let viewer = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .iter()
+                .next()
+                .map(|(uuid, session)| (*uuid, session.dimension.clone(), session.sent.clone()))
+        };
+        let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
+        let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
+        {
+            let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            for (dimension, chunks) in guard.iter_mut() {
+                for (&coord, chunk) in chunks.iter_mut() {
+                    let mut chunk_dirty = false;
+                    for entity in &mut chunk.block_entities {
+                        if !matches!(
+                            entity.entity_type,
+                            block_entities::TYPE_FURNACE
+                                | block_entities::TYPE_BLAST_FURNACE
+                                | block_entities::TYPE_SMOKER
+                        ) {
+                            continue;
+                        }
+                        let mut state = entity.furnace_state(self.registry);
+                        let changed = if !state.input.is_empty()
+                            && let Some(override_fn) = hooks.furnace_recipe.as_ref()
+                            && let Some((result, cook_time)) = override_fn(state.input.clone())
+                        {
+                            state.tick_with_override(&result, cook_time)
+                        } else {
+                            state.tick()
+                        };
+                        if changed {
+                            entity.set_furnace_state(&state, self.registry);
+                            chunk_dirty = true;
+                            changed_entities.push((dimension.clone(), coord, entity.clone()));
+                            if let Some(notify) = hooks.furnace_tick.as_ref() {
+                                notify(FurnaceTickContext {
+                                    player: viewer.as_ref().map(|(uuid, _, _)| *uuid),
+                                    dimension: dimension.clone(),
+                                    x: entity.x,
+                                    y: entity.y,
+                                    z: entity.z,
+                                    input: (!state.input.is_empty()).then(|| state.input.clone()),
+                                    fuel: (!state.fuel.is_empty()).then(|| state.fuel.clone()),
+                                    output: (!state.output.is_empty()).then(|| state.output.clone()),
+                                    burn_time: state.burn_time,
+                                    cook_time: state.cook_time,
+                                    cook_time_total: state.cook_time_total,
+                                });
+                            }
+                        }
+                    }
+                    if chunk_dirty {
+                        chunk.dirty = true;
+                        dirty_chunks.push((dimension.clone(), coord.0, coord.1));
+                    }
+                }
+            }
+        }
+        for (dimension, cx, cz) in dirty_chunks {
+            self.persist_chunk_in(&dimension, cx, cz);
+        }
+        let mut frames = ReplyFrames::new();
+        let (viewer_uuid, viewer_dim, viewer_sent) = match viewer {
+            Some(v) => v,
+            None => return frames,
+        };
+        for (dimension, coord, entity) in changed_entities {
+            if dimension != viewer_dim || !viewer_sent.contains(&coord) {
+                continue;
+            }
+            frames.push(block_entity_data_frame(&entity));
+            let active = self
+                .active_furnace
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&viewer_uuid)
+                .cloned();
+            if active.as_ref().is_some_and(|(dim, x, y, z)| {
+                dim == &dimension && *x == entity.x && *y == entity.y && *z == entity.z
+            }) {
+                frames.extend(furnace_data_frames(&entity.furnace_state(self.registry)));
+            }
+        }
+        frames
+    }
+
+    /// 玩家合成网格快照（`table=false` 为背包 2×2，`true` 为工作台 3×3）。
+    pub fn crafting_grid(&self, uuid: &Uuid, table: bool) -> CraftingGrid {
+        let grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = grids
+            .get(uuid)
+            .map(|(inv, work)| if table { work } else { inv });
+        entry
+            .cloned()
+            .unwrap_or_else(|| CraftingGrid::new(if table { 3 } else { 2 }, if table { 3 } else { 2 }))
+    }
+
+    pub fn set_crafting_grid_slot(
+        &self,
+        uuid: &Uuid,
+        table: bool,
+        index: usize,
+        stack: ItemStack,
+    ) -> bool {
+        let mut grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
+        let (inv, work) = grids
+            .entry(*uuid)
+            .or_insert_with(|| (CraftingGrid::new(2, 2), CraftingGrid::new(3, 3)));
+        let grid = if table { work } else { inv };
+        grid.set_slot(index, stack)
+    }
+
+    /// 公开合成入口（供菜单与后续事件桥调用）：匹配当前网格、消耗原料并将产物加入背包。
+    pub fn craft(&self, uuid: &Uuid, width: usize, height: usize) -> Option<ItemStack> {
+        let table = width >= 3 && height >= 3;
+        let hooks = self.gameplay_hooks();
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let session = players.get_mut(uuid)?;
+        let mut grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
+        let (inv, work) = grids
+            .entry(*uuid)
+            .or_insert_with(|| (CraftingGrid::new(2, 2), CraftingGrid::new(3, 3)));
+        let grid = if table { work } else { inv };
+        if grid.result.is_empty() {
+            return None;
+        }
+        if let Some(allow) = hooks.craft_item.as_ref() {
+            let ingredients = grid
+                .slots
+                .iter()
+                .filter(|slot| !slot.is_empty())
+                .cloned()
+                .collect();
+            let ctx = CraftItemContext {
+                player: *uuid,
+                recipe_id: grid.recipe_id.unwrap_or_default().to_string(),
+                result: grid.result.clone(),
+                ingredients,
+            };
+            if !allow(ctx) {
+                return None;
+            }
+        }
+        grid.take_result(&mut session.inventory)
+    }
+
+    /// 合成并返回需要下发的背包/网格同步帧。
+    pub fn craft_frames(&self, uuid: &Uuid, width: usize, height: usize) -> ReplyFrames {
+        let table = width >= 3 && height >= 3;
+        let crafted = self.craft(uuid, width, height);
+        if crafted.is_none() {
+            return Vec::new();
+        }
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get(uuid) else {
+            return Vec::new();
+        };
+        let grid = self.crafting_grid(uuid, table);
+        let content = if table {
+            table_crafting_content_payload(&grid, &session.inventory)
+        } else {
+            crafting::inventory_crafting_content_payload(&grid, &session.inventory)
+        };
+        vec![
+            (PACKET_CONTAINER_SET_CONTENT, content),
+            (PACKET_SET_CURSOR_ITEM, set_cursor_item_payload(&session.inventory.cursor)),
+        ]
+    }
+
+    /// 打开 3×3 工作台窗口（供菜单与后续事件桥调用）。
+    pub fn open_crafting_table_for(&self, uuid: &Uuid) -> ReplyFrames {
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get(uuid) else {
+            return Vec::new();
+        };
+        let grid = self.crafting_grid(uuid, true);
+        let mut out = crafting::crafting_open_frames(CRAFTING_TABLE_WINDOW_ID, "Crafting Table");
+        out.push((
+            PACKET_CONTAINER_SET_CONTENT,
+            table_crafting_content_payload(&grid, &session.inventory),
+        ));
+        out
+    }
+
+    /// 打开熔炉窗口并绑定方块实体坐标。
+    pub fn open_furnace_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        self.active_furnace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, (dimension.clone(), x, y, z));
+        let mut out = furnace::furnace_open_frames();
+        if let Some(state) = self.furnace_state_at(&dimension, x, y, z) {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get(uuid) {
+                out.push(furnace_content_frame(&state, &session.inventory));
+            }
+            out.extend(furnace_data_frames(&state));
+        }
+        out
     }
 
     /// 将 v4 WASM 插件的世界编辑广播给当前维度在线玩家（不回环给插件）。
@@ -715,6 +1135,7 @@ impl PlayWorld {
                     chunk.level_chunk_with_light_payload(),
                 ));
                 loaded.push(coord);
+                frames.extend(chunk.block_entities.iter().map(block_entity_data_frame));
             }
         }
         (frames, loaded)
@@ -1056,6 +1477,7 @@ impl PlayWorld {
         drop(ready);
 
         let mut chunk_frames = ReplyFrames::new();
+        let mut mine_payload_coords = Vec::new();
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
@@ -1064,6 +1486,7 @@ impl PlayWorld {
             for (coord, payload) in mine {
                 if target.contains(&coord) && session.sent.insert(coord) {
                     chunk_frames.push((PACKET_LEVEL_CHUNK_WITH_LIGHT, payload));
+                    mine_payload_coords.push(coord);
                 }
             }
         }
@@ -1074,7 +1497,12 @@ impl PlayWorld {
         let mut out = ReplyFrames::with_capacity(chunk_frames.len() + 2);
         out.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
         out.extend(chunk_frames);
+        let mut entity_frames = ReplyFrames::new();
+        for coord in &mine_payload_coords {
+            entity_frames.extend(self.block_entity_frames_for(&dimension, *coord));
+        }
         out.push((PACKET_CHUNK_BATCH_FINISHED, chunk_batch_finished_payload(count)));
+        out.extend(entity_frames);
         out
     }
 
@@ -1228,6 +1656,7 @@ impl PlayWorld {
     /// 玩家每 tick 更新：下发区块/广播/时间/生存状态，并处理挖掘完成与周期存档。
     pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
         let mut frames = self.poll_ready_for(uuid);
+        frames.extend(self.tick_furnaces_for(tick));
         if let Ok(mut map) = self.broadcasts.lock() {
             if let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -2462,7 +2891,11 @@ impl PlayWorld {
         let Some(container_id) = read_varint(payload, &mut idx) else {
             return Vec::new();
         };
-        if container_id != 0 && container_id != menu_window_id() {
+        if !(container_id == 0
+            || container_id == menu_window_id()
+            || container_id == CRAFTING_TABLE_WINDOW_ID
+            || container_id == FURNACE_WINDOW_ID)
+        {
             return Vec::new();
         }
         let Some(_state_id) = read_varint(payload, &mut idx) else {
@@ -2479,6 +2912,15 @@ impl PlayWorld {
         };
         if container_id == menu_window_id() {
             return self.handle_menu_click_for(uuid, slot, button);
+        }
+        if container_id == CRAFTING_TABLE_WINDOW_ID {
+            return self.handle_crafting_table_click_for(uuid, slot, button, input);
+        }
+        if container_id == FURNACE_WINDOW_ID {
+            return self.handle_furnace_click_for(uuid, slot, button);
+        }
+        if (0..=4).contains(&slot) {
+            return self.handle_inventory_crafting_click_for(uuid, slot, button, input);
         }
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(session) = players.get_mut(uuid) else {
@@ -2500,6 +2942,198 @@ impl PlayWorld {
                 out.extend(self.apply_external_actions(uuid, actions));
             }
         }
+        out
+    }
+
+    fn hooks_allow_craft(&self, uuid: &Uuid, grid: &CraftingGrid) -> bool {
+        let hooks = self.gameplay_hooks();
+        let Some(allow) = hooks.craft_item.as_ref() else {
+            return true;
+        };
+        allow(CraftItemContext {
+            player: *uuid,
+            recipe_id: grid.recipe_id.unwrap_or_default().to_string(),
+            result: grid.result.clone(),
+            ingredients: grid
+                .slots
+                .iter()
+                .filter(|slot| !slot.is_empty())
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// 玩家背包 46 槽窗口内 0..=4 的 2×2 合成交互。
+    fn handle_inventory_crafting_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        {
+            let mut grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
+            let (grid, _) = grids
+                .entry(*uuid)
+                .or_insert_with(|| (CraftingGrid::new(2, 2), CraftingGrid::new(3, 3)));
+            match slot {
+                0 => {
+                    if self.hooks_allow_craft(uuid, grid) {
+                        if input == 1 {
+                            let _ = grid.take_result_batch(&mut session.inventory, 64);
+                        } else {
+                            let _ = grid.take_result(&mut session.inventory);
+                        }
+                    }
+                }
+                1..=4 => apply_grid_cursor_click(
+                    grid,
+                    (slot - 1) as usize,
+                    &mut session.inventory.cursor,
+                    button == 1,
+                ),
+                _ => {}
+            }
+            return vec![
+                (
+                    PACKET_CONTAINER_SET_CONTENT,
+                    crafting::inventory_crafting_content_payload(grid, &session.inventory),
+                ),
+                (
+                    PACKET_SET_CURSOR_ITEM,
+                    set_cursor_item_payload(&session.inventory.cursor),
+                ),
+            ];
+        }
+    }
+
+    /// 3×3 工作台窗口点击（0 结果、1..9 网格、10..45 玩家背包）。
+    fn handle_crafting_table_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        {
+            let mut grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
+            let (_, grid) = grids
+                .entry(*uuid)
+                .or_insert_with(|| (CraftingGrid::new(2, 2), CraftingGrid::new(3, 3)));
+            match slot {
+                0 => {
+                    if self.hooks_allow_craft(uuid, grid) {
+                        if input == 1 {
+                            let _ = grid.take_result_batch(&mut session.inventory, 64);
+                        } else {
+                            let _ = grid.take_result(&mut session.inventory);
+                        }
+                    }
+                }
+                1..=9 => apply_grid_cursor_click(
+                    grid,
+                    (slot - 1) as usize,
+                    &mut session.inventory.cursor,
+                    button == 1,
+                ),
+                _ => {
+                    if let Some(index) = table_slot_to_inventory(slot) {
+                        let creative = session.game_mode.is_creative();
+                        let menu_slot = inventory_to_menu_slot(index);
+                        let _ = session.inventory.click(menu_slot, button as i8, input, creative);
+                    }
+                }
+            }
+            return vec![
+                (
+                    PACKET_CONTAINER_SET_CONTENT,
+                    table_crafting_content_payload(grid, &session.inventory),
+                ),
+                (
+                    PACKET_SET_CURSOR_ITEM,
+                    set_cursor_item_payload(&session.inventory.cursor),
+                ),
+            ];
+        }
+    }
+
+    /// 熔炉窗口点击（0 输入、1 燃料、2 产物、3..38 玩家背包）。
+    fn handle_furnace_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let active = self
+            .active_furnace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned();
+        let Some((dimension, x, y, z)) = active else {
+            return Vec::new();
+        };
+        let Some(entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        let mut state = entity.furnace_state(self.registry);
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let cursor = &mut session.inventory.cursor;
+        match slot {
+            0 | 1 => {
+                let target = if slot == 0 {
+                    &mut state.input
+                } else {
+                    &mut state.fuel
+                };
+                apply_furnace_slot_click(target, cursor, button == 1);
+            }
+            2 => {
+                if !state.output.is_empty() && (cursor.is_empty() || cursor.item == state.output.item) {
+                    let take = if button == 1 { 1 } else { state.output.count };
+                    let remaining = state.output.count - take;
+                    cursor.count += take;
+                    cursor.name = state.output.name.clone();
+                    cursor.lore = state.output.lore.clone();
+                    cursor.enchantments = state.output.enchantments.clone();
+                    cursor.custom_model_data = state.output.custom_model_data;
+                    cursor.damage = state.output.damage;
+                    cursor.item = state.output.item;
+                    state.output = if remaining > 0 {
+                        state.output.with_count(remaining)
+                    } else {
+                        ItemStack::empty()
+                    };
+                }
+            }
+            _ => {
+                let inv_index = match slot {
+                    3..=29 => Some((slot - 3) as usize + 9),
+                    30..=38 => Some((slot - 30) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let creative = session.game_mode.is_creative();
+                    let menu_slot = inventory_to_menu_slot(index);
+                    let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+                }
+            }
+        }
+        let content_frame = furnace_content_frame(&state, &session.inventory);
+        let cursor_frame = set_cursor_item_payload(&session.inventory.cursor);
+        drop(players);
+        let mut entity = entity;
+        entity.set_furnace_state(&state, self.registry);
+        let mut out = self.set_block_entity(&dimension, entity);
+        out.push(content_frame);
+        out.extend(furnace_data_frames(&state));
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
         out
     }
 
@@ -4273,6 +4907,95 @@ fn resolve_external_drop_item(registry: &Registry, name: &str, item_id: i32) -> 
         format!("minecraft:{trimmed}")
     };
     registry.item_id(&full)
+}
+
+/// 合成网格单格与光标交互（左键整堆放置/交换，右键单件放置/取 1）。
+fn apply_grid_cursor_click(
+    grid: &mut CraftingGrid,
+    index: usize,
+    cursor: &mut ItemStack,
+    right: bool,
+) {
+    let cell = grid.slot(index);
+    if right {
+        if cursor.is_empty() && !cell.is_empty() {
+            *cursor = cell.with_count(1);
+            grid.set_slot(index, if cell.count > 1 { cell.with_count(cell.count - 1) } else { ItemStack::empty() });
+        } else if !cursor.is_empty()
+            && (cell.is_empty() || (cell.item == cursor.item && cell.count < crate::player::MAX_STACK))
+        {
+            let next = if cell.is_empty() {
+                cursor.with_count(1)
+            } else {
+                cell.with_count(cell.count + 1)
+            };
+            cursor.count -= 1;
+            if cursor.count <= 0 {
+                *cursor = ItemStack::empty();
+            }
+            grid.set_slot(index, next);
+        }
+        return;
+    }
+    if cursor.is_empty() && !cell.is_empty() {
+        *cursor = cell;
+        grid.set_slot(index, ItemStack::empty());
+    } else if !cursor.is_empty() && cell.is_empty() {
+        grid.set_slot(index, cursor.clone());
+        *cursor = ItemStack::empty();
+    } else if !cursor.is_empty() && cell.item == cursor.item && cell.count < crate::player::MAX_STACK {
+        let add = (crate::player::MAX_STACK - cell.count).min(cursor.count);
+        grid.set_slot(index, cell.with_count(cell.count + add));
+        cursor.count -= add;
+        if cursor.count <= 0 {
+            *cursor = ItemStack::empty();
+        }
+    } else if !cursor.is_empty() && !cell.is_empty() {
+        grid.set_slot(index, cursor.clone());
+        *cursor = cell;
+    }
+}
+
+/// 熔炉输入/燃料槽与光标交互。
+fn apply_furnace_slot_click(slot: &mut ItemStack, cursor: &mut ItemStack, right: bool) {
+    if right {
+        if cursor.is_empty() && !slot.is_empty() {
+            *cursor = slot.with_count(1);
+            slot.count -= 1;
+            if slot.count <= 0 {
+                *slot = ItemStack::empty();
+            }
+        } else if !cursor.is_empty()
+            && (slot.is_empty() || (slot.item == cursor.item && slot.count < crate::player::MAX_STACK))
+        {
+            if slot.is_empty() {
+                *slot = cursor.with_count(1);
+            } else {
+                slot.count += 1;
+            }
+            cursor.count -= 1;
+            if cursor.count <= 0 {
+                *cursor = ItemStack::empty();
+            }
+        }
+        return;
+    }
+    if cursor.is_empty() && !slot.is_empty() {
+        *cursor = slot.clone();
+        *slot = ItemStack::empty();
+    } else if !cursor.is_empty() && slot.is_empty() {
+        *slot = cursor.clone();
+        *cursor = ItemStack::empty();
+    } else if !cursor.is_empty() && slot.item == cursor.item && slot.count < crate::player::MAX_STACK {
+        let add = (crate::player::MAX_STACK - slot.count).min(cursor.count);
+        slot.count += add;
+        cursor.count -= add;
+        if cursor.count <= 0 {
+            *cursor = ItemStack::empty();
+        }
+    } else if !cursor.is_empty() && !slot.is_empty() {
+        std::mem::swap(slot, cursor);
+    }
 }
 
 /// 26.4.1 `Direction` 枚举顺序：`DOWN, UP, NORTH, SOUTH, WEST, EAST`。

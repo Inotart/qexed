@@ -1,4 +1,4 @@
-﻿//! `VanillaWorldPlugin` 集成测试：经 `PluginManager` 加载、默认原版地形、引擎替换/回退与钩子。
+//! `VanillaWorldPlugin` 集成测试：经 `PluginManager` 加载、默认原版地形、引擎替换/回退与钩子。
 
 use std::sync::Arc;
 

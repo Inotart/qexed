@@ -27,7 +27,12 @@ impl PacketCodec for VarInt {
                 return Err(PacketError::IncompletePacket);
             }
             let byte = r.buf.get_u8();
-            value |= ((byte & 0x7F) as i32) << (7 * position);
+            let payload = byte & 0x7F;
+            // 第 5 字节仅有低 4 位属于 i32，高位非零即溢出。
+            if position == 4 && payload > 0x0F {
+                return Err(PacketError::InvalidVarInt);
+            }
+            value |= (payload as i32) << (7 * position);
             if (byte & 0x80) == 0 {
                 self.0 = value;
                 return Ok(());

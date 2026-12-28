@@ -1,4 +1,4 @@
-﻿//! `qexed_server` 启动配置解析：`<QEXED_ROOT>/server.properties`（Paper 语义）
+//! `qexed_server` 启动配置解析：`<QEXED_ROOT>/server.properties`（Paper 语义）
 //! 为默认值，`QEXED_*` 环境变量优先覆盖。
 //!
 //! 映射关系：

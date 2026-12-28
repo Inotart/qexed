@@ -9,6 +9,7 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+qexed_packet.workspace = true
 qexed_packet_id_table.workspace = true
 qexed_network.workspace = true
 bytes.workspace = true

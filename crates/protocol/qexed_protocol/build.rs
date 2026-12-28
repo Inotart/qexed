@@ -128,17 +128,15 @@ fn main() {
     let mut out = String::new();
     out.push_str("// 由 qexed_protocol/build.rs 生成，请勿手工编辑。\n\n");
 
-    out.push_str("/// src/packets 下真实存在的包声明模块。\n");
-    out.push_str("pub mod packets {\n");
+    // 模块声明位于 tracked 的 `src/packets/mod.rs`（不在共享 target 的 OUT_DIR 里写
+    // 宿主机相关的 `#[path]`，以免 Windows 主机与 Linux dev 容器互相覆盖）。
+    // 这里校验 `src/packets/` 下每个 `.rs` 都已在 `src/packets/mod.rs` 中声明。
+    let mod_rs = fs::read_to_string(packets_dir.join("mod.rs")).unwrap_or_default();
     for m in &modules {
-        let path = packets_dir.join(format!("{}.rs", m));
-        out.push_str(&format!(
-            "    #[path = {}]\n    pub mod {};\n",
-            lit(&path.to_string_lossy()),
-            m
-        ));
+        if !mod_rs.contains(&format!("pub mod {m};")) {
+            panic!("src/packets/{m}.rs 未在 src/packets/mod.rs 声明，请同步更新 mod.rs");
+        }
     }
-    out.push_str("}\n\n");
 
     out.push_str("/// 独立于宏生成表的 (name, stage, direction) 并集。\n");
     out.push_str("pub static EXPECTED_COMBOS: &[(&str, &str, &str)] = &[\n");

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use bytes::{Buf as _, BufMut as _};
+use bytes::Buf as _;
 
 use crate::{
     PacketCodec, PacketReader, PacketWriter,

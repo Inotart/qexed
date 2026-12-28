@@ -4,6 +4,8 @@
 //! 做完整字段解析与重编码，避免任何依赖固定偏移的字节拼接。
 
 use bytes::BytesMut;
+use qexed_packet::net_types::VarLong;
+use qexed_packet::{PacketCodec as _, PacketReader, PacketWriter};
 
 use crate::error::TranslateError;
 
@@ -59,57 +61,51 @@ impl<'a> WireCursor<'a> {
     }
 
     pub fn read_u8(&mut self) -> Result<u8, TranslateError> {
-        let byte = *self.bytes.get(self.pos).ok_or_else(|| {
-            TranslateError::FrameDecode("u8: 载荷提前结束".to_string())
-        })?;
-        self.pos += 1;
-        Ok(byte)
+        self.read_packet("u8")
     }
 
     pub fn read_u32(&mut self) -> Result<u32, TranslateError> {
-        let slice = self.read_bytes(4)?;
-        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        self.read_packet("u32")
     }
 
     pub fn read_i32(&mut self) -> Result<i32, TranslateError> {
-        let slice = self.read_bytes(4)?;
-        Ok(i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        self.read_packet("i32")
     }
 
     pub fn read_f32(&mut self) -> Result<f32, TranslateError> {
-        Ok(f32::from_bits(self.read_u32()?))
+        self.read_packet("f32")
     }
 
     pub fn read_f64(&mut self) -> Result<f64, TranslateError> {
-        let slice = self.read_bytes(8)?;
-        let mut arr = [0_u8; 8];
-        arr.copy_from_slice(slice);
-        Ok(f64::from_bits(u64::from_be_bytes(arr)))
+        self.read_packet("f64")
     }
 
     pub fn read_i64(&mut self) -> Result<i64, TranslateError> {
-        let slice = self.read_bytes(8)?;
-        let mut arr = [0_u8; 8];
-        arr.copy_from_slice(slice);
-        Ok(i64::from_be_bytes(arr))
+        self.read_packet("i64")
     }
 
     pub fn read_i16(&mut self) -> Result<i16, TranslateError> {
-        let slice = self.read_bytes(2)?;
-        Ok(i16::from_be_bytes([slice[0], slice[1]]))
+        self.read_packet("i16")
     }
 
-    /// VarLong（64 位 LEB128，最多 10 字节）。
+    /// VarLong（64 位 LEB128，最多 10 字节）；委托 `qexed_packet` `VarLong`。
     pub fn read_varlong(&mut self) -> Result<i64, TranslateError> {
-        let mut value: u64 = 0;
-        for i in 0..10 {
-            let byte = self.read_u8()?;
-            value |= ((byte & 0x7f) as u64) << (i * 7);
-            if byte & 0x80 == 0 {
-                return Ok(value as i64);
-            }
-        }
-        Err(TranslateError::FrameDecode("VarLong 超过 10 字节".into()))
+        self.read_packet::<VarLong>("VarLong").map(|value| value.0)
+    }
+
+    /// 用 `qexed_packet` 编解码器从当前游标读取一个值并推进位置。
+    fn read_packet<T: qexed_packet::PacketCodec + Default>(
+        &mut self,
+        what: &str,
+    ) -> Result<T, TranslateError> {
+        let mut rest = &self.bytes[self.pos..];
+        let before = rest.len();
+        let mut reader = PacketReader::new(&mut rest);
+        let value = reader
+            .deserialize::<T>()
+            .map_err(|e| TranslateError::FrameDecode(format!("{what}: {e}")))?;
+        self.pos += before - rest.len();
+        Ok(value)
     }
 
     pub fn read_string(&mut self) -> Result<String, TranslateError> {
@@ -156,30 +152,30 @@ pub(crate) fn write_varint(buf: &mut BytesMut, value: i32) {
 }
 
 pub(crate) fn write_u8(buf: &mut BytesMut, value: u8) {
-    buf.extend_from_slice(&[value]);
+    let _ = value.serialize(&mut PacketWriter::new(buf));
 }
 
 pub(crate) fn write_bool(buf: &mut BytesMut, value: bool) {
-    buf.extend_from_slice(&[u8::from(value)]);
+    let _ = value.serialize(&mut PacketWriter::new(buf));
 }
 
 pub(crate) fn write_i32(buf: &mut BytesMut, value: i32) {
-    buf.extend_from_slice(&value.to_be_bytes());
+    let _ = value.serialize(&mut PacketWriter::new(buf));
 }
 
 pub(crate) fn write_f32(buf: &mut BytesMut, value: f32) {
-    buf.extend_from_slice(&value.to_bits().to_be_bytes());
+    let _ = value.serialize(&mut PacketWriter::new(buf));
 }
 
 pub(crate) fn write_f64(buf: &mut BytesMut, value: f64) {
-    buf.extend_from_slice(&value.to_bits().to_be_bytes());
+    let _ = value.serialize(&mut PacketWriter::new(buf));
 }
 
 pub(crate) fn write_i64(buf: &mut BytesMut, value: i64) {
-    buf.extend_from_slice(&value.to_be_bytes());
+    let _ = value.serialize(&mut PacketWriter::new(buf));
 }
 
 pub(crate) fn write_string(buf: &mut BytesMut, text: &str) {
-    write_varint(buf, text.len() as i32);
-    buf.extend_from_slice(text.as_bytes());
+    let mut writer = PacketWriter::new(buf);
+    let _ = qexed_packet::codec::string::write_str(&mut writer, text);
 }

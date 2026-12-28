@@ -1195,6 +1195,16 @@ def render_packet_file(gen, module, structs, name):
     return "\n".join(lines)
 
 
+def render_packets_mod(modules):
+    lines = []
+    lines.append("//! 包声明模块清单：由 `tools/gen_packets.py` 生成，请勿手工编辑。")
+    lines.append("//! `qexed_protocol/src/lib.rs` 通过 `pub mod packets;` 引入本文件。")
+    lines.append("")
+    for m in sorted(modules):
+        lines.append("pub mod %s;" % m)
+    return "\n".join(lines) + "\n"
+
+
 def render_manifest(gen, order):
     lines = []
     lines.append("//! 全量组合的 layout tier 清单：由 `tools/gen_packets.py` 生成，请勿手工编辑。")
@@ -1370,6 +1380,7 @@ def main(argv=None):
         except SystemExit as e:
             gen.errors.append(str(e))
     rendered_manifest = render_manifest(gen, order)
+    rendered_mod = render_packets_mod(rendered.keys())
     if gen.errors:
         print("渲染失败：", file=sys.stderr)
         for e in gen.errors:
@@ -1428,8 +1439,10 @@ def main(argv=None):
 
     # 写盘 / 校验
     expected = {("%s.rs" % m): txt for m, txt in rendered.items()}
+    expected["mod.rs"] = rendered_mod
     expected[manifest_path.name] = rendered_manifest
     targets = [(out_dir / ("%s.rs" % m), txt) for m, txt in sorted(rendered.items())]
+    targets.append((out_dir / "mod.rs", rendered_mod))
     targets.append((manifest_path, rendered_manifest))
 
     drift = []
@@ -1438,7 +1451,7 @@ def main(argv=None):
         existing = {p.name for p in out_dir.glob("*.rs")}
     for fn in sorted(set(expected) - existing - {manifest_path.name}):
         drift.append("missing: %s" % fn)
-    for fn in sorted(existing - set("%s.rs" % m for m in rendered)):
+    for fn in sorted(existing - set("%s.rs" % m for m in rendered) - {"mod.rs"}):
         drift.append("stale: %s（磁盘存在但数据表并集里没有对应模块）" % fn)
     for path, txt in targets:
         cur = path.read_text(encoding="utf-8") if path.exists() else None

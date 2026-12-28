@@ -1,0 +1,163 @@
+# ============================================================
+#  等级 -> 玩家数值
+#   数值 = base + per-level * (level - 1)，并按 max 截断
+#   等级来自 entity_level 插件（默认 1 级）
+# ============================================================
+
+player:
+  # 属性改由 Limiter 的 RPG 曲线统一管理（单写方）；本插件只管怪物数值/饥饿池/弓箭
+  enabled: false
+  # 生命上限（真实属性，立刻生效）
+  max-health:
+    base: 20.0
+    per-level: 2.0
+    max: 200.0
+
+  # 攻击力（真实属性，影响近战）
+  attack-damage:
+    base: 1.0
+    per-level: 0.5
+    max: 50.0
+
+  # 饥饿值上限
+  #   注意：原版饥饿条固定 20 格，客户端 HUD 也只有 20 格，
+  #   无法真正扩大；这里用「虚拟饥饿池」模拟：
+  #     - 食物值要掉到 20 以下时，先消耗池子，食物保持满
+  #     - 吃饱状态下继续进食，会把多余食物存进池子（上限 = maxHunger-20）
+  hunger:
+    base: 20
+    per-level: 1
+    max: 40
+
+# 弓箭伤害：箭矢不吃 ATTACK_DAMAGE 属性，这里把「攻击力超出基础值」的部分
+# 加到箭矢伤害上，让等级/装备加成对弓也生效
+bow:
+  enabled: true
+  use-attack-attribute: true
+  base-attack: 1.0     # 攻击力属性里视为「武器基础」的部分，不加到箭上
+
+  # 修复「箭矢停在原地一会儿才飞出去」
+  #   基岩经 Geyser 转 Java 时，箭可能先以零速度生成、下一 tick 才有运动，
+  #   视觉上表现为先悬停再突然飞出。这里检测到零速度就用朝向+力度补上。
+  fix-stuck-arrow: false
+  speed-base: 3.0      # 满蓄力时的初速度（原版约 3.0）
+
+# ============================================================
+#  怪物属性（**临时方案**：直接套用玩家的基础属性公式）
+#  以后会单独设计怪物属性表，这里只是先用玩家的加成顶上。
+#    use-player-formula: true  -> 完全复用上面 player.* 的公式
+#    use-player-formula: false -> 使用下面 mob.max-health / mob.attack-damage 自己的公式
+#  注意：被 mob_stack 聚合的怪不处理（血量池与属性由 mob_stack 负责）
+# ============================================================
+mob:
+  # 2026-11-21 平衡重调：世界怪按原版基础属性 × 倍率成长（跟随玩家 90 级）
+  health-mode: scale
+  attack-mode: scale
+  scale:
+    max-health:
+      per-level: 0.11        # 90级 ≈ 10.8 倍原版血量
+      max-multiplier: 12.0
+    attack-damage:
+      per-level: 0.045       # 90级 ≈ 5 倍原版攻击
+      max-multiplier: 5.0
+    armor:
+      per-level: 0.11
+      max-bonus: 12.0
+  # 自定义敌对模型：按等级增长，保留每种怪的原始基础值。
+  # 技能的固定伤害加成在按等级计算基础攻击后叠加。
+  custom:
+    scale:
+      max-health:
+        per-level: 0.15
+        max-multiplier: 12.0
+      attack-damage:
+        per-level: 0.045
+        max-multiplier: 5.0
+      armor:
+        per-level: 0.15
+        max-bonus: 12.0
+    profiles:
+      holy_guard:
+        health: 500.0
+        damage: 14.0
+      zombie_shieldbearer:
+        health: 20.0
+      drowned_mortar:
+        health: 20.0
+      zombie_swordsman:
+        health: 20.0
+      vindicator_lance_charger:
+        health: 30.0
+  # 训练假人（新手教学包）：写死血量/护甲，不参与等级公式
+  dummy:
+    max-health: 99999
+    armor: 0
+  enabled: true
+  use-player-formula: true
+  max-health:
+    base: 20.0
+    per-level: 2.0
+    max: 200.0
+  attack-damage:
+    base: 1.0
+    per-level: 0.5
+    max: 50.0
+  ignore-types:
+    - ARMOR_STAND
+    - ITEM_FRAME
+
+# ============================================================
+#  击杀经验按等级缩放
+#    倍率 = base-multiplier + per-level × (等级 - 1)，上限 max-multiplier
+#    例：per-level 0.08 时 90 级 = 1 + 0.08×89 ≈ 8.1 倍
+#        原版僵尸 5 点经验 → 约 41 点
+#
+#  与 mob_stack 叠加关系：
+#    聚合体整叠死亡 → mob_stack 先 ×层数，这里再 ×等级倍率
+#    掉层替身 → 替身带该层等级，死亡时同样 ×等级倍率
+#    乘法可交换，顺序不影响结果
+# ============================================================
+exp:
+  enabled: true
+  base-multiplier: 1.0
+  per-level: 0.11
+  max-multiplier: 12.0
+  ignore-types:
+    - ARMOR_STAND
+
+# ============================================================
+#  等级掉落表
+#
+#  **没配置段落 = 完全按原版掉落**（等价于没有掉落表，符合现状）
+#  命中段落时：
+#    clear-vanilla: true   -> 清掉原版掉落，只掉表里的东西
+#    clear-vanilla: false  -> 原版掉落 + 表里的东西
+#  multiply-by-stack: 聚合体按层数倍增数量
+#
+#  与 mob_stack 的配合：掉层结算的替身带该层等级，
+#  所以 [Lv.1-90] 的聚合体会按各自等级分别掉落。
+# ============================================================
+loot:
+  enabled: false            # 关着就是原版掉落
+  clear-vanilla: true
+  multiply-by-stack: true
+  tables: []
+  # tables:
+  #   - min-level: 1
+  #     max-level: 30
+  #     drops:
+  #       - item: ROTTEN_FLESH
+  #         min: 1
+  #         max: 2
+  #         chance: 1.0
+  #       - item: IRON_INGOT
+  #         min: 1
+  #         max: 1
+  #         chance: 0.05
+  #   - min-level: 81
+  #     max-level: 9999
+  #     drops:
+  #       - item: DIAMOND
+  #         min: 1
+  #         max: 2
+  #         chance: 1.0

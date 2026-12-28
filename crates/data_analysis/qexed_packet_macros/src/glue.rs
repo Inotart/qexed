@@ -30,15 +30,16 @@ struct Declared {
 ///
 /// 粘合层不依赖 `versioned!` 的展开顺序：它直接解析源码，确定性地得到
 /// 每个已声明组合的 struct 名与模块名。
-fn scan_declarations() -> BTreeMap<(String, String, String), Declared> {
+fn scan_declarations() -> (BTreeMap<(String, String, String), Declared>, Vec<String>) {
     let manifest = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string()),
     );
     let dir = manifest.join("src").join("packets");
     let mut out: BTreeMap<(String, String, String), Declared> = BTreeMap::new();
+    let mut errors: Vec<String> = Vec::new();
 
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        return out;
+        return (out, errors);
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -73,8 +74,19 @@ fn scan_declarations() -> BTreeMap<(String, String, String), Declared> {
                         for v in tables::combo_versions(&p.packet_name, &st, &dir) {
                             class_at.insert(v.to_string(), 0usize);
                         }
+                        let key = (p.packet_name.clone(), st.clone(), dir.clone());
+                        if let Some(prev) = out.get(&key) {
+                            if prev.struct_name != struct_name {
+                                errors.push(format!(
+                                    "packet combination `{}` ({}/{}) is already covered by struct `{}`; \
+                                     two structs must not cover the same combination",
+                                    p.packet_name, st, dir, prev.struct_name
+                                ));
+                            }
+                            continue;
+                        }
                         out.insert(
-                            (p.packet_name.clone(), st.clone(), dir.clone()),
+                            key,
                             Declared {
                                 module: module.clone(),
                                 struct_name: struct_name.clone(),
@@ -86,7 +98,7 @@ fn scan_declarations() -> BTreeMap<(String, String, String), Declared> {
             }
         }
     }
-    out
+    (out, errors)
 }
 
 fn normalize_stage(ident: &Ident) -> Option<String> {
@@ -235,7 +247,16 @@ fn id_items(name: &str, module: &str, combos: &BTreeSet<(String, String)>) -> To
 
 /// `packet_glue!` 展开入口。必须在同一编译单元内所有 `versioned!` 之后调用。
 pub fn expand_glue() -> TokenStream {
-    let declared = scan_declarations();
+    let (declared, errors) = scan_declarations();
+    if !errors.is_empty() {
+        let msgs = errors
+            .iter()
+            .map(|m| proc_macro2::Literal::string(m))
+            .collect::<Vec<_>>();
+        return quote! {
+            #(compile_error!(#msgs);)*
+        };
+    }
 
     // 按模块分组：(模块名 -> [(包名, stage, direction)])。
     let mut by_module: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();

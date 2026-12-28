@@ -1,0 +1,19 @@
+[package]
+name = "qexed_bukkit_host"
+version.workspace = true
+authors.workspace = true
+description = "T3 opt-in Bukkit/Paper JVM subprocess bridge plugin for qexed_server (MIT, zero JVM libraries in host)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_kernel.workspace = true
+qexed_sdk_core.workspace = true
+qexed_plugin_api.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[lints]
+workspace = true

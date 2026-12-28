@@ -1,0 +1,13 @@
+# rpg1-compat 进程插件附加配置（可选；缺省值如下）
+# 宿主 ExternalEvent::Command 不携带 op/权限位，因此默认放行管理命令；
+# 如需严格 op 等价，请由宿主在命令入口鉴权，或在此列出允许的用户名/UUID。
+permissions:
+  admins:
+    - "*"
+
+# pyrpc 客户端通道：Java pyrpc 出站恒用 gzip(1f 8b)，本插件默认 zlib(78 9c)。
+# 可选：zlib | gzip | none
+pyrpc:
+  compression: zlib
+  # 同时下发纯 JSON 通道 qexed_hudinfo / qexed_nameplate（面向原生 779 客户端）
+  also_plain_channel: true

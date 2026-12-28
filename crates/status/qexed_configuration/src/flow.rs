@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use qexed_network::{Direction, PacketSink, PacketStream, Stage};
-use qexed_packet::net_types::GameProfile;
+use qexed_packet::codec::string::write_str;
+use qexed_packet::error::PacketError;
+use qexed_packet::net_types::{GameProfile, VarInt};
+use qexed_packet::{PacketCodec as _, PacketReader, PacketWriter};
 use qexed_packet_id_table::{packet_name_of_id, protocol_id_of_packet};
 use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -61,59 +64,56 @@ fn tags_doc() -> &'static serde_json::Value {
     })
 }
 
+/// VarInt 编码；委托 `qexed_packet::codec::var::VarInt`。
 fn write_varint(buf: &mut Vec<u8>, value: i32) {
-    let mut value = value as u32;
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
+    let _ = VarInt(value).serialize(&mut PacketWriter::new(buf));
 }
 
+/// 协议字符串（VarInt 长度 + UTF-8）；委托 `qexed_packet::codec::string::write_str`。
 fn write_string(buf: &mut Vec<u8>, text: &str) {
-    write_varint(buf, text.len() as i32);
-    buf.extend_from_slice(text.as_bytes());
+    let mut writer = PacketWriter::new(buf);
+    let _ = write_str(&mut writer, text);
 }
 
+/// VarInt 解码；委托 `qexed_packet::codec::var::VarInt`。
 fn read_varint(payload: &[u8], cursor: &mut usize) -> Result<i32, ConfigurationError> {
-    let mut value = 0_i32;
-    for position in 0..5 {
-        let &byte = payload
-            .get(*cursor)
-            .ok_or_else(|| ConfigurationError::InvalidData("truncated VarInt".into()))?;
-        *cursor += 1;
-        let bits = (byte & 0x7f) as i32;
-        if position == 4 && bits > 0x0f {
-            return Err(ConfigurationError::InvalidData("VarInt overflow".into()));
+    let mut rest = payload
+        .get(*cursor..)
+        .filter(|rest| !rest.is_empty())
+        .ok_or_else(|| ConfigurationError::InvalidData("truncated VarInt".into()))?;
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    match reader.deserialize::<VarInt>() {
+        Ok(value) => {
+            *cursor += before - rest.len();
+            Ok(value.0)
         }
-        value |= bits << (7 * position);
-        if byte & 0x80 == 0 {
-            return Ok(value);
+        Err(PacketError::IncompletePacket) => {
+            Err(ConfigurationError::InvalidData("truncated VarInt".into()))
         }
+        Err(_) => Err(ConfigurationError::InvalidData("VarInt too long".into())),
     }
-    Err(ConfigurationError::InvalidData("VarInt too long".into()))
 }
 
+/// 协议字符串解码；委托 `qexed_packet::codec::string::String`。
 fn read_string(payload: &[u8], cursor: &mut usize) -> Result<String, ConfigurationError> {
-    let len = read_varint(payload, cursor)?;
-    if len < 0 {
-        return Err(ConfigurationError::InvalidData("negative string length".into()));
-    }
-    let end = cursor
-        .checked_add(len as usize)
-        .ok_or_else(|| ConfigurationError::InvalidData("string length overflow".into()))?;
-    let bytes = payload
-        .get(*cursor..end)
+    let mut rest = payload
+        .get(*cursor..)
         .ok_or_else(|| ConfigurationError::InvalidData("truncated string".into()))?;
-    *cursor = end;
-    String::from_utf8(bytes.to_vec())
-        .map_err(|e| ConfigurationError::InvalidData(format!("invalid UTF-8: {e}")))
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    match reader.deserialize::<String>() {
+        Ok(text) => {
+            *cursor += before - rest.len();
+            Ok(text)
+        }
+        Err(PacketError::IncompletePacket) => {
+            Err(ConfigurationError::InvalidData("truncated string".into()))
+        }
+        Err(err) => Err(ConfigurationError::InvalidData(format!(
+            "invalid string: {err}"
+        ))),
+    }
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, ConfigurationError> {

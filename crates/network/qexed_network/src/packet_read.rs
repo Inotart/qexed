@@ -1,5 +1,8 @@
 use bytes::{Buf, BytesMut};
 use flate2::read::ZlibDecoder;
+use qexed_packet::error::PacketError;
+use qexed_packet::net_types::VarInt;
+use qexed_packet::{PacketCodec as _, PacketReader, PacketWriter};
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::pin::Pin;
@@ -287,51 +290,46 @@ impl<R: AsyncRead + Unpin> Stream for PacketStream<R> {
 /// 空帧、截断、5 字节仍带续位、以及第 5 字节有效位超过 `0x0f`（32 位溢出）
 /// 均返回错误；如需流式「等待更多字节」语义，请使用 [`read_varint_prefix`]。
 pub fn split_packet_id(bytes: &[u8]) -> Result<(i32, usize), PacketReadVarIntParseError> {
-    let mut value = 0_i32;
-
-    for (position, byte) in bytes.iter().take(5).enumerate() {
-        let payload = *byte & 0x7f;
-        // 第 5 字节仅有低 4 位属于 i32，高位非零即溢出。
-        if position == 4 && payload > 0x0f {
-            return Err(PacketReadVarIntParseError::TooLargeError);
+    let mut rest = bytes;
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    match reader.deserialize::<VarInt>() {
+        Ok(value) => Ok((value.0, before - rest.len())),
+        // 不足 5 字节且仍带续位 = 截断；其余（5 字节续位/第 5 字节溢出）归为过长。
+        Err(PacketError::IncompletePacket) if bytes.len() < 5 => {
+            Err(PacketReadVarIntParseError::IncompleteError)
         }
-        value |= (payload as i32) << (7 * position);
-        if (*byte & 0x80) == 0 {
-            return Ok((value, position + 1));
-        }
-    }
-
-    if bytes.len() < 5 {
-        Err(PacketReadVarIntParseError::IncompleteError)
-    } else {
-        Err(PacketReadVarIntParseError::TooLargeError)
+        Err(_) => Err(PacketReadVarIntParseError::TooLargeError),
     }
 }
 
 pub(crate) fn read_varint<R: Read>(reader: &mut R) -> Result<i32, PacketReadVarIntParseError> {
-    let mut value = 0_i32;
-
-    for position in 0..5 {
+    // 逐字节读到续位结束（最多 5 字节），再交给 `qexed_packet` 的 VarInt 解码。
+    let mut bytes = [0_u8; 5];
+    let mut len = 0_usize;
+    while len < bytes.len() {
         let mut byte = [0_u8; 1];
         let read = reader
             .read(&mut byte)
             .map_err(PacketReadVarIntParseError::ReadError)?;
-
         if read == 0 {
             return Err(PacketReadVarIntParseError::IncompleteError);
         }
-
-        let payload = byte[0] & 0x7f;
-        if position == 4 && payload > 0x0f {
-            return Err(PacketReadVarIntParseError::TooLargeError);
-        }
-        value |= (payload as i32) << (7 * position);
-        if (byte[0] & 0x80) == 0 {
-            return Ok(value);
+        bytes[len] = byte[0];
+        len += 1;
+        if byte[0] & 0x80 == 0 {
+            break;
         }
     }
-
-    Err(PacketReadVarIntParseError::TooLargeError)
+    let mut slice = &bytes[..len];
+    let mut packet_reader = PacketReader::new(&mut slice);
+    packet_reader
+        .deserialize::<VarInt>()
+        .map(|value| value.0)
+        .map_err(|err| match err {
+            PacketError::IncompletePacket => PacketReadVarIntParseError::IncompleteError,
+            _ => PacketReadVarIntParseError::TooLargeError,
+        })
 }
 
 pub(crate) fn read_varint_prefix(bytes: &[u8]) -> Result<Option<(i32, usize)>, TcpConnectError> {
@@ -342,35 +340,18 @@ pub(crate) fn read_varint_prefix(bytes: &[u8]) -> Result<Option<(i32, usize)>, T
     }
 }
 
-/// 写入 Minecraft VarInt（低位先行 7 位 LEB128，最多 5 字节）。
+/// 写入 Minecraft VarInt（低位先行 7 位 LEB128，最多 5 字节）；委托 `qexed_packet` `VarInt`。
 pub fn write_varint(value: i32, buf: &mut BytesMut) {
-    let mut value = value as u32;
-
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.extend_from_slice(&[byte]);
-
-        if value == 0 {
-            break;
-        }
-    }
+    let _ = VarInt(value).serialize(&mut PacketWriter::new(buf));
 }
 
-/// 返回 [`write_varint`] 编码 `value` 所需字节数。
+/// 返回 [`write_varint`] 编码 `value` 所需字节数（委托 `VarInt` 序列化到栈上 5 字节缓冲）。
 pub fn varint_len(value: i32) -> usize {
-    let mut value = value as u32;
-    let mut len = 1;
-
-    while value >= 0x80 {
-        value >>= 7;
-        len += 1;
-    }
-
-    len
+    let mut buf = [0_u8; 5];
+    let total = buf.len();
+    let mut slice = &mut buf[..];
+    let _ = VarInt(value).serialize(&mut PacketWriter::new(&mut slice));
+    total - slice.len()
 }
 
 #[cfg(test)]
