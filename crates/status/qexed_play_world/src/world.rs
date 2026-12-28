@@ -74,6 +74,7 @@ use crate::player::{
     xp_needed_for_level, xp_state_for_total,
 };
 use crate::registry::{AIR_STATE_ID, Registry};
+use crate::rules::{self, ServerRules};
 use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
 
 pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
@@ -329,6 +330,10 @@ pub struct PlayWorld {
     last_entity_tick: AtomicU64,
     /// 账号级管理数据（OP / 白名单 / 封禁）。
     admin: Mutex<ServerAdmin>,
+    /// 管理/规则持久化目录（`QEXED_ROOT` 或存档目录；`None` 为纯内存）。
+    admin_dir: Option<PathBuf>,
+    /// 游戏规则（难度/PvP/自然回血/摔落伤害/昼夜循环/死亡保留物品）。
+    rules: Mutex<ServerRules>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -366,6 +371,25 @@ fn initial_whitelist_enabled(admin_dir: Option<&Path>) -> bool {
     let is_true =
         |key: &str| props.get(key).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
     is_true("white-list") || is_true("enforce-whitelist")
+}
+
+/// 初始难度：`QEXED_DIFFICULTY` 优先，其次服务端根目录 `server.properties` 的 `difficulty`。
+fn initial_difficulty(admin_dir: Option<&Path>) -> Option<String> {
+    if let Ok(raw) = std::env::var("QEXED_DIFFICULTY")
+        && rules::normalize_difficulty(&raw).is_ok()
+    {
+        return Some(raw);
+    }
+    let dir = admin_dir?;
+    let Ok(Some(props)) =
+        qexed_properties::Properties::load_if_exists(&dir.join("server.properties"))
+    else {
+        return None;
+    };
+    props
+        .get("difficulty")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn env_save_dir() -> Option<PathBuf> {
@@ -479,6 +503,10 @@ impl PlayWorld {
             .ok()
             .and_then(|raw| raw.trim().parse::<i64>().ok())
             .unwrap_or(0);
+        let rules = ServerRules::load(
+            admin_dir.as_deref(),
+            initial_difficulty(admin_dir.as_deref()).as_deref(),
+        );
         let world = Arc::new(Self {
             core,
             registry,
@@ -507,7 +535,9 @@ impl PlayWorld {
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_hopper_tick: AtomicU64::new(u64::MAX),
             last_entity_tick: AtomicU64::new(u64::MAX),
-            admin: Mutex::new(ServerAdmin::load(admin_dir, whitelist_enabled)),
+            admin: Mutex::new(ServerAdmin::load(admin_dir.clone(), whitelist_enabled)),
+            admin_dir,
+            rules: Mutex::new(rules),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -647,6 +677,30 @@ impl PlayWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// 游戏规则快照（只读副本）。
+    pub fn rules_snapshot(&self) -> ServerRules {
+        self.rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 设置难度并持久化，返回规范化名称。
+    pub fn set_difficulty(&self, raw: &str) -> Result<&'static str, String> {
+        let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        let name = rules.set_difficulty(raw)?;
+        rules.save(self.admin_dir.as_deref());
+        Ok(name)
+    }
+
+    /// 设置布尔游戏规则并持久化。
+    pub fn set_gamerule(&self, name: &str, value: bool) -> Result<(), String> {
+        let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+        rules.set_gamerule(name, value)?;
+        rules.save(self.admin_dir.as_deref());
+        Ok(())
     }
 
     /// 设置/取消 OP（`uuid` 为 `None` 时按名字预授权）。返回状态是否变化。
@@ -2348,7 +2402,14 @@ impl PlayWorld {
             block_dimension = Some(dimension.clone());
             if session.game_mode.is_survival_like() {
                 if !session.survival.dead {
-                    session.survival.tick(session.position.1);
+                    let natural_regeneration = self
+                        .rules
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .natural_regeneration;
+                    session
+                        .survival
+                        .tick_with(session.position.1, natural_regeneration);
                 }
                 let (sync, death) = self.prepare_survival_sync(uuid, session);
                 frames.extend(sync);
@@ -2403,7 +2464,16 @@ impl PlayWorld {
 
         // 时间同步：每 25 tick（约 1s）发送一次包含 overworld clock 的 set_time（20 tick/s）。
         if tick > 0 && tick.is_multiple_of(25) {
-            let time = self.world_time.fetch_add(20, Ordering::Relaxed) + 20;
+            let daylight = self
+                .rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .do_daylight_cycle;
+            let time = if daylight {
+                self.world_time.fetch_add(20, Ordering::Relaxed) + 20
+            } else {
+                self.world_time.load(Ordering::Relaxed)
+            };
             frames.push((
                 PACKET_SET_TIME,
                 set_time_payload(time, Some((0, time, 0.0, 1.0))),
@@ -2615,6 +2685,18 @@ impl PlayWorld {
         let mut death_event = None;
         if session.survival.dead && !session.death_notified {
             session.death_notified = true;
+            let keep_inventory = self
+                .rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keep_inventory;
+            if !keep_inventory
+                && (session.inventory.slots.iter().any(|stack| !stack.is_empty())
+                    || !session.inventory.cursor.is_empty())
+            {
+                session.inventory.clear();
+                out.extend(Self::inventory_frames(&session.inventory));
+            }
             let name = if session.username.is_empty() {
                 "Player"
             } else {
@@ -3019,7 +3101,14 @@ impl PlayWorld {
                     session.pitch = pitch;
                 }
             if session.game_mode.is_survival_like() && !session.survival.dead {
-                if let Some(damage) = session.survival.on_move(y, on_ground) {
+                let fall_damage = self
+                    .rules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .fall_damage;
+                if let Some(damage) = session.survival.on_move(y, on_ground)
+                    && fall_damage
+                {
                     session.survival.damage(damage);
                 }
                 let (sync, death) = self.prepare_survival_sync(uuid, session);
@@ -5436,6 +5525,8 @@ impl PlayWorld {
                 | Command::Ban { .. }
                 | Command::Kick { .. }
                 | Command::Pardon { .. }
+                | Command::Difficulty { .. }
+                | Command::GameRule { .. }
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -5862,6 +5953,40 @@ impl PlayWorld {
                     );
                 }
                 _ => Self::system_msg(&mut out, "用法：/pardon <player>"),
+            },
+            Command::Difficulty { value } => match value {
+                Some(raw) => match self.set_difficulty(&raw) {
+                    Ok(name) => Self::system_msg(&mut out, &format!("难度已设置为 {name}")),
+                    Err(message) => Self::system_msg(&mut out, &message),
+                },
+                None => {
+                    let current = self.rules_snapshot().difficulty_name();
+                    Self::system_msg(&mut out, &format!("当前难度：{current}"));
+                }
+            },
+            Command::GameRule { name, value } => match (name, value) {
+                (None, _) => {
+                    let rules = self.rules_snapshot();
+                    for rule in ServerRules::GAMERULES {
+                        let value = rules.get_gamerule(rule).unwrap_or(false);
+                        Self::system_msg(&mut out, &format!("{rule} = {value}"));
+                    }
+                }
+                (Some(name), None) => {
+                    let rules = self.rules_snapshot();
+                    match rules.get_gamerule(&name) {
+                        Some(value) => {
+                            Self::system_msg(&mut out, &format!("{name} = {value}"));
+                        }
+                        None => Self::system_msg(&mut out, &format!("未知游戏规则：{name}")),
+                    }
+                }
+                (Some(name), Some(value)) => match self.set_gamerule(&name, value) {
+                    Ok(()) => {
+                        Self::system_msg(&mut out, &format!("{name} 已设置为 {value}"));
+                    }
+                    Err(message) => Self::system_msg(&mut out, &message),
+                },
             },
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
@@ -6541,6 +6666,147 @@ message = "正在跳转"
             lower_hopper
                 .iter()
                 .any(|stack| stack.item == iron_ingot && stack.count == 1)
+        );
+    }
+
+    #[test]
+    fn rules_commands_and_gameplay_effects() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(611);
+        let bob = Uuid::from_u128(612);
+        let op = Uuid::from_u128(613);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+
+        // 权限门禁：非 OP 不能修改规则。
+        let denied = world.execute_command_for(&alice, "difficulty hard");
+        assert!(system_texts(&denied).join("\n").contains("权限"));
+        assert_eq!(world.rules_snapshot().difficulty_name(), "normal");
+
+        // 难度查询/设置/非法值。
+        let query = world.execute_command_for(&op, "difficulty");
+        assert!(system_texts(&query).join("\n").contains("normal"));
+        let set = world.execute_command_for(&op, "difficulty hard");
+        assert!(system_texts(&set).join("\n").contains("hard"));
+        assert_eq!(world.rules_snapshot().difficulty_name(), "hard");
+        let bad = world.execute_command_for(&op, "difficulty nightmare");
+        assert!(system_texts(&bad).join("\n").contains("无效难度"));
+        assert!(world.set_difficulty("nightmare").is_err());
+
+        // gamerule 设置/查询/列表/未知规则。
+        let set = world.execute_command_for(&op, "gamerule naturalRegeneration false");
+        assert!(system_texts(&set).join("\n").contains("false"));
+        assert!(!world.rules_snapshot().natural_regeneration);
+        let query = world.execute_command_for(&op, "gamerule naturalRegeneration");
+        assert!(system_texts(&query).join("\n").contains("false"));
+        let list = world.execute_command_for(&op, "gamerule");
+        let list_text = system_texts(&list).join("\n");
+        assert!(
+            list_text.contains("keepInventory"),
+            "gamerule list output: {list_text:?}"
+        );
+        let unknown = world.execute_command_for(&op, "gamerule bogus true");
+        assert!(system_texts(&unknown).join("\n").contains("未知游戏规则"));
+
+        // fallDamage=false 时落地不掉血；开启后正常计算摔落伤害。
+        world.execute_command_for(&op, "gamerule fallDamage false");
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 20.0;
+            session.survival.food = 20;
+        }
+        world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
+        world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().survival.health,
+            20.0
+        );
+        world.execute_command_for(&op, "gamerule fallDamage true");
+        world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
+        world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
+
+        // naturalRegeneration=false 不回血；开启后 80 tick 回复 1 点。
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.health = 10.0;
+            session.survival.food = 20;
+            session.survival.regen_ticks = 0;
+            session.survival.fall_start_y = None;
+        }
+        for tick in 1..=90 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().survival.health,
+            10.0
+        );
+        world.execute_command_for(&op, "gamerule naturalRegeneration true");
+        for tick in 91..=190 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().survival.health,
+            11.0
+        );
+
+        // doDaylightCycle=false 时时间冻结（仍下发 set_time）。
+        world.execute_command_for(&op, "gamerule doDaylightCycle false");
+        world.world_time.store(1000, Ordering::Relaxed);
+        let frozen = world.on_tick_for(&op, 25);
+        assert_eq!(world.world_time.load(Ordering::Relaxed), 1000);
+        assert!(frozen.iter().any(|(name, _)| *name == PACKET_SET_TIME));
+        world.execute_command_for(&op, "gamerule doDaylightCycle true");
+        let advanced = world.on_tick_for(&op, 50);
+        assert_eq!(world.world_time.load(Ordering::Relaxed), 1020);
+        assert!(advanced.iter().any(|(name, _)| *name == PACKET_SET_TIME));
+
+        // keepInventory=false 死亡清空背包；true 时保留。
+        let apple = world.registry.item_id("minecraft:apple").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.health = 20.0;
+            session.survival.dead = false;
+            session.death_notified = false;
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(apple, 2));
+        }
+        let _ = world.execute_command_for(&alice, "kill");
+        assert!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .all(ItemStack::is_empty)
+        );
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&bob).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 20.0;
+            session.survival.dead = false;
+            session.death_notified = false;
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(apple, 2));
+        }
+        world.execute_command_for(&op, "gamerule keepInventory true");
+        let _ = world.execute_command_for(&bob, "kill");
+        let bob_session = world.session_snapshot(&bob).unwrap();
+        assert!(
+            bob_session
+                .inventory
+                .slots
+                .iter()
+                .any(|stack| stack.item == apple && stack.count == 2)
         );
     }
 

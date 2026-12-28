@@ -24,6 +24,7 @@ pub mod menus;
 pub mod nbt_chunk;
 pub mod player;
 pub mod registry;
+pub mod rules;
 pub mod world;
 
 pub use admin::{BanEntry, OperatorEntry, ServerAdmin, WhitelistEntry};

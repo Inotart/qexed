@@ -39,6 +39,10 @@ pub enum Command {
     Kick { name: Option<String>, reason: String },
     /// `/pardon <player>`：解除封禁。
     Pardon { name: Option<String> },
+    /// `/difficulty [peaceful|easy|normal|hard]`：查询/设置难度。
+    Difficulty { value: Option<String> },
+    /// `/gamerule [name] [true|false]`：列出/查询/设置游戏规则。
+    GameRule { name: Option<String>, value: Option<bool> },
     Unknown(String),
 }
 
@@ -75,6 +79,8 @@ pub fn help_lines() -> Vec<String> {
         "/whitelist <add|remove|list|on|off> [player] - 白名单管理".to_string(),
         "/ban <player> [reason] | /pardon <player> - 封禁/解封".to_string(),
         "/kick <player> [reason] - 踢出在线玩家".to_string(),
+        "/difficulty [peaceful|easy|normal|hard] - 查询或设置难度".to_string(),
+        "/gamerule [name] [true|false] - 列出/查询/设置游戏规则".to_string(),
     ]
 }
 
@@ -223,6 +229,31 @@ pub fn parse(input: &str) -> Command {
         "pardon" | "unban" => Command::Pardon {
             name: args.first().map(|raw| (*raw).to_string()),
         },
+        "difficulty" => Command::Difficulty {
+            value: args.first().map(|raw| (*raw).to_string()),
+        },
+        "gamerule" => match args.first() {
+            None => Command::GameRule {
+                name: None,
+                value: None,
+            },
+            Some(name) => {
+                let value = match args.get(1).map(|raw| raw.to_ascii_lowercase()).as_deref() {
+                    None => None,
+                    Some("true") => Some(true),
+                    Some("false") => Some(false),
+                    Some(_) => {
+                        return Command::Unknown(
+                            "用法：/gamerule <name> <true|false>".to_string(),
+                        );
+                    }
+                };
+                Command::GameRule {
+                    name: Some((*name).to_string()),
+                    value,
+                }
+            }
+        },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -344,6 +375,34 @@ mod tests {
             parse("/pardon Bob"),
             Command::Pardon {
                 name: Some("Bob".to_string())
+            }
+        );
+        assert_eq!(
+            parse("/difficulty hard"),
+            Command::Difficulty {
+                value: Some("hard".to_string())
+            }
+        );
+        assert_eq!(parse("/difficulty"), Command::Difficulty { value: None });
+        assert_eq!(
+            parse("/gamerule keepInventory true"),
+            Command::GameRule {
+                name: Some("keepInventory".to_string()),
+                value: Some(true)
+            }
+        );
+        assert_eq!(
+            parse("/gamerule naturalRegeneration"),
+            Command::GameRule {
+                name: Some("naturalRegeneration".to_string()),
+                value: None
+            }
+        );
+        assert_eq!(
+            parse("/gamerule"),
+            Command::GameRule {
+                name: None,
+                value: None
             }
         );
         // 未知命令与 /server 前缀词不混淆。

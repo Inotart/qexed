@@ -541,6 +541,11 @@ impl SurvivalState {
 
     /// 单 tick（50ms）生存更新：自然回复、星饿与耗尽值。
     pub fn tick(&mut self, pos_y: f64) -> bool {
+        self.tick_with(pos_y, true)
+    }
+
+    /// 带规则开关的单 tick 更新；`natural_regeneration=false` 时禁用自然回血。
+    pub fn tick_with(&mut self, pos_y: f64, natural_regeneration: bool) -> bool {
         if self.dead {
             return false;
         }
@@ -558,7 +563,10 @@ impl SurvivalState {
         if self.dead {
             return true;
         }
-        if self.food >= NATURAL_REGEN_FOOD_THRESHOLD && self.health < self.max_health {
+        if natural_regeneration
+            && self.food >= NATURAL_REGEN_FOOD_THRESHOLD
+            && self.health < self.max_health
+        {
             self.regen_ticks += 1;
             if self.regen_ticks >= NATURAL_REGEN_TICKS {
                 self.regen_ticks = 0;
