@@ -216,6 +216,42 @@ fn is_item_container(entity: &BlockEntity) -> bool {
         || entity.entity_type == block_entities::TYPE_HOPPER
 }
 
+/// 熔炉/高炉/烟熏炉（槽位 `[输入, 燃料, 产物]`，不计入通用容器输出）。
+fn is_furnace_entity(entity: &BlockEntity) -> bool {
+    matches!(
+        entity.entity_type,
+        block_entities::TYPE_FURNACE
+            | block_entities::TYPE_BLAST_FURNACE
+            | block_entities::TYPE_SMOKER
+    )
+}
+
+/// 在槽位列表中查找可放入 `item` 的目标槽（空槽或同类未满堆叠）。
+fn stackable_slot(slots: &[ItemStack], item: u32) -> Option<usize> {
+    slots.iter().position(|slot| {
+        slot.is_empty() || (slot.item == item && slot.count < crate::player::MAX_STACK)
+    })
+}
+
+/// 从槽位取走 1 个物品（保留组件数据）。
+fn take_one(slot: &mut ItemStack) -> ItemStack {
+    let moving = slot.with_count(1);
+    slot.count -= 1;
+    if slot.count <= 0 {
+        *slot = ItemStack::empty();
+    }
+    moving
+}
+
+/// 向空槽放入物品或使同类堆叠 +1。
+fn put_one(slot: &mut ItemStack, moving: ItemStack) {
+    if slot.is_empty() {
+        *slot = moving;
+    } else {
+        slot.count += 1;
+    }
+}
+
 /// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
 fn entity_id_for_key(key: &str) -> i32 {
     let bytes = stable_uuid_bytes(key);
@@ -1326,57 +1362,77 @@ impl PlayWorld {
             let mut moved = false;
             let mut items = hopper.items(self.registry);
             if ready {
-                // 1) 先尝试向下方容器输出 1 个物品。
-                if let Some(mut below) = snapshot.below.filter(is_item_container) {
-                    let mut target_items = below.items(self.registry);
-                    if let Some(source) = items.iter_mut().find(|stack| !stack.is_empty())
-                        && let Some(destination) = target_items.iter_mut().find(|slot| {
-                            slot.is_empty()
-                                || (slot.item == source.item
-                                    && slot.count < crate::player::MAX_STACK)
-                        })
+                // 1) 先尝试向下方容器/熔炉输出 1 个物品。
+                if let Some(mut below) = snapshot.below {
+                    if is_furnace_entity(&below) {
+                        if let Some(source_index) = items.iter().position(|s| !s.is_empty()) {
+                            let source_item = items[source_index].item;
+                            let mut state = below.furnace_state(self.registry);
+                            let smeltable = furnace::recipe_for_input(source_item).is_some();
+                            let to_input = smeltable
+                                && (state.input.is_empty()
+                                    || (state.input.item == source_item
+                                        && state.input.count < crate::player::MAX_STACK));
+                            let fuel = furnace::fuel_ticks(&items[source_index]) > 0;
+                            let to_fuel = !to_input
+                                && fuel
+                                && (state.fuel.is_empty()
+                                    || (state.fuel.item == source_item
+                                        && state.fuel.count < crate::player::MAX_STACK));
+                            if to_input || to_fuel {
+                                let moving = take_one(&mut items[source_index]);
+                                if to_input {
+                                    put_one(&mut state.input, moving);
+                                } else {
+                                    put_one(&mut state.fuel, moving);
+                                }
+                                below.set_furnace_state(&state, self.registry);
+                                changed.push((snapshot.dimension.clone(), below));
+                                moved = true;
+                            }
+                        }
+                    } else if is_item_container(&below)
+                        && let Some(source_index) = items.iter().position(|s| !s.is_empty())
                     {
-                        let moving = source.with_count(1);
-                        source.count -= 1;
-                        if source.count <= 0 {
-                            *source = ItemStack::empty();
+                        let source_item = items[source_index].item;
+                        let mut target_items = below.items(self.registry);
+                        if let Some(dest_index) = stackable_slot(&target_items, source_item) {
+                            let moving = take_one(&mut items[source_index]);
+                            put_one(&mut target_items[dest_index], moving);
+                            below.set_items(&target_items, self.registry);
+                            changed.push((snapshot.dimension.clone(), below));
+                            moved = true;
                         }
-                        if destination.is_empty() {
-                            *destination = moving;
-                        } else {
-                            destination.count += 1;
-                        }
-                        below.set_items(&target_items, self.registry);
-                        changed.push((snapshot.dimension.clone(), below));
-                        moved = true;
                     }
                 }
-                // 2) 否则从上方容器抽取 1 个物品。
+                // 2) 否则从上方容器/熔炉抽取 1 个物品（熔炉仅取产物槽）。
                 if !moved
-                    && let Some(mut above) = snapshot.above.filter(is_item_container)
+                    && let Some(mut above) = snapshot.above
                 {
-                    let mut source_items = above.items(self.registry);
-                    if let Some(source) = source_items.iter_mut().find(|stack| !stack.is_empty())
-                    {
-                        let can_take = items.iter_mut().find(|slot| {
-                            slot.is_empty()
-                                || (slot.item == source.item
-                                    && slot.count < crate::player::MAX_STACK)
-                        });
-                        if let Some(destination) = can_take {
-                            let moving = source.with_count(1);
-                            source.count -= 1;
-                            if source.count <= 0 {
-                                *source = ItemStack::empty();
-                            }
-                            if destination.is_empty() {
-                                *destination = moving;
-                            } else {
-                                destination.count += 1;
-                            }
-                            above.set_items(&source_items, self.registry);
+                    if is_furnace_entity(&above) {
+                        let mut state = above.furnace_state(self.registry);
+                        if !state.output.is_empty()
+                            && let Some(dest_index) = stackable_slot(&items, state.output.item)
+                        {
+                            let moving = take_one(&mut state.output);
+                            put_one(&mut items[dest_index], moving);
+                            above.set_furnace_state(&state, self.registry);
                             changed.push((snapshot.dimension.clone(), above));
                             moved = true;
+                        }
+                    } else if is_item_container(&above) {
+                        let mut source_items = above.items(self.registry);
+                        if let Some(source_index) =
+                            source_items.iter().position(|stack| !stack.is_empty())
+                        {
+                            let source_item = source_items[source_index].item;
+                            if let Some(dest_index) = stackable_slot(&items, source_item) {
+                                let moving = take_one(&mut source_items[source_index]);
+                                put_one(&mut items[dest_index], moving);
+                                above.set_items(&source_items, self.registry);
+                                changed.push((snapshot.dimension.clone(), above));
+                                moved = true;
+                            }
                         }
                     }
                 }
@@ -6405,6 +6461,87 @@ message = "正在跳转"
         let air = u32::from(AIR_STATE_ID);
         assert!(world.set_block_in(OVERWORLD, 8, 64, 8, air).is_some());
         assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_none());
+    }
+
+    #[test]
+    fn hopper_feeds_furnace_and_pulls_output() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(610);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let coal = registry.item_id("minecraft:coal").unwrap();
+        let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+
+        let mut hopper = BlockEntity::for_block_state(
+            8,
+            64,
+            8,
+            "minecraft:hopper[facing=down,enabled=true]",
+        )
+        .expect("hopper");
+        hopper.set_items(
+            &[ItemStack::new(raw_iron, 1), ItemStack::new(coal, 1)],
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, hopper);
+        let _ = world.set_block_entity(OVERWORLD, BlockEntity::furnace(8, 63, 8, None));
+
+        // tick 1：漏斗把粗铁推入熔炉输入槽；tick 9：把煤炭推入燃料槽。
+        world.on_tick_for(&alice, 1);
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.input.item, raw_iron);
+        assert_eq!(state.input.count, 1);
+        for tick in 2..=9 {
+            world.on_tick_for(&alice, tick);
+        }
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.fuel.item, coal);
+        assert_eq!(state.fuel.count, 1);
+        let hopper_items = world
+            .block_entity(OVERWORLD, 8, 64, 8)
+            .unwrap()
+            .items(registry);
+        assert!(hopper_items.iter().all(ItemStack::is_empty));
+
+        // 熔炼完成后产物在熔炉输出槽；下方再放一个漏斗抽取产物。
+        for tick in 10..=230 {
+            world.on_tick_for(&alice, tick);
+        }
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.output.item, iron_ingot);
+        assert_eq!(state.output.count, 1);
+
+        let _ = world.set_block_entity(
+            OVERWORLD,
+            BlockEntity::for_block_state(8, 62, 8, "minecraft:hopper[facing=down,enabled=true]")
+                .expect("hopper below furnace"),
+        );
+        world.on_tick_for(&alice, 231);
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert!(state.output.is_empty());
+        let lower_hopper = world
+            .block_entity(OVERWORLD, 8, 62, 8)
+            .unwrap()
+            .items(registry);
+        assert!(
+            lower_hopper
+                .iter()
+                .any(|stack| stack.item == iron_ingot && stack.count == 1)
+        );
     }
 
     #[test]
