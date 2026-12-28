@@ -8,9 +8,7 @@ repository.workspace = true
 
 [dependencies]
 qexed_config.workspace = true
-qexed_config_macros.workspace = true
 qexed_doc.workspace = true
-qexed_doc_macros.workspace = true
 qexed_language.workspace = true
 
 chrono.workspace = true

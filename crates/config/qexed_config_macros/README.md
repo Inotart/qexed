@@ -4,10 +4,12 @@
 [![Documentation](https://docs.rs/qexed_config_macros/badge.svg)](https://docs.rs/qexed_config_macros)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-[`qexed_config::Config`](https://crates.io/crates/qexed_config) 的属性宏：一行注解生成完整 impl，并从 autodoc 标签自动收集机密字段规则。
+[`qexed_config::Config`](https://crates.io/crates/qexed_config) 的属性宏实现包：一行注解生成完整 impl，并从 autodoc 标签自动收集机密字段规则。
+
+> 业务代码**无需直接依赖本包**：`#[app_config]` 由 [`qexed_config`](../qexed_config/README.md) 重导出，只需依赖 `qexed_config` 即可。本文示例统一使用门面包路径。
 
 ```rust
-#[qexed_config_macros::app_config("/", "log")]
+#[qexed_config::app_config("/", "log")]
 struct LogConfig {
     /// 日志等级
     level: String,
@@ -37,12 +39,11 @@ impl ::qexed_config::Config for LogConfig {
 
 ## 依赖要求
 
-宏展开生成 `impl qexed_config::Config`，因此**使用方 crate 必须同时依赖 `qexed_config`**（非宏 re-export）：
+宏展开生成 `impl ::qexed_config::Config`，因此**使用方 crate 必须依赖 `qexed_config`**；`app_config` 已由它重导出，不必再单独依赖本宏包：
 
 ```toml
 [dependencies]
 qexed_config = "0.3"
-qexed_config_macros = "0.1"
 ```
 
 > 未启用 `qexed_config` 的 `global-root` 特征（默认关闭）时，用 `ROOT = "..."` 指定根目录，
@@ -63,7 +64,7 @@ qexed_config_macros = "0.1"
   不写则沿用 trait 默认的 `None`（此时需 `global-root` 全局根目录，或改用 `*_at` 方法）。
 
 ```rust
-#[qexed_config_macros::app_config(ROOT = "./my_config", PATH = "log", NAME = "log")]
+#[qexed_config::app_config(ROOT = "./my_config", PATH = "log", NAME = "log")]
 struct LogConfig { /* ... */ }
 
 // 等价于同时手写：

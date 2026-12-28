@@ -1,4 +1,4 @@
-use qexed_doc_macros::DocValue;
+use qexed_doc::DocValue;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, DocValue)]

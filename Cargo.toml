@@ -13,6 +13,11 @@ members = [
     "crates/kernel/*",
     "crates/plugin/*",
 ]
+exclude = [
+    "plugins/*",
+    "scripts",
+    "qexed-bukkit-bridge-tests",
+]
 # 独立插件工作区（plugins/v4-compat）不纳入本体 workspace，
 # 避免 mongodb/wasmtime 等插件依赖进入服务端本体构建图。
 # 29 个 v4 示例/玩法插件与 SDK/API 已迁至 https://github.com/qexed/qexed-example-demo-plugins
@@ -48,7 +53,7 @@ edition = "2024"
 [workspace.dependencies]
 # 工作区成员
 qexed_toml = { version = "0.2.0", path = "crates/config/qexed_toml" }
-qexed_config = { version = "0.3.0", path = "crates/config/qexed_config", features = [
+qexed_config = { version = "1.0.0", path = "crates/config/qexed_config", features = [
     "global-root",
     "secrets",
 ] }
@@ -56,13 +61,13 @@ qexed_config_macros = { version = "0.1.1", path = "crates/config/qexed_config_ma
 ] }
 qexed_properties.path = "crates/config/qexed_properties"
 
-qexed_nbt.path = "crates/data_analysis/qexed_nbt"
-qexed_packet.path = "crates/data_analysis/qexed_packet"
+qexed_nbt = { version = "0.3.0", path = "crates/data_analysis/qexed_nbt" }
+qexed_packet = { version = "0.2.0", path = "crates/data_analysis/qexed_packet" }
 qexed_packet_id_table.path = "crates/data_analysis/qexed_packet_id_table"
-qexed_packet_macros.path = "crates/data_analysis/qexed_packet_macros"
+qexed_packet_macros = { version = "0.2.0", path = "crates/data_analysis/qexed_packet_macros" }
 
-qexed_doc.path = "crates/doc/qexed_doc"
-qexed_doc_macros.path = "crates/doc/qexed_doc_macros"
+qexed_doc = { version = "1.0.0", path = "crates/doc/qexed_doc" }
+qexed_doc_macros = { version = "1.0.0", path = "crates/doc/qexed_doc_macros", default-features = false }
 
 qexed_language.path = "crates/language/qexed_language"
 qexed_log.path = "crates/log/qexed_log"
@@ -96,6 +101,7 @@ toml_edit = "0.25"
 proc-macro2 = "1"
 quote = "1"
 syn = "2"
+cargo_metadata = "0.23"
 flate2 = "1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }

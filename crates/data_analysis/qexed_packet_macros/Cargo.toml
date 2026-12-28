@@ -1,12 +1,15 @@
 [package]
 name = "qexed_packet_macros"
-version.workspace = true
+version = "0.2.0"
 authors.workspace = true
-description.workspace = true
-documentation.workspace = true
+edition = "2024"
+description = "Procedural macros versioned!, packet_glue!, and packet_id! for qexed_packet: version-aware layout generation and compile-time packet IDs."
+documentation = "https://docs.rs/qexed_packet_macros"
+readme = "README.md"
 repository.workspace = true
 license.workspace = true
-edition.workspace = true
+keywords = ["proc-macro", "minecraft", "packet", "protocol", "versioned"]
+categories = ["development-tools::procedural-macro-helpers", "game-development"]
 
 [lib]
 proc-macro = true

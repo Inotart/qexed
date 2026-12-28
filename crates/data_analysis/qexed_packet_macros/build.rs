@@ -68,8 +68,9 @@ fn rerun_if_changed(path: impl std::fmt::Display) {
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let version_json = manifest.join("../qexed_version/version.json");
-    let data_dir = manifest.join("../qexed_packet_id_table/data");
+    // 数据文件随本 crate 一起打包，避免发布到 crates.io 后依赖同级工作区目录。
+    let version_json = manifest.join("data/version.json");
+    let data_dir = manifest.join("data/packets");
 
     rerun_if_changed("build.rs");
     rerun_if_changed(version_json.display());

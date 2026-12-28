@@ -1,16 +1,27 @@
 [package]
 name = "qexed_doc"
-version = "0.1.0"
+version = "1.0.0"
+authors.workspace = true
 edition = "2024"
-publish = false
+description = "Configuration schema types, autodoc derives, inventory-based registration, and one-macro auto-linking for export_items()."
+documentation = "https://docs.rs/qexed_doc"
+readme = "Readme.md"
+repository.workspace = true
+license.workspace = true
+keywords = ["config", "documentation", "schema", "derive", "inventory"]
+categories = ["config", "development-tools"]
+
+[features]
+# 默认启用：重导出 force_link! 自动链接锚点过程宏（含 cargo_metadata 扫描）。
+# 禁用后仅保留 Doc/DocValue 派生宏与 export_items()，不引入 cargo_metadata。
+default = ["autolink"]
+autolink = ["qexed_doc_macros/autolink"]
 
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-qexed_config.workspace = true
+qexed_config = { version = "1.0.0", path = "../../config/qexed_config" }
 inventory.workspace = true
-
-[dev-dependencies]
 qexed_doc_macros.workspace = true
 
 [lints]

@@ -1,6 +1,47 @@
+#[cfg(feature = "autolink")]
+mod autolink;
+
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
+
+/// 在消费方 crate 根调用一次：`qexed_doc::force_link!();`
+///
+/// 展开时以**调用方**的 `CARGO_MANIFEST_DIR` 为起点定位其 workspace，用
+/// `cargo metadata` 找出其中所有 `register_doc_config!` 的类型，直接生成
+/// `#[used]` + `link_section` 的静态初始化锚点源码（与 `inventory` 同一套机制），
+/// 把对应配置 crate 的目标文件拉进最终二进制。
+///
+/// 因此消费方**不需要** `build.rs`、不需要 `include!`、不需要 `OUT_DIR`，
+/// 只要这一行宏调用即可；同时生成的 `include_str!` 让 rustc 跟踪所有工作区源文件，
+/// 新增/修改注册项会自动触发重新展开。
+#[cfg(feature = "autolink")]
+#[proc_macro]
+pub fn force_link(_input: TokenStream) -> TokenStream {
+    let caller_manifest_dir = match std::env::var("CARGO_MANIFEST_DIR") {
+        Ok(dir) => dir,
+        Err(_) => return quote! { compile_error!("force_link!: 未找到 CARGO_MANIFEST_DIR"); }.into(),
+    };
+    let ws = match autolink::workspace_root_of(&std::path::Path::new(&caller_manifest_dir).join("Cargo.toml")) {
+        Some(root) => root,
+        None => return quote! { compile_error!("force_link!: 无法确定调用方 workspace 根目录"); }.into(),
+    };
+
+    let mut code = autolink::generate_force_link(&ws);
+    // 让 rustc 的 dep-info 跟踪这些文件，源码变化即触发本宏重新展开。
+    for file in autolink::watch_files(&ws) {
+        let lit = format!("{:?}", file.to_string_lossy().as_ref());
+        code.push_str(&format!("const _: &str = include_str!({lit});\n"));
+    }
+
+    match code.parse::<proc_macro2::TokenStream>() {
+        Ok(tokens) => tokens.into(),
+        Err(e) => {
+            let msg = format!("force_link!: 锚点源码解析失败: {e}");
+            quote! { compile_error!(#msg); }.into()
+        }
+    }
+}
 
 #[proc_macro_derive(Doc)]
 pub fn derive_doc(input: TokenStream) -> TokenStream {

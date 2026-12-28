@@ -1,15 +1,30 @@
 [package]
 name = "qexed_doc_macros"
-version = "0.1.0"
+version = "1.0.0"
+authors.workspace = true
 edition = "2024"
+description = "Procedural macros for qexed_doc: Doc / DocValue derives and force_link! auto-link anchor generator."
+documentation = "https://docs.rs/qexed_doc_macros"
+readme = "Readme.md"
+repository.workspace = true
+license.workspace = true
+keywords = ["proc-macro", "derive", "documentation", "config", "inventory"]
+categories = ["development-tools::procedural-macro-helpers"]
 
 [lib]
 proc-macro = true
 
+[features]
+# 默认启用：force_link! 过程宏及其 cargo_metadata 扫描依赖。
+# 禁用后仅编译 Doc / DocValue 派生宏，不引入 cargo_metadata。
+default = ["autolink"]
+autolink = ["dep:cargo_metadata"]
+
 [dependencies]
-proc-macro2 = { workspace = true }
-quote = { workspace = true }
+proc-macro2.workspace = true
+quote.workspace = true
 syn = { workspace = true, features = ["full"] }
+cargo_metadata = { workspace = true, optional = true }
 
 [lints]
 workspace = true
