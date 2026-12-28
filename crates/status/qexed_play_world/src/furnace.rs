@@ -106,6 +106,42 @@ const RECIPE_DEFS: &[RecipeDef] = &[
     smelting("minecraft:cod", "minecraft:cooked_cod", 1),
     smelting("minecraft:salmon", "minecraft:cooked_salmon", 1),
     smelting("minecraft:rabbit", "minecraft:cooked_rabbit", 1),
+    smelting("minecraft:potato", "minecraft:baked_potato", 1),
+    smelting("minecraft:kelp", "minecraft:dried_kelp", 1),
+    smelting("minecraft:pale_oak_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_oak_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_spruce_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_birch_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_jungle_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_acacia_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_dark_oak_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_mangrove_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_cherry_log", "minecraft:charcoal", 1),
+    smelting("minecraft:stripped_pale_oak_log", "minecraft:charcoal", 1),
+    smelting("minecraft:diamond_ore", "minecraft:diamond", 1),
+    smelting("minecraft:deepslate_diamond_ore", "minecraft:diamond", 1),
+    smelting("minecraft:emerald_ore", "minecraft:emerald", 1),
+    smelting("minecraft:deepslate_emerald_ore", "minecraft:emerald", 1),
+    smelting("minecraft:lapis_ore", "minecraft:lapis_lazuli", 1),
+    smelting("minecraft:deepslate_lapis_ore", "minecraft:lapis_lazuli", 1),
+    smelting("minecraft:redstone_ore", "minecraft:redstone", 1),
+    smelting("minecraft:deepslate_redstone_ore", "minecraft:redstone", 1),
+    smelting("minecraft:nether_gold_ore", "minecraft:gold_ingot", 1),
+    smelting("minecraft:nether_quartz_ore", "minecraft:quartz", 1),
+    smelting("minecraft:ancient_debris", "minecraft:netherite_scrap", 1),
+    smelting("minecraft:stone", "minecraft:smooth_stone", 1),
+    smelting("minecraft:sandstone", "minecraft:smooth_sandstone", 1),
+    smelting("minecraft:red_sandstone", "minecraft:smooth_red_sandstone", 1),
+    smelting("minecraft:stone_bricks", "minecraft:cracked_stone_bricks", 1),
+    smelting("minecraft:nether_bricks", "minecraft:cracked_nether_bricks", 1),
+    smelting("minecraft:basalt", "minecraft:smooth_basalt", 1),
+    smelting("minecraft:clay", "minecraft:terracotta", 1),
+    smelting("minecraft:clay_ball", "minecraft:brick", 1),
+    smelting("minecraft:netherrack", "minecraft:nether_brick", 1),
+    smelting("minecraft:wet_sponge", "minecraft:sponge", 1),
+    smelting("minecraft:mud", "minecraft:clay", 1),
+    smelting("minecraft:cactus", "minecraft:green_dye", 1),
+    smelting("minecraft:chorus_fruit", "minecraft:popped_chorus_fruit", 1),
 ];
 
 #[derive(Debug, Clone)]
@@ -401,7 +437,7 @@ mod tests {
     #[test]
     fn all_furnace_recipes_resolve_against_779_registry() {
         let registry = Registry::get();
-        assert!(furnace_registry().recipes.len() >= 25);
+        assert!(furnace_registry().recipes.len() >= 65);
         for def in RECIPE_DEFS {
             assert!(registry.item_id(def.input).is_some(), "unknown input {}", def.input);
             assert!(registry.item_id(def.output).is_some(), "unknown output {}", def.output);

@@ -63,6 +63,7 @@ use crate::crafting::{
     table_slot_to_inventory,
 };
 use crate::dimension::{self, OVERWORLD};
+use crate::durability;
 use crate::food;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
@@ -2692,6 +2693,7 @@ impl PlayWorld {
     ) -> BreakOutcome {
         let dimension = session.dimension.clone();
         let mut block_break_event = None;
+        let mut tool_worn = false;
         if self
             .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
             .is_some()
@@ -2701,6 +2703,13 @@ impl PlayWorld {
                 block_update_payload((x, y, z), AIR_STATE_ID as u32),
             ));
             block_break_event = self.block_break_event(uuid, session, x, y, z, state_id);
+            tool_worn = durability::wear_selected_tool(self.registry, session);
+        }
+        if tool_worn {
+            out.push((
+                PACKET_CONTAINER_SET_CONTENT,
+                container_set_content_payload(&session.inventory.slots),
+            ));
         }
         let default_drop_item = if session.game_mode.is_survival_like() {
             drop_item_for_block_state(self.registry, state_id)
@@ -4155,6 +4164,18 @@ impl PlayWorld {
             }
         }
         frames.extend(self.handle_npc_interact_for(uuid, entity_id, "attack"));
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get_mut(uuid)
+                && entity_id > 0
+                && durability::wear_selected_tool(self.registry, session)
+            {
+                frames.push((
+                    PACKET_CONTAINER_SET_CONTENT,
+                    container_set_content_payload(&session.inventory.slots),
+                ));
+            }
+        }
         frames
     }
 
@@ -6384,6 +6405,84 @@ message = "正在跳转"
         let air = u32::from(AIR_STATE_ID);
         assert!(world.set_block_in(OVERWORLD, 8, 64, 8, air).is_some());
         assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_none());
+    }
+
+    #[test]
+    fn tool_wear_on_mining_and_attack_breaks_at_durability_limit() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(609);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let pickaxe = registry
+            .item_id("minecraft:diamond_pickaxe")
+            .expect("diamond pickaxe");
+        let dirt_state = registry.block_state_id("minecraft:dirt").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(pickaxe, 1));
+        }
+
+        world.set_block_in(OVERWORLD, 8, 64, 8, dirt_state);
+        let mut frames = Vec::new();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            let _ = world.apply_break(&alice, session, 8, 64, 8, dirt_state, &mut frames);
+            assert_eq!(
+                session
+                    .inventory
+                    .get(session.inventory.selected_index())
+                    .damage,
+                Some(1)
+            );
+        }
+        assert!(
+            frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_CONTAINER_SET_CONTENT)
+        );
+
+        // 达到耐久上限后工具损坏并从槽位移除。
+        world.set_block_in(OVERWORLD, 8, 64, 8, dirt_state);
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            let slot = session.inventory.selected_index();
+            let mut stack = session.inventory.get(slot);
+            stack.damage = Some(1560);
+            session.inventory.set(slot, stack);
+            let mut frames = Vec::new();
+            let _ = world.apply_break(&alice, session, 8, 64, 8, dirt_state, &mut frames);
+            assert!(session.inventory.get(slot).is_empty());
+        }
+
+        // 攻击实体同样消耗主手工具耐久。
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(pickaxe, 1));
+        }
+        let mut body = Vec::new();
+        write_varint(&mut body, 99);
+        let reply = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &body));
+        assert!(
+            reply
+                .iter()
+                .any(|(name, _)| *name == PACKET_CONTAINER_SET_CONTENT)
+        );
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot
+                .inventory
+                .get(snapshot.inventory.selected_index())
+                .damage,
+            Some(1)
+        );
     }
 
     #[test]

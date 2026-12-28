@@ -235,7 +235,7 @@ fn furnace_ticks_200_ticks_consumes_fuel_and_produces_output() {
 
     // 无燃料/不可熔炼输入：不推进
     let mut idle = FurnaceState {
-        input: ItemStack::new(id(r, "minecraft:stone"), 1),
+        input: ItemStack::new(id(r, "minecraft:dirt"), 1),
         fuel: ItemStack::new(id(r, "minecraft:coal"), 1),
         ..FurnaceState::default()
     };

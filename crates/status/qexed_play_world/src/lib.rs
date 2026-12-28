@@ -15,6 +15,7 @@ pub mod commands;
 pub mod containers;
 pub mod crafting;
 pub mod dimension;
+pub mod durability;
 pub mod external_bridge;
 pub mod food;
 pub mod furnace;
