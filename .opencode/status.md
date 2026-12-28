@@ -366,3 +366,13 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - 本地提交（未推送前已 push origin 并在 PR #54）：13ca04b94 T3 JVM桥MVP、0cd7a6355 T2-B增强、7add37ab0 RPG P0-3/4/5、7b5c6e7df 区块写放大优化、d27487b2c 清零 rustc 警告、66530a448 CI零警告门禁、e82c0d3cb 文档。
 - PR #54（https://github.com/qexed/qexed/pull/54）CI 3 job（no-println/clippy/cargo build 零警告）运行中，通过后合并并设置 r1 分支保护要求三检查。
 - 下一波 3 条工作流已启动（文件所有权互不重叠，均用 workbuddy/hy4.1-flash#xhigh）：W-E（ses_d46b50be5ffesNeFhYEyVAhjl3）qexed_bukkit_host + B1≥8/12真实jar门禁；W-F（ses_d46b4e56dffe65FQbplKe3y6pS）rpg1 首批5插件等价进程插件 `plugins/rpg1-compat/`；W-G（ses_d46b4bf09ffejBK1AZtOfDZNPs）合成/熔炉/方块实体 NBT 往返。
+
+## 2026-12-28 10:30 批处理完成：PR #55（W-E/W-F/W-G + 编解码统一）
+- 清理并提交 4 个代码提交（已推 origin/r1，PR #55 https://github.com/qexed/qexed/pull/55）：
+  1. 73676c92a `feat: add crafting, furnace and block entity persistence with 779 packets`（W-G：补全遗漏的 lib.rs 导出、绝对坐标统一、测试夹具、take_result 重算；`container_set_content_window_payload` 与 `container_set_content_payload` 合并）
+  2. 9f717ce17 `feat: add T3 bukkit host bridge plugin with real-jar B1 gate`（W-E：qexed_bukkit_host + b1_gate；qexed_hand/src/main.rs 曾被误删已恢复）
+  3. 036182b69 `refactor: centralize wire codecs on qexed_packet`（qexed_packet 扩展/边界加固 + network/play/configuration/translate/play_world 去重；qexed_translate 新增 qexed_packet 依赖边；Cargo.lock 已更新）
+  4. 1728d386d `feat: add rpg1-compat process plugin for first-batch RPG behaviors`（W-F：plugins/rpg1-compat 首批 5 插件等价实现）
+- 验证：本机 `cargo check --workspace --all-targets` 0 error/0 warning；本机 49 套件全绿（qexed_packet 3+8、network 3+15+4+9+7+3、play 5+2、configuration 6+2、translate 14+9+5+4+6+7+5+8+9+21+11、hand 2+2+20、play_world 55+3+2+5+3+3+2、protocol 610 等）；Docker（`--cpus 3`、`qexed_r1_docker_target`、`--locked`）`cargo test -p qexed_packet -p qexed_network -p qexed_play -p qexed_configuration -p qexed_translate -p qexed_play_world -p qexed_bukkit_host` 全绿、clippy `-D clippy::disallowed_macros` 0 error；`qexed_bukkit_host` 10+2；`plugins/rpg1-compat` 26+2+6（本机）；`plugins/bukkit-bridge` `b1_gate` 0/12 VERIFIED（B1 门禁未达，如实记录为缺口）。
+- 说明：Docker 容器内 `cargo check` 出现若干 `unused dependency` manifest 警告（crates 未改动，容器 cargo 版本较新），非本次引入；CI 以 windows-latest 零警告门禁为准。
+- 注：rpg1-compat 为独立 workspace（plugins/rpg1-compat），不进根 workspace；`plugins/bukkit-bridge/tests/b1_gate.rs` 属 bukkit-bridge 独立 workspace。

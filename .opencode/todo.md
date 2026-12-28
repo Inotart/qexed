@@ -382,8 +382,9 @@
 - [x] S33.2.2: 单测（qexed_plugin_api 2、qexed_play_world host_tests 新增攻击/破坏/死亡/后续动作；v4-compat 16 lib/3 wasm）+ 本机 `cargo check --workspace --all-targets` / clippy 0 error；**Docker 验收通过**：`cargo test -p qexed_plugin_api -p qexed_play_world --locked` exit 0（qexed_plugin_api 2 passed、qexed_play_world 各套件通过，独立 volume/`--cpus 4`，未触碰 5 服/桌面）；PR 待创建合并
 ### T33.3: RPG 后续批次（P0-2..5 与插件实现） | status: in_progress
 - [x] S33.3.1a: `MiningSpeed`/`BlockDrops` 宿主挂接（PR #50 已合并）
-- [ ] S33.3.1b: 实体/玩家命名空间 KV + 属性模型（PDC 等价）、物品扩展数据 + 真实 Title/ActionBar、通用双向 custom_payload（pyrpc `floodgate:netease`）
+- [x] S33.3.1b: 实体/玩家命名空间 KV + 属性模型（PDC 等价）、物品扩展数据 + 真实 Title/ActionBar、通用双向 custom_payload（pyrpc `floodgate:netease`）——PR #54 已合并（`ExternalEvent/ExternalAction` KV/Attributes/TitleFull/ActionBar/CustomPayload/GiveItem 扩展字段；Docker 全绿）
 - [ ] S33.3.2: 按 `rpg-first-batch-port-spec.md` 实现 rpg1 首批 5 插件等价能力；P1–P3 实体 AI/药水/展示实体与各 rpg1 插件
+- [x] S33.3.3: `plugins/rpg1-compat/` 进程插件首批 5 插件等价实现（entity_level/entity_model/hudinfo/level_stats/nameplate + pyrpc 通道 + KV/配置解析；单元 26 + bin 2 + 集成 6 passed；PR #55）
 
 ## M34: T1 原生动态库插件运行时（runtime = "native"） | status: completed
 ### T34.1: T1 版本化 Native ABI、Loader 与示例/测试 | status: completed
@@ -399,13 +400,16 @@
 - [x] S35.2.1: T1 原生 cdylib 插件运行时（PR #49 已合并，设计 §34 + readme 已更新）
 - [x] S35.2.2: T2 WASM 运行时评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：先统一 v4-compat 进程桥增强 + fuel/epoch/能力门禁/EventBatch v2/批量 outbox；门禁触发才做 MIT 宿主 qexed_wasm_core 直载 wasmtime）；T4 脚本/自定义注册表/资源包合并路线已列后续
 - [x] S35.2.3: T3 方案评估完成（`.opencode/docs/t2-t3-plugin-runtime-plan.md`：外部子进程 JVM 桥为主 + Rust 等价底座 + Paper 回滚兜底；不做同进程 JNI、不兼容 NMS；B1→B2→B3 分批验收 SI-1；待用户决策 U1/U2 后于 M40 立项实现）
+- [x] S35.2.4: T3 JVM 桥 MVP 宿主插件 `qexed_bukkit_host`（opt-in；零 JNI/GPL 依赖；配置/协议/进程管理；10+2 passed）+ 真实 jar 门禁 `plugins/bukkit-bridge/tests/b1_gate.rs`（如实报告 0/12 VERIFIED、3 DEGRADED、9 INCOMPATIBLE；缺口：FileConfiguration/Gson/Adventure Component/Netty AttributeKey/ServicesManager/SpawnCategory/TabExecutor；PR #55）
 ### T35.3: 原版玩法与引擎完整度（对标 Paper/Pumpkin） | status: pending
 - [ ] S35.3.1: 生存核心（合成/熔炉/附魔/铁砧/酿造/食物/药水/经验/耐久/物品组件与 NBT、方块实体/容器/箱子/漏斗/告示牌、掉落物/经验球、红石/流体/随机刻/区块 tick、世界生成/结构/维度、床/难度/PVP/世界边界）
 - [ ] S35.3.2: 实体/生物系统（自然生成、AI/寻路/战斗/掉落/受伤死亡/投射物/载具、受管实体与自定义实体统一、插件事件/查询完整挂接）
 - [ ] S35.3.3: 服务端规则与管理（权限/OP、白名单/封禁、命令覆盖、聊天/队伍/跨服、世界保护/领地、备份/监控/RCON/自动恢复）
+- [x] S35.3.4: 原版生存第一批（PR #55）：`CraftingGrid` 2×2/3×3 shaped/shapeless 配方与 PlayWorld 合成点击/回滚；`FurnaceState` 200 tick 熔炼/燃料/进度/熔炉窗口/`container_set_data`；`BlockEntity`（chest/barrel/sign/furnace 等）Anvil `block_entities` NBT 与 `.mca` 持久化、779 `block_entity_data`/`level_chunk_with_light` `blockEntitiesData`（绝对坐标、`OptionalNbt` 0/0x0a）；`GameplayHooks`；`qexed_play_world` 55+3+2+5+3+3+2 tests passed
 ### T35.4: 网络/协议/客户端兼容与性能对标 | status: pending
 - [ ] S35.4.1: 54 协议投影补齐（含 ≤763 旧协议实体/世界/容器/物品投影）、ViaVersion/ViaVelocity、Geyser/基岩与 floodgate:netease 通道、资源包/自定义注册表同步
 - [ ] S35.4.2: 性能与基准（M32 P0 落地：区块/实体流送、空间索引、调度/批量、零拷贝 ABI、红石/网络基准；对标 Folia/Paper 区域化多线程；10k 实体/100k 熔炉/区块流送/连接压测；看门狗/预算/诊断）
 ### T35.5: 质量、测试与交付体系 | status: pending
 - [ ] S35.5.1: workspace 测试/CI（Windows/Linux/Docker）与跨平台修复；基准阈值回归；模糊/压力/并发/回放/回滚；文档/迁移/发布流程；兼容矩阵与限额声明
-- [ ] S35.5.2: GitHub Actions 增加 `RUSTFLAGS="-D warnings"` 的 `cargo build --all-targets` 零警告门禁（根 workspace + v4-compat），清零存量警告并启用 r1 分支保护要求检查通过后才可合并 PR
+- [x] S35.5.2: GitHub Actions 增加 `RUSTFLAGS="-D warnings"` 的 `cargo build --all-targets` 零警告门禁（根 workspace + v4-compat），清零存量警告并启用 r1 分支保护要求检查通过后才可合并 PR
+- [x] S35.5.3: 线编解码统一到 `qexed_packet`（PR #55）：`PacketWriter` 泛化 `&mut (dyn BufMut + Send)`、`codec::string::write_str`、`codec::nbt::{write_named_tag,write_nbt_string}`、`Position::{packed,unpack}`、整型/浮点/UUID/NBT/VarInt 截断与溢出边界检查（返回 `IncompletePacket` 而非 panic）；删除 `qexed_network`/`qexed_play`/`qexed_configuration`/`qexed_translate`/`qexed_play_world` 手写 VarInt/大端/NBT 编解码；Docker 49 套件 + clippy 0 error

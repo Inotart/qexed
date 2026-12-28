@@ -426,3 +426,9 @@
 
 ## 上下文检查点 #23（2026-12-27 23:15）
 - 用户禁止 `deepseek v4 pro`（Expert-Worker）；已取消其会话，改用 `workbuddy/global:hy4.1-flash#xhigh` 显式模型重启 4 条工作流（W-A/W-B/W-C/W-D）。免费层（OpenCode Free + WorkBuddy 免费池）此前耗尽，后续继续按免费优先策略尝试，但绝不使用 deepseek v4 pro。
+
+## 上下文检查点 #24（2026-12-28 10:30）
+- 用户指出重复实现问题后完成系统性清理：`qexed_packet` 作为唯一线编解码原语（PacketWriter 支持任意 BufMut+Send、write_str/write_named_tag/Position::packed、截断/溢出边界返回错误而非 panic）；`qexed_network`/`qexed_play`/`qexed_configuration`/`qexed_translate`/`qexed_play_world` 全部委托；`qexed_play_world` 组件 NBT 改用 `Tag`/`write_named_tag`；发现并修复 `block_entities::write_optional_nbt` 线格式错误（改为 `OptionalNbt` 0/0x0a 匿名 NBT，与 qexed_translate 投影口径一致）。
+- 同时收尾 3 条此前并行工作流（W-E bukkit host + b1_gate；W-F rpg1-compat 进程插件；W-G 合成/熔炉/方块实体）并合并为 4 个代码提交（73676c92a / 9f717ce17 / 036182b69 / 1728d386d），PR #55 已创建；本机 + Docker 验证全绿（49 套件），`b1_gate` 如实 0/12 VERIFIED。
+- 未追踪/环境：`crates/status/qexed_hand/src/main.rs` 曾被误删（已 checkout 恢复）；容器 cargo 对未改动 crates 报 unused dependency manifest 警告（环境差异，非回归）。
+- 下一步：等待 PR #55 CI → 合并；继续 M35 P1（原版生存纵深：附魔/铁砧/酿造/药水/掉落物实体/红石/流体/随机刻；T3 B1 API 补齐 Gson/Adventure/FileConfiguration/Netty AttributeKey/ServicesManager；T2-B 进程桥 enhance 与 nbt/实体组件后续批次）。
