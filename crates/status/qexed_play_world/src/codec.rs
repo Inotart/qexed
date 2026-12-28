@@ -3,7 +3,13 @@
 //! 所有布局均依据官方映射 `joined-26.4.1.jar` 的 `STREAM_CODEC` 反编译结果，
 //! 仅用于构造权威 779 基准帧；经 `qexed_translate` 自动投影到旧协议客户端。
 
+use std::sync::Arc;
+
 use bytes::BytesMut;
+use qexed_nbt::Tag;
+use qexed_packet::codec::nbt::{write_named_tag, write_nbt_string as write_nbt_bytes};
+use qexed_packet::net_types::{Position, VarInt, VarLong};
+use qexed_packet::{PacketCodec as _, PacketReader, PacketWriter};
 
 use crate::registry::{AIR_STATE_ID, Registry};
 
@@ -18,6 +24,7 @@ pub const PACKET_BLOCK_UPDATE: &str = "minecraft:block_update";
 pub const PACKET_CHUNK_BATCH_FINISHED: &str = "minecraft:chunk_batch_finished";
 pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
 pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
+pub const PACKET_CONTAINER_SET_DATA: &str = "minecraft:container_set_data";
 pub const PACKET_CONTAINER_SET_SLOT: &str = "minecraft:container_set_slot";
 pub const PACKET_CUSTOM_PAYLOAD: &str = "minecraft:custom_payload";
 pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
@@ -77,53 +84,31 @@ pub const SERVERBOUND_SET_CREATIVE_MODE_SLOT: i32 = 57;
 pub const SERVERBOUND_USE_ITEM_ON: i32 = 66;
 pub const SERVERBOUND_USE_ITEM: i32 = 67;
 
+/// VarInt（LEB128）编码；委托 `qexed_packet::codec::var::VarInt`。
 pub fn write_varint(out: &mut Vec<u8>, value: i32) {
-    let mut value = value as u32;
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
+    let _ = VarInt(value).serialize(&mut PacketWriter::new(out));
 }
 
+/// VarInt（LEB128）解码；委托 `qexed_packet::codec::var::VarInt`。
 pub fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<i32> {
-    let mut value: u32 = 0;
-    for i in 0..5 {
-        let b = *bytes.get(*pos)?;
-        *pos += 1;
-        value |= ((b & 0x7f) as u32) << (i * 7);
-        if b & 0x80 == 0 {
-            return Some(value as i32);
-        }
-    }
-    None
+    let mut rest = bytes.get(*pos..)?;
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    let value = reader.deserialize::<VarInt>().ok()?;
+    *pos += before - rest.len();
+    Some(value.0)
 }
 
-/// VarLong（64 位 LEB128，最多 10 字节）。
+/// VarLong（64 位 LEB128，最多 10 字节）；委托 `qexed_packet::codec::var::VarLong`。
 pub fn write_varlong(out: &mut Vec<u8>, value: i64) {
-    let mut value = value as u64;
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
+    let _ = VarLong(value).serialize(&mut PacketWriter::new(out));
 }
 
+/// 协议 UTF-8 字符串（VarInt 字节长度 + 内容）；长度前缀委托 `VarInt`。
 pub fn write_string(out: &mut Vec<u8>, text: &str) {
-    write_varint(out, text.len() as i32);
-    out.extend_from_slice(text.as_bytes());
+    let mut writer = PacketWriter::new(out);
+    let _ = VarInt(text.len() as i32).serialize(&mut writer);
+    writer.buf.put_slice(text.as_bytes());
 }
 
 /// 779 `ClientboundKeepAlivePacket`：8 字节大端 long id。
@@ -147,65 +132,65 @@ pub fn player_info_latency_payload(uuid: &[u8; 16], username: &str, latency_ms: 
     out
 }
 
-/// `BlockPos.asLong()`：`x << 38 | y << 0 | z << 12`（26+12+26 位打包）。
+/// `BlockPos.asLong()`：`x << 38 | y << 0 | z << 12`（26+12+26 位打包）；委托 `qexed_packet` `Position::packed`。
 pub fn pack_block_pos(x: i32, y: i32, z: i32) -> i64 {
-    let px = (x as u64) & ((1u64 << 26) - 1);
-    let py = (y as u64) & ((1u64 << 12) - 1);
-    let pz = (z as u64) & ((1u64 << 26) - 1);
-    ((px << 38) | (pz << 12) | py) as i64
+    Position { x, y, z }.packed()
 }
 
+/// `BlockPos.of(long)`；委托 `qexed_packet` `Position::unpack`。
 pub fn unpack_block_pos(packed: i64) -> (i32, i32, i32) {
-    let raw = packed as u64;
-    let x = ((raw >> 38) & ((1u64 << 26) - 1)) as i64;
-    let y = (raw & ((1u64 << 12) - 1)) as i64;
-    let z = ((raw >> 12) & ((1u64 << 26) - 1)) as i64;
-    let sign_extend = |v: i64, bits: u32| -> i32 {
-        let shift = 64 - bits;
-        ((v << shift) >> shift) as i32
-    };
-    (sign_extend(x, 26), sign_extend(y, 12), sign_extend(z, 26))
+    let position = Position::unpack(packed);
+    (position.x, position.y, position.z)
 }
 
+/// 大端 i64；委托 `qexed_packet::codec::int`。
 pub fn read_i64_be(bytes: &[u8], pos: &mut usize) -> Option<i64> {
-    let slice = bytes.get(*pos..*pos + 8)?;
-    *pos += 8;
-    Some(i64::from_be_bytes(slice.try_into().ok()?))
+    read_with(bytes, pos, i64::deserialize)
 }
 
+/// 单个字节；委托 `qexed_packet::codec::int`。
 pub fn read_u8(bytes: &[u8], pos: &mut usize) -> Option<u8> {
-    let b = *bytes.get(*pos)?;
-    *pos += 1;
-    Some(b)
+    read_with(bytes, pos, u8::deserialize)
 }
 
+/// 大端 i16；委托 `qexed_packet::codec::int`。
 pub fn read_i16_be(bytes: &[u8], pos: &mut usize) -> Option<i16> {
-    let slice = bytes.get(*pos..*pos + 2)?;
-    *pos += 2;
-    Some(i16::from_be_bytes(slice.try_into().ok()?))
+    read_with(bytes, pos, i16::deserialize)
 }
 
+/// 协议 UTF-8 字符串；委托 `qexed_packet::codec::string`。
 pub fn read_string(bytes: &[u8], pos: &mut usize) -> Option<String> {
-    let len = read_varint(bytes, pos)?;
-    if len < 0 || len > 32767 * 4 {
-        return None;
-    }
-    let end = pos.checked_add(len as usize)?;
-    let slice = bytes.get(*pos..end)?;
-    *pos = end;
-    Some(String::from_utf8_lossy(slice).into_owned())
+    let mut rest = bytes.get(*pos..)?;
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    let value = reader.deserialize::<String>().ok()?;
+    *pos += before - rest.len();
+    Some(value)
 }
 
+/// 大端 f32；委托 `qexed_packet::codec::float`。
 pub fn read_f32_be(bytes: &[u8], pos: &mut usize) -> Option<f32> {
-    let slice = bytes.get(*pos..*pos + 4)?;
-    *pos += 4;
-    Some(f32::from_bits(u32::from_be_bytes(slice.try_into().ok()?)))
+    read_with(bytes, pos, f32::deserialize)
 }
 
+/// 大端 f64；委托 `qexed_packet::codec::float`。
 pub fn read_f64_be(bytes: &[u8], pos: &mut usize) -> Option<f64> {
-    let slice = bytes.get(*pos..*pos + 8)?;
-    *pos += 8;
-    Some(f64::from_bits(u64::from_be_bytes(slice.try_into().ok()?)))
+    read_with(bytes, pos, f64::deserialize)
+}
+
+/// 用 `qexed_packet::PacketCodec::deserialize` 从 `bytes[*pos..]` 读取一个值并推进 `pos`。
+fn read_with<T: Default>(
+    bytes: &[u8],
+    pos: &mut usize,
+    deserialize: fn(&mut T, &mut PacketReader<'_>) -> Result<(), qexed_packet::error::PacketError>,
+) -> Option<T> {
+    let mut rest = bytes.get(*pos..)?;
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    let mut value = T::default();
+    deserialize(&mut value, &mut reader).ok()?;
+    *pos += before - rest.len();
+    Some(value)
 }
 
 /// `ChunkPos.pack(x, z)`：`(x & 0xFFFFFFFF) | ((z & 0xFFFFFFFF) << 32)`。
@@ -408,13 +393,10 @@ pub fn set_health_payload_values(health: f32, food: i32, saturation: f32) -> Vec
 
 /// 26.4.1 网络组件 NBT：`Component.literal(text)` 编码为无根名 TAG_String
 /// （`08 + u16 BE 字节长度 + UTF-8`），与官方 `ComponentSerialization.TRUSTED_STREAM_CODEC` 一致。
+/// 字面量文本组件：匿名根 `TAG_String`；委托 `qexed_packet` `Tag` 序列化。
 pub fn component_literal(text: &str) -> Vec<u8> {
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize);
-    let mut out = Vec::with_capacity(3 + len);
-    out.push(0x08); // TAG_String
-    out.extend_from_slice(&(len as u16).to_be_bytes());
-    out.extend_from_slice(&bytes[..len]);
+    let mut out = Vec::with_capacity(3 + text.len());
+    let _ = Tag::String(Arc::from(text)).serialize(&mut PacketWriter::new(&mut out));
     out
 }
 
@@ -682,6 +664,24 @@ pub fn read_item_stack(bytes: &[u8], pos: &mut usize) -> Option<(u32, i32)> {
     Some((item_id as u32, count))
 }
 
+/// `ClientboundContainerSetContentPacket`：任意窗口 ID 与 46/39 槽列表。
+pub fn container_set_content_window_payload(
+    window_id: i32,
+    state_id: i32,
+    slots: &[crate::player::ItemStack],
+    carried: &crate::player::ItemStack,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + slots.len() * 4);
+    write_varint(&mut out, window_id);
+    write_varint(&mut out, state_id);
+    write_varint(&mut out, slots.len() as i32);
+    for stack in slots {
+        write_item_stack_with_components(&mut out, stack);
+    }
+    write_item_stack_with_components(&mut out, carried);
+    out
+}
+
 /// `ClientboundContainerSetContentPacket`：按官方 `InventoryMenu` 46 槽顺序编码
 /// （0 合成结果、1..4 合成格、5..8 护甲、9..35 主背包、36..44 快捷栏、45 副手）。
 /// 入参 `slots` 为 36 格玩家背包（0..8 快捷栏、9..35 主背包）。
@@ -694,15 +694,7 @@ pub fn container_set_content_payload(slots: &[crate::player::ItemStack]) -> Vec<
     for i in 0..9 {
         menu[36 + i] = slots.get(i).cloned().unwrap_or_else(|| empty.clone());
     }
-    let mut out = Vec::with_capacity(16 + 46 * 4);
-    write_varint(&mut out, 0); // containerId = inventory
-    write_varint(&mut out, 0); // stateId
-    write_varint(&mut out, 46);
-    for stack in &menu {
-        write_item_stack_with_components(&mut out, stack);
-    }
-    write_item_stack_with_components(&mut out, &empty); // carriedItem = empty
-    out
+    container_set_content_window_payload(0, 0, &menu, &empty)
 }
 
 /// `ClientboundContainerSetSlotPacket`：containerId VarInt + stateId VarInt + slot i16 BE + ItemStack。
@@ -787,6 +779,8 @@ pub struct ChunkPacketInput<'a> {
     pub heightmaps: &'a [(usize, &'a [i64])],
     /// 用于统计每 section 的 `fluidCount`（旧版由 `has_fluid` 计算，不能恒为 0）。
     pub registry: &'a Registry,
+    /// 该区块的方块实体（`blockEntitiesData` 段；空切片时保持 `0` 计数，与原版零回归）。
+    pub block_entities: &'a [crate::block_entities::BlockEntity],
 }
 
 pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
@@ -877,7 +871,9 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
     }
     write_varint(&mut chunk_data, sections_buf.len() as i32);
     chunk_data.extend_from_slice(&sections_buf);
-    write_varint(&mut chunk_data, 0); // blockEntitiesData count
+    chunk_data.extend_from_slice(&crate::block_entities::block_entities_chunk_payload(
+        input.block_entities,
+    ));
 
     let mut out = Vec::with_capacity(8 + chunk_data.len() + 6);
     out.extend_from_slice(&input.chunk_x.to_be_bytes());
@@ -896,23 +892,19 @@ pub fn split_inbound(frame: &BytesMut) -> Option<(i32, &[u8])> {
 
 // ── 26.4.1 菜单 / 实体 / BossBar / 跨服 载荷（均以官方 STREAM_CODEC 探针为基准）──
 
+/// NBT 字符串（u16 大端长度 + UTF-8 字节）；委托 `qexed_packet::codec::nbt`。
 fn write_nbt_string(out: &mut Vec<u8>, text: &str) {
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize);
-    out.extend_from_slice(&(len as u16).to_be_bytes());
-    out.extend_from_slice(&bytes[..len]);
+    let _ = write_nbt_bytes(out, text.as_bytes());
 }
 
+/// 命名字符串标签（类型 + 名 + 值）；委托 `qexed_packet::codec::nbt::write_named_tag`。
 fn write_nbt_tag_string(out: &mut Vec<u8>, name: &str, value: &str) {
-    out.push(0x08);
-    write_nbt_string(out, name);
-    write_nbt_string(out, value);
+    let _ = write_named_tag(out, name, &Tag::String(Arc::from(value)));
 }
 
+/// 命名字节标签（类型 + 名 + 值）；委托 `qexed_packet::codec::nbt::write_named_tag`。
 fn write_nbt_tag_byte(out: &mut Vec<u8>, name: &str, value: bool) {
-    out.push(0x01);
-    write_nbt_string(out, name);
-    out.push(u8::from(value));
+    let _ = write_named_tag(out, name, &Tag::Byte(i8::from(value)));
 }
 
 /// 把 JSON 文本组件（插件 `display_name`，如 `{"text":"入口","color":"gold","bold":true}`）
