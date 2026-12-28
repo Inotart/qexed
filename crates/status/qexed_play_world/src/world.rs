@@ -11,7 +11,9 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use qexed_sdk_core::CoreSdk;
+use qexed_sdk_core::{
+    BehaviorCtx, CommandBuffer, CoreCommand, CoreSdk, EntityState, RawId,
+};
 use uuid::Uuid;
 
 use crate::admin::ServerAdmin;
@@ -273,6 +275,8 @@ pub struct PlayWorld {
     active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_furnace_tick: AtomicU64,
+    /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_entity_tick: AtomicU64,
     /// 账号级管理数据（OP / 白名单 / 封禁）。
     admin: Mutex<ServerAdmin>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
@@ -450,6 +454,7 @@ impl PlayWorld {
             crafting_grids: Mutex::new(HashMap::new()),
             active_furnace: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
+            last_entity_tick: AtomicU64::new(u64::MAX),
             admin: Mutex::new(ServerAdmin::load(admin_dir, whitelist_enabled)),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
@@ -1244,6 +1249,118 @@ impl PlayWorld {
         frames
     }
 
+    /// 世界每 tick 推进已注册行为槽的受管实体（`CoreSdk::flat_behaviors` 批量 AI）：
+    /// 同一 tick 只推进一次；无行为注册（`flat.is_empty()`）时零开销跳过。
+    /// 行为对位置的修改转为 `teleport_entity`，`Damage`/`RemoveEntity`/`alive=false`
+    /// 使实体死亡并广播 `remove_entities`。
+    pub fn tick_entity_behaviors_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        let flat = self.core.flat_behaviors();
+        if flat.is_empty() {
+            return Vec::new();
+        }
+        if self.last_entity_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        type Group = (Vec<String>, Vec<EntityState>);
+        let mut grouped: HashMap<(String, RawId), Group> = HashMap::new();
+        {
+            let entities = self.entities.lock().unwrap_or_else(|e| e.into_inner());
+            for record in entities.values() {
+                let Some(type_id) = self.registry.entity_type_id(&record.entity_type) else {
+                    continue;
+                };
+                let Ok(type_id) = u32::try_from(type_id) else {
+                    continue;
+                };
+                let raw = RawId::new(type_id);
+                let entry = grouped
+                    .entry((record.dimension.clone(), raw))
+                    .or_default();
+                entry.0.push(record.key.clone());
+                entry.1.push(EntityState {
+                    entity_id: record.entity_id as u32 as u64,
+                    type_raw_id: raw,
+                    pos: [record.x, record.y, record.z],
+                    yaw: record.yaw,
+                    pitch: record.pitch,
+                    alive: record.health > 0.0,
+                });
+            }
+        }
+        if grouped.is_empty() {
+            return Vec::new();
+        }
+        let mut out = ReplyFrames::new();
+        for ((dimension, raw_id), (keys, mut states)) in grouped {
+            let mut commands = CommandBuffer::with_capacity(16);
+            let mut ctx = BehaviorCtx::new(tick, &mut commands);
+            if !flat.dispatch_tick(raw_id, &mut ctx, &mut states) {
+                continue;
+            }
+            let mut damage: Vec<(u64, f32)> = Vec::new();
+            let mut removals: Vec<u64> = Vec::new();
+            commands.apply(|_, command| match command {
+                CoreCommand::Damage {
+                    entity_id, amount, ..
+                } => damage.push((entity_id, amount)),
+                CoreCommand::RemoveEntity { entity_id } => removals.push(entity_id),
+                _ => {}
+            });
+            let mut frames = ReplyFrames::new();
+            {
+                let mut entities = self.entities.lock().unwrap_or_else(|e| e.into_inner());
+                for (key, state) in keys.iter().zip(states.iter()) {
+                    let Some(record) = entities.get_mut(key) else {
+                        continue;
+                    };
+                    let entity_id = u64::from(record.entity_id as u32);
+                    let mut dead = !state.alive || removals.contains(&entity_id);
+                    if let Some((_, amount)) = damage.iter().find(|(id, _)| *id == entity_id) {
+                        record.health = (record.health - amount.max(0.0)).max(0.0);
+                        if record.health <= 0.0 {
+                            dead = true;
+                        }
+                    }
+                    if dead {
+                        if let Some(removed) = entities.remove(key) {
+                            frames.push((
+                                PACKET_REMOVE_ENTITIES,
+                                remove_entities_payload(&[removed.entity_id]),
+                            ));
+                        }
+                        continue;
+                    }
+                    if record.x != state.pos[0]
+                        || record.y != state.pos[1]
+                        || record.z != state.pos[2]
+                        || record.yaw != state.yaw
+                        || record.pitch != state.pitch
+                    {
+                        record.x = state.pos[0];
+                        record.y = state.pos[1];
+                        record.z = state.pos[2];
+                        record.yaw = state.yaw;
+                        record.pitch = state.pitch;
+                        frames.push((
+                            PACKET_TELEPORT_ENTITY,
+                            teleport_entity_payload(
+                                record.entity_id,
+                                record.x,
+                                record.y,
+                                record.z,
+                                record.yaw,
+                                record.pitch,
+                                true,
+                            ),
+                        ));
+                    }
+                }
+            }
+            self.deliver_frames_in_dimension(actor, &dimension, &frames, &mut out);
+        }
+        out
+    }
+
     /// 玩家合成网格快照（`table=false` 为背包 2×2，`true` 为工作台 3×3）。
     pub fn crafting_grid(&self, uuid: &Uuid, table: bool) -> CraftingGrid {
         let grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
@@ -1963,6 +2080,7 @@ impl PlayWorld {
     pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
         let mut frames = self.poll_ready_for(uuid);
         frames.extend(self.tick_furnaces_for(tick));
+        frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -5833,6 +5951,121 @@ message = "正在跳转"
             )
             .is_empty());
         external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn entity_behavior_tick_moves_damages_and_removes_managed_entities() {
+        struct TestBehavior;
+        impl qexed_sdk_core::Behavior for TestBehavior {
+            fn tick_batch(&self, ctx: &mut BehaviorCtx<'_>, entities: &mut [EntityState]) {
+                for (index, entity) in entities.iter_mut().enumerate() {
+                    if !entity.alive {
+                        continue;
+                    }
+                    entity.pos[0] += 1.0;
+                    entity.yaw = 45.0;
+                    if ctx.tick == 2 && index == 0 {
+                        ctx.commands.push(CoreCommand::Damage {
+                            entity_id: entity.entity_id,
+                            amount: 100.0,
+                            source_raw_id: entity.type_raw_id,
+                        });
+                    }
+                }
+            }
+        }
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let core = CoreSdk::new();
+        let world = PlayWorld::with_menus(core.clone(), 0, None, Menus::default());
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let data = ChunkData::from_nbt(&air_chunk_nbt(cx, cz), world.registry()).unwrap();
+                world
+                    .chunks
+                    .lock()
+                    .unwrap()
+                    .entry(OVERWORLD.to_string())
+                    .or_default()
+                    .insert((cx, cz), Arc::new(data));
+            }
+        }
+        let alice = Uuid::from_u128(503);
+        let bob = Uuid::from_u128(504);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+
+        let raw_id = RawId::new(
+            u32::try_from(
+                world
+                    .registry
+                    .entity_type_id("minecraft:zombie")
+                    .expect("zombie entity type"),
+            )
+            .expect("entity type id"),
+        );
+        let plugin = qexed_kernel::PluginId::new("test.ai");
+        core.register_behavior(
+            &plugin,
+            raw_id,
+            qexed_sdk_core::SlotKind::Tick,
+            qexed_sdk_core::BehaviorOp::Replace,
+            1000,
+            Arc::new(TestBehavior),
+        )
+        .expect("register behavior");
+        assert!(core.resolve_behaviors().diagnostics.is_empty());
+
+        for (key, x) in [("z1", 10.5), ("z2", 20.5)] {
+            world.apply_external_actions(
+                &alice,
+                vec![ExternalAction::EntityUpsert {
+                    key: key.to_string(),
+                    dimension: OVERWORLD.to_string(),
+                    entity_type: "minecraft:zombie".to_string(),
+                    x,
+                    y: 64.0,
+                    z: 8.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    display_name: String::new(),
+                    main_hand_event: String::new(),
+                    off_hand_event: String::new(),
+                    attack_event: String::new(),
+                }],
+            );
+        }
+
+        // tick=1：实体批量 AI 移动 +1 格，两玩家均收到 teleport_entity（同 tick 只推进一次）。
+        let alice_tick = world.on_tick_for(&alice, 1);
+        assert_eq!(frame_count(&alice_tick, PACKET_TELEPORT_ENTITY), 2);
+        let bob_tick = world.on_tick_for(&bob, 1);
+        assert_eq!(frame_count(&bob_tick, PACKET_TELEPORT_ENTITY), 2);
+        {
+            let entities = world.entities.lock().unwrap();
+            assert_eq!(entities["z1"].x, 11.5);
+            assert_eq!(entities["z2"].x, 21.5);
+            assert_eq!(entities["z1"].yaw, 45.0);
+        }
+
+        // tick=2：行为发 Damage 命令击杀其中一个实体并广播 remove_entities。
+        let killed = world.on_tick_for(&alice, 2);
+        assert_eq!(frame_count(&killed, PACKET_REMOVE_ENTITIES), 1);
+        assert_eq!(frame_count(&killed, PACKET_TELEPORT_ENTITY), 1);
+        let entities = world.entities.lock().unwrap();
+        assert_eq!(entities.len(), 1);
+        let survivor = entities.values().next().unwrap();
+        assert!(
+            survivor.x == 12.5 || survivor.x == 22.5,
+            "unexpected survivor x: {}",
+            survivor.x
+        );
+        drop(entities);
+
+        // 无新 tick 时不重复推进。
+        let repeated = world.on_tick_for(&alice, 2);
+        assert_eq!(frame_count(&repeated, PACKET_TELEPORT_ENTITY), 0);
+        assert_eq!(frame_count(&repeated, PACKET_REMOVE_ENTITIES), 0);
     }
 
     #[test]

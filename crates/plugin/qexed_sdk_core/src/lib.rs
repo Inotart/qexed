@@ -47,6 +47,7 @@ pub use server_command::{
     ServerCommand, ServerCommandHandler, ServerCommandInfo, ServerCommandRegistry,
     normalize_command_name,
 };
+pub use qexed_kernel::{DamageContext, EntityState, RawId};
 pub use qexed_protocol::{
     DEFAULT_PRIMARY_PROTOCOL, MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT, ServerVersion,
     VersionError, allowed_primary_protocols, game_version_of_protocol, is_supported_protocol,
