@@ -433,6 +433,7 @@ class Generator:
     def _load_data(self):
         p2vs = {}
         combos = defaultdict(list)
+        packet_ids = defaultdict(dict)
         for f in sorted(self.data_dir.glob("*.json"), key=lambda p: int(p.stem)):
             j = json.loads(f.read_text(encoding="utf-8"))
             pid = int(j["protocol_id"])
@@ -444,8 +445,10 @@ class Generator:
                         key = (it["name"], st, d)
                         if pid not in combos[key]:
                             combos[key].append(pid)
+                        packet_ids[key][pid] = int(it["protocol_id"])
         for k in combos:
             combos[k].sort()
+        self.packet_ids = {k: dict(v) for k, v in packet_ids.items()}
         self.p2vs = p2vs
         self.p_first = {p: self.axis_idx[vs[0]] for p, vs in p2vs.items()}
         self.p_last = {p: self.axis_idx[vs[-1]] for p, vs in p2vs.items()}
@@ -1607,6 +1610,91 @@ def build_all(gen):
     return structs_by_module, order
 
 
+def render_packet_docs(gen, structs_by_module, total_fields, partial_opaque):
+    """生成机器可读的协议数据包文档元数据（packet_docs.json）。"""
+    tier_count = Counter(gen.tiers.values())
+    packets = []
+    for module in sorted(structs_by_module):
+        for s in structs_by_module[module]:
+            for (stage, direction) in s.combos:
+                key = (s.packet_name, stage, direction)
+                protos = gen.combos[key]
+                combo_vidx = gen.combo_vidx[key]
+                fields = []
+                for dd in s.decls:
+                    stages = dd.get("stages") or []
+                    dirs = dd.get("dirs") or []
+                    if stages and stage not in stages:
+                        continue
+                    if dirs and direction not in dirs:
+                        continue
+                    lo = 0 if dd["start"] is None else dd["start"]
+                    hi = len(gen.axis) - 1 if dd["end"] is None else dd["end"]
+                    active = [vi for vi in combo_vidx if lo <= vi <= hi]
+                    if not active:
+                        continue
+                    fdoc = {
+                        "name": dd["name"],
+                        "ty": dd["ty"],
+                        "start": gen.axis_str[min(active)],
+                        "end": gen.axis_str[max(active)],
+                    }
+                    if dd.get("doc"):
+                        fdoc["doc"] = dd["doc"]
+                    fields.append(fdoc)
+                ids = []
+                for p in protos:
+                    pid = gen.packet_ids.get(key, {}).get(p)
+                    if pid is None:
+                        gen.errors.append(
+                            "文档生成缺少包 ID：%s %s/%s @ 协议 %d"
+                            % (key[0], stage, direction, p)
+                        )
+                        continue
+                    ids.append({"protocol": p, "id": pid})
+                entry = {
+                    "name": key[0],
+                    "module": module,
+                    "stage": stage,
+                    "direction": direction,
+                    "tier": gen.tiers[key],
+                    "protocols": list(protos),
+                    "ids": ids,
+                    "fields": fields,
+                }
+                if gen.reasons.get(key):
+                    entry["reason"] = gen.reasons[key]
+                packets.append(entry)
+    packets.sort(key=lambda p: (p["name"], p["stage"], p["direction"]))
+    doc = {
+        "schema_version": 1,
+        "generated_by": "qexed_protocol/tools/gen_packets.py",
+        "protocols": [
+            {"protocol": p, "versions": [v3(v) for v in gen.p2vs[p]]}
+            for p in sorted(gen.p2vs)
+        ],
+        "stages": list(STAGES),
+        "directions": list(DIRS),
+        "stats": {
+            "protocols": len(gen.p2vs),
+            "release_versions": len(gen.axis),
+            "combos": len(gen.combos),
+            "modules": len(structs_by_module),
+            "typed": tier_count.get("typed", 0),
+            "empty": tier_count.get("empty", 0),
+            "opaque": tier_count.get("opaque", 0),
+            "field_decls": total_fields,
+            "partial_opaque": len(partial_opaque),
+        },
+        "partial_opaque": [
+            {"name": n, "stage": st, "direction": d, "field": f}
+            for (n, st, d, f) in partial_opaque
+        ],
+        "packets": packets,
+    }
+    return json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+
+
 def main(argv=None):
     here = Path(__file__).resolve()
     default_proto = here.parent.parent  # crates/protocol/qexed_protocol
@@ -1619,6 +1707,7 @@ def main(argv=None):
     ap.add_argument("--md-dir", default=None, help="解包后的 minecraft-data 数据目录（优先于 --md-source）")
     ap.add_argument("--out-dir", default=None, help="输出目录（默认 crates/protocol/qexed_protocol/src/packets）")
     ap.add_argument("--manifest", default=None, help="tier 清单输出路径（默认 src/packets_manifest.rs）")
+    ap.add_argument("--docs-json", default=None, help="协议数据包文档 JSON 输出路径（默认 src/packet_docs.json）")
     ap.add_argument("--apply", action="store_true", help="写入文件")
     ap.add_argument("--check", action="store_true", help="检查磁盘与生成结果是否一致；有漂移 exit 1")
     ap.add_argument("--report-json", default=None, help="输出统计 JSON")
@@ -1629,6 +1718,7 @@ def main(argv=None):
     data_dir = Path(args.data_dir) if args.data_dir else repo / "crates/data_analysis/qexed_packet_id_table/data"
     out_dir = Path(args.out_dir) if args.out_dir else default_proto / "src/packets"
     manifest_path = Path(args.manifest) if args.manifest else default_proto / "src/packets_manifest.rs"
+    docs_path = Path(args.docs_json) if args.docs_json else default_proto / "src/packet_docs.json"
     if args.md_dir:
         md = MdSource(dir_path=args.md_dir)
     else:
@@ -1657,6 +1747,8 @@ def main(argv=None):
                         if dd.get("doc") and "OPAQUE" in dd["doc"]:
                             gen.partial_opaque.append((key[0], st, d, dd["name"]))
 
+    total_fields = sum(len(s.decls) for ss in structs_by_module.values() for s in ss)
+
     if gen.errors:
         print("生成校验失败：", file=sys.stderr)
         for e in gen.errors:
@@ -1672,6 +1764,7 @@ def main(argv=None):
         except SystemExit as e:
             gen.errors.append(str(e))
     rendered_manifest = render_manifest(gen, order)
+    rendered_docs = render_packet_docs(gen, structs_by_module, total_fields, gen.partial_opaque)
     rendered_mod = render_packets_mod(rendered.keys())
     if gen.errors:
         print("渲染失败：", file=sys.stderr)
@@ -1691,7 +1784,6 @@ def main(argv=None):
             if p in ps:
                 c[gen.tiers[k]] += 1
         per_proto[p] = dict(c)
-    total_fields = sum(len(s.decls) for ss in structs_by_module.values() for s in ss)
     total_lines = sum(len(t.splitlines()) for t in rendered.values()) + len(rendered_manifest.splitlines())
 
     report = {
@@ -1736,6 +1828,7 @@ def main(argv=None):
     targets = [(out_dir / ("%s.rs" % m), txt) for m, txt in sorted(rendered.items())]
     targets.append((out_dir / "mod.rs", rendered_mod))
     targets.append((manifest_path, rendered_manifest))
+    targets.append((docs_path, rendered_docs))
 
     drift = []
     existing = set()
@@ -1765,7 +1858,7 @@ def main(argv=None):
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         for path, txt in targets:
             path.write_bytes(txt.encode("utf-8"))
-        print("\n已写入 %d 个文件（%s）。" % (len(targets), out_dir))
+        print("\n已写入 %d 个文件（packets、manifest 与 packet_docs.json）。" % len(targets))
     else:
         if drift:
             print("\n漂移（未写入；用 --apply 写入）：%d 处" % len(drift))

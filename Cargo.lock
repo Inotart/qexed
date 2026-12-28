@@ -1410,6 +1410,7 @@ name = "qexed_protocol"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "qexed_doc",
  "qexed_log",
  "qexed_nbt",
  "qexed_packet",

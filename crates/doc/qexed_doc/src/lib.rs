@@ -21,6 +21,8 @@ pub use inventory;
 
 /// 基于 `inventory` 的配置文档自注册与导出 API。
 pub mod export;
+/// 协议数据包文档模型与 Markdown/JSON 渲染。
+pub mod protocol;
 pub use export::{DocExport, ExportError, ExportItem, export_items, registrations};
 
 /// 重导出 `Doc` / `DocValue` 派生宏，使下游只需依赖 `qexed_doc` 一个包。

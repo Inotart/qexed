@@ -6,6 +6,7 @@
 //!   每个组合都声明了字段（`FIELDS_DECLARED = true`）并实现 `Packet` / `PacketCodec`，版本差异用字段级
 //!   `#[packet(Stage? / Direction?, version(start, end))]` 区间表达。
 //! - `packets_manifest`：每个组合的 layout 分档（`typed` / `empty` / `opaque`）与部分 OPAQUE 尾字段清单；
+//! - `packet_docs`：协议数据包文档 JSON 元数据（`packet_docs.json`），供 `qexed_doc` 协议文档生成器消费；
 //! - `net_extra`：生成代码需要的线格式小类型（`Vec3f` / `LegacyPosition` / `ShortByteArray` / `StringMap` 等）；
 //! - `packets_generated`：`packet_glue!` 生成的探针别名、版本别名与每协议 × 每组合的 ID 表；
 //! - `EXPECTED_COMBOS` / `coverage_probe`：build.rs 独立扫描 JSON 产出的校验数据与类型存在性证明。
@@ -40,6 +41,9 @@ pub mod packets;
 
 /// 全量组合的 layout 分档清单（由 `tools/gen_packets.py` 生成）。
 pub mod packets_manifest;
+
+/// 协议数据包文档 JSON 元数据（由 `tools/gen_packets.py` 生成 `packet_docs.json`）。
+pub mod packet_docs;
 
 /// 独立校验：扫描 JSON 并集并逐项断言 Rust 侧类型存在。
 pub mod verify;
