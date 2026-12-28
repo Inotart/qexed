@@ -17,3 +17,6 @@ log.toml
 # 独立 workspace 的进程插件构建产物
 /plugins/*/target
 
+
+# 本地任务/状态/设计文档不随仓库上 GitHub
+/.opencode/
