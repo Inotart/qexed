@@ -1,4 +1,3 @@
-use bytes::BufMut;
 
 use crate::{PacketCodec, PacketReader, PacketWriter, error::PacketError, net_types::RestBuffer};
 

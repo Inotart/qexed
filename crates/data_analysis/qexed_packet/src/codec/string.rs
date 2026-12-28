@@ -1,20 +1,25 @@
-use bytes::{Buf as _, BufMut as _};
+use bytes::Buf as _;
 
 use crate::{PacketCodec, error::PacketError, net_types::VarInt};
 
+/// 写入协议 UTF-8 字符串（VarInt 字节长度 + UTF-8 字节），供 `&str` 直接复用。
+pub fn write_str(w: &mut crate::PacketWriter, text: &str) -> Result<(), PacketError> {
+    let len = text.len();
+    if len > i32::MAX as usize {
+        return Err(PacketError::LengthExceedsVarIntMax {
+            name: "string",
+            len,
+        });
+    }
+
+    VarInt(len as i32).serialize(w)?;
+    w.buf.put_slice(text.as_bytes());
+    Ok(())
+}
+
 impl PacketCodec for String {
     fn serialize(&self, w: &mut crate::PacketWriter) -> Result<(), PacketError> {
-        let len = self.len();
-        if len > i32::MAX as usize {
-            return Err(PacketError::LengthExceedsVarIntMax {
-                name: "string",
-                len,
-            });
-        }
-
-        VarInt(len as i32).serialize(w)?;
-        w.buf.put_slice(self.as_bytes());
-        Ok(())
+        write_str(w, self)
     }
 
     fn deserialize(&mut self, r: &mut crate::PacketReader) -> Result<(), PacketError> {

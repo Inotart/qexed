@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc};
 
-use bytes::{Buf, BufMut as _};
+use bytes::Buf;
 use qexed_nbt::{ListHeader, Tag, tag_id};
 
 use crate::{PacketCodec, PacketReader, PacketWriter, error::PacketError};
@@ -22,7 +22,7 @@ impl PacketCodec for Tag {
     }
 }
 
-fn write_tag_value(buf: &mut bytes::BytesMut, tag: &Tag) -> Result<(), PacketError> {
+fn write_tag_value(buf: &mut dyn bytes::BufMut, tag: &Tag) -> Result<(), PacketError> {
     match tag {
         Tag::End => Ok(()),
         Tag::Byte(v) => {
@@ -98,21 +98,48 @@ fn write_tag_value(buf: &mut bytes::BytesMut, tag: &Tag) -> Result<(), PacketErr
     }
 }
 
+fn ensure(buf: &dyn Buf, len: usize) -> Result<(), PacketError> {
+    if buf.remaining() < len {
+        Err(PacketError::IncompletePacket)
+    } else {
+        Ok(())
+    }
+}
+
 fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
     match id {
         tag_id::END => Ok(Tag::End),
-        tag_id::BYTE => Ok(Tag::Byte(buf.get_i8())),
-        tag_id::SHORT => Ok(Tag::Short(buf.get_i16())),
-        tag_id::INT => Ok(Tag::Int(buf.get_i32())),
-        tag_id::LONG => Ok(Tag::Long(buf.get_i64())),
-        tag_id::FLOAT => Ok(Tag::Float(buf.get_f32())),
-        tag_id::DOUBLE => Ok(Tag::Double(buf.get_f64())),
+        tag_id::BYTE => {
+            ensure(buf, 1)?;
+            Ok(Tag::Byte(buf.get_i8()))
+        }
+        tag_id::SHORT => {
+            ensure(buf, 2)?;
+            Ok(Tag::Short(buf.get_i16()))
+        }
+        tag_id::INT => {
+            ensure(buf, 4)?;
+            Ok(Tag::Int(buf.get_i32()))
+        }
+        tag_id::LONG => {
+            ensure(buf, 8)?;
+            Ok(Tag::Long(buf.get_i64()))
+        }
+        tag_id::FLOAT => {
+            ensure(buf, 4)?;
+            Ok(Tag::Float(buf.get_f32()))
+        }
+        tag_id::DOUBLE => {
+            ensure(buf, 8)?;
+            Ok(Tag::Double(buf.get_f64()))
+        }
         tag_id::STRING => {
             let bytes = read_string(buf)?;
             Ok(Tag::String(Arc::from(String::from_utf8(bytes)?)))
         }
         tag_id::BYTE_ARRAY => {
             let len = read_len_i32(buf, "NBT byte array")?;
+            ensure(buf, len)?;
             let mut values = Vec::with_capacity(len);
             for _ in 0..len {
                 values.push(buf.get_i8());
@@ -121,6 +148,7 @@ fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
         }
         tag_id::INT_ARRAY => {
             let len = read_len_i32(buf, "NBT int array")?;
+            ensure(buf, len.saturating_mul(4))?;
             let mut values = Vec::with_capacity(len);
             for _ in 0..len {
                 values.push(buf.get_i32());
@@ -129,6 +157,7 @@ fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
         }
         tag_id::LONG_ARRAY => {
             let len = read_len_i32(buf, "NBT long array")?;
+            ensure(buf, len.saturating_mul(8))?;
             let mut values = Vec::with_capacity(len);
             for _ in 0..len {
                 values.push(buf.get_i64());
@@ -136,9 +165,14 @@ fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
             Ok(Tag::LongArray(Arc::from(values)))
         }
         tag_id::LIST => {
+            ensure(buf, 1)?;
             let item_id = buf.get_u8();
             let len = read_len_i32(buf, "NBT list")?;
-            let mut values = Vec::with_capacity(len);
+            // 列表元素最少 1 字节（END 除外），据此限制预分配并尽早发现截断。
+            if item_id != tag_id::END {
+                ensure(buf, len)?;
+            }
+            let mut values = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
                 values.push(read_tag_value(buf, item_id)?);
             }
@@ -153,6 +187,7 @@ fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
         tag_id::COMPOUND => {
             let mut values = HashMap::new();
             loop {
+                ensure(buf, 1)?;
                 let item_id = buf.get_u8();
                 if item_id == tag_id::END {
                     break;
@@ -168,7 +203,26 @@ fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
     }
 }
 
-fn write_string(buf: &mut bytes::BytesMut, bytes: &[u8]) -> Result<(), PacketError> {
+/// 写一个带名字的 NBT 标签（类型字节 + u16 名长/名 + 值）。
+///
+/// 匿名根 compound 的字段顺序对字节敏感时（如文本组件探针），用本函数按调用顺序写入字段，
+/// 避免 `Tag::Compound` 的 `HashMap` 迭代顺序不确定。
+pub fn write_named_tag(
+    buf: &mut dyn bytes::BufMut,
+    name: &str,
+    tag: &Tag,
+) -> Result<(), PacketError> {
+    buf.put_u8(tag.tag_id());
+    write_string(buf, name.as_bytes())?;
+    write_tag_value(buf, tag)
+}
+
+/// 写 NBT 字符串（u16 大端长度 + UTF-8 字节）。
+pub fn write_nbt_string(buf: &mut dyn bytes::BufMut, bytes: &[u8]) -> Result<(), PacketError> {
+    write_string(buf, bytes)
+}
+
+fn write_string(buf: &mut dyn bytes::BufMut, bytes: &[u8]) -> Result<(), PacketError> {
     if bytes.len() > u16::MAX as usize {
         return Err(PacketError::NbtStringTooLong(bytes.len()));
     }
@@ -192,7 +246,7 @@ fn read_string(buf: &mut dyn Buf) -> Result<Vec<u8>, PacketError> {
 }
 
 fn write_len_i32(
-    buf: &mut bytes::BytesMut,
+    buf: &mut dyn bytes::BufMut,
     len: usize,
     name: &'static str,
 ) -> Result<(), PacketError> {

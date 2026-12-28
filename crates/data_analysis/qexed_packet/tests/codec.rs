@@ -93,3 +93,32 @@ fn json_value_wrapper_uses_same_codec() {
 
     assert_eq!(decode::<JsonValue>(&encode(&value)), value);
 }
+
+#[test]
+fn truncated_values_return_incomplete_packet_instead_of_panicking() {
+    use qexed_packet::error::PacketError;
+
+    for bytes in [&[][..], &[1][..], &[0xff, 0xff][..]] {
+        let mut rest = bytes;
+        let mut reader = PacketReader::new(&mut rest);
+        assert!(matches!(
+            reader.deserialize::<i32>(),
+            Err(PacketError::IncompletePacket)
+        ));
+        let mut rest = bytes;
+        let mut reader = PacketReader::new(&mut rest);
+        assert!(matches!(
+            reader.deserialize::<f64>(),
+            Err(PacketError::IncompletePacket)
+        ));
+    }
+
+    // 匿名 NBT compound 在字段中途截断：返回错误而非 `Buf` 越界 panic。
+    let truncated = [tag_id::COMPOUND, tag_id::INT, 0, 1, b'x'];
+    let mut rest = &truncated[..];
+    let mut reader = PacketReader::new(&mut rest);
+    assert!(matches!(
+        reader.deserialize::<Tag>(),
+        Err(PacketError::IncompletePacket)
+    ));
+}

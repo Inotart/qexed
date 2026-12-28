@@ -14,6 +14,7 @@ use bytes::BytesMut;
 use qexed_network::error::TcpConnectError;
 use qexed_network::{Direction, PacketSink, PacketStream, Stage};
 use qexed_packet::net_types::GameProfile;
+use qexed_packet::{PacketCodec as _, PacketWriter};
 use qexed_packet_id_table::protocol_id_of_packet;
 use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -39,24 +40,15 @@ pub enum PlayError {
     MissingPacketId(String),
 }
 
+/// VarInt 编码；委托 `qexed_packet::codec::var::VarInt`。
 fn write_varint(buf: &mut Vec<u8>, value: i32) {
-    let mut value = value as u32;
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
+    let _ = qexed_packet::net_types::VarInt(value).serialize(&mut PacketWriter::new(buf));
 }
 
+/// 协议字符串（VarInt 长度 + UTF-8）；委托 `qexed_packet::codec::string::write_str`。
 fn write_string(buf: &mut Vec<u8>, text: &str) {
-    write_varint(buf, text.len() as i32);
-    buf.extend_from_slice(text.as_bytes());
+    let mut writer = PacketWriter::new(buf);
+    let _ = qexed_packet::codec::string::write_str(&mut writer, text);
 }
 
 /// 构造 779 Play `minecraft:login` 的最小有效负载。
