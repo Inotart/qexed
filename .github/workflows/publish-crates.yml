@@ -1,20 +1,19 @@
 name: Publish qexed crates
 
 # 按依赖顺序发布可独立使用的 qexed 库到 crates.io：
-#   qexed_config -> qexed_doc_macros -> qexed_doc
+#   qexed_nbt -> qexed_config -> qexed_doc_macros -> qexed_doc
 #   -> qexed_packet_macros -> qexed_packet
 #
-# 前置依赖 qexed_nbt 由 publish-qexed-nbt.yml 单独发布（crates.io 已为该 crate
-# 启用 Trusted Publishing 并绑定了该 workflow 文件名，不能改名）。
-#
 # 认证优先使用仓库 Secret CARGO_REGISTRY_TOKEN；未配置时使用 crates.io
-# Trusted Publishing (OIDC，需在 crates.io 为本仓库配置本 workflow 文件)。
+# Trusted Publishing (OIDC)。crates.io 上这些 crate 的 Trusted Publishing 均已
+# 绑定本 workflow 文件名 publish-crates.yml（必须完全一致，否则 OIDC 返回 400）。
 # 已存在的版本会自动跳过，可重复运行。
 
 on:
   push:
     branches: [r1]
     paths:
+      - "crates/data_analysis/qexed_nbt/**"
       - "crates/config/qexed_config/**"
       - "crates/doc/qexed_doc_macros/**"
       - "crates/doc/qexed_doc/**"
@@ -63,6 +62,7 @@ jobs:
           set -euo pipefail
 
           CRATES=(
+            "qexed_nbt:crates/data_analysis/qexed_nbt/Cargo.toml"
             "qexed_config:crates/config/qexed_config/Cargo.toml"
             "qexed_doc_macros:crates/doc/qexed_doc_macros/Cargo.toml"
             "qexed_doc:crates/doc/qexed_doc/Cargo.toml"
