@@ -98,6 +98,9 @@ pub struct PacketDoc {
     pub direction: String,
     /// 布局分档：`typed` / `empty` / `opaque`。
     pub tier: String,
+    /// 包级说明（来自人工维护的 `protocol_docs_overrides.json`，可选）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// opaque 原因（仅 opaque 组合非空）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -411,6 +414,10 @@ impl ProtocolCatalog {
         }
         let _ = writeln!(out, "- 协议：{}", format_protocol_list(&packet.protocols));
         let _ = writeln!(out);
+        if let Some(description) = &packet.description {
+            let _ = writeln!(out, "{}", md_cell(description));
+            let _ = writeln!(out);
+        }
 
         if !packet.ids.is_empty() {
             let _ = writeln!(out, "#### 包 ID");

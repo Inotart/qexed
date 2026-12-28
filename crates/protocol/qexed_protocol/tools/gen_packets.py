@@ -1610,6 +1610,164 @@ def build_all(gen):
     return structs_by_module, order
 
 
+def load_doc_overrides(path):
+    """读取人工维护的协议文档覆盖 JSON（包级说明与字段说明）。"""
+    if not path.exists():
+        raise SystemExit("协议文档覆盖文件不存在：%s" % path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise SystemExit("解析协议文档覆盖文件 %s 失败：%s" % (path, e))
+    if not isinstance(data, dict):
+        raise SystemExit("协议文档覆盖文件顶层必须是对象：%s" % path)
+    return data
+
+
+def apply_doc_overrides(gen, structs_by_module, overrides):
+    """把 `protocol_docs_overrides.json` 合并进生成字段注释与文档说明。
+
+    结构::
+
+        {
+          "packets": {
+            "minecraft:login": {
+              "description": "包级说明（可选）",
+              "fields": { "player_id": "字段说明" },
+              "combos": {
+                "play/clientbound": {
+                  "description": "按组合覆盖",
+                  "fields": { "online_mode": "仅覆盖该组合" }
+                }
+              }
+            }
+          }
+        }
+
+    - `fields` 覆盖同名字段声明（跨版本区间全部生效），替换生成的 doc 注释；
+    - `combos` 按 `stage/direction` 精细覆盖；
+    - 未知包名 / 组合 / 字段会报错，防止拼写错误静默失效。
+    """
+    gen.packet_descriptions = {}
+    packets = overrides.get("packets", {})
+    if not isinstance(packets, dict):
+        gen.errors.append("文档覆盖：`packets` 必须是对象")
+        return
+    structs_by_packet = defaultdict(list)
+    for structs in structs_by_module.values():
+        for s in structs:
+            structs_by_packet[s.packet_name].append(s)
+
+    def decl_active(dd, stage, direction):
+        stages = dd.get("stages") or []
+        dirs = dd.get("dirs") or []
+        if stages and stage not in stages:
+            return False
+        if dirs and direction not in dirs:
+            return False
+        return True
+
+    def combo_field_names(pname, stage, direction):
+        names = set()
+        for s in structs_by_packet.get(pname, []):
+            if (stage, direction) not in s.combos:
+                continue
+            for dd in s.decls:
+                if decl_active(dd, stage, direction):
+                    names.add(dd["name"])
+        return names
+
+    def apply_field(pname, stage, direction, fname, doc):
+        for s in structs_by_packet.get(pname, []):
+            if (stage, direction) not in s.combos:
+                continue
+            for dd in s.decls:
+                if decl_active(dd, stage, direction) and dd["name"] == fname:
+                    dd["doc"] = doc
+
+    for pname, spec in packets.items():
+        if not isinstance(spec, dict):
+            gen.errors.append("文档覆盖：%s 定义必须是对象" % pname)
+            continue
+        matching = [k for k in gen.combos if k[0] == pname]
+        if not matching:
+            gen.errors.append("文档覆盖：未知数据包 %s" % pname)
+            continue
+        default_desc = spec.get("description")
+        if default_desc is not None and not isinstance(default_desc, str):
+            gen.errors.append("文档覆盖：%s.description 必须是字符串" % pname)
+            default_desc = None
+        default_fields = spec.get("fields", {})
+        if not isinstance(default_fields, dict):
+            gen.errors.append("文档覆盖：%s.fields 必须是对象" % pname)
+            default_fields = {}
+        union_fields = set()
+        for key in matching:
+            union_fields |= combo_field_names(pname, key[1], key[2])
+        for fname, value in default_fields.items():
+            if not isinstance(value, str):
+                gen.errors.append("文档覆盖：%s.fields.%s 必须是字符串" % (pname, fname))
+            elif fname not in union_fields:
+                gen.errors.append("文档覆盖：%s 未知字段 `%s`" % (pname, fname))
+
+        combos_spec = spec.get("combos", {})
+        if not isinstance(combos_spec, dict):
+            gen.errors.append("文档覆盖：%s.combos 必须是对象" % pname)
+            combos_spec = {}
+        valid_combos = {"%s/%s" % (k[1], k[2]): k for k in matching}
+        normalized_combos = {}
+        for cname, cspec in combos_spec.items():
+            if cname not in valid_combos:
+                gen.errors.append(
+                    "文档覆盖：%s 未知组合 `%s`（可选：%s）"
+                    % (pname, cname, ", ".join(sorted(valid_combos)))
+                )
+                continue
+            if not isinstance(cspec, dict):
+                gen.errors.append("文档覆盖：%s.combos.%s 必须是对象" % (pname, cname))
+                continue
+            cfields = cspec.get("fields", {})
+            if not isinstance(cfields, dict):
+                gen.errors.append("文档覆盖：%s.combos.%s.fields 必须是对象" % (pname, cname))
+                continue
+            cfield_names = combo_field_names(
+                pname, valid_combos[cname][1], valid_combos[cname][2]
+            )
+            for fname, value in cfields.items():
+                if not isinstance(value, str):
+                    gen.errors.append(
+                        "文档覆盖：%s.combos.%s.fields.%s 必须是字符串"
+                        % (pname, cname, fname)
+                    )
+                elif fname not in cfield_names:
+                    gen.errors.append(
+                        "文档覆盖：%s.combos.%s 未知字段 `%s`" % (pname, cname, fname)
+                    )
+            cdesc = cspec.get("description")
+            if cdesc is not None and not isinstance(cdesc, str):
+                gen.errors.append(
+                    "文档覆盖：%s.combos.%s.description 必须是字符串" % (pname, cname)
+                )
+            normalized_combos[cname] = cspec
+
+        for key in matching:
+            _, stage, direction = key
+            cname = "%s/%s" % (stage, direction)
+            cspec = normalized_combos.get(cname, {})
+            names = combo_field_names(pname, stage, direction)
+            desc = cspec.get("description", default_desc)
+            if desc:
+                gen.packet_descriptions[key] = desc
+            merged_fields = {}
+            for fname, value in default_fields.items():
+                if isinstance(value, str) and fname in names:
+                    merged_fields[fname] = value
+            for fname, value in cspec.get("fields", {}).items():
+                if isinstance(value, str) and fname in names:
+                    merged_fields[fname] = value
+            for fname, value in merged_fields.items():
+                apply_field(pname, stage, direction, fname, value)
+
+
 def render_packet_docs(gen, structs_by_module, total_fields, partial_opaque):
     """生成机器可读的协议数据包文档元数据（packet_docs.json）。"""
     tier_count = Counter(gen.tiers.values())
@@ -1662,6 +1820,9 @@ def render_packet_docs(gen, structs_by_module, total_fields, partial_opaque):
                     "ids": ids,
                     "fields": fields,
                 }
+                desc = getattr(gen, "packet_descriptions", {}).get(key)
+                if desc:
+                    entry["description"] = desc
                 if gen.reasons.get(key):
                     entry["reason"] = gen.reasons[key]
                 packets.append(entry)
@@ -1708,6 +1869,7 @@ def main(argv=None):
     ap.add_argument("--out-dir", default=None, help="输出目录（默认 crates/protocol/qexed_protocol/src/packets）")
     ap.add_argument("--manifest", default=None, help="tier 清单输出路径（默认 src/packets_manifest.rs）")
     ap.add_argument("--docs-json", default=None, help="协议数据包文档 JSON 输出路径（默认 src/packet_docs.json）")
+    ap.add_argument("--doc-overrides", default=None, help="人工文档覆盖 JSON（默认 tools/protocol_docs_overrides.json）")
     ap.add_argument("--apply", action="store_true", help="写入文件")
     ap.add_argument("--check", action="store_true", help="检查磁盘与生成结果是否一致；有漂移 exit 1")
     ap.add_argument("--report-json", default=None, help="输出统计 JSON")
@@ -1719,6 +1881,8 @@ def main(argv=None):
     out_dir = Path(args.out_dir) if args.out_dir else default_proto / "src/packets"
     manifest_path = Path(args.manifest) if args.manifest else default_proto / "src/packets_manifest.rs"
     docs_path = Path(args.docs_json) if args.docs_json else default_proto / "src/packet_docs.json"
+    doc_overrides_path = Path(args.doc_overrides) if args.doc_overrides else default_proto / "tools" / "protocol_docs_overrides.json"
+    doc_overrides = load_doc_overrides(doc_overrides_path)
     if args.md_dir:
         md = MdSource(dir_path=args.md_dir)
     else:
@@ -1732,6 +1896,7 @@ def main(argv=None):
         return 2
 
     structs_by_module, order = build_all(gen)
+    apply_doc_overrides(gen, structs_by_module, doc_overrides)
 
     # partial opaque 统计（typed 组合里的 RestBuffer 字段）
     gen.partial_opaque = []

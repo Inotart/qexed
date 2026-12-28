@@ -94,12 +94,20 @@ fn packet_docs_json_matches_manifest_and_id_table() {
         .iter()
         .find(|p| p.name == "minecraft:login" && p.stage == "play")
         .expect("login");
+    assert!(login
+        .description
+        .as_deref()
+        .is_some_and(|d| d.contains("Join Game")));
     let online_mode = login
         .fields
         .iter()
         .find(|f| f.name == "online_mode")
         .expect("login.online_mode");
     assert_eq!(online_mode.start.as_deref(), Some("26.2.0"));
+    assert_eq!(
+        online_mode.doc.as_deref(),
+        Some("26.2+ 新增字段：服务端是否处于正版/在线认证模式。")
+    );
 
     let commands = catalog
         .packets

@@ -1116,7 +1116,7 @@
           "ty": "LowPrecisionVector",
           "start": "1.21.9",
           "end": "26.4.1",
-          "doc": "1.21.9+ `velocity: lpVec3`（LOW_PRECISION_VECTOR，与 add_entity_motion 同编码）"
+          "doc": "1.21.9+ 低精度速度向量（LOW_PRECISION_VECTOR；零向量仅 1 字节）。"
         },
         {
           "name": "pitch",
@@ -1144,9 +1144,10 @@
           "ty": "VarInt",
           "start": "1.21.9",
           "end": "26.4.1",
-          "doc": "1.21.9+ `objectData: varint`（对象数据/实体数据，26.4.1 golden data=0）"
+          "doc": "对象数据（按实体类型语义不同）；1.7/1.8 为 i32 数据并可能跟随 i16 速度。"
         }
-      ]
+      ],
+      "description": "生成非生物实体（对象、投射物、载具等）；1.21.9 起速度改为低精度向量并调整字段顺序。"
     },
     {
       "name": "minecraft:add_entity_motion",
@@ -21843,7 +21844,7 @@
           "ty": "i32",
           "start": "1.7.2",
           "end": "26.4.1",
-          "doc": "1.7.2..26.4.1：minecraft-data `entityId: i32`；26.x `ClientboundLoginPacket.playerId`"
+          "doc": "玩家实体网络 ID（i32）。"
         },
         {
           "name": "hardcore",
@@ -21878,7 +21879,7 @@
           "ty": "Vec<String>",
           "start": "1.16.0",
           "end": "26.4.1",
-          "doc": "1.16..26.1 `worldNames` / 1.20.2+ `levels`（VarInt 计数 + String）；26.4.1 golden 1 项 `minecraft:overworld`"
+          "doc": "客户端可见的维度/世界名称列表（VarInt 计数 + String）。"
         },
         {
           "name": "dimension_id_i8",
@@ -22116,7 +22117,7 @@
           "ty": "bool",
           "start": "26.2.0",
           "end": "26.4.1",
-          "doc": "26.2+ `onlineMode: bool`（ViaVersion 26_1→26_2 / protocol_legacy；26.4.1 golden 1）"
+          "doc": "26.2+ 新增字段：服务端是否处于正版/在线认证模式。"
         },
         {
           "name": "enforces_secure_chat",
@@ -22125,7 +22126,8 @@
           "end": "26.4.1",
           "doc": "1.20.5+ `enforcesSecureChat: bool`（1.20.2..1.20.4 平铺布局无该字段）"
         }
-      ]
+      ],
+      "description": "Play 阶段的第一包（Join Game）：下发玩家实体、维度列表与初始出生信息。"
     },
     {
       "name": "minecraft:login_acknowledged",

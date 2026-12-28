@@ -48,6 +48,7 @@ fn sample_catalog() -> ProtocolCatalog {
                 stage: "play".to_string(),
                 direction: "clientbound".to_string(),
                 tier: "typed".to_string(),
+                description: Some("示例数据包说明".to_string()),
                 reason: None,
                 protocols: vec![763, 779],
                 ids: vec![
@@ -83,6 +84,7 @@ fn sample_catalog() -> ProtocolCatalog {
                 stage: "play".to_string(),
                 direction: "clientbound".to_string(),
                 tier: "opaque".to_string(),
+                description: None,
                 reason: Some("复杂联合体无法自动映射".to_string()),
                 protocols: vec![779],
                 ids: vec![PacketIdDoc {
@@ -130,6 +132,7 @@ fn field_versions_and_markdown_rendering() {
     assert!(markdown.contains("## 协议目录"));
     assert!(markdown.contains("| 779 | 26.4.1 |"));
     assert!(markdown.contains("### `minecraft:sample_typed`"));
+    assert!(markdown.contains("示例数据包说明"));
     assert!(markdown.contains("| `count` | `VarInt` | 1.20.1..=26.4.1 | 示例字段 \\| 含管道 |"));
     assert!(markdown.contains("Opaque 包：载荷以 `payload: RestBuffer` 无损承载原始字节。"));
     assert!(markdown.contains("复杂联合体无法自动映射"));

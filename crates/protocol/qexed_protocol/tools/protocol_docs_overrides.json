@@ -1,0 +1,19 @@
+{
+  "packets": {
+    "minecraft:login": {
+      "description": "Play 阶段的第一包（Join Game）：下发玩家实体、维度列表与初始出生信息。",
+      "fields": {
+        "player_id": "玩家实体网络 ID（i32）。",
+        "levels": "客户端可见的维度/世界名称列表（VarInt 计数 + String）。",
+        "online_mode": "26.2+ 新增字段：服务端是否处于正版/在线认证模式。"
+      }
+    },
+    "minecraft:add_entity": {
+      "description": "生成非生物实体（对象、投射物、载具等）；1.21.9 起速度改为低精度向量并调整字段顺序。",
+      "fields": {
+        "velocity": "1.21.9+ 低精度速度向量（LOW_PRECISION_VECTOR；零向量仅 1 字节）。",
+        "object_data": "对象数据（按实体类型语义不同）；1.7/1.8 为 i32 数据并可能跟随 i16 速度。"
+      }
+    }
+  }
+}

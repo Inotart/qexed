@@ -19,7 +19,7 @@ versioned! {
     // ── Login：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:login", stage = Play, direction = Clientbound)]
     pub struct Login {
-        /// 1.7.2..26.4.1：minecraft-data `entityId: i32`；26.x `ClientboundLoginPacket.playerId`
+        /// 玩家实体网络 ID（i32）。
         player_id: i32,
         /// minecraft-data `isHardcore`（1.16.2+）；26.x `hardcore`
         #[packet(version(start = "1.16.2"))]
@@ -33,7 +33,7 @@ versioned! {
         /// minecraft-data `previousGameMode: i8`（1.17..1.20.1，-1 表示无）
         #[packet(version(start = "1.17.0", end = "1.20.1"))]
         previous_game_mode: i8,
-        /// 1.16..26.1 `worldNames` / 1.20.2+ `levels`（VarInt 计数 + String）；26.4.1 golden 1 项 `minecraft:overworld`
+        /// 客户端可见的维度/世界名称列表（VarInt 计数 + String）。
         #[packet(version(start = "1.16.0"))]
         levels: Vec<String>,
         /// minecraft-data `dimension: i8`（1.7.2..1.9.1）
@@ -135,7 +135,7 @@ versioned! {
         /// 1.21.2+ `seaLevel: VarInt`（26.4.1 golden 63）
         #[packet(version(start = "1.21.2"))]
         sea_level: VarInt,
-        /// 26.2+ `onlineMode: bool`（ViaVersion 26_1→26_2 / protocol_legacy；26.4.1 golden 1）
+        /// 26.2+ 新增字段：服务端是否处于正版/在线认证模式。
         #[packet(version(start = "26.2.0"))]
         online_mode: bool,
         /// 1.20.5+ `enforcesSecureChat: bool`（1.20.2..1.20.4 平铺布局无该字段）

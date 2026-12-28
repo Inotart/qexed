@@ -69,7 +69,7 @@ versioned! {
         /// 1.9..1.21.8 `velocity: vec3i16`（x/y/z i16）
         #[packet(version(start = "1.9.0", end = "1.21.8"))]
         velocity_legacy: Vec3i16,
-        /// 1.21.9+ `velocity: lpVec3`（LOW_PRECISION_VECTOR，与 add_entity_motion 同编码）
+        /// 1.21.9+ 低精度速度向量（LOW_PRECISION_VECTOR；零向量仅 1 字节）。
         #[packet(version(start = "1.21.9"))]
         velocity: LowPrecisionVector,
         /// 1.21.9+ 俯仰角 `pitch: i8`（位于速度之后）
@@ -81,7 +81,7 @@ versioned! {
         /// 1.21.9+ 头部俯仰 `headPitch: i8`
         #[packet(version(start = "1.21.9"))]
         head_pitch: i8,
-        /// 1.21.9+ `objectData: varint`（对象数据/实体数据，26.4.1 golden data=0）
+        /// 对象数据（按实体类型语义不同）；1.7/1.8 为 i32 数据并可能跟随 i16 速度。
         #[packet(version(start = "1.21.9"))]
         object_data: VarInt,
     }
