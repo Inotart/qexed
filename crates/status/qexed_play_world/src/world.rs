@@ -124,6 +124,8 @@ const MAX_DIRTY_CHUNKS: usize = 512;
 
 struct WorkQueue {
     queue: VecDeque<(Uuid, String, (i32, i32))>,
+    /// 与 `queue` 同集合，用于 O(1) 去重（避免大玩家规模下 VecDeque::contains 的 O(n) 扫描）。
+    queued: HashSet<(Uuid, String, (i32, i32))>,
     inflight: HashSet<(Uuid, String, (i32, i32))>,
 }
 
@@ -131,6 +133,7 @@ impl WorkQueue {
     fn new() -> Self {
         Self {
             queue: VecDeque::new(),
+            queued: HashSet::new(),
             inflight: HashSet::new(),
         }
     }
@@ -220,11 +223,11 @@ pub struct PlayWorld {
     save_dir: Option<PathBuf>,
     players: Mutex<HashMap<Uuid, PlayerSession>>,
     /// 按维度分隔的区块缓存：`dimension -> (cx, cz) -> ChunkData`。
-    chunks: Mutex<HashMap<String, HashMap<(i32, i32), ChunkData>>>,
+    chunks: Mutex<HashMap<String, HashMap<(i32, i32), Arc<ChunkData>>>>,
     work: Mutex<WorkQueue>,
     work_cond: Condvar,
-    /// 后台就绪区块：`(owner, dimension, (cx, cz), 779 payload)`。
-    ready: Mutex<Vec<(Uuid, String, (i32, i32), Vec<u8>)>>,
+    /// 后台就绪区块：按玩家 UUID 分桶，`poll_ready_for` 只取自己的队列（避免 O(玩家²) 全表扫描）。
+    ready: Mutex<HashMap<Uuid, Vec<(String, (i32, i32), Vec<u8>)>>>,
     broadcasts: Mutex<HashMap<Uuid, VecDeque<ReplyFrames>>>,
     world_time: AtomicI64,
     seed: i64,
@@ -329,7 +332,7 @@ impl PlayWorld {
             chunks: Mutex::new(HashMap::new()),
             work: Mutex::new(WorkQueue::new()),
             work_cond: Condvar::new(),
-            ready: Mutex::new(Vec::new()),
+            ready: Mutex::new(HashMap::new()),
             broadcasts: Mutex::new(HashMap::new()),
             world_time: AtomicI64::new(0),
             seed,
@@ -363,6 +366,7 @@ impl PlayWorld {
                 let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if let Some(item) = queue.queue.pop_front() {
+                        queue.queued.remove(&item);
                         queue.inflight.insert(item.clone());
                         break item;
                     }
@@ -382,7 +386,9 @@ impl PlayWorld {
                     .ready
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((uuid, dimension, coord, payload));
+                    .entry(uuid)
+                    .or_default()
+                    .push((dimension, coord, payload));
             }
         }
     }
@@ -409,8 +415,13 @@ impl PlayWorld {
             return None;
         }
         self.chunk_in(dimension, coord.0, coord.1).ok()?;
-        let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        let chunk = guard.get(dimension)?.get(&coord)?;
+        let chunk = {
+            let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(dimension)
+                .and_then(|chunks| chunks.get(&coord))?
+                .clone()
+        };
         Some(chunk.level_chunk_with_light_payload())
     }
 
@@ -470,7 +481,9 @@ impl PlayWorld {
         self.ready
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len()
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     /// 读取或惰性生成主世界区块：启用存档时优先读 `.mca`，否则经 `CoreSdk::generate_chunk_in`。
@@ -508,7 +521,7 @@ impl PlayWorld {
                         .entry(dimension.clone())
                         .or_default()
                         .entry((cx, cz))
-                        .or_insert(data);
+                        .or_insert_with(|| Arc::new(data));
                     return Ok(());
                 }
         }
@@ -521,7 +534,7 @@ impl PlayWorld {
                 .entry(dimension)
                 .or_default()
                 .entry((cx, cz))
-                .or_insert_with(|| ChunkData::void(cx, cz, self.registry));
+                .or_insert_with(|| Arc::new(ChunkData::void(cx, cz, self.registry)));
             return Ok(());
         }
         let nbt = self.core.generate_chunk_in(&dimension, cx, cz)?;
@@ -531,7 +544,7 @@ impl PlayWorld {
             .entry(dimension)
             .or_default()
             .entry((cx, cz))
-            .or_insert(data);
+            .or_insert_with(|| Arc::new(data));
         Ok(())
     }
 
@@ -623,6 +636,7 @@ impl PlayWorld {
             else {
                 return;
             };
+            let chunk = Arc::make_mut(chunk);
             if !chunk.dirty {
                 return;
             }
@@ -647,7 +661,8 @@ impl PlayWorld {
         let mut queue = self.work.lock().unwrap_or_else(|e| e.into_inner());
         for &coord in coords {
             let key = (*uuid, dimension.to_string(), coord);
-            if !queue.queue.contains(&key) && !queue.inflight.contains(&key) {
+            if !queue.queued.contains(&key) && !queue.inflight.contains(&key) {
+                queue.queued.insert(key.clone());
                 queue.queue.push_back(key);
             }
         }
@@ -693,6 +708,7 @@ impl PlayWorld {
         let prev = {
             let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
             let chunk = guard.get_mut(&dimension)?.get_mut(&(cx, cz))?;
+            let chunk = Arc::make_mut(chunk);
             let lx = x.rem_euclid(16);
             let lz = z.rem_euclid(16);
             let prev = chunk.block(lx, y, lz)?;
@@ -752,7 +768,7 @@ impl PlayWorld {
             let Some(chunk) = guard.get_mut(&dimension).and_then(|c| c.get_mut(&(cx, cz))) else {
                 return Vec::new();
             };
-            chunk.set_block_entity(entity.clone());
+            Arc::make_mut(chunk).set_block_entity(entity.clone());
         }
         self.persist_chunk_in(&dimension, cx, cz);
         vec![block_entity_data_frame(&entity)]
@@ -764,11 +780,9 @@ impl PlayWorld {
         let Some(chunk) = guard.get(dimension).and_then(|chunks| chunks.get(&coord)) else {
             return Vec::new();
         };
-        chunk
-            .block_entities
-            .iter()
-            .map(block_entity_data_frame)
-            .collect()
+        let entities = chunk.block_entities.clone();
+        drop(guard);
+        entities.iter().map(block_entity_data_frame).collect()
     }
 
     pub fn furnace_state_at(
@@ -860,9 +874,11 @@ impl PlayWorld {
         {
             let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
             for (dimension, chunks) in guard.iter_mut() {
-                for (&coord, chunk) in chunks.iter_mut() {
-                    let mut chunk_dirty = false;
-                    for entity in &mut chunk.block_entities {
+                for (&coord, chunk_arc) in chunks.iter_mut() {
+                    // 先只读扫描：没有熔炉变化时不触发 `Arc::make_mut`，
+                    // 避免对仍在后台编码的区块整块克隆（CHUNK_VOLUME 个方块状态）。
+                    let mut pending: Vec<(usize, FurnaceState)> = Vec::new();
+                    for (index, entity) in chunk_arc.block_entities.iter().enumerate() {
                         if !matches!(
                             entity.entity_type,
                             block_entities::TYPE_FURNACE
@@ -881,30 +897,37 @@ impl PlayWorld {
                             state.tick()
                         };
                         if changed {
-                            entity.set_furnace_state(&state, self.registry);
-                            chunk_dirty = true;
-                            changed_entities.push((dimension.clone(), coord, entity.clone()));
-                            if let Some(notify) = hooks.furnace_tick.as_ref() {
-                                notify(FurnaceTickContext {
-                                    player: viewer.as_ref().map(|(uuid, _, _)| *uuid),
-                                    dimension: dimension.clone(),
-                                    x: entity.x,
-                                    y: entity.y,
-                                    z: entity.z,
-                                    input: (!state.input.is_empty()).then(|| state.input.clone()),
-                                    fuel: (!state.fuel.is_empty()).then(|| state.fuel.clone()),
-                                    output: (!state.output.is_empty()).then(|| state.output.clone()),
-                                    burn_time: state.burn_time,
-                                    cook_time: state.cook_time,
-                                    cook_time_total: state.cook_time_total,
-                                });
-                            }
+                            pending.push((index, state));
                         }
                     }
-                    if chunk_dirty {
-                        chunk.dirty = true;
-                        dirty_chunks.push((dimension.clone(), coord.0, coord.1));
+                    if pending.is_empty() {
+                        continue;
                     }
+                    let chunk = Arc::make_mut(chunk_arc);
+                    for (index, state) in pending {
+                        let Some(entity) = chunk.block_entities.get_mut(index) else {
+                            continue;
+                        };
+                        entity.set_furnace_state(&state, self.registry);
+                        changed_entities.push((dimension.clone(), coord, entity.clone()));
+                        if let Some(notify) = hooks.furnace_tick.as_ref() {
+                            notify(FurnaceTickContext {
+                                player: viewer.as_ref().map(|(uuid, _, _)| *uuid),
+                                dimension: dimension.clone(),
+                                x: entity.x,
+                                y: entity.y,
+                                z: entity.z,
+                                input: (!state.input.is_empty()).then(|| state.input.clone()),
+                                fuel: (!state.fuel.is_empty()).then(|| state.fuel.clone()),
+                                output: (!state.output.is_empty()).then(|| state.output.clone()),
+                                burn_time: state.burn_time,
+                                cook_time: state.cook_time,
+                                cook_time_total: state.cook_time_total,
+                            });
+                        }
+                    }
+                    chunk.dirty = true;
+                    dirty_chunks.push((dimension.clone(), coord.0, coord.1));
                 }
             }
         }
@@ -1123,19 +1146,27 @@ impl PlayWorld {
     ) -> (ReplyFrames, Vec<(i32, i32)>) {
         let mut frames = ReplyFrames::new();
         let mut loaded = Vec::new();
-        let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(chunks) = guard.get(dimension) else {
-            return (frames, loaded);
+        let entries: Vec<(i32, i32, Arc<ChunkData>)> = {
+            let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(chunks) = guard.get(dimension) else {
+                return (frames, loaded);
+            };
+            coords
+                .iter()
+                .filter_map(|&coord| {
+                    chunks
+                        .get(&coord)
+                        .map(|chunk| (coord.0, coord.1, chunk.clone()))
+                })
+                .collect()
         };
-        for &coord in coords {
-            if let Some(chunk) = chunks.get(&coord) {
-                frames.push((
-                    PACKET_LEVEL_CHUNK_WITH_LIGHT,
-                    chunk.level_chunk_with_light_payload(),
-                ));
-                loaded.push(coord);
-                frames.extend(chunk.block_entities.iter().map(block_entity_data_frame));
-            }
+        for (cx, cz, chunk) in entries {
+            frames.push((
+                PACKET_LEVEL_CHUNK_WITH_LIGHT,
+                chunk.level_chunk_with_light_payload(),
+            ));
+            loaded.push((cx, cz));
+            frames.extend(chunk.block_entities.iter().map(block_entity_data_frame));
         }
         (frames, loaded)
     }
@@ -1452,27 +1483,21 @@ impl PlayWorld {
                 None => return Vec::new(),
             }
         };
+        let mut mine = {
+            let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            ready.remove(uuid).unwrap_or_default()
+        };
+        if mine.is_empty() {
+            return Vec::new();
+        }
+        mine.retain(|(ready_dimension, _, _)| ready_dimension == &dimension);
+        if mine.is_empty() {
+            return Vec::new();
+        }
         let target: HashSet<(i32, i32)> =
             Self::surrounding(center.0, center.1, self.view_radius)
                 .into_iter()
                 .collect();
-        let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-        if ready.is_empty() {
-            return Vec::new();
-        }
-        let mut mine = Vec::new();
-        let mut keep = Vec::with_capacity(ready.len());
-        for (owner, ready_dimension, coord, payload) in ready.drain(..) {
-            if owner == *uuid {
-                if ready_dimension == dimension {
-                    mine.push((coord, payload));
-                }
-            } else {
-                keep.push((owner, ready_dimension, coord, payload));
-            }
-        }
-        *ready = keep;
-        drop(ready);
 
         let mut chunk_frames = ReplyFrames::new();
         let mut mine_payload_coords = Vec::new();
@@ -1481,7 +1506,7 @@ impl PlayWorld {
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
-            for (coord, payload) in mine {
+            for (_, coord, payload) in mine {
                 if target.contains(&coord) && session.sent.insert(coord) {
                     chunk_frames.push((PACKET_LEVEL_CHUNK_WITH_LIGHT, payload));
                     mine_payload_coords.push(coord);
@@ -1768,7 +1793,7 @@ impl PlayWorld {
         }
         {
             let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
-            ready.retain(|(owner, _, _, _)| owner != uuid);
+            ready.remove(uuid);
         }
         if let Ok(mut map) = self.broadcasts.lock() {
             map.remove(uuid);
@@ -3694,7 +3719,7 @@ impl PlayWorld {
                 else {
                     continue;
                 };
-                chunk.set_blocks(&local_edits)
+                Arc::make_mut(chunk).set_blocks(&local_edits)
             };
             if changed.iter().any(|c| *c) {
                 self.persist_chunk_in(&dimension, cx, cz);
@@ -5014,7 +5039,7 @@ mod host_tests {
                         .unwrap()
                         .entry(dim.to_string())
                         .or_default()
-                        .insert((cx, cz), data);
+                        .insert((cx, cz), Arc::new(data));
                 }
             }
         }
@@ -5993,7 +6018,7 @@ message = "正在跳转"
             .unwrap()
             .entry(OVERWORLD.to_string())
             .or_default()
-            .insert((0, 0), ChunkData::void(0, 0, world.registry()));
+            .insert((0, 0), Arc::new(ChunkData::void(0, 0, world.registry())));
         let stone = world.registry.block_state_id("minecraft:stone").unwrap();
         let air = u32::from(AIR_STATE_ID);
 

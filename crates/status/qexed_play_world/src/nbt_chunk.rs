@@ -9,7 +9,7 @@ use crate::codec::{
 };
 use crate::registry::{AIR_STATE_ID, Registry};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ChunkData {
     pub x: i32,
     pub z: i32,
