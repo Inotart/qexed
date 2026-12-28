@@ -1,11 +1,13 @@
 # qexed doc macros
 
-`Doc` / `DocValue` 派生宏：从 doc comment 中的 ```autodoc``` 块生成文档站 schema、TypeScript（可写）与 Rust 值校验。
+`Doc` / `DocValue` 派生宏、`force_link!` 过程宏的内部实现包：从 doc comment 中的 ```autodoc``` 块生成文档站 schema、TypeScript（可写）与 Rust 值校验；`force_link!` 在编译期扫描 workspace 生成自动链接锚点。
+
+> 业务代码**无需直接依赖本包**：`Doc` / `DocValue` / `force_link!` 由 [`qexed_doc`](../qexed_doc/Readme.md) 重导出，`#[app_config]` 由 [`qexed_config`](../../config/qexed_config/README.md) 重导出。本文示例统一使用门面包路径。
 
 ## autodoc 块语法
 
 ```rust
-#[derive(qexed_doc_macros::Doc)]
+#[derive(qexed_doc::Doc)]
 /// ```autodoc
 /// <Name>qexed.crates.log.config.LogConfig</Name>
 /// <Attr name="writable" />
@@ -141,12 +143,12 @@ pub api_token: String,
 （Select/Min/Max/类型检查都不触发），避免文档站上传预览时误报；
 占位符的存在即表示"字段已提供"，缺省检查照常。
 
-## app_config 宏：生成 impl Config（qexed_config_macros）
+## app_config 宏：生成 impl Config（经 qexed_config 重导出）
 
 代替手写 `impl qexed_config::Config`：
 
 ```rust
-#[qexed_config_macros::app_config("/", "log")]
+#[qexed_config::app_config("/", "log")]
 #[derive(Debug, Serialize, Deserialize, Doc)]
 pub struct LogConfig { ... }
 ```

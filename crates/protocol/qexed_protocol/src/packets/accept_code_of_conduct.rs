@@ -11,7 +11,7 @@
 //! - 字段名 = minecraft-data 字段名的 snake_case；camelCase 等被转换的字段用 `minecraft-data: <原字段名>` 注释保留原名。
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
-use qexed_packet_macros::versioned;
+use qexed_packet::versioned;
 
 versioned! {
     // ── AcceptCodeOfConduct：Configuration/Serverbound（tier = empty）──

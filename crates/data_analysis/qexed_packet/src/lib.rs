@@ -3,6 +3,11 @@ use bytes::{Buf, BufMut};
 
 use crate::error::PacketError;
 
+/// 重导出 `versioned!` / `packet_glue!` / `packet_id!` 过程宏，使下游只需依赖
+/// `qexed_packet` 一个包。宏展开只生成引用 `::qexed_packet::*` 绝对路径的代码，
+/// 从哪个包重导出都等价。
+pub use qexed_packet_macros::{packet_glue, packet_id, versioned};
+
 pub mod codec;
 pub mod net_types;
 

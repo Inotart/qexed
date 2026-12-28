@@ -23,6 +23,15 @@ pub use inventory;
 pub mod export;
 pub use export::{DocExport, ExportError, ExportItem, export_items, registrations};
 
+/// 重导出 `Doc` / `DocValue` 派生宏，使下游只需依赖 `qexed_doc` 一个包。
+/// 宏展开只引用 `qexed_doc::*` / `::qexed_config::*` 绝对路径的运行时，
+/// 从哪个包 re-export 出来都等价。
+pub use qexed_doc_macros::{Doc, DocValue};
+
+/// 重导出 `force_link!` 自动链接锚点过程宏（`autolink` feature，默认启用）。
+#[cfg(feature = "autolink")]
+pub use qexed_doc_macros::force_link;
+
 /// <Tip>/<Warn> 的值载体：i18n 键或直接文本，二者取其一。
 #[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct DocI18nText {

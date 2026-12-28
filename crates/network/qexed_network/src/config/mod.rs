@@ -1,4 +1,4 @@
-use qexed_doc_macros::Doc;
+use qexed_doc::Doc;
 use serde::{Deserialize, Serialize};
 
 // autodoc <Name> 模板：crate 名去掉 qexed_ 前缀，结构体为 PascalCase + Config。
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// <Name>qexed.crates.tcp_connect.config.TcpConnectConfig</Name>
 /// <Attr name="writable" />
 /// ```
-#[qexed_config_macros::app_config("/", "tcp_connect")]
+#[qexed_config::app_config("/", "tcp_connect")]
 #[derive(Debug, Default, Serialize, Deserialize, Doc)]
 pub struct TcpConnectConfig {}
 

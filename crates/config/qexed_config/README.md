@@ -17,6 +17,7 @@
 ## 特性
 
 - **声明式** — 一个 trait、四个关联常量（`ROOT`/`PATH`/`NAME`/`SECRETS`），模板方法全部自带默认实现
+- **属性宏** — `#[qexed_config::app_config(PATH, NAME)]` 一行生成 `impl Config`，并从 `autodoc` 标签自动收集 `SECRETS`（重导出自 `qexed_config_macros`，无需单独依赖）
 - **默认值合并** — 加载时先与 `Default` 合并，配置文件缺字段自动补齐（升级不炸）
 - **未知字段保留** — 保存时与磁盘旧文件合并，用户手写的字段和注释不丢
 - **机密自动拆分** — `SECRETS` 声明的字段写入 `.secrets/<NAME>.toml`，主文件留占位符；支持 `auth.password` 嵌套与 `servers.*.api_key` 通配
@@ -30,8 +31,10 @@
 qexed_config = "0.3"
 
 # 如需兼容历史的进程级全局根目录（init_config_path / config_path）：
-# qexed_config = {  features = ["global-root"] }
+# qexed_config = { version = "0.3", features = ["global-root"] }
 ```
+
+`qexed_config` 重导出了 `qexed_config_macros` 的 `#[app_config]` 属性宏，**不必再单独依赖 `qexed_config_macros`**。
 
 ## 快速上手
 
@@ -59,6 +62,35 @@ impl Config for LogConfig {
 ```rust
 let cfg = LogConfig::load_and_create_default_at(&dynamic_dir, false)?;
 ```
+
+### 用 `#[qexed_config::app_config]` 代替手写 `impl Config`
+
+属性宏从路径/名称参数生成 `impl Config`，无需手写四个常量；与 `qexed_doc::Doc` 派生宏一起使用时，`SECRETS` 直接从同一处 `autodoc` 标签自动推导：
+
+```rust
+use qexed_doc::Doc;
+use serde::{Deserialize, Serialize};
+
+#[qexed_config::app_config("/", "database")]
+#[derive(Debug, Default, Serialize, Deserialize, Doc)]
+pub struct DatabaseConfig {
+    pub host: String,
+    pub port: u16,
+    /// ```autodoc
+    /// <Secret />
+    /// ```
+    pub password: String,
+}
+// 展开为：impl qexed_config::Config for DatabaseConfig { PATH = "/", NAME = "database",
+//          SECRETS = &["password"], ... }
+```
+
+- `#[app_config(PATH, NAME)]`：位置参数，等价于 `#[app_config(PATH = "...", NAME = "...")]`；
+- 可选 `ROOT = "./cfg"`：覆写 `const ROOT`，未启用 `global-root` 特征时也能直接调用无根方法；不写则沿用 trait 默认 `None`；
+- `SECRETS` 收集规则：字段级 `<Secret />` 取 serde 键名，结构体级 `<Secrets>` 取嵌套/通配模式（见 [`qexed_doc_macros/Readme.md`](../../doc/qexed_doc_macros/Readme.md)）；
+- `#[app_config]` 必须写在 `#[derive(...)]` **上方**：属性宏先于派生宏执行，且只透传 doc 不改内容。
+
+不需要文档 schema 时，只依赖 `qexed_config` 也能单独使用该属性宏（`qexed_config_macros` 是其实现依赖）。
 
 ### 完整示例
 
@@ -109,6 +141,7 @@ fn main() -> Result<(), qexed_config::error::ConfigError> {
 | 项 | 说明 |
 | --- | --- |
 | `Config` trait | `ROOT`/`PATH`/`NAME`/`SECRETS` 四个常量 + 模板方法 |
+| `#[app_config(PATH, NAME)]` | 属性宏，生成 `impl Config`（可选 `ROOT = "..."`；重导出自 `qexed_config_macros`） |
 | `load_and_create_default(save)` | 不存在则建默认文件，加载后可选回存 |
 | `load_file` / `save_file` / `create_file` | 读/写/建，自动处理 secrets 拆合 |
 | `*_at(base, ...)` 系列 | 上述方法的显式根目录版本（任何特征下可用） |

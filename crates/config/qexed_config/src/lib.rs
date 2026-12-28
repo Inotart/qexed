@@ -11,6 +11,11 @@ pub mod error;
 
 pub use config::Config;
 
+/// 重导出 `#[app_config]` 属性宏，使下游只需依赖 `qexed_config` 一个包：
+/// `#[qexed_config::app_config("/", "log")]`。宏展开只生成 `impl ::qexed_config::Config`，
+/// 因此从哪个包 re-export 出来都等价。
+pub use qexed_config_macros::app_config;
+
 pub use config_path::{
     config_doc_path, plugin_config_file_at, plugin_data_dir_at, plugin_root_at,
 };

@@ -60,7 +60,7 @@ fn template(name: &str, module: &str, combos: &BTreeSet<(String, String)>) -> St
     let pascal = pascal_of(module);
     let mut out = String::new();
     out.push_str(&format!("//! `{}`。\n\n", name));
-    out.push_str("use qexed_packet_macros::versioned;\n\n");
+    out.push_str("use qexed_packet::versioned;\n\n");
     out.push_str("versioned! {\n");
     for (stage, direction) in combos {
         let struct_name = format!(

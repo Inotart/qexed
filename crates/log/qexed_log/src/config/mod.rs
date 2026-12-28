@@ -1,4 +1,4 @@
-use qexed_doc_macros::Doc;
+use qexed_doc::Doc;
 use serde::{Deserialize, Serialize};
 
 pub mod loglevel;
@@ -10,7 +10,7 @@ use self::loglevel::LogLevel;
 /// <Name>qexed.crates.log.config.LogConfig</Name>
 /// <Attr name="writable" />
 /// ```
-#[qexed_config_macros::app_config("/", "log")]
+#[qexed_config::app_config("/", "log")]
 #[derive(Debug, Serialize, Deserialize, Doc)]
 pub struct LogConfig {
     /// ```autodoc

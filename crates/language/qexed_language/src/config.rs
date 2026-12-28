@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
-use qexed_doc_macros::Doc;
+use qexed_doc::Doc;
 use serde::{Deserialize, Serialize};
 
 /// ```autodoc
 /// <Name>qexed.crates.language.config.LanguageConfig</Name>
 /// <Attr name="writable" />
 /// ```
-#[qexed_config_macros::app_config("/", "language")]
+#[qexed_config::app_config("/", "language")]
 #[derive(Debug, Serialize, Deserialize, Doc)]
 pub struct LanguageConfig {
     /// ```autodoc

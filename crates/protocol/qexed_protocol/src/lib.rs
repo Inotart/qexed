@@ -26,7 +26,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
-use qexed_packet_macros::packet_glue;
+use qexed_packet::packet_glue;
 
 include!(concat!(env!("OUT_DIR"), "/qexed_protocol_generated.rs"));
 

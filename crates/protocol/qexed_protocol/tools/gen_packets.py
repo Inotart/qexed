@@ -1127,7 +1127,7 @@ def render_packet_file(gen, module, structs, name):
     if unknown:
         raise SystemExit("模块 %s 出现未登记的类型名：%r" % (module, unknown))
 
-    lines.append("use qexed_packet_macros::versioned;")
+    lines.append("use qexed_packet::versioned;")
     def use_line(path, names):
         if len(names) == 1:
             return "use %s::%s;" % (path, names[0])

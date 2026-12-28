@@ -1,10 +1,16 @@
 [package]
 name = "qexed_packet"
-version.workspace = true
+version = "0.2.0"
 authors.workspace = true
-description.workspace = true
-documentation.workspace = true
-edition.workspace = true
+edition = "2024"
+description = "Minecraft Java Edition packet codec traits, reader/writer primitives, and versioned packet layout macros."
+documentation = "https://docs.rs/qexed_packet"
+readme = "README.md"
+repository.workspace = true
+license.workspace = true
+keywords = ["minecraft", "packet", "codec", "network", "protocol"]
+categories = ["encoding", "game-development"]
+
 [dependencies]
 qexed_nbt.workspace = true
 thiserror.workspace = true
@@ -12,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 uuid.workspace = true
+qexed_packet_macros.workspace = true
 
 [lints]
 workspace = true

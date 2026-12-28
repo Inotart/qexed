@@ -1,0 +1,125 @@
+name: Publish qexed crates
+
+# 按依赖顺序发布可独立使用的 qexed 库到 crates.io：
+#   qexed_config -> qexed_doc_macros -> qexed_doc
+#   -> qexed_packet_macros -> qexed_packet
+#
+# 前置依赖 qexed_nbt 由 publish-qexed-nbt.yml 单独发布（crates.io 已为该 crate
+# 启用 Trusted Publishing 并绑定了该 workflow 文件名，不能改名）。
+#
+# 认证优先使用仓库 Secret CARGO_REGISTRY_TOKEN；未配置时使用 crates.io
+# Trusted Publishing (OIDC，需在 crates.io 为本仓库配置本 workflow 文件)。
+# 已存在的版本会自动跳过，可重复运行。
+
+on:
+  push:
+    branches: [r1]
+    paths:
+      - "crates/config/qexed_config/**"
+      - "crates/doc/qexed_doc_macros/**"
+      - "crates/doc/qexed_doc/**"
+      - "crates/data_analysis/qexed_packet_macros/**"
+      - "crates/data_analysis/qexed_packet/**"
+      - "Cargo.toml"
+      - ".github/workflows/publish-crates.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish qexed crates in dependency order
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Fetch full history with tags
+        run: git fetch --prune --unshallow --tags || git fetch --prune --tags
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+
+      - name: Cache cargo registry and target directory
+        uses: Swatinem/rust-cache@v2
+
+      - name: Authenticate to crates.io (Trusted Publishing)
+        id: auth
+        if: env.CARGO_REGISTRY_TOKEN == ''
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          CRATES=(
+            "qexed_config:crates/config/qexed_config/Cargo.toml"
+            "qexed_doc_macros:crates/doc/qexed_doc_macros/Cargo.toml"
+            "qexed_doc:crates/doc/qexed_doc/Cargo.toml"
+            "qexed_packet_macros:crates/data_analysis/qexed_packet_macros/Cargo.toml"
+            "qexed_packet:crates/data_analysis/qexed_packet/Cargo.toml"
+          )
+
+          for entry in "${CRATES[@]}"; do
+            pkg="${entry%%:*}"
+            manifest="${entry#*:}"
+            version=$(grep -m1 -E '^version\s*=' "$manifest" | sed -E 's/version\s*=\s*"([^"]+)".*/\1/')
+            if [ -z "$version" ]; then
+              echo "::error::Failed to parse version from $manifest"
+              exit 1
+            fi
+
+            status=$(curl -sf -o /dev/null -w '%{http_code}' \
+              "https://crates.io/api/v1/crates/$pkg/$version" || echo "000")
+            if [ "$status" = "200" ]; then
+              echo "==> $pkg v$version already on crates.io, skipping."
+              continue
+            fi
+
+            echo "==> Testing $pkg v$version"
+            cargo test -p "$pkg"
+
+            # qexed_packet_macros 的 dev-dep qexed_packet 与 qexed_packet 的正常依赖构成环：
+            # 发布 qexed_packet_macros 时 qexed_packet 尚未发布，需临时剥离该 dev-dep，
+            # 待 qexed_packet 发布后恢复（不影响已上传包的可用性）。
+            if [ "$pkg" = "qexed_packet_macros" ]; then
+              cp "$manifest" "$manifest.bak"
+              sed -i '/^qexed_packet\.workspace = true$/d' "$manifest"
+            fi
+
+            echo "==> Publishing $pkg v$version"
+            if ! cargo publish -p "$pkg" --allow-dirty; then
+              [ -f "$manifest.bak" ] && mv "$manifest.bak" "$manifest"
+              echo "::error::Failed to publish $pkg v$version"
+              exit 1
+            fi
+            [ -f "$manifest.bak" ] && mv "$manifest.bak" "$manifest"
+
+            tag="$pkg-v$version"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "Tag $tag already exists, skipping."
+            else
+              git tag "$tag"
+              git push origin "$tag"
+            fi
+          done
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "::error::Publish workflow failed. Check logs above for details."
+          echo "If auth failed (403), check Trusted Publishing config on crates.io:"
+          echo "  - Repository owner/name: qexed / Qexed"
+          echo "  - Workflow filename: publish-crates.yml (must match exactly)"
+          echo "  - Environment field: empty"
+          echo "Also confirm this job keeps 'id-token: write' permission."

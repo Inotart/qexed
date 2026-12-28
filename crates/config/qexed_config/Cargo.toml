@@ -1,6 +1,6 @@
 [package]
 name = "qexed_config"
-version = "0.3.0"
+version = "1.0.0"
 edition = "2024"
 description = "Trait-based TOML configuration framework: implement one trait to get create/load/save with default merging, unknown-field preservation, and automatic secret splitting into .secrets/."
 license = "MIT"
@@ -21,6 +21,7 @@ qexed_toml = { workspace = true }
 serde.workspace = true
 thiserror = { workspace = true }
 toml_edit = { workspace = true, features = ["serde"] }
+qexed_config_macros.workspace = true
 
 # 现有测试基于全局根目录（setup 里 init_config_path），且验证 secrets 拆分，
 # 需同时启用 global-root 与 secrets 才编译运行。
