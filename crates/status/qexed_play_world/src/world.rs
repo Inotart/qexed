@@ -1009,6 +1009,11 @@ impl PlayWorld {
             if chunk.set_block(lx, y, lz, state_id) {
                 if state_id == AIR_STATE_ID as u32 {
                     chunk.remove_block_entity(x, y, z);
+                } else if chunk.block_entity_at(x, y, z).is_none()
+                    && let Some(name) = self.registry.block_state_name(state_id)
+                    && let Some(entity) = BlockEntity::for_block_state(x, y, z, name)
+                {
+                    chunk.set_block_entity(entity);
                 }
                 Some(prev)
             } else {
@@ -3232,7 +3237,7 @@ impl PlayWorld {
                 }
             }
 
-        // 右键方块容器（箱子/木桶/潜影盒）：优先打开容器窗口，不触发放置。
+        // 右键方块交互：工作台/熔炉/容器窗口优先打开，不触发放置。
         let dimension = {
             let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get(uuid) else {
@@ -3240,17 +3245,33 @@ impl PlayWorld {
             };
             session.dimension.clone()
         };
-        if let Some(entity) = self.block_entity(&dimension, x, y, z)
+        let base_block = self
+            .get_block_in(&dimension, x, y, z)
+            .and_then(|state| self.registry.block_state_name(state))
+            .map(|name| name.split('[').next().unwrap_or(name).to_string())
+            .unwrap_or_default();
+        let interaction = if base_block == "minecraft:crafting_table" {
+            Some(self.open_crafting_table_for(uuid))
+        } else if matches!(
+            base_block.as_str(),
+            "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
+        ) {
+            Some(self.open_furnace_for(uuid, &dimension, x, y, z))
+        } else if let Some(entity) = self.block_entity(&dimension, x, y, z)
             && containers::is_container_block_entity(&entity)
         {
-            let mut container_out = self.open_container_for(uuid, &dimension, x, y, z);
-            if !container_out.is_empty() {
-                container_out.push((
-                    PACKET_BLOCK_CHANGED_ACK,
-                    block_changed_ack_payload(sequence),
-                ));
-                return container_out;
-            }
+            Some(self.open_container_for(uuid, &dimension, x, y, z))
+        } else {
+            None
+        };
+        if let Some(mut opened) = interaction
+            && !opened.is_empty()
+        {
+            opened.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            return opened;
         }
 
         let mut out = ReplyFrames::new();
@@ -3720,6 +3741,12 @@ impl PlayWorld {
         }
         if window_id == CONTAINER_WINDOW_ID {
             self.active_container
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+        }
+        if window_id == FURNACE_WINDOW_ID {
+            self.active_furnace
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
@@ -6095,8 +6122,14 @@ message = "正在跳转"
         world.spawn_frames_for(&alice, "Alice");
         let registry = Registry::get();
         let diamond = registry.item_id("minecraft:diamond").unwrap();
-        let chest_state = registry.block_state_id("minecraft:stone").unwrap();
+        let chest_item = registry.item_id("minecraft:chest").expect("chest item");
+        let chest_state = u32::try_from(registry.item(chest_item).unwrap().block_state_id)
+            .expect("chest block state");
         world.set_block_in(OVERWORLD, 8, 64, 8, chest_state);
+        assert!(
+            world.block_entity(OVERWORLD, 8, 64, 8).is_some(),
+            "placing a chest block must create its block entity"
+        );
         let mut chest = BlockEntity::chest(8, 64, 8, 27, None);
         chest.set_items(&[ItemStack::new(diamond, 5)], registry);
         let _ = world.set_block_entity(OVERWORLD, chest);
@@ -6140,6 +6173,53 @@ message = "正在跳转"
             world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close_body));
         assert!(closed.is_empty());
         assert!(!world.active_container.lock().unwrap().contains_key(&alice));
+
+        // 破坏箱子方块同时移除方块实体。
+        let air = u32::from(AIR_STATE_ID);
+        assert!(world.set_block_in(OVERWORLD, 8, 64, 8, air).is_some());
+        assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_none());
+    }
+
+    #[test]
+    fn furnace_and_crafting_table_open_on_use_item_on() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(606);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+
+        // 放置熔炉方块自动创建方块实体；右键打开熔炉窗口并绑定坐标。
+        let furnace_item = registry.item_id("minecraft:furnace").expect("furnace item");
+        let furnace_state = u32::try_from(registry.item(furnace_item).unwrap().block_state_id)
+            .expect("furnace block state");
+        world.set_block_in(OVERWORLD, 8, 64, 8, furnace_state);
+        assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_some());
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, crate::codec::PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&opened, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&opened, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert!(world.active_furnace.lock().unwrap().contains_key(&alice));
+
+        let mut close_body = Vec::new();
+        write_varint(&mut close_body, FURNACE_WINDOW_ID);
+        let clicked = world.handle_inbound_for(&alice, &container_click(FURNACE_WINDOW_ID, 4, 0));
+        assert_eq!(frame_count(&clicked, PACKET_CONTAINER_SET_CONTENT), 1);
+        let closed =
+            world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close_body));
+        assert!(closed.is_empty());
+        assert!(!world.active_furnace.lock().unwrap().contains_key(&alice));
+
+        // 工作台方块右键打开 3×3 工作台窗口。
+        let table_item = registry
+            .item_id("minecraft:crafting_table")
+            .expect("crafting table item");
+        let table_state = u32::try_from(registry.item(table_item).unwrap().block_state_id)
+            .expect("crafting table block state");
+        world.set_block_in(OVERWORLD, 9, 64, 8, table_state);
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (9, 64, 8), 1, 2));
+        assert_eq!(frame_count(&opened, crate::codec::PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&opened, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&opened, PACKET_BLOCK_CHANGED_ACK), 1);
     }
 
     #[test]
