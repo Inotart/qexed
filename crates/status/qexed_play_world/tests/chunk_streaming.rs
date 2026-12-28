@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::BytesMut;
 use qexed_kernel::{ChunkSource, EngineMode, PluginId};
@@ -251,6 +251,49 @@ fn shared_chunk_tickets_generate_once_and_fan_out() {
         source.generated.load(Ordering::Relaxed),
         12,
         "only the three new column chunks are generated"
+    );
+}
+
+#[test]
+fn concurrent_chunk_loads_generate_once() {
+    struct SlowChunkSource {
+        generated: AtomicUsize,
+        first: AtomicBool,
+    }
+    impl ChunkSource for SlowChunkSource {
+        fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+            self.generated.fetch_add(1, Ordering::Relaxed);
+            if !self.first.swap(true, Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            FastChunkSource.generate_chunk(x, z)
+        }
+    }
+
+    let core = CoreSdk::new();
+    let source = Arc::new(SlowChunkSource {
+        generated: AtomicUsize::new(0),
+        first: AtomicBool::new(false),
+    });
+    core.install_chunk(
+        &PluginId::new("test.slow_chunks"),
+        source.clone(),
+        EngineMode::Compatibility,
+    );
+    let world = PlayWorld::with_view_radius(core, 0);
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let world = world.clone();
+            std::thread::spawn(move || world.chunk_in("minecraft:overworld", 5, -3))
+        })
+        .collect();
+    for handle in handles {
+        assert!(handle.join().expect("chunk loader thread").is_ok());
+    }
+    assert_eq!(
+        source.generated.load(Ordering::Relaxed),
+        1,
+        "concurrent loads of the same chunk must generate once"
     );
 }
 

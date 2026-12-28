@@ -132,6 +132,25 @@ struct WorkQueue {
     inflight: HashMap<(String, (i32, i32)), HashSet<Uuid>>,
 }
 
+/// 区块单飞加载令牌：离开作用域时从 `loading` 集合移除并唤醒等待线程。
+struct LoadingGuard<'a> {
+    world: &'a PlayWorld,
+    key: (String, (i32, i32)),
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        let mut loading = self
+            .world
+            .loading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loading.remove(&self.key);
+        drop(loading);
+        self.world.loading_cond.notify_all();
+    }
+}
+
 impl WorkQueue {
     fn new() -> Self {
         Self {
@@ -227,6 +246,9 @@ pub struct PlayWorld {
     players: Mutex<HashMap<Uuid, PlayerSession>>,
     /// 按维度分隔的区块缓存：`dimension -> (cx, cz) -> ChunkData`。
     chunks: Mutex<HashMap<String, HashMap<(i32, i32), Arc<ChunkData>>>>,
+    /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。
+    loading: Mutex<HashSet<(String, (i32, i32))>>,
+    loading_cond: Condvar,
     work: Mutex<WorkQueue>,
     work_cond: Condvar,
     /// 后台就绪区块：按玩家 UUID 分桶，`poll_ready_for` 只取自己的队列（避免 O(玩家²) 全表扫描）。
@@ -333,6 +355,8 @@ impl PlayWorld {
             save_dir,
             players: Mutex::new(HashMap::new()),
             chunks: Mutex::new(HashMap::new()),
+            loading: Mutex::new(HashSet::new()),
+            loading_cond: Condvar::new(),
             work: Mutex::new(WorkQueue::new()),
             work_cond: Condvar::new(),
             ready: Mutex::new(HashMap::new()),
@@ -542,15 +566,39 @@ impl PlayWorld {
     pub fn chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
         let dimension = dimension::normalize(dimension)
             .ok_or_else(|| format!("invalid dimension `{dimension}`"))?;
-        {
-            let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .get(&dimension)
-                .is_some_and(|chunks| chunks.contains_key(&(cx, cz)))
+        let key = (dimension.clone(), (cx, cz));
+        loop {
             {
-                return Ok(());
+                let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .get(&dimension)
+                    .is_some_and(|chunks| chunks.contains_key(&(cx, cz)))
+                {
+                    return Ok(());
+                }
             }
+            {
+                let mut loading = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+                if loading.contains(&key) {
+                    // 其他线程正在生成/读取同一区块：等待其完成后重新检查缓存。
+                    let guard = self
+                        .loading_cond
+                        .wait(loading)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(guard);
+                    continue;
+                }
+                loading.insert(key.clone());
+            }
+            // 单飞令牌在 drop（含 panic）时释放并唤醒等待者。
+            let _guard = LoadingGuard { world: self, key };
+            return self.load_chunk_in(&dimension, cx, cz);
         }
+    }
+
+    /// 单飞保护内的实际加载路径：存档优先，其次自定义维度 void / 区块引擎生成。
+    fn load_chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
+        let dimension = dimension.to_string();
         if let Some(save) = &self.save_dir {
             let region = qexed_world::region::region_path(
                 &dimension::region_dir(save, &dimension),
