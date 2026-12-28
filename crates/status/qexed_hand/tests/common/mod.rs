@@ -1427,19 +1427,18 @@ pub async fn complete_configuration_and_enter_play(client: &mut Client) {
     assert_eq!(cursor, payload.len());
 
     // 4) 客户端回 select_known_packs(minecraft:core/26.4.1)
-    let mut known = Vec::new();
-    known.push(1);
-    for text in ["minecraft", "core", "26.4.1"] {
-        known.push(text.len() as u8);
-        known.extend_from_slice(text.as_bytes());
-    }
+    use qexed_protocol::net_extra::KnownPack;
     client
         .send(
             "minecraft:select_known_packs",
             Stage::Configuration,
             Direction::Serverbound,
             qexed_protocol::packets::select_known_packs::SelectKnownPacksConfigurationServerboundLayout1 {
-                payload: RestBuffer(known),
+                packs: vec![KnownPack {
+                    namespace: "minecraft".to_string(),
+                    id: "core".to_string(),
+                    version: "26.4.1".to_string(),
+                }],
             },
         )
         .await;
@@ -1761,7 +1760,6 @@ fn expected_legacy_play_login(protocol: i32, max_players: u8) -> Vec<u8> {
 /// 快照逐字节一致；客户端回 `finish_configuration` 后进入 Play，收到 CB `minecraft:login`
 /// 精确字节（764,765=86B / 766,767=68B / 768..=775=69B / 776,777=70B），连接保持无 disconnect。
 pub async fn complete_configuration_and_enter_play_legacy(client: &mut Client, protocol: i32) {
-    use qexed_packet::net_types::RestBuffer;
     use qexed_protocol::packets::custom_payload::CustomPayloadConfigurationClientboundLayout1;
 
     use qexed_protocol::packets::finish_configuration::FinishConfigurationConfigurationServerboundLayout1;
@@ -1824,18 +1822,18 @@ pub async fn complete_configuration_and_enter_play_legacy(client: &mut Client, p
         assert_eq!(cursor, body.len());
 
         // 4) 客户端回 select_known_packs(core_version)（SB id=7）
-        let mut known = Vec::new();
-        write_varint_772(&mut known, 1);
-        for text in ["minecraft", "core", core_version] {
-            write_string_772(&mut known, text);
-        }
+        use qexed_protocol::net_extra::KnownPack;
         client
             .send(
                 "minecraft:select_known_packs",
                 Stage::Configuration,
                 Direction::Serverbound,
                 SelectKnownPacksConfigurationServerboundLayout1 {
-                    payload: RestBuffer(known),
+                    packs: vec![KnownPack {
+                        namespace: "minecraft".to_string(),
+                        id: "core".to_string(),
+                        version: core_version.to_string(),
+                    }],
                 },
             )
             .await;

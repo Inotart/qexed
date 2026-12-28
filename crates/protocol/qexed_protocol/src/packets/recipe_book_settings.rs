@@ -1,7 +1,7 @@
 //! `minecraft:recipe_book_settings`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 768..779（1.21.2..26.4.1），tier = opaque；OPAQUE 原因：协议 771：字段 `crafting` 无法自动映射：container 内联结构
+//!   - Play / Clientbound：协议 768..779（1.21.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,43 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use crate::net_extra::RecipeBookSetting;
 
 versioned! {
-    // ── RecipeBookSettings：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 771：字段 `crafting` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── RecipeBookSettings：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:recipe_book_settings", stage = Play, direction = Clientbound)]
     pub struct RecipeBookSettings {
-        payload: RestBuffer,
+        /// minecraft-data: `craftingGuiOpen`
+        #[packet(version(end = "1.21.5"))]
+        crafting_gui_open: bool,
+        /// minecraft-data: `craftingFilteringCraftable`
+        #[packet(version(end = "1.21.5"))]
+        crafting_filtering_craftable: bool,
+        /// minecraft-data: `smeltingGuiOpen`
+        #[packet(version(end = "1.21.5"))]
+        smelting_gui_open: bool,
+        /// minecraft-data: `smeltingFilteringCraftable`
+        #[packet(version(end = "1.21.5"))]
+        smelting_filtering_craftable: bool,
+        /// minecraft-data: `blastGuiOpen`
+        #[packet(version(end = "1.21.5"))]
+        blast_gui_open: bool,
+        /// minecraft-data: `blastFilteringCraftable`
+        #[packet(version(end = "1.21.5"))]
+        blast_filtering_craftable: bool,
+        /// minecraft-data: `smokerGuiOpen`
+        #[packet(version(end = "1.21.5"))]
+        smoker_gui_open: bool,
+        /// minecraft-data: `smokerFilteringCraftable`
+        #[packet(version(end = "1.21.5"))]
+        smoker_filtering_craftable: bool,
+        #[packet(version(start = "1.21.6"))]
+        crafting: RecipeBookSetting,
+        #[packet(version(start = "1.21.6"))]
+        furnace: RecipeBookSetting,
+        #[packet(version(start = "1.21.6"))]
+        blast: RecipeBookSetting,
+        #[packet(version(start = "1.21.6"))]
+        smoker: RecipeBookSetting,
     }
 }

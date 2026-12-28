@@ -1,7 +1,7 @@
 //! `minecraft:update_mob_effect`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 759：字段 `factorCodec` 无法自动映射：命名类型 `native` 未定义
+//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,56 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::{AnyNbt, VarInt};
 
 versioned! {
-    // ── UpdateMobEffect：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 759：字段 `factorCodec` 无法自动映射：命名类型 `native` 未定义
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── UpdateMobEffect：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:update_mob_effect", stage = Play, direction = Clientbound)]
     pub struct UpdateMobEffect {
-        payload: RestBuffer,
+        /// minecraft-data: `entityId`
+        #[packet(version(end = "1.7.10"))]
+        entity_id: i32,
+        /// minecraft-data: `effectId`
+        #[packet(version(end = "1.7.10"))]
+        effect_id: i8,
+        #[packet(version(end = "1.7.10"))]
+        amplifier: i8,
+        #[packet(version(end = "1.7.10"))]
+        duration: i16,
+        /// minecraft-data: `entityId`
+        #[packet(version(start = "1.8.0"))]
+        entity_id: VarInt,
+        /// minecraft-data: `effectId`
+        #[packet(version(start = "1.8.0", end = "1.18.1"))]
+        effect_id: i8,
+        #[packet(version(start = "1.8.0", end = "1.18.1"))]
+        amplifier: i8,
+        #[packet(version(start = "1.8.0", end = "1.18.1"))]
+        duration: VarInt,
+        /// minecraft-data: `hideParticles`；同一 wire 槽位的另一版本段声明（原名 `hide_particles`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        hide_particles_v2: bool,
+        /// minecraft-data: `hideParticles`
+        #[packet(version(start = "1.9.0", end = "1.18.1"))]
+        hide_particles: i8,
+        /// minecraft-data: `effectId`
+        #[packet(version(start = "1.18.2"))]
+        effect_id: VarInt,
+        #[packet(version(start = "1.18.2", end = "1.20.4"))]
+        amplifier: i8,
+        #[packet(version(start = "1.18.2", end = "1.20.4"))]
+        duration: VarInt,
+        /// minecraft-data: `hideParticles`；同一 wire 槽位的另一版本段声明（原名 `hide_particles`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.18.2", end = "1.20.4"))]
+        hide_particles_v3: i8,
+        /// minecraft-data: `factorCodec`
+        #[packet(version(start = "1.19.0", end = "1.20.4"))]
+        factor_codec: Option<AnyNbt>,
+        #[packet(version(start = "1.20.5"))]
+        amplifier: VarInt,
+        #[packet(version(start = "1.20.5"))]
+        duration: VarInt,
+        #[packet(version(start = "1.20.5"))]
+        flags: u8,
     }
 }

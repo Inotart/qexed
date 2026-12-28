@@ -89,7 +89,11 @@ EXTRA_TYPE_IMPORTS = {
     "Vec3f", "Vec3f64", "Vec2f", "Vec4f", "Vec3i", "Vec3i32", "Vec3i16", "PackedChunkPos",
     "LegacyPosition", "ShortByteArray", "GameRule", "GameRuleById", "GameRuleByKey",
     "ChatSignature", "LegacyVerifyToken", "LegacySignature", "StringMap", "LowPrecisionVector",
-    "GlobalPos",
+    "GlobalPos", "PositionIbi", "PositionIsi", "CompressedNbt", "KnownPack", "ReportDetail",
+    "RegistryDataEntry", "TagEntry", "TagGroup", "SuggestionMatch", "SuggestionMatchNbt",
+    "WorldClockUpdate", "MinecartMoveStep", "ChunkBiomeEntry", "RecipeBookSetting",
+    "TestInstanceBlockData", "LegacyStatEntry", "StatEntry", "ServerLink",
+    "AddEntityObjectData", "I8PrefixedVec", "U8PrefixedVec", "I16PrefixedVec", "I32PrefixedVec",
 }
 BUILTIN_TYPE_WORDS = {"Option", "Vec", "String", "Box", "Result"}
 
@@ -115,6 +119,9 @@ PRIM = {
     "ContainerID": "VarInt",
     "anonymousNbt": "AnyNbt",
     "anonNbt": "AnyNbt",
+    "nbt": "AnyNbt",
+    "compressedNbt": "CompressedNbt",
+    "lpVec3": "LowPrecisionVector",
     "optionalNbt": "OptionalNbt",
     "anonOptionalNbt": "OptionalNbt",
     "restBuffer": "RestBuffer",
@@ -185,9 +192,20 @@ def map_type(t, types, depth=0):
                     return "[u8; %d]" % arg["count"]
             raise Unmapped("buffer 形态无法映射")
         if op == "array":
-            if isinstance(arg, dict) and arg.get("countType") == "varint":
-                inner = map_type(arg.get("type"), types, depth + 1)
-                return "Vec<%s>" % inner
+            if isinstance(arg, dict):
+                ct = arg.get("countType")
+                if ct == "varint":
+                    inner = map_type(arg.get("type"), types, depth + 1)
+                    return "Vec<%s>" % inner
+                pref = {
+                    "i8": "I8PrefixedVec",
+                    "u8": "U8PrefixedVec",
+                    "i16": "I16PrefixedVec",
+                    "i32": "I32PrefixedVec",
+                }.get(ct)
+                if pref:
+                    inner = map_type(arg.get("type"), types, depth + 1)
+                    return "%s<%s>" % (pref, inner)
             raise Unmapped("array 计数类型不是 varint（或是 countFor）")
         if op == "option":
             inner = map_type(arg, types, depth + 1)
@@ -225,6 +243,8 @@ def map_type(t, types, depth=0):
                         ("VarInt", "VarInt", "VarInt"): "Vec3i",
                         ("i32", "i32", "i32"): "Vec3i32",
                         ("i16", "i16", "i16"): "Vec3i16",
+                        ("i32", "u8", "i32"): "PositionIbi",
+                        ("i32", "i16", "i32"): "PositionIsi",
                     }
                     if ts in tbl:
                         return tbl[ts]
@@ -236,6 +256,63 @@ def map_type(t, types, depth=0):
                     map_type(f.get("type"), types, depth + 1) for f in arg
                 ] == ["String", "Position"]:
                     return "GlobalPos"
+                if names == ("hasKnownType", "knownType", "unknownType", "link"):
+                    return "ServerLink"
+                if names == ("namespace", "id", "version") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["String", "String", "String"]:
+                    return "KnownPack"
+                if names == ("key", "value"):
+                    ts = [map_type(f.get("type"), types, depth + 1) for f in arg]
+                    if ts == ["String", "String"]:
+                        return "ReportDetail"
+                    if ts == ["String", "Option<AnyNbt>"]:
+                        return "RegistryDataEntry"
+                if names == ("tagName", "entries") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["String", "Vec<VarInt>"]:
+                    return "TagEntry"
+                if names == ("tagType", "tags") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["String", "Vec<TagEntry>"]:
+                    return "TagGroup"
+                if names == ("match", "tooltip"):
+                    ts = [map_type(f.get("type"), types, depth + 1) for f in arg]
+                    if ts == ["String", "Option<String>"]:
+                        return "SuggestionMatch"
+                    if ts == ["String", "Option<AnyNbt>"]:
+                        return "SuggestionMatchNbt"
+                if names == ("id", "totalTicks", "partialTick", "rate") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["VarInt", "VarLong", "f32", "f32"]:
+                    return "WorldClockUpdate"
+                if names in (
+                    ("position", "movement", "yaw", "pitch", "weight"),
+                    ("position", "velocity", "yaw", "pitch", "weight"),
+                ) and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["Vec3f", "Vec3f", "f32", "f32", "f32"]:
+                    return "MinecartMoveStep"
+                if names == ("position", "data") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["PackedChunkPos", "ByteArray"]:
+                    return "ChunkBiomeEntry"
+                if names == ("open", "filtering") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["bool", "bool"]:
+                    return "RecipeBookSetting"
+                if names == ("test", "size", "rotation", "ignoreEntities", "status", "errorMessage") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["Option<String>", "Vec3i", "VarInt", "bool", "VarInt", "Option<AnyNbt>"]:
+                    return "TestInstanceBlockData"
+                if names == ("name", "value") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["String", "VarInt"]:
+                    return "LegacyStatEntry"
+                if names == ("categoryId", "statisticId", "value") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["VarInt", "VarInt", "VarInt"]:
+                    return "StatEntry"
             raise Unmapped("container 内联结构")
         if op == "switch":
             raise Unmapped("switch 分支结构")
@@ -905,6 +982,120 @@ OVERRIDE_STRUCTS = [
             ]
         },
     },
+    {
+        # Play/Clientbound `minecraft:add_entity`：1.7/1.8 的 `objectData` 与条件速度、
+        # 1.19+ 的 headPitch、1.21.9 的 `lpVec3` 速度与字段重排使自动映射失败；
+        # 这里显式给出 4..779 全版本 wire 字段（779 与 qexed_play_world golden 一致）。
+        "name": "AddEntity",
+        "variants": {
+            ("play", "clientbound"): [
+                ("entity_id", "VarInt", None, None,
+                 "1.7.2..26.4.1：minecraft-data `entityId: varint`"),
+                ("object_uuid", "uuid::Uuid", "1.9.0", None,
+                 "1.9+ `objectUUID: UUID`（1.7/1.8 无 UUID）"),
+                ("entity_type_i8", "i8", None, "1.13.2",
+                 "1.7.2..1.13.2 `type: i8`（实体类型/对象类型字节）"),
+                ("entity_type", "VarInt", "1.14.0", None,
+                 "1.14+ `type: varint`（实体类型注册表 ID）"),
+                ("x_i32", "i32", None, "1.8.9",
+                 "1.7.2..1.8.9 坐标 `x: i32`"),
+                ("y_i32", "i32", None, "1.8.9",
+                 "1.7.2..1.8.9 坐标 `y: i32`"),
+                ("z_i32", "i32", None, "1.8.9",
+                 "1.7.2..1.8.9 坐标 `z: i32`"),
+                ("x", "f64", "1.9.0", None,
+                 "1.9+ 坐标 `x: f64`"),
+                ("y", "f64", "1.9.0", None,
+                 "1.9+ 坐标 `y: f64`"),
+                ("z", "f64", "1.9.0", None,
+                 "1.9+ 坐标 `z: f64`"),
+                ("pitch_legacy", "i8", None, "1.21.8",
+                 "1.7.2..1.21.8 俯仰角 `pitch: i8`（1.21.9 起移到速度之后）"),
+                ("yaw_legacy", "i8", None, "1.21.8",
+                 "1.7.2..1.21.8 偏航角 `yaw: i8`（1.21.9 起移到速度之后）"),
+                ("head_pitch_legacy", "i8", "1.19.0", "1.21.8",
+                 "1.19..1.21.8 头部俯仰 `headPitch: i8`"),
+                ("object_data_early", "AddEntityObjectData", None, "1.8.9",
+                 "1.7.2..1.8.9 `objectData`: i32 数据；数据非 0 时跟 vec3i16 速度（见 AddEntityObjectData）"),
+                ("object_data_i32", "i32", "1.9.0", "1.18.2",
+                 "1.9..1.18.2 `objectData: i32`"),
+                ("object_data_legacy", "VarInt", "1.19.0", "1.21.8",
+                 "1.19..1.21.8 `objectData`/`data: varint`"),
+                ("velocity_legacy", "Vec3i16", "1.9.0", "1.21.8",
+                 "1.9..1.21.8 `velocity: vec3i16`（x/y/z i16）"),
+                ("velocity", "LowPrecisionVector", "1.21.9", None,
+                 "1.21.9+ `velocity: lpVec3`（LOW_PRECISION_VECTOR，与 add_entity_motion 同编码）"),
+                ("pitch", "i8", "1.21.9", None,
+                 "1.21.9+ 俯仰角 `pitch: i8`（位于速度之后）"),
+                ("yaw", "i8", "1.21.9", None,
+                 "1.21.9+ 偏航角 `yaw: i8`（位于速度之后）"),
+                ("head_pitch", "i8", "1.21.9", None,
+                 "1.21.9+ 头部俯仰 `headPitch: i8`"),
+                ("object_data", "VarInt", "1.21.9", None,
+                 "1.21.9+ `objectData: varint`（对象数据/实体数据，26.4.1 golden data=0）"),
+            ]
+        },
+    },
+    {
+        # Play/Clientbound `minecraft:respawn`：1.16+ 维度从 i32→string/NBT→VarInt，
+        # 1.20.5+ 嵌套 `SpawnInfo`，26.x 同 login 的 seed/isDebug 移除与 previousGameType Optional 化；
+        # 显式给出 4..779 全版本 wire 字段（779 与 qexed_play_world respawn golden 一致）。
+        "name": "Respawn",
+        "variants": {
+            ("play", "clientbound"): [
+                ("dimension_id", "i32", None, "1.15.2",
+                 "1.7.2..1.15.2 `dimension: i32`"),
+                ("difficulty", "u8", None, "1.13.2",
+                 "1.7.2..1.13.2 `difficulty: u8`"),
+                ("dimension_legacy_name", "String", "1.16.0", "1.16.1",
+                 "1.16.0/1.16.1 `dimension: string`"),
+                ("dimension_nbt", "AnyNbt", "1.16.2", "1.18.2",
+                 "1.16.2..1.18.2 `dimension: nbt`（维度类型 NBT）"),
+                ("dimension_legacy_string", "String", "1.19.0", "1.20.4",
+                 "1.19..1.20.4 `dimension: string`"),
+                ("world_name_old", "String", "1.16.0", "1.20.4",
+                 "1.16..1.20.4 `worldName: string`"),
+                ("hashed_seed_old", "i64", "1.15.0", "1.20.4",
+                 "1.15..1.20.4 `hashedSeed: i64`"),
+                ("game_mode", "u8", None, "1.19.0",
+                 "1.7.2..1.19.0 `gamemode: u8`"),
+                ("game_mode_signed", "i8", "1.19.1", "1.20.4",
+                 "1.19.1..1.20.4 `gamemode: i8`"),
+                ("level_type", "String", None, "1.15.2",
+                 "1.7.2..1.15.2 `levelType: string`"),
+                ("previous_gamemode", "u8", "1.16.0", "1.20.4",
+                 "1.16..1.20.4 `previousGamemode: u8`"),
+                ("dimension_type", "VarInt", "1.20.5", None,
+                 "1.20.5+ CommonPlayerSpawnInfo `dimensionType`（注册表 ID，VarInt）"),
+                ("dimension", "String", "1.20.5", None,
+                 "1.20.5+ CommonPlayerSpawnInfo `dimension`（String）"),
+                ("spawn_hashed_seed", "i64", "1.20.5", "26.3.0",
+                 "1.20.5..26.3 `hashedSeed`/`seed: i64`（26.4 移除）"),
+                ("game_type", "VarInt", "1.20.5", None,
+                 "1.20.5+ `GameType`（VarInt）"),
+                ("previous_game_type_byte", "u8", "1.20.5", "26.2.0",
+                 "1.20.5..26.2 `previousGameType` 单字节"),
+                ("previous_game_type", "OptionalVarInt", "26.3.0", None,
+                 "26.3+ `Optional<GameType>`（OPTIONAL_VAR_INT：None→0，Some(v)→v+1）"),
+                ("is_debug", "bool", "1.16.0", "26.3.0",
+                 "1.16..26.3 `isDebug: bool`（26.4 移除）"),
+                ("is_flat", "bool", "1.16.0", None,
+                 "1.16+ `isFlat: bool`"),
+                ("copy_metadata_early", "bool", "1.16.0", "1.20.1",
+                 "1.16..1.20.1 `copyMetadata: bool`（位于 lastDeathLocation 之前）"),
+                ("last_death_location", "Option<GlobalPos>", "1.19.0", None,
+                 "1.19+ `death` / `lastDeathLocation`：Option<GlobalPos>"),
+                ("portal_cooldown", "VarInt", "1.20.0", None,
+                 "1.20+ `portalCooldown: VarInt`"),
+                ("copy_metadata_764", "bool", "1.20.2", "1.20.4",
+                 "1.20.2..1.20.4 `copyMetadata: bool`（挪到 portalCooldown 之后）"),
+                ("sea_level", "VarInt", "1.21.2", None,
+                 "1.21.2+ `seaLevel: VarInt`"),
+                ("data_to_keep", "u8", "1.20.5", None,
+                 "1.20.5+ `copyMetadata`/`dataToKeep: u8`（1.20.5 起为位掩码 u8；26.4.1 golden dataToKeep=3）"),
+            ]
+        },
+    },
 ]
 
 
@@ -919,6 +1110,8 @@ OVERRIDE_PACKET_NAMES = {
     "LoginDisconnect": "minecraft:login_disconnect",
     "LoginFinished": "minecraft:login_finished",
     "Login": "minecraft:login",
+    "AddEntity": "minecraft:add_entity",
+    "Respawn": "minecraft:respawn",
     "PingRequest": "minecraft:ping_request",
     "PongResponse": "minecraft:pong_response",
     "SetupCompression": "minecraft:setup_compression",
@@ -979,8 +1172,6 @@ PATCHES = {
          "26.3（ViaVersion Protocol26_2To26_3 :167-193）把 filterType==2 的 filterTypeMask 由 i64[] 改为 BitSet（wire 同为 varint 计数 + i64 数组），其余字段顺序不变；该包因 previousMessages 等内联容器在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
         ("minecraft:update_recipes", "play", "clientbound"): ("opaque",
          "26.3（ViaVersion Protocol26_2To26_3 :219-238）服务端额外下发 2 条配方（brewing_input / brewing_reagent），wire 结构不变；该包因 recipe 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
-        ("minecraft:level_event", "play", "clientbound"): ("opaque",
-         "26.3（ViaVersion Protocol26_2To26_3 :198-216）药水喷洒声改走独立 level_event（id 1053/1054），包格式不变；该包因 1.7 position 等历史变体判 OPAQUE，整个组合以 payload 承载"),
     },
     # ── 778 / 26.4 ──
     778: {

@@ -1,7 +1,7 @@
 //! `minecraft:use_item_on`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `location` 无法自动映射：container 内联结构
+//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `heldItem` 无法自动映射：container 内联结构
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -17,7 +17,7 @@ use qexed_packet::net_types::RestBuffer;
 versioned! {
     // ── UseItemOn：Play/Serverbound（tier = opaque）──
     // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `location` 无法自动映射：container 内联结构
+    // 原因：协议 4：字段 `heldItem` 无法自动映射：container 内联结构
     // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
     #[packet(name = "minecraft:use_item_on", stage = Play, direction = Serverbound)]
     pub struct UseItemOn {

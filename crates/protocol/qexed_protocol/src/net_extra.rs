@@ -7,7 +7,7 @@
 //!   与 1.14+ 的 `Position`（x26/z26/y12）区分。
 
 use qexed_packet::error::PacketError;
-use qexed_packet::net_types::{ByteArray, Position, VarInt};
+use qexed_packet::net_types::{AnyNbt, ByteArray, Position, VarInt, VarLong};
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
 
 macro_rules! simple_struct_codec {
@@ -107,6 +107,326 @@ pub struct GlobalPos {
     pub location: Position,
 }
 simple_struct_codec!(GlobalPos { dimension_name: String, location: Position });
+
+/// 1.7.2 的 `position_ibi`：`x: i32`, `y: u8`, `z: i32`（如 Bed / BlockUpdate / PlayerAction / UseItemOn 的 location）。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct PositionIbi {
+    pub x: i32,
+    pub y: u8,
+    pub z: i32,
+}
+simple_struct_codec!(PositionIbi { x: i32, y: u8, z: i32 });
+
+/// 1.7.2–1.7.10 的 `position_isi`：`x: i32`, `y: i16`, `z: i32`（如 BlockEvent / BlockEntityData / SignUpdate 的 location）。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct PositionIsi {
+    pub x: i32,
+    pub y: i16,
+    pub z: i32,
+}
+simple_struct_codec!(PositionIsi { x: i32, y: i16, z: i32 });
+
+/// 1.7 的 `compressedNbt`：`i16` 字节长度前缀 + gzip 压缩 NBT 原始字节（1.7 BlockEntityData 使用）。
+///
+/// 保持原始字节无损往返；需要语义时可解压后交给 `qexed_nbt`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct CompressedNbt(pub Vec<u8>);
+
+impl PacketCodec for CompressedNbt {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        let len = i16::try_from(self.0.len()).map_err(|_| PacketError::LengthExceedsVarIntMax {
+            name: "compressed nbt",
+            len: self.0.len(),
+        })?;
+        len.serialize(w)?;
+        for b in &self.0 {
+            b.serialize(w)?;
+        }
+        Ok(())
+    }
+
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let mut len: i16 = 0;
+        len.deserialize(r)?;
+        if len < 0 {
+            return Err(PacketError::NegativeLength {
+                name: "compressed nbt",
+                value: len as i32,
+            });
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let mut b: u8 = 0;
+            b.deserialize(r)?;
+            out.push(b);
+        }
+        self.0 = out;
+        Ok(())
+    }
+}
+
+/// `minecraft:select_known_packs` 条目：`{ namespace, id, version }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct KnownPack {
+    pub namespace: String,
+    pub id: String,
+    pub version: String,
+}
+simple_struct_codec!(KnownPack { namespace: String, id: String, version: String });
+
+/// `minecraft:custom_report_details` 条目：`{ key, value }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct ReportDetail {
+    pub key: String,
+    pub value: String,
+}
+simple_struct_codec!(ReportDetail { key: String, value: String });
+
+/// `minecraft:registry_data`（1.20.5+ 逐条目路径）条目：`{ key, value: Option<AnyNbt> }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct RegistryDataEntry {
+    pub key: String,
+    pub value: Option<AnyNbt>,
+}
+simple_struct_codec!(RegistryDataEntry { key: String, value: Option<AnyNbt> });
+
+/// `minecraft:update_tags` 标签条目：`{ tag_name, entries: Vec<VarInt> }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct TagEntry {
+    pub tag_name: String,
+    pub entries: Vec<VarInt>,
+}
+simple_struct_codec!(TagEntry { tag_name: String, entries: Vec<VarInt> });
+
+/// `minecraft:update_tags`（1.21.5+ 分组布局）标签组：`{ tag_type, tags: Vec<TagEntry> }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct TagGroup {
+    pub tag_type: String,
+    pub tags: Vec<TagEntry>,
+}
+simple_struct_codec!(TagGroup { tag_type: String, tags: Vec<TagEntry> });
+
+/// `minecraft:command_suggestions`（1.13..1.20.2）补全项：`{ match_text, tooltip: Option<String> }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct SuggestionMatch {
+    pub match_text: String,
+    pub tooltip: Option<String>,
+}
+simple_struct_codec!(SuggestionMatch { match_text: String, tooltip: Option<String> });
+
+/// `minecraft:command_suggestions`（1.20.3+）补全项：`{ match_text, tooltip: Option<AnyNbt> }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct SuggestionMatchNbt {
+    pub match_text: String,
+    pub tooltip: Option<AnyNbt>,
+}
+simple_struct_codec!(SuggestionMatchNbt { match_text: String, tooltip: Option<AnyNbt> });
+
+/// `minecraft:set_time`（26.1+）时钟更新：`{ id, total_ticks, partial_tick, rate }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct WorldClockUpdate {
+    pub id: VarInt,
+    pub total_ticks: VarLong,
+    pub partial_tick: f32,
+    pub rate: f32,
+}
+simple_struct_codec!(WorldClockUpdate { id: VarInt, total_ticks: VarLong, partial_tick: f32, rate: f32 });
+
+/// `minecraft:move_minecart_along_track` 步进：`{ position, velocity, yaw, pitch, weight }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct MinecartMoveStep {
+    pub position: Vec3f,
+    pub velocity: Vec3f,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub weight: f32,
+}
+simple_struct_codec!(MinecartMoveStep { position: Vec3f, velocity: Vec3f, yaw: f32, pitch: f32, weight: f32 });
+
+/// `minecraft:chunks_biomes` 条目：`{ position: PackedChunkPos, data: ByteArray }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct ChunkBiomeEntry {
+    pub position: PackedChunkPos,
+    pub data: ByteArray,
+}
+simple_struct_codec!(ChunkBiomeEntry { position: PackedChunkPos, data: ByteArray });
+
+/// `minecraft:recipe_book_settings`（1.21.6+）配方书开关：`{ open, filtering }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct RecipeBookSetting {
+    pub open: bool,
+    pub filtering: bool,
+}
+simple_struct_codec!(RecipeBookSetting { open: bool, filtering: bool });
+
+/// `minecraft:test_instance_block_action` 数据：`{ test, size, rotation, ignore_entities, status, error_message }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct TestInstanceBlockData {
+    pub test: Option<String>,
+    pub size: Vec3i,
+    pub rotation: VarInt,
+    pub ignore_entities: bool,
+    pub status: VarInt,
+    pub error_message: Option<AnyNbt>,
+}
+simple_struct_codec!(TestInstanceBlockData {
+    test: Option<String>,
+    size: Vec3i,
+    rotation: VarInt,
+    ignore_entities: bool,
+    status: VarInt,
+    error_message: Option<AnyNbt>
+});
+
+/// `minecraft:award_stats`（1.13 前）条目：`{ name, value }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct LegacyStatEntry {
+    pub name: String,
+    pub value: VarInt,
+}
+simple_struct_codec!(LegacyStatEntry { name: String, value: VarInt });
+
+/// `minecraft:award_stats`（1.13+）条目：`{ category_id, statistic_id, value }`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct StatEntry {
+    pub category_id: VarInt,
+    pub statistic_id: VarInt,
+    pub value: VarInt,
+}
+simple_struct_codec!(StatEntry { category_id: VarInt, statistic_id: VarInt, value: VarInt });
+
+/// `minecraft:server_links` 条目：`hasKnownType ? knownType(VarInt) : unknownType(AnyNbt)` + `link: String`。
+///
+/// `known_type` 与 `unknown_type` 互斥；`Default` 使用 `known_type = Some(VarInt(0))` 以保持合法线格式。
+#[derive(Debug, PartialEq, Clone)]
+pub struct ServerLink {
+    pub known_type: Option<VarInt>,
+    pub unknown_type: Option<AnyNbt>,
+    pub link: String,
+}
+
+impl Default for ServerLink {
+    fn default() -> Self {
+        Self {
+            known_type: Some(VarInt(0)),
+            unknown_type: None,
+            link: String::new(),
+        }
+    }
+}
+
+impl PacketCodec for ServerLink {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        if let Some(known) = &self.known_type {
+            true.serialize(w)?;
+            known.serialize(w)?;
+        } else {
+            false.serialize(w)?;
+            let unknown = self.unknown_type.clone().unwrap_or_default();
+            unknown.serialize(w)?;
+        }
+        self.link.serialize(w)
+    }
+
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let mut has_known = false;
+        has_known.deserialize(r)?;
+        if has_known {
+            let mut known = VarInt::default();
+            known.deserialize(r)?;
+            self.known_type = Some(known);
+            self.unknown_type = None;
+        } else {
+            let mut unknown = AnyNbt::default();
+            unknown.deserialize(r)?;
+            self.known_type = None;
+            self.unknown_type = Some(unknown);
+        }
+        let mut link = String::new();
+        link.deserialize(r)?;
+        self.link = link;
+        Ok(())
+    }
+}
+
+/// 1.7.2–1.7.10 的 `compressedNbt` 之外，另有 `AddEntity` 1.7/1.8 `objectData`
+/// （`i32` 数据 + 数据非 0 时跟 `vec3i16` 速度）。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct AddEntityObjectData {
+    pub data: i32,
+    pub velocity: Option<Vec3i16>,
+}
+
+impl PacketCodec for AddEntityObjectData {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        self.data.serialize(w)?;
+        if self.data != 0 {
+            self.velocity.clone().unwrap_or_default().serialize(w)?;
+        }
+        Ok(())
+    }
+
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let mut data = 0i32;
+        data.deserialize(r)?;
+        self.data = data;
+        if data != 0 {
+            let mut velocity = Vec3i16::default();
+            velocity.deserialize(r)?;
+            self.velocity = Some(velocity);
+        } else {
+            self.velocity = None;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! prefixed_vec {
+    ($name:ident, $prefix:ty, $label:literal) => {
+        /// 固定宽度计数前缀（非 VarInt）的列表，元素按顺序编解码。
+        #[derive(Debug, Default, PartialEq, Clone)]
+        pub struct $name<T>(pub Vec<T>);
+
+        impl<T: PacketCodec> PacketCodec for $name<T> {
+            fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+                let len = <$prefix>::try_from(self.0.len()).map_err(|_| {
+                    PacketError::LengthExceedsVarIntMax {
+                        name: $label,
+                        len: self.0.len(),
+                    }
+                })?;
+                len.serialize(w)?;
+                for item in &self.0 {
+                    item.serialize(w)?;
+                }
+                Ok(())
+            }
+
+            fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+                let mut len: $prefix = Default::default();
+                len.deserialize(r)?;
+                if (len as i64) < 0 {
+                    return Err(PacketError::NegativeLength {
+                        name: $label,
+                        value: len as i32,
+                    });
+                }
+                self.0.clear();
+                for _ in 0..len as i64 {
+                    let mut item = T::default();
+                    item.deserialize(r)?;
+                    self.0.push(item);
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+prefixed_vec!(I8PrefixedVec, i8, "i8 prefixed vec");
+prefixed_vec!(U8PrefixedVec, u8, "u8 prefixed vec");
+prefixed_vec!(I16PrefixedVec, i16, "i16 prefixed vec");
+prefixed_vec!(I32PrefixedVec, i32, "i32 prefixed vec");
 
 /// 1.7.2–1.13.2 的 `position`：单个 i64，位布局 `x:26 | y:12 | z:26`（均带符号，x 在最高位）。
 ///

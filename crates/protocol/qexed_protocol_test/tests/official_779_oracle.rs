@@ -214,7 +214,7 @@ fn official_779_opaque_downgrade_list() {
     eprintln!("779 opaque 降级清单 ({} 条):\n{}", downgraded.len(), downgraded.join("\n"));
     assert_eq!(
         downgraded.len(),
-        75,
+        48,
         "779 中 opaque 布局应显式上报而非静默跳过"
     );
 }
@@ -330,7 +330,8 @@ fn official_779_protocol_golden_roundtrip() {
                 &label, &full_hex, expected_id, &payload_hex, |_| {}, downgraded),
             ("minecraft:registry_data", "configuration", "clientbound") => roundtrip_golden::<PROBE_REGISTRY_DATA_CONFIGURATION_CLIENTBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
-                    assert_eq!(to_hex(&p.payload.0), payload_hex);
+                    assert_eq!(p.id, "minecraft:damage_type");
+                    assert!(p.entries.is_empty());
                 }, downgraded),
             ("minecraft:keep_alive", "configuration", "clientbound") => roundtrip_golden::<PROBE_KEEP_ALIVE_CONFIGURATION_CLIENTBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
@@ -368,11 +369,12 @@ fn official_779_protocol_golden_roundtrip() {
                 }, downgraded),
             ("minecraft:set_time", "play", "clientbound") => roundtrip_golden::<PROBE_SET_TIME_PLAY_CLIENTBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
-                    assert_eq!(to_hex(&p.payload.0), payload_hex);
+                    assert_eq!(p.age, 6000);
+                    assert!(p.clock_updates.is_empty());
                 }, downgraded),
             ("minecraft:update_tags", "play", "clientbound") => roundtrip_golden::<PROBE_UPDATE_TAGS_PLAY_CLIENTBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
-                    assert_eq!(to_hex(&p.payload.0), payload_hex);
+                    assert!(p.tags.is_empty());
                 }, downgraded),
             ("minecraft:set_carried_item", "play", "serverbound") => roundtrip_golden::<PROBE_SET_CARRIED_ITEM_PLAY_SERVERBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
@@ -402,7 +404,7 @@ fn official_779_protocol_golden_roundtrip() {
         downgraded_cases.len(),
         downgraded_cases.join("\n")
     );
-    assert_eq!(downgraded_cases.len(), 6, "19+7 条中 4 个 opaque 组合共 6 条");
+    assert_eq!(downgraded_cases.len(), 2, "19+7 条中 1 个 opaque 组合共 2 条");
 }
 
 fn frame_golden(name: &str) -> String {

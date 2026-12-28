@@ -1,8 +1,8 @@
 //! `minecraft:sign_update`：Play / Clientbound、Serverbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..109（1.7.2..1.9.2），tier = opaque；OPAQUE 原因：协议 4：字段 `location` 无法自动映射：container 内联结构
-//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `location` 无法自动映射：container 内联结构
+//!   - Play / Clientbound：协议 4..109（1.7.2..1.9.2），tier = typed
+//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -13,24 +13,78 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::Position;
+use crate::net_extra::{LegacyPosition, PositionIsi};
 
 versioned! {
-    // ── SignUpdatePlayClientbound：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `location` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SignUpdatePlayClientbound：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:sign_update", stage = Play, direction = Clientbound)]
     pub struct SignUpdatePlayClientbound {
-        payload: RestBuffer,
+        #[packet(version(end = "1.7.10"))]
+        location: PositionIsi,
+        #[packet(version(end = "1.7.10"))]
+        text1: String,
+        #[packet(version(end = "1.7.10"))]
+        text2: String,
+        #[packet(version(end = "1.7.10"))]
+        text3: String,
+        #[packet(version(end = "1.7.10"))]
+        text4: String,
+        #[packet(version(start = "1.8.0"))]
+        location: LegacyPosition,
+        #[packet(version(start = "1.8.0"))]
+        text1: String,
+        #[packet(version(start = "1.8.0"))]
+        text2: String,
+        #[packet(version(start = "1.8.0"))]
+        text3: String,
+        #[packet(version(start = "1.8.0"))]
+        text4: String,
     }
 
-    // ── SignUpdatePlayServerbound：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `location` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SignUpdatePlayServerbound：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:sign_update", stage = Play, direction = Serverbound)]
     pub struct SignUpdatePlayServerbound {
-        payload: RestBuffer,
+        #[packet(version(end = "1.7.10"))]
+        location: PositionIsi,
+        #[packet(version(end = "1.7.10"))]
+        text1: String,
+        #[packet(version(end = "1.7.10"))]
+        text2: String,
+        #[packet(version(end = "1.7.10"))]
+        text3: String,
+        #[packet(version(end = "1.7.10"))]
+        text4: String,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        location: LegacyPosition,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        text1: String,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        text2: String,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        text3: String,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        text4: String,
+        #[packet(version(start = "1.14.0"))]
+        location: Position,
+        #[packet(version(start = "1.14.0", end = "1.19.4"))]
+        text1: String,
+        #[packet(version(start = "1.14.0", end = "1.19.4"))]
+        text2: String,
+        #[packet(version(start = "1.14.0", end = "1.19.4"))]
+        text3: String,
+        #[packet(version(start = "1.14.0", end = "1.19.4"))]
+        text4: String,
+        /// minecraft-data: `isFrontText`
+        #[packet(version(start = "1.20.0"))]
+        is_front_text: bool,
+        #[packet(version(start = "1.20.0"))]
+        text1: String,
+        #[packet(version(start = "1.20.0"))]
+        text2: String,
+        #[packet(version(start = "1.20.0"))]
+        text3: String,
+        #[packet(version(start = "1.20.0"))]
+        text4: String,
     }
 }

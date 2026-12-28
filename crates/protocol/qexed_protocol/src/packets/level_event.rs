@@ -1,7 +1,7 @@
 //! `minecraft:level_event`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `location` 无法自动映射：container 内联结构；协议 777 补丁：26.3（ViaVersion Protocol26_2To26_3 :198-216）药水喷洒声改走独立 level_event（id 1053/1054），包格式不变；该包因 1.7 position 等历史变体判 OPAQUE，整个组合以 payload 承载
+//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,32 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::Position;
+use crate::net_extra::{LegacyPosition, PositionIbi};
 
 versioned! {
-    // ── LevelEvent：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `location` 无法自动映射：container 内联结构；协议 777 补丁：26.3（ViaVersion Protocol26_2To26_3 :198-216）药水喷洒声改走独立 level_event（id 1053/1054），包格式不变；该包因 1.7 position 等历史变体判 OPAQUE，整个组合以 payload 承载
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── LevelEvent：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:level_event", stage = Play, direction = Clientbound)]
     pub struct LevelEvent {
-        payload: RestBuffer,
+        /// minecraft-data: `effectId`
+        effect_id: i32,
+        #[packet(version(end = "1.7.10"))]
+        location: PositionIbi,
+        #[packet(version(end = "1.7.10"))]
+        data: i32,
+        #[packet(version(end = "1.7.10"))]
+        global: bool,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        location: LegacyPosition,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        data: i32,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        global: bool,
+        #[packet(version(start = "1.14.0"))]
+        location: Position,
+        #[packet(version(start = "1.14.0"))]
+        data: i32,
+        #[packet(version(start = "1.14.0"))]
+        global: bool,
     }
 }

@@ -1,9 +1,9 @@
 //! `minecraft:custom_report_details`：Configuration、Play / Clientbound、Serverbound。
 //!
 //! 组合：
-//!   - Configuration / Clientbound：协议 767..779（1.21.0..26.4.1），tier = opaque；OPAQUE 原因：协议 767：字段 `details` 无法自动映射：container 内联结构
-//!   - Configuration / Serverbound：协议 767..770（1.21.0..1.21.5），tier = opaque；OPAQUE 原因：协议 767：字段 `details` 无法自动映射：container 内联结构
-//!   - Play / Clientbound：协议 767..779（1.21.0..26.4.1），tier = opaque；OPAQUE 原因：协议 767：字段 `details` 无法自动映射：container 内联结构
+//!   - Configuration / Clientbound：协议 767..779（1.21.0..26.4.1），tier = typed
+//!   - Configuration / Serverbound：协议 767..770（1.21.0..1.21.5），tier = typed
+//!   - Play / Clientbound：协议 767..779（1.21.0..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -14,33 +14,24 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use crate::net_extra::ReportDetail;
 
 versioned! {
-    // ── CustomReportDetailsConfigurationClientbound：Configuration/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 767：字段 `details` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── CustomReportDetailsConfigurationClientbound：Configuration/Clientbound（tier = typed）──
     #[packet(name = "minecraft:custom_report_details", stage = Configuration, direction = Clientbound)]
     pub struct CustomReportDetailsConfigurationClientbound {
-        payload: RestBuffer,
+        details: Vec<ReportDetail>,
     }
 
-    // ── CustomReportDetailsConfigurationServerbound：Configuration/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 767：字段 `details` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── CustomReportDetailsConfigurationServerbound：Configuration/Serverbound（tier = typed）──
     #[packet(name = "minecraft:custom_report_details", stage = Configuration, direction = Serverbound)]
     pub struct CustomReportDetailsConfigurationServerbound {
-        payload: RestBuffer,
+        details: Vec<ReportDetail>,
     }
 
-    // ── CustomReportDetailsPlayClientbound：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 767：字段 `details` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── CustomReportDetailsPlayClientbound：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:custom_report_details", stage = Play, direction = Clientbound)]
     pub struct CustomReportDetailsPlayClientbound {
-        payload: RestBuffer,
+        details: Vec<ReportDetail>,
     }
 }

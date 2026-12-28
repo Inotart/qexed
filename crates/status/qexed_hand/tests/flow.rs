@@ -939,7 +939,7 @@ async fn offline_26_4_has_no_legacy_rsa_request_and_activates_encryption_only_af
 /// `minecraft:disconnect`，文案为可读的 "configuration failed"，且不会因双重翻译错乱。
 #[tokio::test]
 async fn configuration_failure_sends_correct_disconnect_for_778_and_779() {
-    use qexed_packet::net_types::RestBuffer;
+    use qexed_protocol::net_extra::KnownPack;
     use qexed_protocol::packets::select_known_packs::SelectKnownPacksConfigurationServerboundLayout1;
 
     let settings = test_settings();
@@ -977,7 +977,7 @@ async fn configuration_failure_sends_correct_disconnect_for_778_and_779() {
                 Stage::Configuration,
                 Direction::Serverbound,
                 SelectKnownPacksConfigurationServerboundLayout1 {
-                    payload: RestBuffer(vec![99]),
+                    packs: vec![KnownPack::default(); 99],
                 },
             )
             .await;

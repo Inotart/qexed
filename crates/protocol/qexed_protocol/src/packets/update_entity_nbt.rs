@@ -1,7 +1,7 @@
 //! `minecraft:update_entity_nbt`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 47..47（1.8.0..1.8.9），tier = opaque；OPAQUE 原因：协议 47：字段 `tag` 无法自动映射：命名类型 `native` 未定义
+//!   - Play / Clientbound：协议 47..47（1.8.0..1.8.9），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -11,15 +11,14 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::{AnyNbt, VarInt};
 
 versioned! {
-    // ── UpdateEntityNbt：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 47：字段 `tag` 无法自动映射：命名类型 `native` 未定义
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── UpdateEntityNbt：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:update_entity_nbt", stage = Play, direction = Clientbound)]
     pub struct UpdateEntityNbt {
-        payload: RestBuffer,
+        /// minecraft-data: `entityId`
+        entity_id: VarInt,
+        tag: AnyNbt,
     }
 }

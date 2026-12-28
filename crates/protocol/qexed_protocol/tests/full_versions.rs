@@ -14,8 +14,8 @@ use qexed_packet::net_types::{
 };
 use qexed_packet::{Packet, PacketCodec, PacketReader, PacketWriter};
 use qexed_protocol::net_extra::{
-    GameRule, GameRuleByKey, GameRuleById, LegacyPosition, LowPrecisionVector, StringMap, Vec3f64,
-    Vec3i32,
+    GameRule, GameRuleByKey, GameRuleById, LegacyPosition, LowPrecisionVector, ReportDetail,
+    StringMap, Vec3f64, Vec3i32,
 };
 use uuid::Uuid;
 
@@ -717,6 +717,44 @@ fn add_entity_motion_26_4_low_precision_vector_is_lossless() {
 }
 
 #[test]
+fn add_entity_26_4_1_matches_play_world_golden() {
+    use qexed_protocol::packets::add_entity::AddEntity26_4_1PlayClientbound;
+
+    let packet = AddEntity26_4_1PlayClientbound {
+        entity_id: VarInt(42),
+        object_uuid: Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff),
+        entity_type: VarInt(145),
+        x: 1.5,
+        y: 64.0,
+        z: 2.5,
+        velocity: LowPrecisionVector(vec![0x00]),
+        pitch: -128,
+        yaw: 0,
+        head_pitch: -128,
+        object_data: VarInt(0),
+    };
+    let golden = [
+        0x2a, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+        0xee, 0xff, 0x91, 0x01, 0x3f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x50, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+        0x00, 0x80, 0x00,
+    ];
+    assert_eq!(encode(&packet), golden);
+    let decoded: AddEntity26_4_1PlayClientbound = decode(&golden);
+    assert_eq!(decoded.entity_id, VarInt(42));
+    assert_eq!(decoded.object_uuid, packet.object_uuid);
+    assert_eq!(decoded.entity_type, VarInt(145));
+    assert_eq!(decoded.x, 1.5);
+    assert_eq!(decoded.y, 64.0);
+    assert_eq!(decoded.z, 2.5);
+    assert_eq!(decoded.velocity, LowPrecisionVector(vec![0x00]));
+    assert_eq!(decoded.pitch, -128);
+    assert_eq!(decoded.yaw, 0);
+    assert_eq!(decoded.head_pitch, -128);
+    assert_eq!(decoded.object_data, VarInt(0));
+}
+
+#[test]
 fn low_precision_vector_codec_matches_viaversion_layout() {
     use qexed_protocol::net_extra::LowPrecisionVector;
 
@@ -822,10 +860,17 @@ fn opaque_packets_preserve_arbitrary_bytes_losslessly() {
 
     // 任意字节（含 0x00 / 0xFF / 非 UTF-8）都原样往返。
     let raw: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0x7F, 0x80, 0x01];
-    let p = CustomReportDetailsPlayClientbound26_4_1PlayClientbound { payload: RestBuffer(raw.clone()) };
-    assert_eq!(encode(&p), raw);
-    let decoded: CustomReportDetailsPlayClientbound26_4_1PlayClientbound = decode(&raw);
-    assert_eq!(decoded.payload, RestBuffer(raw.clone()));
+    // custom_report_details（1.21+）已类型化为 Vec<ReportDetail>（key/value 字符串）。
+    let report = CustomReportDetailsPlayClientbound26_4_1PlayClientbound {
+        details: vec![ReportDetail {
+            key: "reason".to_string(),
+            value: "中文详情".to_string(),
+        }],
+    };
+    let report_bytes = encode(&report);
+    let decoded: CustomReportDetailsPlayClientbound26_4_1PlayClientbound = decode(&report_bytes);
+    assert_eq!(decoded.details, report.details);
+    assert_eq!(roundtrip(&report), report_bytes);
 
     // 空 payload 也合法。
     let empty = CommandsPlayClientbound1_13_0PlayClientbound { payload: RestBuffer(vec![]) };

@@ -182,7 +182,7 @@ fn verify_reports_declared_and_placeholder_counts() {
     assert_eq!(cov.declared, 305, "every combination declares fields");
     assert_eq!(cov.placeholder, 0, "no placeholder combos remain");
     assert_eq!(cov.typed + cov.empty + cov.opaque, cov.total);
-    assert_eq!((cov.typed, cov.empty, cov.opaque), (196, 18, 91));
+    assert_eq!((cov.typed, cov.empty, cov.opaque), (228, 18, 59));
     assert_eq!(verify::combos_of_tier("typed").len(), cov.typed);
     assert_eq!(verify::combos_of_tier("empty").len(), cov.empty);
     assert_eq!(verify::opaque_combos().len(), cov.opaque);
@@ -274,14 +274,14 @@ fn verify_bin_passes_and_reports_counts() {
         assert!(stdout.contains("OK: every JSON combination has a Rust type"));
         assert!(stdout.contains("declared (fields implemented) : 305"));
         assert!(stdout.contains("placeholder (empty struct)    : 0"));
-        assert!(stdout.contains("typed  (real fields)          : 196"));
+        assert!(stdout.contains("typed  (real fields)          : 228"));
         assert!(stdout.contains("empty  (vacuous packets)      : 18"));
-        assert!(stdout.contains("opaque (payload: RestBuffer)  : 91"));
+        assert!(stdout.contains("opaque (payload: RestBuffer)  : 59"));
         if args.is_empty() {
             assert!(stdout.contains("note: 0 combination(s) are placeholders"));
         } else {
             assert!(stdout.contains("OK (strict): every combination has declared fields"));
-            assert!(stdout.contains("196 typed / 18 empty / 91 opaque"));
+            assert!(stdout.contains("228 typed / 18 empty / 59 opaque"));
         }
     }
 }
@@ -318,7 +318,7 @@ fn generator_check_reports_no_drift() {
                     stderr
                 );
                 assert!(stdout.contains("组合总数: 305"));
-                assert!(stdout.contains("tier: typed=196 empty=18 opaque=91"));
+                assert!(stdout.contains("tier: typed=228 empty=18 opaque=59"));
                 return;
             }
             Err(e) => last_err = Some(e),

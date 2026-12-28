@@ -1,7 +1,7 @@
 //! `minecraft:registry_data`：Configuration / Clientbound。
 //!
 //! 组合：
-//!   - Configuration / Clientbound：协议 764..779（1.20.2..26.4.1），tier = opaque；OPAQUE 原因：协议 766：字段 `entries` 无法自动映射：container 内联结构
+//!   - Configuration / Clientbound：协议 764..779（1.20.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,18 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::AnyNbt;
+use crate::net_extra::RegistryDataEntry;
 
 versioned! {
-    // ── RegistryData：Configuration/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 766：字段 `entries` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── RegistryData：Configuration/Clientbound（tier = typed）──
     #[packet(name = "minecraft:registry_data", stage = Configuration, direction = Clientbound)]
     pub struct RegistryData {
-        payload: RestBuffer,
+        #[packet(version(end = "1.20.4"))]
+        codec: AnyNbt,
+        #[packet(version(start = "1.20.5"))]
+        id: String,
+        #[packet(version(start = "1.20.5"))]
+        entries: Vec<RegistryDataEntry>,
     }
 }

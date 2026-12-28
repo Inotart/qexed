@@ -63,6 +63,39 @@ CHAR = {
     "Option<ByteArray>": "Some(ByteArray(vec![0x01, 0x02, 0x03]))",
     "GlobalPos": 'GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }',
     "Option<GlobalPos>": 'Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } })',
+    "PositionIbi": "PositionIbi { x: 100, y: 64, z: -300 }",
+    "PositionIsi": "PositionIsi { x: 100, y: 64, z: -300 }",
+    "Vec<KnownPack>": 'vec![KnownPack { namespace: "minecraft".to_string(), id: "core".to_string(), version: "26.4.1".to_string() }]',
+    "Vec<ReportDetail>": 'vec![ReportDetail { key: "reason".to_string(), value: "中文详情".to_string() }]',
+    "Vec<RegistryDataEntry>": 'vec![RegistryDataEntry { key: "minecraft:dimension_type".to_string(), value: Some(Tag::Int(-3)) }]',
+    "Vec<TagEntry>": 'vec![TagEntry { tag_name: "minecraft:logs".to_string(), entries: vec![VarInt(1), VarInt(300)] }]',
+    "Vec<TagGroup>": 'vec![TagGroup { tag_type: "minecraft:block".to_string(), tags: vec![TagEntry { tag_name: "minecraft:logs".to_string(), entries: vec![VarInt(1), VarInt(300)] }] }]',
+    "Vec<SuggestionMatch>": 'vec![SuggestionMatch { match_text: "say".to_string(), tooltip: Some("提示".to_string()) }]',
+    "Vec<SuggestionMatchNbt>": 'vec![SuggestionMatchNbt { match_text: "say".to_string(), tooltip: Some(Tag::Int(-3)) }]',
+    "Vec<WorldClockUpdate>": "vec![WorldClockUpdate { id: VarInt(300), total_ticks: VarLong(-1234567890123), partial_tick: 1.5, rate: -0.25 }]",
+    "Vec<MinecartMoveStep>": "vec![MinecartMoveStep { position: Vec3f { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f { x: 0.5, y: 0.25, z: -0.75 }, yaw: 90.0, pitch: -15.5, weight: 2.0 }]",
+    "Vec<ChunkBiomeEntry>": "vec![ChunkBiomeEntry { position: PackedChunkPos { z: -7, x: 9 }, data: ByteArray(vec![0x01, 0x02, 0x03]) }]",
+    "Vec<LegacyStatEntry>": 'vec![LegacyStatEntry { name: "minecraft:jump".to_string(), value: VarInt(300) }]',
+    "Vec<StatEntry>": "vec![StatEntry { category_id: VarInt(1), statistic_id: VarInt(300), value: VarInt(-7) }]",
+    "CompressedNbt": "CompressedNbt(vec![0x1F, 0x8B, 0x08, 0x00, 0xAA])",
+    "KnownPack": 'KnownPack { namespace: "minecraft".to_string(), id: "core".to_string(), version: "26.4.1".to_string() }',
+    "ReportDetail": 'ReportDetail { key: "reason".to_string(), value: "中文详情".to_string() }',
+    "RegistryDataEntry": 'RegistryDataEntry { key: "minecraft:dimension_type".to_string(), value: Some(Tag::Int(-3)) }',
+    "TagEntry": 'TagEntry { tag_name: "minecraft:logs".to_string(), entries: vec![VarInt(1), VarInt(300)] }',
+    "TagGroup": 'TagGroup { tag_type: "minecraft:block".to_string(), tags: vec![TagEntry { tag_name: "minecraft:logs".to_string(), entries: vec![VarInt(1), VarInt(300)] }] }',
+    "SuggestionMatch": 'SuggestionMatch { match_text: "say".to_string(), tooltip: Some("提示".to_string()) }',
+    "SuggestionMatchNbt": 'SuggestionMatchNbt { match_text: "say".to_string(), tooltip: Some(Tag::String("提示".into())) }',
+    "WorldClockUpdate": "WorldClockUpdate { id: VarInt(300), total_ticks: VarLong(-1234567890123), partial_tick: 1.5, rate: -0.25 }",
+    "MinecartMoveStep": "MinecartMoveStep { position: Vec3f { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f { x: 0.5, y: 0.25, z: -0.75 }, yaw: 90.0, pitch: -15.5, weight: 2.0 }",
+    "ChunkBiomeEntry": "ChunkBiomeEntry { position: PackedChunkPos { z: -7, x: 9 }, data: ByteArray(vec![0x01, 0x02, 0x03]) }",
+    "RecipeBookSetting": "RecipeBookSetting { open: true, filtering: false }",
+    "TestInstanceBlockData": 'TestInstanceBlockData { test: Some("qexed:test".to_string()), size: Vec3i { x: VarInt(1), y: VarInt(2), z: VarInt(3) }, rotation: VarInt(2), ignore_entities: true, status: VarInt(1), error_message: Some(Tag::String("err".into())) }',
+    "LegacyStatEntry": 'LegacyStatEntry { name: "minecraft:jump".to_string(), value: VarInt(300) }',
+    "StatEntry": "StatEntry { category_id: VarInt(1), statistic_id: VarInt(300), value: VarInt(-7) }",
+    "ServerLink": 'ServerLink { known_type: None, unknown_type: Some(Tag::String("custom".into())), link: "https://qexed.example".to_string() }',
+    "Vec<ServerLink>": 'vec![ServerLink { known_type: Some(VarInt(3)), unknown_type: None, link: "https://example.com".to_string() }, ServerLink { known_type: None, unknown_type: Some(Tag::Int(-7)), link: "https://qexed.example".to_string() }]',
+    "AddEntityObjectData": "AddEntityObjectData { data: 42, velocity: Some(Vec3i16 { x: -1, y: 2, z: -3 }) }",
+    "I8PrefixedVec<i32>": "I8PrefixedVec(vec![-1i32, 123456, 0])",
     "Option<ChatSignature>": (
         "Some(ChatSignature { timestamp: -1234, "
         "public_key: ByteArray(vec![0x01]), signature: ByteArray(vec![0x02]) })"
@@ -149,9 +182,13 @@ use qexed_packet::net_types::{
 };
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
 use qexed_protocol::net_extra::{
-    ChatSignature, GameRule, GameRuleById, GameRuleByKey, GlobalPos, LegacyPosition,
-    LegacySignature, LegacyVerifyToken, LowPrecisionVector, PackedChunkPos, ShortByteArray,
-    StringMap, Vec2f, Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
+    ChatSignature, ChunkBiomeEntry, CompressedNbt, GameRule, GameRuleById, GameRuleByKey,
+    GlobalPos, I8PrefixedVec, KnownPack, LegacyPosition, LegacySignature, LegacyStatEntry,
+    LegacyVerifyToken, LowPrecisionVector, MinecartMoveStep, PackedChunkPos, PositionIbi,
+    PositionIsi, RecipeBookSetting, RegistryDataEntry, ReportDetail, ServerLink,
+    ShortByteArray, StatEntry, StringMap, SuggestionMatch, SuggestionMatchNbt, TagEntry,
+    TagGroup, TestInstanceBlockData, Vec2f, Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
+    WorldClockUpdate, AddEntityObjectData,
 };
 use uuid::Uuid;
 
