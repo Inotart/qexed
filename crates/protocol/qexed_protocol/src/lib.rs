@@ -35,6 +35,9 @@ packet_glue!();
 /// 线格式小类型（`qexed_packet::net_types` 之外的补充 codec 类型）。
 pub mod net_extra;
 
+/// 全量包声明模块（`src/packets/<包名>.rs`；模块清单在 `src/packets/mod.rs`，build.rs 校验同步）。
+pub mod packets;
+
 /// 全量组合的 layout 分档清单（由 `tools/gen_packets.py` 生成）。
 pub mod packets_manifest;
 
