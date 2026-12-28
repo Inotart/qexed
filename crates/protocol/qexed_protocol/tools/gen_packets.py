@@ -89,6 +89,7 @@ EXTRA_TYPE_IMPORTS = {
     "Vec3f", "Vec3f64", "Vec2f", "Vec4f", "Vec3i", "Vec3i32", "Vec3i16", "PackedChunkPos",
     "LegacyPosition", "ShortByteArray", "GameRule", "GameRuleById", "GameRuleByKey",
     "ChatSignature", "LegacyVerifyToken", "LegacySignature", "StringMap", "LowPrecisionVector",
+    "GlobalPos",
 }
 BUILTIN_TYPE_WORDS = {"Option", "Vec", "String", "Box", "Result"}
 
@@ -231,6 +232,10 @@ def map_type(t, types, depth=0):
                     return "Vec2f"
                 if names == ("z", "x") and [f.get("type") for f in arg] == ["i32", "i32"]:
                     return "PackedChunkPos"
+                if names == ("dimensionName", "location") and [
+                    map_type(f.get("type"), types, depth + 1) for f in arg
+                ] == ["String", "Position"]:
+                    return "GlobalPos"
             raise Unmapped("container 内联结构")
         if op == "switch":
             raise Unmapped("switch 分支结构")
@@ -805,6 +810,101 @@ OVERRIDE_STRUCTS = [
             ]
         },
     },
+    {
+        # Play/Clientbound `minecraft:login`：minecraft-data 各版本布局本身可映射，但
+        # 1.16..1.20.1 的 `dimensionCodec: nbt`、1.19..1.20.1 的 `death: option<{dimensionName, location}>`
+        # 与 1.20.5+ 的嵌套 `worldState: SpawnInfo` 使自动 map_type 失败；且 26.x 字段数次变化
+        # （776 +onlineMode、777 previousGameType→Optional、778 移除 seed/isDebug）。
+        # 这里按协议版本区间显式给出 4..779 的完整 wire 字段（含 26.4.1 真机 golden 61B）；
+        # 字段顺序 = 声明顺序，各版本仅激活其区间内字段（见 versioned! 字段级 version(start/end)）。
+        "name": "Login",
+        "variants": {
+            ("play", "clientbound"): [
+                ("player_id", "i32", None, None,
+                 "1.7.2..26.4.1：minecraft-data `entityId: i32`；26.x `ClientboundLoginPacket.playerId`"),
+                ("hardcore", "bool", "1.16.2", None,
+                 "minecraft-data `isHardcore`（1.16.2+）；26.x `hardcore`"),
+                ("game_mode", "u8", None, "1.20.1",
+                 "minecraft-data `gameMode: u8`（1.7.2..1.20.1）"),
+                ("previous_game_mode_u8", "u8", "1.16.0", "1.16.5",
+                 "minecraft-data `previousGameMode: u8`（1.16.0..1.16.5）"),
+                ("previous_game_mode", "i8", "1.17.0", "1.20.1",
+                 "minecraft-data `previousGameMode: i8`（1.17..1.20.1，-1 表示无）"),
+                ("levels", "Vec<String>", "1.16.0", None,
+                 "1.16..26.1 `worldNames` / 1.20.2+ `levels`（VarInt 计数 + String）；26.4.1 golden 1 项 `minecraft:overworld`"),
+                ("dimension_id_i8", "i8", None, "1.9.1",
+                 "minecraft-data `dimension: i8`（1.7.2..1.9.1）"),
+                ("dimension_id_i32", "i32", "1.9.2", "1.15.2",
+                 "minecraft-data `dimension: i32`（1.9.2..1.15.2）"),
+                ("difficulty", "u8", None, "1.13.2",
+                 "minecraft-data `difficulty: u8`（1.7.2..1.13.2）"),
+                ("dimension_codec", "AnyNbt", "1.16.0", "1.20.1",
+                 "minecraft-data `dimensionCodec: nbt`（1.16..1.20.1；网络 NBT 根复合标签，AnyNbt）"),
+                ("dimension_legacy_name", "String", "1.16.0", "1.16.1",
+                 "minecraft-data `dimension: string`（1.16.0/1.16.1）"),
+                ("dimension_nbt", "AnyNbt", "1.16.2", "1.18.2",
+                 "minecraft-data `dimension: nbt`（1.16.2..1.18.2 维度类型 NBT）"),
+                ("world_type_old", "String", "1.19.0", "1.20.1",
+                 "minecraft-data `worldType: string`（1.19..1.20.1；1.18.2 前该位置为 dimension nbt）"),
+                ("world_name_old", "String", "1.16.0", "1.20.1",
+                 "minecraft-data `worldName: string`（1.16..1.20.1）"),
+                ("hashed_seed_old", "i64", "1.15.0", "1.20.1",
+                 "minecraft-data `hashedSeed: i64`（1.15..1.20.1）"),
+                ("max_players_u8", "u8", None, "1.16.1",
+                 "minecraft-data `maxPlayers: u8`（1.7.2..1.16.1）"),
+                ("max_players_legacy", "VarInt", "1.16.2", "1.20.1",
+                 "minecraft-data `maxPlayers: varint`（1.16.2..1.20.1）"),
+                ("level_type", "String", None, "1.15.2",
+                 "minecraft-data `levelType: string`（1.7.2..1.15.2）"),
+                ("chunk_radius_old", "VarInt", "1.14.0", "1.20.1",
+                 "minecraft-data `viewDistance: varint`（1.14..1.20.1）"),
+                ("max_players", "VarInt", "1.20.2", None,
+                 "1.20.2+ `maxPlayers`（VarInt）；26.x javadoc maxPlayers"),
+                ("chunk_radius", "VarInt", "1.20.2", None,
+                 "1.20.2+ `viewDistance` / 26.x `chunkRadius`（VarInt）"),
+                ("simulation_distance", "VarInt", "1.18.0", None,
+                 "minecraft-data `simulationDistance: varint`（1.18+）"),
+                ("reduced_debug_info", "bool", "1.8.0", None,
+                 "minecraft-data `reducedDebugInfo: bool`（1.8+）"),
+                ("show_death_screen", "bool", "1.15.0", None,
+                 "1.15..26.1 `enableRespawnScreen` / 26.x `showDeathScreen`"),
+                ("do_limited_crafting", "bool", "1.20.2", None,
+                 "minecraft-data `doLimitedCrafting: bool`（1.20.2+）"),
+                ("world_type", "String", "1.20.2", "1.20.4",
+                 "1.20.2..1.20.4 平铺布局 `worldType: string`（维度类型 ResourceLocation）"),
+                ("world_name", "String", "1.20.2", "1.20.4",
+                 "1.20.2..1.20.4 平铺布局 `worldName: string`"),
+                ("dimension_type", "VarInt", "1.20.5", None,
+                 "1.20.5+ CommonPlayerSpawnInfo `dimensionType`（Holder 注册表 ID，VarInt）"),
+                ("dimension", "String", "1.20.5", None,
+                 "1.20.5+ CommonPlayerSpawnInfo `dimension`（ResourceKey 维度名，String）"),
+                ("spawn_hashed_seed", "i64", "1.20.2", "26.3.0",
+                 "1.20.2..26.3 `hashedSeed` / `seed: i64`（26.4 移除；见 protocol_legacy LoginLayout.seed_and_debug）"),
+                ("game_type", "VarInt", "1.20.2", None,
+                 "1.20.2+ `GameType`（VarInt；1.20.2..1.20.4 平铺布局字段名 gameMode；26.4.1 golden gameType=1）"),
+                ("previous_game_mode_764", "i8", "1.20.2", "1.20.4",
+                 "1.20.2..1.20.4 平铺布局 `previousGameMode: i8`（-1 表示无）"),
+                ("previous_game_type_byte", "u8", "1.20.5", "26.2.0",
+                 "1.20.5..26.2 `previousGamemode` / `previousGameType` 单字节（26.3 改 Optional<GameType>）"),
+                ("previous_game_type", "OptionalVarInt", "26.3.0", None,
+                 "26.3+ `Optional<GameType>`（OPTIONAL_VAR_INT：None→0，Some(v)→v+1；26.4.1 golden 0=空）"),
+                ("is_debug", "bool", "1.16.0", "26.3.0",
+                 "1.16..26.3 `isDebug: bool`（26.2/26.3 保留，26.4 移除；见 LoginLayout.seed_and_debug）"),
+                ("is_flat", "bool", "1.16.0", None,
+                 "1.16+ `isFlat: bool`"),
+                ("last_death_location", "Option<GlobalPos>", "1.19.0", None,
+                 "1.19+ `death` / `lastDeathLocation`：Optional<GlobalPos>（bool + dimensionName String + Position）"),
+                ("portal_cooldown", "VarInt", "1.20.0", None,
+                 "1.20+ `portalCooldown`（VarInt）"),
+                ("sea_level", "VarInt", "1.21.2", None,
+                 "1.21.2+ `seaLevel: VarInt`（26.4.1 golden 63）"),
+                ("online_mode", "bool", "26.2.0", None,
+                 "26.2+ `onlineMode: bool`（ViaVersion 26_1→26_2 / protocol_legacy；26.4.1 golden 1）"),
+                ("enforces_secure_chat", "bool", "1.20.5", None,
+                 "1.20.5+ `enforcesSecureChat: bool`（1.20.2..1.20.4 平铺布局无该字段）"),
+            ]
+        },
+    },
 ]
 
 
@@ -818,6 +918,7 @@ OVERRIDE_PACKET_NAMES = {
     "LoginCompression": "minecraft:login_compression",
     "LoginDisconnect": "minecraft:login_disconnect",
     "LoginFinished": "minecraft:login_finished",
+    "Login": "minecraft:login",
     "PingRequest": "minecraft:ping_request",
     "PongResponse": "minecraft:pong_response",
     "SetupCompression": "minecraft:setup_compression",

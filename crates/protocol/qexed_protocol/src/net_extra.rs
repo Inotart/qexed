@@ -7,7 +7,7 @@
 //!   与 1.14+ 的 `Position`（x26/z26/y12）区分。
 
 use qexed_packet::error::PacketError;
-use qexed_packet::net_types::{ByteArray, VarInt};
+use qexed_packet::net_types::{ByteArray, Position, VarInt};
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
 
 macro_rules! simple_struct_codec {
@@ -95,6 +95,18 @@ pub struct PackedChunkPos {
     pub x: i32,
 }
 simple_struct_codec!(PackedChunkPos { z: i32, x: i32 });
+
+/// `GlobalPos`：`{ dimension_name: String, location: Position }`。
+///
+/// 用于 1.19+ `minecraft:login` / `minecraft:respawn` 的 `lastDeathLocation`
+/// （`Option<GlobalPos>`：存在 bool + 维度名 String + 1.14+ 打包 Position i64）
+/// 与 1.21.9+ `minecraft:set_default_spawn_position` 的 `globalPos`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct GlobalPos {
+    pub dimension_name: String,
+    pub location: Position,
+}
+simple_struct_codec!(GlobalPos { dimension_name: String, location: Position });
 
 /// 1.7.2–1.13.2 的 `position`：单个 i64，位布局 `x:26 | y:12 | z:26`（均带符号，x 在最高位）。
 ///

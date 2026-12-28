@@ -14,9 +14,9 @@ use qexed_packet::net_types::{
 };
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
 use qexed_protocol::net_extra::{
-    ChatSignature, GameRule, GameRuleById, GameRuleByKey, LegacyPosition, LegacySignature,
-    LegacyVerifyToken, LowPrecisionVector, PackedChunkPos, ShortByteArray, StringMap, Vec2f,
-    Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
+    ChatSignature, GameRule, GameRuleById, GameRuleByKey, GlobalPos, LegacyPosition,
+    LegacySignature, LegacyVerifyToken, LowPrecisionVector, PackedChunkPos, ShortByteArray,
+    StringMap, Vec2f, Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
 };
 use uuid::Uuid;
 
@@ -8880,19 +8880,379 @@ fn coverage_login_play_clientbound() {
     ].iter().map(|v| format!("{:?}", login_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.2",
+        "1.14.0",
+        "1.15.0",
+        "1.16.0",
+        "1.16.2",
+        "1.17.0",
+        "1.18.0",
+        "1.19.0",
+        "1.20.0",
+        "1.20.2",
+        "1.20.5",
+        "1.21.2",
+        "26.2.0",
+        "26.3.0",
+        "26.4.0",
     ].iter().map(|v| format!("{:?}", login_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:login/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_login_play_clientbound() {
-    // minecraft:login / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:login / play / clientbound, tier=typed, distinct layouts=17
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::login::Login1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            player_id: -123456i32,
+            game_mode: 200u8,
+            dimension_id_i8: -5i8,
+            difficulty: 200u8,
+            max_players_u8: 200u8,
+            level_type: "中文abc".to_string(),
         };
         assert_roundtrip("minecraft:login/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::login::Login1_8_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            game_mode: 200u8,
+            dimension_id_i8: -5i8,
+            difficulty: 200u8,
+            max_players_u8: 200u8,
+            level_type: "中文abc".to_string(),
+            reduced_debug_info: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.2
+        type P = qexed_protocol::packets::login::Login1_9_2PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            game_mode: 200u8,
+            dimension_id_i32: -123456i32,
+            difficulty: 200u8,
+            max_players_u8: 200u8,
+            level_type: "中文abc".to_string(),
+            reduced_debug_info: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.9.2", &v);
+    }
+    { // layout #4 @ 1.14.0
+        type P = qexed_protocol::packets::login::Login1_14_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            game_mode: 200u8,
+            dimension_id_i32: -123456i32,
+            max_players_u8: 200u8,
+            level_type: "中文abc".to_string(),
+            chunk_radius_old: VarInt(300),
+            reduced_debug_info: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.14.0", &v);
+    }
+    { // layout #5 @ 1.15.0
+        type P = qexed_protocol::packets::login::Login1_15_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            game_mode: 200u8,
+            dimension_id_i32: -123456i32,
+            hashed_seed_old: -1234567890123i64,
+            max_players_u8: 200u8,
+            level_type: "中文abc".to_string(),
+            chunk_radius_old: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.15.0", &v);
+    }
+    { // layout #6 @ 1.16.0
+        type P = qexed_protocol::packets::login::Login1_16_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            game_mode: 200u8,
+            previous_game_mode_u8: 200u8,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            dimension_codec: Tag::Int(-42),
+            dimension_legacy_name: "中文abc".to_string(),
+            world_name_old: "中文abc".to_string(),
+            hashed_seed_old: -1234567890123i64,
+            max_players_u8: 200u8,
+            chunk_radius_old: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            is_debug: true,
+            is_flat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.16.0", &v);
+    }
+    { // layout #7 @ 1.16.2
+        type P = qexed_protocol::packets::login::Login1_16_2PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            game_mode: 200u8,
+            previous_game_mode_u8: 200u8,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            dimension_codec: Tag::Int(-42),
+            dimension_nbt: Tag::Int(-42),
+            world_name_old: "中文abc".to_string(),
+            hashed_seed_old: -1234567890123i64,
+            max_players_legacy: VarInt(300),
+            chunk_radius_old: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            is_debug: true,
+            is_flat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.16.2", &v);
+    }
+    { // layout #8 @ 1.17.0
+        type P = qexed_protocol::packets::login::Login1_17_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            game_mode: 200u8,
+            previous_game_mode: -5i8,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            dimension_codec: Tag::Int(-42),
+            dimension_nbt: Tag::Int(-42),
+            world_name_old: "中文abc".to_string(),
+            hashed_seed_old: -1234567890123i64,
+            max_players_legacy: VarInt(300),
+            chunk_radius_old: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            is_debug: true,
+            is_flat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.17.0", &v);
+    }
+    { // layout #9 @ 1.18.0
+        type P = qexed_protocol::packets::login::Login1_18_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            game_mode: 200u8,
+            previous_game_mode: -5i8,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            dimension_codec: Tag::Int(-42),
+            dimension_nbt: Tag::Int(-42),
+            world_name_old: "中文abc".to_string(),
+            hashed_seed_old: -1234567890123i64,
+            max_players_legacy: VarInt(300),
+            chunk_radius_old: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            is_debug: true,
+            is_flat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.18.0", &v);
+    }
+    { // layout #10 @ 1.19.0
+        type P = qexed_protocol::packets::login::Login1_19_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            game_mode: 200u8,
+            previous_game_mode: -5i8,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            dimension_codec: Tag::Int(-42),
+            world_type_old: "中文abc".to_string(),
+            world_name_old: "中文abc".to_string(),
+            hashed_seed_old: -1234567890123i64,
+            max_players_legacy: VarInt(300),
+            chunk_radius_old: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.19.0", &v);
+    }
+    { // layout #11 @ 1.20.0
+        type P = qexed_protocol::packets::login::Login1_20_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            game_mode: 200u8,
+            previous_game_mode: -5i8,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            dimension_codec: Tag::Int(-42),
+            world_type_old: "中文abc".to_string(),
+            world_name_old: "中文abc".to_string(),
+            hashed_seed_old: -1234567890123i64,
+            max_players_legacy: VarInt(300),
+            chunk_radius_old: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.20.0", &v);
+    }
+    { // layout #12 @ 1.20.2
+        type P = qexed_protocol::packets::login::Login1_20_2PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            max_players: VarInt(300),
+            chunk_radius: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            do_limited_crafting: true,
+            world_type: "中文abc".to_string(),
+            world_name: "中文abc".to_string(),
+            spawn_hashed_seed: -1234567890123i64,
+            game_type: VarInt(300),
+            previous_game_mode_764: -5i8,
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.20.2", &v);
+    }
+    { // layout #13 @ 1.20.5
+        type P = qexed_protocol::packets::login::Login1_20_5PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            max_players: VarInt(300),
+            chunk_radius: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            do_limited_crafting: true,
+            dimension_type: VarInt(300),
+            dimension: "中文abc".to_string(),
+            spawn_hashed_seed: -1234567890123i64,
+            game_type: VarInt(300),
+            previous_game_type_byte: 200u8,
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+            enforces_secure_chat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.20.5", &v);
+    }
+    { // layout #14 @ 1.21.2
+        type P = qexed_protocol::packets::login::Login1_21_2PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            max_players: VarInt(300),
+            chunk_radius: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            do_limited_crafting: true,
+            dimension_type: VarInt(300),
+            dimension: "中文abc".to_string(),
+            spawn_hashed_seed: -1234567890123i64,
+            game_type: VarInt(300),
+            previous_game_type_byte: 200u8,
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+            sea_level: VarInt(300),
+            enforces_secure_chat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @1.21.2", &v);
+    }
+    { // layout #15 @ 26.2.0
+        type P = qexed_protocol::packets::login::Login26_2_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            max_players: VarInt(300),
+            chunk_radius: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            do_limited_crafting: true,
+            dimension_type: VarInt(300),
+            dimension: "中文abc".to_string(),
+            spawn_hashed_seed: -1234567890123i64,
+            game_type: VarInt(300),
+            previous_game_type_byte: 200u8,
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+            sea_level: VarInt(300),
+            online_mode: true,
+            enforces_secure_chat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @26.2.0", &v);
+    }
+    { // layout #16 @ 26.3.0
+        type P = qexed_protocol::packets::login::Login26_3_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            max_players: VarInt(300),
+            chunk_radius: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            do_limited_crafting: true,
+            dimension_type: VarInt(300),
+            dimension: "中文abc".to_string(),
+            spawn_hashed_seed: -1234567890123i64,
+            game_type: VarInt(300),
+            previous_game_type: OptionalVarInt(Some(VarInt(300))),
+            is_debug: true,
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+            sea_level: VarInt(300),
+            online_mode: true,
+            enforces_secure_chat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @26.3.0", &v);
+    }
+    { // layout #17 @ 26.4.0
+        type P = qexed_protocol::packets::login::Login26_4_0PlayClientbound;
+        let v = P {
+            player_id: -123456i32,
+            hardcore: true,
+            levels: vec!["a".to_string(), "中文".to_string()],
+            max_players: VarInt(300),
+            chunk_radius: VarInt(300),
+            simulation_distance: VarInt(300),
+            reduced_debug_info: true,
+            show_death_screen: true,
+            do_limited_crafting: true,
+            dimension_type: VarInt(300),
+            dimension: "中文abc".to_string(),
+            game_type: VarInt(300),
+            previous_game_type: OptionalVarInt(Some(VarInt(300))),
+            is_flat: true,
+            last_death_location: Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }),
+            portal_cooldown: VarInt(300),
+            sea_level: VarInt(300),
+            online_mode: true,
+            enforces_secure_chat: true,
+        };
+        assert_roundtrip("minecraft:login/play/clientbound @26.4.0", &v);
     }
 }
 
@@ -17220,19 +17580,54 @@ fn coverage_set_default_spawn_position_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_default_spawn_position_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.14.0",
+        "1.17.0",
+        "1.21.9",
     ].iter().map(|v| format!("{:?}", set_default_spawn_position_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_default_spawn_position/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_default_spawn_position_play_clientbound() {
-    // minecraft:set_default_spawn_position / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_default_spawn_position / play / clientbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::set_default_spawn_position::SetDefaultSpawnPosition1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            location_v2: Vec3i32 { x: -1, y: 2, z: -3 },
         };
         assert_roundtrip("minecraft:set_default_spawn_position/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::set_default_spawn_position::SetDefaultSpawnPosition1_8_0PlayClientbound;
+        let v = P {
+            location_v3: LegacyPosition { x: 100, y: 200, z: 300 },
+        };
+        assert_roundtrip("minecraft:set_default_spawn_position/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.14.0
+        type P = qexed_protocol::packets::set_default_spawn_position::SetDefaultSpawnPosition1_14_0PlayClientbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+        };
+        assert_roundtrip("minecraft:set_default_spawn_position/play/clientbound @1.14.0", &v);
+    }
+    { // layout #4 @ 1.17.0
+        type P = qexed_protocol::packets::set_default_spawn_position::SetDefaultSpawnPosition1_17_0PlayClientbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+            angle: 1.5f32,
+        };
+        assert_roundtrip("minecraft:set_default_spawn_position/play/clientbound @1.17.0", &v);
+    }
+    { // layout #5 @ 1.21.9
+        type P = qexed_protocol::packets::set_default_spawn_position::SetDefaultSpawnPosition1_21_9PlayClientbound;
+        let v = P {
+            global_pos: GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } },
+            yaw: 1.5f32,
+            pitch: 1.5f32,
+        };
+        assert_roundtrip("minecraft:set_default_spawn_position/play/clientbound @1.21.9", &v);
     }
 }
 

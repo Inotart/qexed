@@ -214,7 +214,7 @@ fn official_779_opaque_downgrade_list() {
     eprintln!("779 opaque 降级清单 ({} 条):\n{}", downgraded.len(), downgraded.join("\n"));
     assert_eq!(
         downgraded.len(),
-        77,
+        75,
         "779 中 opaque 布局应显式上报而非静默跳过"
     );
 }
@@ -350,7 +350,10 @@ fn official_779_protocol_golden_roundtrip() {
                 }, downgraded),
             ("minecraft:set_default_spawn_position", "play", "clientbound") => roundtrip_golden::<PROBE_SET_DEFAULT_SPAWN_POSITION_PLAY_CLIENTBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
-                    assert_eq!(to_hex(&p.payload.0), payload_hex);
+                    assert_eq!(p.global_pos.dimension_name, "minecraft:overworld");
+                    assert_eq!(p.global_pos.location.packed(), 0);
+                    assert_eq!(p.yaw, 0.0);
+                    assert_eq!(p.pitch, 0.0);
                 }, downgraded),
             ("minecraft:set_health", "play", "clientbound") => roundtrip_golden::<PROBE_SET_HEALTH_PLAY_CLIENTBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
@@ -399,7 +402,7 @@ fn official_779_protocol_golden_roundtrip() {
         downgraded_cases.len(),
         downgraded_cases.join("\n")
     );
-    assert_eq!(downgraded_cases.len(), 8, "19+7 条中 5 个 opaque 组合共 8 条");
+    assert_eq!(downgraded_cases.len(), 6, "19+7 条中 4 个 opaque 组合共 6 条");
 }
 
 fn frame_golden(name: &str) -> String {

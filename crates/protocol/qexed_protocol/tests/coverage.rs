@@ -1,4 +1,4 @@
-//! 粘合层与独立校验的集成测试。
+﻿//! 粘合层与独立校验的集成测试。
 //!
 //! 覆盖：ID 按组合生成（每协议 × 每组合一个常量）、全量覆盖校验、缺失能被抓住、
 //! 探针别名真实可解析、无占位类型、layout 分档（typed / empty / opaque）与 JSON 并集一致、
@@ -182,7 +182,7 @@ fn verify_reports_declared_and_placeholder_counts() {
     assert_eq!(cov.declared, 305, "every combination declares fields");
     assert_eq!(cov.placeholder, 0, "no placeholder combos remain");
     assert_eq!(cov.typed + cov.empty + cov.opaque, cov.total);
-    assert_eq!((cov.typed, cov.empty, cov.opaque), (194, 18, 93));
+    assert_eq!((cov.typed, cov.empty, cov.opaque), (196, 18, 91));
     assert_eq!(verify::combos_of_tier("typed").len(), cov.typed);
     assert_eq!(verify::combos_of_tier("empty").len(), cov.empty);
     assert_eq!(verify::opaque_combos().len(), cov.opaque);
@@ -274,14 +274,14 @@ fn verify_bin_passes_and_reports_counts() {
         assert!(stdout.contains("OK: every JSON combination has a Rust type"));
         assert!(stdout.contains("declared (fields implemented) : 305"));
         assert!(stdout.contains("placeholder (empty struct)    : 0"));
-        assert!(stdout.contains("typed  (real fields)          : 194"));
+        assert!(stdout.contains("typed  (real fields)          : 196"));
         assert!(stdout.contains("empty  (vacuous packets)      : 18"));
-        assert!(stdout.contains("opaque (payload: RestBuffer)  : 93"));
+        assert!(stdout.contains("opaque (payload: RestBuffer)  : 91"));
         if args.is_empty() {
             assert!(stdout.contains("note: 0 combination(s) are placeholders"));
         } else {
             assert!(stdout.contains("OK (strict): every combination has declared fields"));
-            assert!(stdout.contains("194 typed / 18 empty / 93 opaque"));
+            assert!(stdout.contains("196 typed / 18 empty / 91 opaque"));
         }
     }
 }
@@ -318,7 +318,7 @@ fn generator_check_reports_no_drift() {
                     stderr
                 );
                 assert!(stdout.contains("组合总数: 305"));
-                assert!(stdout.contains("tier: typed=194 empty=18 opaque=93"));
+                assert!(stdout.contains("tier: typed=196 empty=18 opaque=91"));
                 return;
             }
             Err(e) => last_err = Some(e),

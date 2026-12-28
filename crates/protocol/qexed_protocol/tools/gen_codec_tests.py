@@ -61,6 +61,8 @@ CHAR = {
     "LegacyPosition": "LegacyPosition { x: 100, y: 200, z: 300 }",
     "Option<AnyNbt>": "Some(Tag::Int(-42))",
     "Option<ByteArray>": "Some(ByteArray(vec![0x01, 0x02, 0x03]))",
+    "GlobalPos": 'GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } }',
+    "Option<GlobalPos>": 'Some(GlobalPos { dimension_name: "minecraft:the_nether".to_string(), location: Position { x: 10, y: 64, z: -20 } })',
     "Option<ChatSignature>": (
         "Some(ChatSignature { timestamp: -1234, "
         "public_key: ByteArray(vec![0x01]), signature: ByteArray(vec![0x02]) })"
@@ -147,9 +149,9 @@ use qexed_packet::net_types::{
 };
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
 use qexed_protocol::net_extra::{
-    ChatSignature, GameRule, GameRuleById, GameRuleByKey, LegacyPosition, LegacySignature,
-    LegacyVerifyToken, LowPrecisionVector, PackedChunkPos, ShortByteArray, StringMap, Vec2f,
-    Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
+    ChatSignature, GameRule, GameRuleById, GameRuleByKey, GlobalPos, LegacyPosition,
+    LegacySignature, LegacyVerifyToken, LowPrecisionVector, PackedChunkPos, ShortByteArray,
+    StringMap, Vec2f, Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
 };
 use uuid::Uuid;
 
