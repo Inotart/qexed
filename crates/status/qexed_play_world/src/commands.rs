@@ -27,7 +27,30 @@ pub enum Command {
     /// `/server <name>`：经代理插件消息（`bungeecord:main`）切换到子服；
     /// `name = None` 表示缺少参数，返回用法提示。
     Server { name: Option<String> },
+    /// `/op <player>`：授予 OP（在线玩家记录 UUID，离线按名字预授权）。
+    Op { name: Option<String> },
+    /// `/deop <player>`：取消 OP。
+    Deop { name: Option<String> },
+    /// `/whitelist ...`：白名单管理。
+    Whitelist(WhitelistAction),
+    /// `/ban <player> [reason]`：封禁玩家。
+    Ban { name: Option<String>, reason: String },
+    /// `/kick <player> [reason]`：踢出在线玩家。
+    Kick { name: Option<String>, reason: String },
+    /// `/pardon <player>`：解除封禁。
+    Pardon { name: Option<String> },
     Unknown(String),
+}
+
+/// `/whitelist` 子命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhitelistAction {
+    Add(String),
+    Remove(String),
+    List,
+    On,
+    Off,
+    Usage,
 }
 
 pub fn help_lines() -> Vec<String> {
@@ -48,6 +71,10 @@ pub fn help_lines() -> Vec<String> {
         "/xp add <n> | set <level> | query".to_string(),
         "/dimension [overworld|nether|end] - 查看或切换维度".to_string(),
         "/server <name> - 通过代理切换到指定子服".to_string(),
+        "/op <player> | /deop <player> - 授予/取消 OP".to_string(),
+        "/whitelist <add|remove|list|on|off> [player] - 白名单管理".to_string(),
+        "/ban <player> [reason] | /pardon <player> - 封禁/解封".to_string(),
+        "/kick <player> [reason] - 踢出在线玩家".to_string(),
     ]
 }
 
@@ -165,6 +192,37 @@ pub fn parse(input: &str) -> Command {
         "server" => Command::Server {
             name: args.first().map(|raw| (*raw).to_string()),
         },
+        "op" => Command::Op {
+            name: args.first().map(|raw| (*raw).to_string()),
+        },
+        "deop" => Command::Deop {
+            name: args.first().map(|raw| (*raw).to_string()),
+        },
+        "whitelist" | "wh" => Command::Whitelist(match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on") => WhitelistAction::On,
+            Some("off") => WhitelistAction::Off,
+            Some("list") => WhitelistAction::List,
+            Some("add") => match args.get(1) {
+                Some(name) => WhitelistAction::Add((*name).to_string()),
+                None => WhitelistAction::Usage,
+            },
+            Some("remove") | Some("del") => match args.get(1) {
+                Some(name) => WhitelistAction::Remove((*name).to_string()),
+                None => WhitelistAction::Usage,
+            },
+            _ => WhitelistAction::Usage,
+        }),
+        "ban" => Command::Ban {
+            name: args.first().map(|raw| (*raw).to_string()),
+            reason: args.get(1..).unwrap_or(&[]).join(" "),
+        },
+        "kick" => Command::Kick {
+            name: args.first().map(|raw| (*raw).to_string()),
+            reason: args.get(1..).unwrap_or(&[]).join(" "),
+        },
+        "pardon" | "unban" => Command::Pardon {
+            name: args.first().map(|raw| (*raw).to_string()),
+        },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -246,6 +304,46 @@ mod tests {
             parse("/server Lobby"),
             Command::Server {
                 name: Some("Lobby".to_string())
+            }
+        );
+        assert_eq!(
+            parse("/op Alice"),
+            Command::Op {
+                name: Some("Alice".to_string())
+            }
+        );
+        assert_eq!(parse("/deop"), Command::Deop { name: None });
+        assert_eq!(
+            parse("/whitelist add Bob"),
+            Command::Whitelist(WhitelistAction::Add("Bob".to_string()))
+        );
+        assert_eq!(
+            parse("/wh list"),
+            Command::Whitelist(WhitelistAction::List)
+        );
+        assert_eq!(
+            parse("/wh on"),
+            Command::Whitelist(WhitelistAction::On)
+        );
+        assert_eq!(parse("/whitelist bogus"), Command::Whitelist(WhitelistAction::Usage));
+        assert_eq!(
+            parse("/ban Bob griefing spawn"),
+            Command::Ban {
+                name: Some("Bob".to_string()),
+                reason: "griefing spawn".to_string()
+            }
+        );
+        assert_eq!(
+            parse("/kick Bob"),
+            Command::Kick {
+                name: Some("Bob".to_string()),
+                reason: String::new()
+            }
+        );
+        assert_eq!(
+            parse("/pardon Bob"),
+            Command::Pardon {
+                name: Some("Bob".to_string())
             }
         );
         // 未知命令与 /server 前缀词不混淆。

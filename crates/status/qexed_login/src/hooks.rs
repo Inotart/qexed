@@ -4,6 +4,8 @@
 //! - 在流程开始前拒绝登录（[`LoginHooks::on_login_begin`]）；
 //! - 改写 `hello` 中的用户名（[`LoginHooks::on_username`]，影响后续档案解析）；
 //! - 改写解析出的游戏档案（[`LoginHooks::on_profile`]，在 `login_finished` 之前）；
+//! - 档案确定后准入校验并拒绝登录（[`LoginHooks::on_profile_ready`]，返回 `Err(reason)`
+//!   时外层发送 `login_disconnect`）；
 //! - 观测登录成功/失败（[`LoginHooks::on_login_success`] / [`LoginHooks::on_login_error`]）。
 
 use qexed_packet::net_types::GameProfile;
@@ -22,6 +24,12 @@ pub trait LoginHooks: Send + Sync {
 
     /// 解析出游戏档案（离线/正版）后、发送 `login_finished` 前调用；可改写档案。
     fn on_profile(&self, _protocol: i32, _profile: &mut GameProfile) {}
+
+    /// 档案最终确定后、发送 `login_finished` 前调用；返回 `Err(reason)` 可拒绝登录
+    /// （外层尽力发送 `minecraft:login_disconnect` 并回调 [`Self::on_login_error`]）。
+    fn on_profile_ready(&self, _protocol: i32, _profile: &GameProfile) -> Result<(), String> {
+        Ok(())
+    }
 
     /// 登录流程正常结束（返回 [`LoginOutcome`]）时调用。
     fn on_login_success(&self, _protocol: i32, _outcome: &LoginOutcome) {}

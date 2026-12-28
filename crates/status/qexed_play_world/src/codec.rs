@@ -27,6 +27,7 @@ pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content"
 pub const PACKET_CONTAINER_SET_DATA: &str = "minecraft:container_set_data";
 pub const PACKET_CONTAINER_SET_SLOT: &str = "minecraft:container_set_slot";
 pub const PACKET_CUSTOM_PAYLOAD: &str = "minecraft:custom_payload";
+pub const PACKET_DISCONNECT: &str = "minecraft:disconnect";
 pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
@@ -405,6 +406,11 @@ pub fn system_chat_payload(text: &str, overlay: bool) -> Vec<u8> {
     let mut out = component_literal(text);
     out.push(overlay as u8);
     out
+}
+
+/// `ClientboundDisconnectPacket`（26.4.1 Play）：匿名网络 NBT 文本组件。
+pub fn disconnect_payload(reason: &str) -> Vec<u8> {
+    component_literal(reason)
 }
 
 /// Velocity/BungeeCord 在现代协议（>= 1.13 / 393+）使用的插件消息通道名。

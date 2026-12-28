@@ -665,6 +665,9 @@ async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         offline_profile(&username)
     };
     hooks.on_profile(protocol, &mut profile);
+    hooks
+        .on_profile_ready(protocol, &profile)
+        .map_err(LoginError::Rejected)?;
 
     let threshold = settings.compression_threshold;
     // 协议 4/5（1.7.2–1.7.10）的 login.clientbound ID 表不含 minecraft:login_compression，
@@ -810,6 +813,9 @@ async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + U
         offline_profile(&username)
     };
     hooks.on_profile(protocol, &mut profile);
+    hooks
+        .on_profile_ready(protocol, &profile)
+        .map_err(LoginError::Rejected)?;
 
     // 压缩：`login_compression` 本身不压缩，发送后共享状态才启用压缩。
     let threshold = settings.compression_threshold;
@@ -1128,6 +1134,9 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         None => offline_profile(&username),
     };
     hooks.on_profile(protocol, &mut profile);
+    hooks
+        .on_profile_ready(protocol, &profile)
+        .map_err(LoginError::Rejected)?;
 
     // 5) apply_options{ENCRYPTION}（明文）→ 读 options_applied（明文）→ 启用分方向加密。
     sink.send_by_name(

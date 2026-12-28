@@ -14,12 +14,13 @@ use bytes::BytesMut;
 use qexed_sdk_core::CoreSdk;
 use uuid::Uuid;
 
+use crate::admin::ServerAdmin;
 use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
 use crate::codec::{
     BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
     PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
     PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
-    PACKET_CUSTOM_PAYLOAD, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
+    PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
     PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
     PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
@@ -38,6 +39,7 @@ use crate::codec::{
     boss_event_remove_payload, bungeecord_connect_payload, chunk_batch_finished_payload,
     chunk_batch_start_payload, container_close_payload, container_set_content_payload,
     container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
+    disconnect_payload,
     entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
     inventory_to_menu_slot, menu_slot_to_inventory, parse_custom_payload,
     player_abilities_payload_for, player_combat_kill_payload,
@@ -271,8 +273,45 @@ pub struct PlayWorld {
     active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_furnace_tick: AtomicU64,
+    /// 账号级管理数据（OP / 白名单 / 封禁）。
+    admin: Mutex<ServerAdmin>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
+}
+
+/// 管理目录：`QEXED_ROOT` 优先（Paper 兼容，op/whitelist/ban JSON 位于服务端根目录），
+/// 否则回退到存档目录（便于独立实例/测试）。
+fn admin_dir_from_env(save_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(root) = std::env::var("QEXED_ROOT") {
+        let root = root.trim();
+        if !root.is_empty() {
+            return Some(PathBuf::from(root));
+        }
+    }
+    save_dir.map(Path::to_path_buf)
+}
+
+/// 初始白名单开关：`QEXED_WHITELIST` 优先，其次服务端根目录 `server.properties`
+/// 的 `white-list` / `enforce-whitelist`。
+fn initial_whitelist_enabled(admin_dir: Option<&Path>) -> bool {
+    if let Ok(raw) = std::env::var("QEXED_WHITELIST") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    }
+    let Some(dir) = admin_dir else {
+        return false;
+    };
+    let Ok(Some(props)) =
+        qexed_properties::Properties::load_if_exists(&dir.join("server.properties"))
+    else {
+        return false;
+    };
+    let is_true =
+        |key: &str| props.get(key).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    is_true("white-list") || is_true("enforce-whitelist")
 }
 
 fn env_save_dir() -> Option<PathBuf> {
@@ -337,11 +376,49 @@ impl PlayWorld {
         Self::with_menus(core, view_radius, save_dir, Menus::load())
     }
 
+    /// 显式指定管理目录与初始白名单开关（测试/嵌入方；避免依赖环境变量）。
+    pub fn with_admin(
+        core: CoreSdk,
+        view_radius: i32,
+        save_dir: Option<PathBuf>,
+        admin_dir: Option<PathBuf>,
+        whitelist_enabled: bool,
+    ) -> Arc<Self> {
+        Self::with_menus_admin(
+            core,
+            view_radius,
+            save_dir,
+            Menus::load(),
+            admin_dir,
+            whitelist_enabled,
+        )
+    }
+
     fn with_menus(
         core: CoreSdk,
         view_radius: i32,
         save_dir: Option<PathBuf>,
         menus: Menus,
+    ) -> Arc<Self> {
+        let admin_dir = admin_dir_from_env(save_dir.as_deref());
+        let whitelist_enabled = initial_whitelist_enabled(admin_dir.as_deref());
+        Self::with_menus_admin(
+            core,
+            view_radius,
+            save_dir,
+            menus,
+            admin_dir,
+            whitelist_enabled,
+        )
+    }
+
+    fn with_menus_admin(
+        core: CoreSdk,
+        view_radius: i32,
+        save_dir: Option<PathBuf>,
+        menus: Menus,
+        admin_dir: Option<PathBuf>,
+        whitelist_enabled: bool,
     ) -> Arc<Self> {
         let registry = Registry::get();
         let seed = std::env::var("QEXED_WORLD_SEED")
@@ -373,6 +450,7 @@ impl PlayWorld {
             crafting_grids: Mutex::new(HashMap::new()),
             active_furnace: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
+            admin: Mutex::new(ServerAdmin::load(admin_dir, whitelist_enabled)),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -504,6 +582,108 @@ impl PlayWorld {
 
     pub fn save_dir(&self) -> Option<&Path> {
         self.save_dir.as_deref()
+    }
+
+    /// 管理数据快照（只读副本）。
+    pub fn admin_snapshot(&self) -> ServerAdmin {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 设置/取消 OP（`uuid` 为 `None` 时按名字预授权）。返回状态是否变化。
+    pub fn set_operator_for(&self, uuid: Option<Uuid>, name: &str, op: bool) -> bool {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_operator(uuid, name, op)
+    }
+
+    /// 加入白名单。返回是否新增。
+    pub fn add_whitelist_for(&self, uuid: &Uuid, name: &str) -> bool {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_whitelist(Some(*uuid), name)
+    }
+
+    /// 移出白名单。返回是否移除。
+    pub fn remove_whitelist_for(&self, name: &str) -> bool {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_whitelist(name)
+    }
+
+    /// 封禁玩家。返回是否记录。
+    pub fn ban_for(&self, uuid: &Uuid, name: &str, reason: &str, source: &str) -> bool {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ban(Some(*uuid), name, reason, source)
+    }
+
+    /// 解除封禁。返回是否移除。
+    pub fn pardon_for(&self, name: &str) -> bool {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pardon(name)
+    }
+
+    /// 切换运行时白名单开关。
+    pub fn set_whitelist_enabled(&self, enabled: bool) {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_whitelist_enabled(enabled);
+    }
+
+    /// 登录准入检查：封禁优先，其次白名单（OP 可绕过白名单）。`None` 允许登录。
+    pub fn login_rejection(&self, uuid: &Uuid, username: &str) -> Option<String> {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .login_rejection(uuid, username)
+    }
+
+    fn is_operator_player(&self, uuid: &Uuid) -> bool {
+        if uuid.is_nil() {
+            return true;
+        }
+        let name = self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|session| session.username.clone())
+            .unwrap_or_default();
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_operator(uuid, &name)
+    }
+
+    fn resolve_online_player(&self, name: &str) -> Option<(Uuid, String)> {
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        players
+            .iter()
+            .find(|(_, session)| session.username.eq_ignore_ascii_case(name))
+            .map(|(uuid, session)| (*uuid, session.username.clone()))
+    }
+
+    fn actor_name(&self, uuid: &Uuid) -> String {
+        if uuid.is_nil() {
+            return "Server".to_string();
+        }
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|session| session.username.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Server".to_string())
     }
 
     pub fn center(&self) -> (i32, i32) {
@@ -4688,6 +4868,26 @@ impl PlayWorld {
             }
         let parsed = commands::parse(command);
         let mut out = ReplyFrames::new();
+        let requires_op = matches!(
+            parsed,
+            Command::GameMode { .. }
+                | Command::Teleport { .. }
+                | Command::Give { .. }
+                | Command::TimeSet(_)
+                | Command::TimeAdd(_)
+                | Command::XpAdd(_)
+                | Command::XpSet(_)
+                | Command::Op { .. }
+                | Command::Deop { .. }
+                | Command::Whitelist(_)
+                | Command::Ban { .. }
+                | Command::Kick { .. }
+                | Command::Pardon { .. }
+        );
+        if requires_op && !self.is_operator_player(uuid) {
+            Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
+            return out;
+        }
         match parsed {
             Command::Help => {
                 for line in commands::help_lines() {
@@ -4937,6 +5137,179 @@ impl PlayWorld {
                     &format!("等级 {level}，累计经验 {total}，进度 {:.0}%", progress * 100.0),
                 );
             }
+            Command::Op { name } => match name {
+                Some(target) => {
+                    let online = self.resolve_online_player(&target);
+                    let (target_uuid, target_name) = match online {
+                        Some((uuid, online_name)) => (Some(uuid), online_name),
+                        None => (None, target.clone()),
+                    };
+                    if target_name.trim().is_empty() {
+                        Self::system_msg(&mut out, "用法：/op <player>");
+                    } else {
+                        let changed = self
+                            .admin
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set_operator(target_uuid, &target_name, true);
+                        Self::system_msg(
+                            &mut out,
+                            &if changed {
+                                format!("已将 {target_name} 设为 OP")
+                            } else {
+                                format!("{target_name} 已经是 OP")
+                            },
+                        );
+                    }
+                }
+                None => Self::system_msg(&mut out, "用法：/op <player>"),
+            },
+            Command::Deop { name } => match name {
+                Some(target) => {
+                    let uuid = self.resolve_online_player(&target).map(|(uuid, _)| uuid);
+                    let changed = self
+                        .admin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set_operator(uuid, &target, false);
+                    Self::system_msg(
+                        &mut out,
+                        &if changed {
+                            format!("已取消 {target} 的 OP")
+                        } else {
+                            format!("{target} 不是 OP")
+                        },
+                    );
+                }
+                None => Self::system_msg(&mut out, "用法：/deop <player>"),
+            },
+            Command::Whitelist(action) => match action {
+                commands::WhitelistAction::Add(target) => {
+                    let uuid = self
+                        .resolve_online_player(&target)
+                        .map(|(uuid, _)| uuid)
+                        .unwrap_or_else(Uuid::nil);
+                    let changed = self
+                        .admin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .add_whitelist(Some(uuid), &target);
+                    Self::system_msg(
+                        &mut out,
+                        &if changed {
+                            format!("已将 {target} 加入白名单")
+                        } else {
+                            format!("{target} 已在白名单中")
+                        },
+                    );
+                }
+                commands::WhitelistAction::Remove(target) => {
+                    let changed = self
+                        .admin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove_whitelist(&target);
+                    Self::system_msg(
+                        &mut out,
+                        &if changed {
+                            format!("已将 {target} 移出白名单")
+                        } else {
+                            format!("{target} 不在白名单中")
+                        },
+                    );
+                }
+                commands::WhitelistAction::List => {
+                    let snapshot = self.admin_snapshot();
+                    let names: Vec<String> = snapshot
+                        .whitelist()
+                        .iter()
+                        .map(|entry| entry.name.clone())
+                        .collect();
+                    let state = if snapshot.whitelist_enabled() { "开启" } else { "关闭" };
+                    Self::system_msg(
+                        &mut out,
+                        &if names.is_empty() {
+                            format!("白名单（{state}）：空")
+                        } else {
+                            format!("白名单（{state}，{}）：{}", names.len(), names.join(", "))
+                        },
+                    );
+                }
+                commands::WhitelistAction::On => {
+                    self.set_whitelist_enabled(true);
+                    Self::system_msg(&mut out, "白名单已开启");
+                }
+                commands::WhitelistAction::Off => {
+                    self.set_whitelist_enabled(false);
+                    Self::system_msg(&mut out, "白名单已关闭");
+                }
+                commands::WhitelistAction::Usage => Self::system_msg(
+                    &mut out,
+                    "用法：/whitelist <add|remove|list|on|off> [player]",
+                ),
+            },
+            Command::Ban { name, reason } => match name {
+                Some(target) if !target.trim().is_empty() => {
+                    let source = self.actor_name(uuid);
+                    let (target_uuid, online) = match self.resolve_online_player(&target) {
+                        Some((uuid, online_name)) => (Some(uuid), Some((uuid, online_name))),
+                        None => (None, None),
+                    };
+                    self.admin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ban(target_uuid, &target, &reason, &source);
+                    if let Some((target_uuid, _)) = online {
+                        let message = if reason.trim().is_empty() {
+                            "You are banned from this server.".to_string()
+                        } else {
+                            format!("You are banned from this server.\nReason: {}", reason.trim())
+                        };
+                        let frames = vec![(PACKET_DISCONNECT, disconnect_payload(&message))];
+                        self.deliver_to_player(uuid, &target_uuid, &frames, &mut out);
+                        Self::system_msg(&mut out, &format!("已封禁 {target}（在线玩家已断开）"));
+                    } else {
+                        Self::system_msg(&mut out, &format!("已封禁 {target}"));
+                    }
+                }
+                _ => Self::system_msg(&mut out, "用法：/ban <player> [reason]"),
+            },
+            Command::Kick { name, reason } => match name {
+                Some(target) if !target.trim().is_empty() => {
+                    match self.resolve_online_player(&target) {
+                        Some((target_uuid, _)) => {
+                            let message = if reason.trim().is_empty() {
+                                "Kicked by an operator.".to_string()
+                            } else {
+                                reason.trim().to_string()
+                            };
+                            let frames = vec![(PACKET_DISCONNECT, disconnect_payload(&message))];
+                            self.deliver_to_player(uuid, &target_uuid, &frames, &mut out);
+                            Self::system_msg(&mut out, &format!("已踢出 {target}"));
+                        }
+                        None => Self::system_msg(&mut out, &format!("玩家 {target} 不在线")),
+                    }
+                }
+                _ => Self::system_msg(&mut out, "用法：/kick <player> [reason]"),
+            },
+            Command::Pardon { name } => match name {
+                Some(target) if !target.trim().is_empty() => {
+                    let changed = self
+                        .admin
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pardon(&target);
+                    Self::system_msg(
+                        &mut out,
+                        &if changed {
+                            format!("已解封 {target}")
+                        } else {
+                            format!("{target} 未被封禁")
+                        },
+                    );
+                }
+                _ => Self::system_msg(&mut out, "用法：/pardon <player>"),
+            },
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
             }

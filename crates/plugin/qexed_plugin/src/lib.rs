@@ -27,6 +27,7 @@ pub mod native;
 pub mod process;
 
 pub use hooks::{HookRegistry, OnlinePlayer};
+pub use qexed_login::LoginHooks;
 pub use loader::{
     Discovery, LoadFailure, PluginCandidate, PluginLoader, PluginSource, StaticLoader,
 };

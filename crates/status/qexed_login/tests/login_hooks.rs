@@ -132,6 +132,72 @@ async fn login_begin_hook_can_reject_and_error_hook_observes_it() {
     assert_eq!(json["text"], "login rejected: blocked by plugin");
 }
 
+struct ProfileRejectHooks;
+
+impl LoginHooks for ProfileRejectHooks {
+    fn on_profile_ready(&self, protocol: i32, profile: &GameProfile) -> Result<(), String> {
+        assert_eq!(protocol, 340);
+        assert_eq!(profile.username, "Alice");
+        Err("You are not white-listed on this server!".to_string())
+    }
+}
+
+#[tokio::test]
+async fn profile_ready_hook_rejects_after_profile_resolution() {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, mut client_write) = tokio::io::split(client_io);
+
+    let hello = hello_frame(340, "Alice");
+    client_write.write_all(&hello).await.unwrap();
+    client_write.flush().await.unwrap();
+
+    let server_state = ConnectionState::new(340);
+    let mut packets = PacketStream::with_connection_state(server_read, server_state.clone());
+    let mut sink = PacketSink::with_connection_state(server_write, server_state);
+
+    let result = handle_login_with_hooks(
+        &mut packets,
+        &mut sink,
+        &settings(),
+        &authenticator(),
+        None,
+        &ProfileRejectHooks,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(LoginError::Rejected(ref msg)) if msg == "You are not white-listed on this server!"),
+        "unexpected result: {result:?}"
+    );
+
+    let mut client_packets = PacketStream::with_connection_state(
+        client_read,
+        ConnectionState::new(340),
+    );
+    let frame = tokio::time::timeout(Duration::from_secs(2), client_packets.read_packet())
+        .await
+        .expect("timeout")
+        .expect("read error")
+        .expect("eof");
+    let mut slice: &[u8] = &frame;
+    let mut reader = PacketReader::new(&mut slice);
+    let id: VarInt = reader.deserialize().unwrap();
+    let expected = qexed_packet_id_table::protocol_id_of_packet(
+        340,
+        Stage::Login,
+        Direction::Clientbound,
+        "minecraft:login_disconnect",
+    )
+    .unwrap();
+    assert_eq!(id.0, expected);
+    let reason: String = reader.deserialize().unwrap();
+    let json: serde_json::Value = serde_json::from_str(&reason).unwrap();
+    assert_eq!(
+        json["text"],
+        "login rejected: You are not white-listed on this server!"
+    );
+}
+
 struct RewriteHooks {
     fixed_uuid: Uuid,
     seen_username: Arc<Mutex<Option<String>>>,

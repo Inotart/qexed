@@ -169,6 +169,7 @@ fn chat_commands_inventory_and_creative_slots() {
     let bob = profile(2, "Bob");
     world.spawn_frames_for(&alice.uuid, &alice.username);
     world.spawn_frames_for(&bob.uuid, &bob.username);
+    assert!(world.set_operator_for(Some(alice.uuid), "Alice", true));
 
     // 聊天：回显给发送者，并广播到其他玩家。
     let reply = world.handle_inbound_for(&alice.uuid, &chat("hello world"));
@@ -321,6 +322,7 @@ fn survival_timed_mining_drops_and_fall_damage() {
     let registry = Registry::get();
     let player = profile(3, "Miner");
     world.spawn_frames_for(&player.uuid, &player.username);
+    assert!(world.set_operator_for(Some(player.uuid), "Miner", true));
     world.handle_inbound_for(&player.uuid, &command("clear"));
     world.handle_inbound_for(&player.uuid, &command("gamemode survival"));
 
@@ -426,6 +428,7 @@ fn player_data_and_region_persistence_roundtrip() {
     // 第一实例：修改状态与方块后退出保存。
     let world1 = PlayWorld::with_save_dir(manager.core(), 0, Some(save_dir.clone()));
     world1.spawn_frames_for(&player.uuid, &player.username);
+    assert!(world1.set_operator_for(Some(player.uuid), "Saver", true));
     let diamond = registry.item_id("minecraft:diamond").unwrap();
     let gold = registry.block_state_id("minecraft:gold_block").unwrap();
     let dirt = registry.block_state_id("minecraft:dirt").unwrap();

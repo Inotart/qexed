@@ -402,6 +402,13 @@ impl LoginHooks for HookRegistry {
         }
     }
 
+    fn on_profile_ready(&self, protocol: i32, profile: &GameProfile) -> Result<(), String> {
+        for hook in self.login_snapshot() {
+            hook.on_profile_ready(protocol, profile)?;
+        }
+        Ok(())
+    }
+
     fn on_login_success(&self, protocol: i32, outcome: &LoginOutcome) {
         for hook in self.login_snapshot() {
             hook.on_login_success(protocol, outcome);

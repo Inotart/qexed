@@ -7,8 +7,10 @@ use qexed_kernel::{
     KernelError, Plugin, PluginContext, PluginId, PluginManifest,
 };
 use qexed_hand::ConnectionHooks;
-use qexed_plugin::{PluginManager, StaticLoader};
-use qexed_play_plugin::{PLAY_PROTOCOL, PlayWorldPlugin};
+use qexed_packet::net_types::GameProfile;
+use qexed_plugin::{LoginHooks, PluginManager, StaticLoader};
+use qexed_play_plugin::{PLAY_PROTOCOL, PlayWorldPlugin, WorldLoginGate};
+use qexed_play_world::PlayWorld;
 use qexed_protocol::{MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT};
 use qexed_sdk_core::{CoreError, CoreSdk};
 
@@ -106,6 +108,30 @@ fn manifest_id_matches_embedded_plugin_id() {
 }
 
 #[test]
+fn login_gate_enforces_admin_rules_on_native_protocols() {
+    let core = CoreSdk::new();
+    let world = PlayWorld::with_admin(core.clone(), 0, None, None, true);
+    let gate = WorldLoginGate::new(core.clone(), world.clone());
+    let profile = GameProfile {
+        username: "Alice".to_string(),
+        ..GameProfile::default()
+    };
+    assert_eq!(gate.on_profile_ready(779, &profile), Err("You are not white-listed on this server!".to_string()));
+    assert!(world.add_whitelist_for(&profile.uuid, "Alice"));
+    assert!(gate.on_profile_ready(779, &profile).is_ok());
+    assert!(world.ban_for(&profile.uuid, "Alice", "cheating", "console"));
+    assert_eq!(
+        gate.on_profile_ready(779, &profile),
+        Err("You are banned from this server.\nReason: cheating".to_string())
+    );
+
+    // 主版本切到非原生世界家族（763）后闸门停用，不干扰旧协议登录。
+    let owner = PluginId::new("test.version");
+    assert_eq!(core.set_primary_protocol(&owner, 763).unwrap(), 763);
+    assert!(gate.on_profile_ready(763, &profile).is_ok());
+}
+
+#[test]
 fn play_plugin_registers_26_4_1_hooks_and_gates_on_primary_version() {
     let manager = manager_with_play_plugin("gate");
     let id = PluginId::new(PlayWorldPlugin::ID);
@@ -120,6 +146,7 @@ fn play_plugin_registers_26_4_1_hooks_and_gates_on_primary_version() {
     let play = ConnectionHooks::play_hooks(&hooks).expect("play hooks registered");
     assert_eq!(play.tick_interval(), Some(std::time::Duration::from_millis(40)));
     assert!(!play.pending_work());
+    assert!(ConnectionHooks::login_hooks(&hooks).is_some(), "login gate registered");
     assert_eq!(hooks.plugin_ids(), vec![id]);
 
     // 777（26.3）与 769（1.21.4）属于经 qexed_translate 投影到 779 权威层的

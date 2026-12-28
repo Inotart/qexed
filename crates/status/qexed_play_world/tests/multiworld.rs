@@ -179,6 +179,7 @@ fn dimension_chunks_persist_in_vanilla_dir_layout_and_broadcast_isolated() {
     world1.spawn_frames_for(&alice, "Alice");
     world1.spawn_frames_for(&bob, "Bob");
     world1.spawn_frames_for(&carol, "Carol");
+    assert!(world1.set_operator_for(Some(alice), "Alice", true));
     // 三名玩家切到下界；bob 回到主世界。
     world1.handle_inbound_for(&alice, &command("/dimension nether"));
     world1.handle_inbound_for(&carol, &command("/dimension nether"));

@@ -21,7 +21,7 @@ use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
 use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
 use qexed_play_world::{PlayWorld, PlayWorldHooks, supports_native_world};
-use qexed_plugin::HookRegistry;
+use qexed_plugin::{HookRegistry, LoginHooks};
 use qexed_sdk_core::CoreSdk;
 
 /// 本插件声明的 26.4.1 协议号。
@@ -113,6 +113,34 @@ impl PlayHooks for PrimaryProtocolGate {
     }
 }
 
+/// 登录准入闸门：原生世界协议家族激活时按 `PlayWorld` 的 OP/白名单/封禁规则
+/// 在档案确定后拒绝登录（`Err(reason)` 由 login 阶段发送 `login_disconnect`）。
+pub struct WorldLoginGate {
+    core: CoreSdk,
+    world: Arc<PlayWorld>,
+}
+
+impl WorldLoginGate {
+    pub fn new(core: CoreSdk, world: Arc<PlayWorld>) -> Self {
+        Self { core, world }
+    }
+}
+
+impl LoginHooks for WorldLoginGate {
+    fn on_profile_ready(&self, _protocol: i32, profile: &GameProfile) -> Result<(), String> {
+        if !supports_native_world(self.core.primary_protocol()) {
+            return Ok(());
+        }
+        match self
+            .world
+            .login_rejection(&profile.uuid, &profile.username)
+        {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+}
+
 /// 26.4.1（协议 779）Play 世界逻辑插件。
 pub struct PlayWorldPlugin {
     /// 插件注册后取得的 SDK 句柄（用于活动状态观测）。
@@ -180,6 +208,9 @@ impl Plugin for PlayWorldPlugin {
         let registry: HookRegistry = (*ctx.require::<HookRegistry>()?).clone();
 
         let world = PlayWorld::new(core.clone());
+        let login_gate: Arc<dyn LoginHooks> =
+            Arc::new(WorldLoginGate::new(core.clone(), world.clone()));
+        registry.register_login(id.clone(), login_gate);
         let world_hooks = PlayWorldHooks::new(world.clone());
         let gate: Arc<dyn PlayHooks> = Arc::new(PrimaryProtocolGate {
             core: core.clone(),

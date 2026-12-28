@@ -8,6 +8,7 @@
 //! M29 起：经 `qexed_translate` 投影到 779 权威层的 `764..=779` 客户端（含 26.3/777）
 //! 同样启用原生 Play 世界（[`hooks::supports_native_world`]）。
 
+pub mod admin;
 pub mod block_entities;
 pub mod codec;
 pub mod commands;
@@ -22,6 +23,7 @@ pub mod player;
 pub mod registry;
 pub mod world;
 
+pub use admin::{BanEntry, OperatorEntry, ServerAdmin, WhitelistEntry};
 pub use block_entities::BlockEntity;
 pub use crafting::{CraftingGrid, match_grid};
 pub use dimension::{OVERWORLD, THE_END, THE_NETHER};
