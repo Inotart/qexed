@@ -10,6 +10,7 @@ edition.workspace = true
 
 [dependencies]
 qexed_auth.workspace = true
+qexed_bukkit_host = { path = "../qexed_bukkit_host" }
 qexed_hand.workspace = true
 qexed_kernel.workspace = true
 qexed_log.workspace = true

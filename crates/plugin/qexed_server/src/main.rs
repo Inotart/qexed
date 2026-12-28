@@ -90,6 +90,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // 自动退化到 `qexed_play` 最小 Play 基线。
     loader.register_builtin(PlayWorldPlugin::manifest(), || Box::new(PlayWorldPlugin::new()))?;
     loader.register_builtin(ExamplePlugin::manifest(), || Box::new(ExamplePlugin::new()))?;
+    // T3 JVM 子进程桥（opt-in）：仅当 `<QEXED_ROOT>/plugins/bukkit-bridge/` 存在或
+    // `QEXED_BUKKIT_BRIDGE_ENABLED=1` 时注册内建插件；默认零行为变化，
+    // 且宿主依赖图不引入任何 jni/wasmtime/GPL 库。
+    let bridge_root = config.root.clone();
+    if qexed_bukkit_host::should_register(&bridge_root) {
+        loader.register_builtin(qexed_bukkit_host::manifest(), move || {
+            Box::new(qexed_bukkit_host::BukkitBridgePlugin::new(&bridge_root))
+        })?;
+    }
     let mut manager = PluginManager::new(&config.root);
     manager.add_loader(Box::new(loader));
     let defaults = ServerSettings::default();
