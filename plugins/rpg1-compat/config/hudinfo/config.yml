@@ -1,0 +1,7 @@
+# 左下角「位置 / 玩法」
+position:
+  visible: true
+gameplay:
+  visible: true
+  text: §a[阶段1] §f悬浮乐岛
+refresh-seconds: 5

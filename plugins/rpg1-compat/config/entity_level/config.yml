@@ -1,0 +1,17 @@
+# ============================================================
+#  实体等级变量（默认 1 级）
+#  本插件只管「等级是多少」，等级带来的数值变化由其它插件监听
+#  EntityLevelChangeEvent 自行实现。
+# ============================================================
+
+default-level: 1
+
+# 按实体类型给「默认等级」（新生成的同类实体会自动是这个等级）
+# 键可以写 minecraft:zombie 或 zombie
+overrides: {}
+#  overrides:
+#    minecraft:zombie: 5
+#    minecraft:skeleton: 3
+
+# 玩家等级是否持久化到玩家数据（PDC）
+persist-players: true

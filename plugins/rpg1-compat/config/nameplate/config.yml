@@ -1,0 +1,57 @@
+# 是否自动接管玩家头顶（false = 用原版名字显示；接口仍可用）
+auto-players: false
+
+# ============================================================
+#  服务端自动改名（默认显示方案，不需要客户端 UI）
+#    生物   ->  [Lv.5]僵尸 325/325
+#    掉落物 ->  泥土 x 64
+#  等级来自 entity_level 插件（默认 1 级）；NPC 不参与。
+# ============================================================
+auto-name:
+  enabled: true
+  interval-ticks: 20
+  include-players: false     # 玩家头顶是否也改（默认保持原版）
+  include-mobs: true
+  include-items: true
+  skip-npcs: true            # NPC 不自动改名
+  format-entity: "[Lv.%level%]%name% %hp%/%max%"
+  format-item: "%name% x %amount%"
+  # 数字外观：normal | fullwidth(９０) | circled(⑨⓪) | superscript(⁹⁰) | zero-as-o(9O)
+  # 某些平台会把纯数字当敏感词过滤（例如等级 90 被吞掉），换字符可绕过
+  digit-style: normal
+  # 打印前 20 次写入的名字，确认格式与等级是否正确（排查用）
+  debug: false
+
+# ============================================================
+#  自定义实体（@cet_<model>）处理
+#  这类实体的「实体名」被模型标记占用，不能改名，
+#  否则 Geyser 无法把它换成 Bedrock 自定义实体。
+#  -> 它们的名字/血量改走自定义头顶 UI（qexed_nameplate）
+# ============================================================
+cet:
+  # 网易基岩换皮标记（与旧版 QexedLobbyNPC 一致）：
+  #   customName = "@cet_<短名>@<显示名>"
+  #   短名 = model 冒号后一段（qexed:vanilla_survival -> vanilla_survival）
+  #   Geyser 的 custom_mappings 据此把实体重生为 qexed:<短名>，
+  #   标记之后的文本即名牌内容 —— 因此「模型」与「名字」可共存。
+  prefix: '@cet_'
+  use-head-ui: false     # false=保留模型并把名字写在标记后面；true=只留标记，名字走头顶UI
+  ui-show-health: true   # use-head-ui=true 时头顶 UI 是否带血条
+
+# 中文名表（不写则用内置常用表；找不到时回退类型 id）
+names: {}
+#  names:
+#    zombie: 僵尸
+#    dirt: 泥土
+
+# 玩家头顶 UI 刷新周期（秒）
+refresh-seconds: 1
+
+# 是否隐藏原版头顶名字（客户端 HidePlayerName，需客户端配合，见 README）
+hide-vanilla-name: false
+
+# 玩家头顶是否只有名字（默认 false：名字+血条）
+player-name-only: false
+
+# 说明：所有实体默认「名字+血条」，等级写在服务端下发的 name 里
+#       需要纯装饰 NPC 时调用 NameplateAPI.setNameOnly(entity)

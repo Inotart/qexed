@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_rpg1_compat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Standalone process plugin porting rpg1 first-batch plugins (entity_level/entity_model/hudinfo/level_stats/nameplate)"
+
+[[bin]]
+name = "qexed_rpg1_compat"
+path = "src/bin/qexed_rpg1_compat.rs"
+
+[dependencies]
+qexed_plugin_api = { path = "../../crates/plugin/qexed_plugin_api" }
+qexed_plugin = { path = "../../crates/plugin/qexed_plugin" }
+flate2 = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+disallowed_macros = "deny"

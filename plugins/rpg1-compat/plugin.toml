@@ -1,0 +1,8 @@
+id = "qexed.rpg1.compat"
+version = "0.1.0"
+api = "0.1"
+runtime = "process"
+entry = "bin/qexed_rpg1_compat.exe"
+
+[provides]
+services = ["qexed.play.events.rpg1"]
