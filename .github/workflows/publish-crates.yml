@@ -79,9 +79,8 @@ jobs:
               exit 1
             fi
 
-            status=$(curl -sf -o /dev/null -w '%{http_code}' \
-              "https://crates.io/api/v1/crates/$pkg/$version" || echo "000")
-            if [ "$status" = "200" ]; then
+            # 用 cargo 自身的索引查询判断版本是否存在，避免匿名 HTTP API 限流导致误判
+            if cargo info "$pkg@$version" >/dev/null 2>&1; then
               echo "==> $pkg v$version already on crates.io, skipping."
               continue
             fi
@@ -98,11 +97,17 @@ jobs:
             fi
 
             echo "==> Publishing $pkg v$version"
-            if ! cargo publish -p "$pkg" --allow-dirty; then
+            if ! publish_output=$(cargo publish -p "$pkg" --allow-dirty 2>&1); then
+              echo "$publish_output"
               [ -f "$manifest.bak" ] && mv "$manifest.bak" "$manifest"
+              if echo "$publish_output" | grep -q "already exists on crates.io"; then
+                echo "==> $pkg v$version already published, skipping."
+                continue
+              fi
               echo "::error::Failed to publish $pkg v$version"
               exit 1
             fi
+            echo "$publish_output"
             [ -f "$manifest.bak" ] && mv "$manifest.bak" "$manifest"
 
             tag="$pkg-v$version"
