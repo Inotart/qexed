@@ -36,7 +36,8 @@ use crate::codec::{
     SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_SET_CARRIED_ITEM,
-    SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM_ON, add_entity_payload,
+    SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM, SERVERBOUND_USE_ITEM_ON,
+    add_entity_payload,
     block_changed_ack_payload, block_update_payload, boss_event_add_payload,
     boss_event_remove_payload, bungeecord_connect_payload, chunk_batch_finished_payload,
     chunk_batch_start_payload, container_close_payload, container_set_content_payload,
@@ -62,6 +63,7 @@ use crate::crafting::{
     table_slot_to_inventory,
 };
 use crate::dimension::{self, OVERWORLD};
+use crate::food;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
@@ -207,6 +209,12 @@ struct EntityRecord {
     meta: BTreeMap<String, serde_json::Value>,
 }
 
+/// 方块编辑/容器传输可交互的通用容器类型（含漏斗自身）。
+fn is_item_container(entity: &BlockEntity) -> bool {
+    containers::is_container_block_entity(entity)
+        || entity.entity_type == block_entities::TYPE_HOPPER
+}
+
 /// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
 fn entity_id_for_key(key: &str) -> i32 {
     let bytes = stable_uuid_bytes(key);
@@ -278,6 +286,8 @@ pub struct PlayWorld {
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_furnace_tick: AtomicU64,
+    /// 漏斗最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_hopper_tick: AtomicU64,
     /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_entity_tick: AtomicU64,
     /// 账号级管理数据（OP / 白名单 / 封禁）。
@@ -458,6 +468,7 @@ impl PlayWorld {
             active_furnace: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
+            last_hopper_tick: AtomicU64::new(u64::MAX),
             last_entity_tick: AtomicU64::new(u64::MAX),
             admin: Mutex::new(ServerAdmin::load(admin_dir, whitelist_enabled)),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
@@ -1256,6 +1267,131 @@ impl PlayWorld {
             }
         }
         frames
+    }
+
+    /// 世界每 tick 推进已加载区块中的漏斗：冷却递减，归零时先向下方容器输出 1 个物品，
+    /// 否则从上方容器抽取 1 个；成功传输后冷却重置为 8 tick。同一 tick 只推进一次。
+    pub fn tick_hoppers_for(&self, tick: u64) -> ReplyFrames {
+        if self.last_hopper_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        struct HopperSnapshot {
+            dimension: String,
+            hopper: BlockEntity,
+            above: Option<BlockEntity>,
+            below: Option<BlockEntity>,
+        }
+        let mut snapshots = Vec::new();
+        {
+            let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            for (dimension, chunks) in guard.iter() {
+                for chunk in chunks.values() {
+                    for entity in &chunk.block_entities {
+                        if entity.entity_type != block_entities::TYPE_HOPPER {
+                            continue;
+                        }
+                        let lookup = |x: i32, y: i32, z: i32| -> Option<BlockEntity> {
+                            let cx = x.div_euclid(16);
+                            let cz = z.div_euclid(16);
+                            chunks
+                                .get(&(cx, cz))
+                                .and_then(|c| c.block_entity_at(x, y, z))
+                                .cloned()
+                        };
+                        snapshots.push(HopperSnapshot {
+                            dimension: dimension.clone(),
+                            hopper: entity.clone(),
+                            above: lookup(entity.x, entity.y + 1, entity.z),
+                            below: lookup(entity.x, entity.y - 1, entity.z),
+                        });
+                    }
+                }
+            }
+        }
+        if snapshots.is_empty() {
+            return Vec::new();
+        }
+        let mut changed: Vec<(String, BlockEntity)> = Vec::new();
+        for snapshot in snapshots {
+            let mut hopper = snapshot.hopper;
+            let cooldown = hopper.hopper_cooldown();
+            let ready = if cooldown > 0 {
+                let next = cooldown - 1;
+                hopper.set_hopper_cooldown(next);
+                next == 0
+            } else {
+                true
+            };
+            let mut moved = false;
+            let mut items = hopper.items(self.registry);
+            if ready {
+                // 1) 先尝试向下方容器输出 1 个物品。
+                if let Some(mut below) = snapshot.below.filter(is_item_container) {
+                    let mut target_items = below.items(self.registry);
+                    if let Some(source) = items.iter_mut().find(|stack| !stack.is_empty())
+                        && let Some(destination) = target_items.iter_mut().find(|slot| {
+                            slot.is_empty()
+                                || (slot.item == source.item
+                                    && slot.count < crate::player::MAX_STACK)
+                        })
+                    {
+                        let moving = source.with_count(1);
+                        source.count -= 1;
+                        if source.count <= 0 {
+                            *source = ItemStack::empty();
+                        }
+                        if destination.is_empty() {
+                            *destination = moving;
+                        } else {
+                            destination.count += 1;
+                        }
+                        below.set_items(&target_items, self.registry);
+                        changed.push((snapshot.dimension.clone(), below));
+                        moved = true;
+                    }
+                }
+                // 2) 否则从上方容器抽取 1 个物品。
+                if !moved
+                    && let Some(mut above) = snapshot.above.filter(is_item_container)
+                {
+                    let mut source_items = above.items(self.registry);
+                    if let Some(source) = source_items.iter_mut().find(|stack| !stack.is_empty())
+                    {
+                        let can_take = items.iter_mut().find(|slot| {
+                            slot.is_empty()
+                                || (slot.item == source.item
+                                    && slot.count < crate::player::MAX_STACK)
+                        });
+                        if let Some(destination) = can_take {
+                            let moving = source.with_count(1);
+                            source.count -= 1;
+                            if source.count <= 0 {
+                                *source = ItemStack::empty();
+                            }
+                            if destination.is_empty() {
+                                *destination = moving;
+                            } else {
+                                destination.count += 1;
+                            }
+                            above.set_items(&source_items, self.registry);
+                            changed.push((snapshot.dimension.clone(), above));
+                            moved = true;
+                        }
+                    }
+                }
+            }
+            if moved {
+                hopper.set_items(&items, self.registry);
+                hopper.set_hopper_cooldown(8);
+            }
+            if moved || cooldown > 0 {
+                changed.push((snapshot.dimension, hopper));
+            }
+        }
+        for (dimension, entity) in changed {
+            let _ = self.set_block_entity(&dimension, entity);
+        }
+        Vec::new()
     }
 
     /// 世界每 tick 推进已注册行为槽的受管实体（`CoreSdk::flat_behaviors` 批量 AI）：
@@ -2079,6 +2215,7 @@ impl PlayWorld {
             SERVERBOUND_MOVE_PLAYER_STATUS_ONLY => self.handle_move_status_for(uuid, payload),
             SERVERBOUND_PLAYER_ACTION => self.handle_player_action_for(uuid, payload),
             SERVERBOUND_USE_ITEM_ON => self.handle_use_item_on_for(uuid, payload),
+            SERVERBOUND_USE_ITEM => self.handle_use_item_for(uuid, payload),
             SERVERBOUND_SET_CARRIED_ITEM => self.handle_set_carried_item_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLICK => self.handle_container_click_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLOSE => self.handle_container_close_for(uuid, payload),
@@ -2133,6 +2270,7 @@ impl PlayWorld {
     pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
         let mut frames = self.poll_ready_for(uuid);
         frames.extend(self.tick_furnaces_for(tick));
+        frames.extend(self.tick_hoppers_for(tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
@@ -3174,6 +3312,65 @@ impl PlayWorld {
 
     /// `ServerboundUseItemOnPacket`：
     /// `hand:VarInt + BlockHitResult(pos:i64, direction:u8, 3×f32, 2×bool) + sequence:VarInt`。
+    /// 入站 779 `use_item`：生存模式主手选中食物且饥饿值未满时消耗 1 个并同步生命/饥饿与背包。
+    fn handle_use_item_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(hand) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(sequence) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        if read_f32_be(payload, &mut idx).is_none() || read_f32_be(payload, &mut idx).is_none() {
+            return Vec::new();
+        }
+        if hand != 0 {
+            return Vec::new();
+        }
+        let mut out = ReplyFrames::new();
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            if !session.game_mode.is_survival_like() || session.survival.dead {
+                return Vec::new();
+            }
+            if session.survival.food >= crate::player::MAX_FOOD {
+                return Vec::new();
+            }
+            let slot_index = session.inventory.selected_index();
+            let stack = session.inventory.get(slot_index);
+            if stack.is_empty() || stack.count <= 0 {
+                return Vec::new();
+            }
+            let Some(item) = self.registry.item(stack.item) else {
+                return Vec::new();
+            };
+            let Some((nutrition, saturation)) = food::food_properties(item.name) else {
+                return Vec::new();
+            };
+            let mut updated = stack;
+            updated.count -= 1;
+            if updated.count <= 0 {
+                updated = ItemStack::empty();
+            }
+            session.inventory.set(slot_index, updated);
+            session.survival.food =
+                (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
+            session.survival.saturation =
+                (session.survival.saturation + saturation).clamp(0.0, session.survival.food as f32);
+            out.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            out.extend(Self::inventory_frames(&session.inventory));
+            let (sync, _) = self.prepare_survival_sync(uuid, session);
+            out.extend(sync);
+        }
+        out
+    }
+
     fn handle_use_item_on_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
         let mut idx = 0;
         let hand_id = read_varint(payload, &mut idx);
@@ -5829,6 +6026,15 @@ mod host_tests {
         inbound(SERVERBOUND_MOVE_PLAYER_POS, &body)
     }
 
+    fn use_item(hand: i32, sequence: i32) -> BytesMut {
+        let mut body = Vec::new();
+        write_varint(&mut body, hand);
+        write_varint(&mut body, sequence);
+        body.extend_from_slice(&0.0_f32.to_bits().to_be_bytes());
+        body.extend_from_slice(&0.0_f32.to_bits().to_be_bytes());
+        inbound(SERVERBOUND_USE_ITEM, &body)
+    }
+
     fn use_item_on(hand: i32, pos: (i32, i32, i32), direction: u8, sequence: i32) -> BytesMut {
         let mut body = Vec::new();
         write_varint(&mut body, hand);
@@ -6178,6 +6384,149 @@ message = "正在跳转"
         let air = u32::from(AIR_STATE_ID);
         assert!(world.set_block_in(OVERWORLD, 8, 64, 8, air).is_some());
         assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_none());
+    }
+
+    #[test]
+    fn food_consumption_restores_food_and_consumes_selected_stack() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(608);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let apple = registry.item_id("minecraft:apple").expect("apple item");
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.food = 10;
+            session.survival.saturation = 0.0;
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(apple, 2));
+        }
+
+        let reply = world.handle_inbound_for(&alice, &use_item(0, 1));
+        assert_eq!(frame_count(&reply, PACKET_SET_HEALTH), 1);
+        assert_eq!(frame_count(&reply, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&reply, PACKET_BLOCK_CHANGED_ACK), 1);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.survival.food, 14);
+        assert!(snapshot.survival.saturation >= 2.4 - f32::EPSILON);
+        assert_eq!(
+            snapshot.inventory.get(snapshot.inventory.selected_index()).count,
+            1
+        );
+
+        // 再次进食：饥饿值 18，物品耗尽。
+        let reply = world.handle_inbound_for(&alice, &use_item(0, 2));
+        assert_eq!(frame_count(&reply, PACKET_SET_HEALTH), 1);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.survival.food, 18);
+        assert!(
+            snapshot
+                .inventory
+                .get(snapshot.inventory.selected_index())
+                .is_empty()
+        );
+
+        // 饥饿值已满时不消耗食物。
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.food = crate::player::MAX_FOOD;
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(apple, 1));
+        }
+        let reply = world.handle_inbound_for(&alice, &use_item(0, 3));
+        assert!(reply.is_empty());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot.inventory.get(snapshot.inventory.selected_index()).count,
+            1
+        );
+
+        // 非食物不触发消耗。
+        let stone = registry.item_id("minecraft:stone").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.food = 10;
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(stone, 1));
+        }
+        let reply = world.handle_inbound_for(&alice, &use_item(0, 4));
+        assert!(reply.is_empty());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.survival.food, 10);
+    }
+
+    #[test]
+    fn hopper_pulls_pushes_and_respects_cooldown() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(607);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+
+        let mut top = BlockEntity::chest(8, 65, 8, 27, None);
+        top.set_items(&[ItemStack::new(diamond, 3)], registry);
+        let _ = world.set_block_entity(OVERWORLD, top);
+        let _ = world.set_block_entity(OVERWORLD, BlockEntity::for_block_state(8, 64, 8, "minecraft:hopper[facing=down,enabled=true]").expect("hopper"));
+        let _ = world.set_block_entity(OVERWORLD, BlockEntity::chest(8, 63, 8, 27, None));
+
+        let counts = || {
+            let top = world
+                .block_entity(OVERWORLD, 8, 65, 8)
+                .unwrap()
+                .items(registry);
+            let hopper = world
+                .block_entity(OVERWORLD, 8, 64, 8)
+                .unwrap()
+                .items(registry);
+            let bottom = world
+                .block_entity(OVERWORLD, 8, 63, 8)
+                .unwrap()
+                .items(registry);
+            let count = |items: &[ItemStack]| -> i32 {
+                items
+                    .iter()
+                    .filter(|stack| stack.item == diamond)
+                    .map(|stack| stack.count)
+                    .sum()
+            };
+            (count(&top), count(&hopper), count(&bottom))
+        };
+
+        // tick 1：空漏斗从上方箱子抽取 1 个，并设置 8 tick 冷却。
+        world.on_tick_for(&alice, 1);
+        assert_eq!(counts(), (2, 1, 0));
+        assert_eq!(
+            world
+                .block_entity(OVERWORLD, 8, 64, 8)
+                .unwrap()
+                .hopper_cooldown(),
+            8
+        );
+
+        // tick 2..8：冷却递减，不传输。
+        for tick in 2..=8 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(counts(), (2, 1, 0));
+
+        // tick 9：冷却归零，向下方箱子输出 1 个。
+        world.on_tick_for(&alice, 9);
+        assert_eq!(counts(), (2, 0, 1));
+
+        // tick 10..17：再次冷却归零后从上方抽取 1 个。
+        for tick in 10..=17 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(counts(), (1, 1, 1));
+
+        // 重复 tick 不重复推进。
+        world.on_tick_for(&alice, 17);
+        assert_eq!(counts(), (1, 1, 1));
     }
 
     #[test]

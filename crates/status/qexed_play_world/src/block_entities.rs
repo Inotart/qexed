@@ -300,6 +300,27 @@ impl BlockEntity {
         out
     }
 
+    /// 漏斗传输冷却（`TransferCooldown`，0 表示可立即传输）。
+    pub fn hopper_cooldown(&self) -> i32 {
+        match &self.nbt {
+            Tag::Compound(map) => match map.get("TransferCooldown") {
+                Some(Tag::Int(value)) => *value,
+                _ => 0,
+            },
+            _ => 0,
+        }
+    }
+
+    /// 设置漏斗传输冷却（`TransferCooldown`，写入 Anvil NBT）。
+    pub fn set_hopper_cooldown(&mut self, cooldown: i32) {
+        let Tag::Compound(map) = &self.nbt else {
+            return;
+        };
+        let mut map = map.as_ref().clone();
+        map.insert("TransferCooldown".into(), Tag::Int(cooldown.max(0)));
+        self.nbt = Tag::Compound(Arc::new(map));
+    }
+
     /// 以给定槽位列表替换 `Items` NBT。
     pub fn set_items(&mut self, items: &[ItemStack], registry: &Registry) {
         let Tag::Compound(map) = &self.nbt else {
