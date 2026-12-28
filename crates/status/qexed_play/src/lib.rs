@@ -13,9 +13,17 @@ pub mod hooks;
 use bytes::BytesMut;
 use qexed_network::error::TcpConnectError;
 use qexed_network::{Direction, PacketSink, PacketStream, Stage};
-use qexed_packet::net_types::GameProfile;
+use qexed_packet::net_types::{GameProfile, RestBuffer, VarInt};
 use qexed_packet::{PacketCodec as _, PacketWriter};
 use qexed_packet_id_table::protocol_id_of_packet;
+use qexed_protocol::packets::custom_payload::CustomPayloadPlayClientbound26_4_1PlayClientbound;
+use qexed_protocol::packets::entity_event::EntityEvent26_4_1PlayClientbound;
+use qexed_protocol::packets::game_event::GameEvent26_4_1PlayClientbound;
+use qexed_protocol::packets::keep_alive::KeepAlive26_4_1PlayClientbound;
+use qexed_protocol::packets::player_abilities::PlayerAbilitiesPlayClientbound26_4_1PlayClientbound;
+use qexed_protocol::packets::player_position::PlayerPosition26_4_1PlayClientbound;
+use qexed_protocol::packets::set_health::SetHealth26_4_1PlayClientbound;
+use qexed_protocol::packets::set_held_slot::SetHeldSlot26_4_1PlayClientbound;
 use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -51,11 +59,24 @@ fn write_string(buf: &mut Vec<u8>, text: &str) {
     let _ = qexed_packet::codec::string::write_str(&mut writer, text);
 }
 
+/// 用 `qexed_protocol` 生成的 779 权威包结构编码载荷，避免在 `qexed_play` 手工拼 wire 字段。
+fn encode_779<T: qexed_packet::PacketCodec>(packet: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    packet
+        .serialize(&mut PacketWriter::new(&mut out))
+        .expect("779 Play 基线静态载荷编码不应失败");
+    out
+}
+
 /// 构造 779 Play `minecraft:login` 的最小有效负载。
 ///
-/// 字段顺序按 26.4.1.jar `ClientboundLoginPacket.STREAM_CODEC` 与
-/// `CommonPlayerSpawnInfo.STREAM_CODEC` 的反编译结果（26.1 md 旧布局中的
-/// `hashed_seed` 与 `is_debug` 已移除，尾部新增 `online_mode`）。
+/// 说明：`qexed_protocol` 中 `minecraft:login`(Play/Clientbound) 因协议 735 的
+/// `dimensionCodec` 字段无法从数据源自动映射，整包被标为 opaque（`RestBuffer`），
+/// 生成类型不提供逐字段构造；此处按 26.4.1 官方 `ClientboundLoginPacket.STREAM_CODEC`
+/// 与 `CommonPlayerSpawnInfo.STREAM_CODEC` 的最小必填字段显式编码，并由下方
+/// `minimal_login_payload_matches_26_4_1_stream_codec` 逐字段回归验证。
+/// （其它 typed 包均已改用 `qexed_protocol` 生成结构；见 [`encode_779`]。）
+///
 /// `online_mode` 固定为 1：26.4.1 客户端按包内 bool 解析该字段，离线服务端填 1 亦合法，
 /// 且与真机验证的 61 字节序列一致。
 pub fn minimal_login_payload(max_players: u32) -> Vec<u8> {
@@ -84,21 +105,20 @@ pub fn minimal_login_payload(max_players: u32) -> Vec<u8> {
     out
 }
 
-/// 构造 779 Play `minecraft:player_position` 的最小有效负载（61B）。
-///
-/// 26.4.1 官方 `ClientboundPlayerPositionPacket.STREAM_CODEC`：
-/// `id:VarInt(1) + x,y,z,dx,dy,dz:f64 + yaw,pitch:f32 + flags:u32 BE`。
+/// 构造 779 Play `minecraft:player_position` 的最小有效负载（61B）；使用生成结构 `PlayerPosition`。
 fn minimal_player_position_payload() -> Vec<u8> {
-    let mut out = Vec::with_capacity(61);
-    write_varint(&mut out, 1); // teleportId
-    for value in [0.0_f64, 64.0, 0.0, 0.0, 0.0, 0.0] {
-        out.extend_from_slice(&value.to_bits().to_be_bytes());
-    }
-    for value in [0.0_f32, 0.0] {
-        out.extend_from_slice(&value.to_bits().to_be_bytes());
-    }
-    out.extend_from_slice(&0_u32.to_be_bytes()); // flags = 绝对坐标
-    out
+    encode_779(&PlayerPosition26_4_1PlayClientbound {
+        teleport_id_v2: VarInt(1),
+        x: 0.0,
+        y: 64.0,
+        z: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+        dz: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags_v3: 0,
+    })
 }
 
 /// 构造 779 Play `minecraft:level_chunk_with_light` 的最小空载荷（16B）；
@@ -108,6 +128,9 @@ fn minimal_level_chunk_with_light_payload() -> Vec<u8> {
 }
 
 /// 构造 779 Play `minecraft:set_default_spawn_position` 的最小有效负载（36B）。
+///
+/// `qexed_protocol` 中该包因协议 773 的 `globalPos` 内联结构无法自动映射而标为 opaque，
+/// 此处按 340 投影所需的最小 779 基准帧显式构造（仅用于 1.12.2 协议序列）。
 fn minimal_set_default_spawn_position_payload() -> Vec<u8> {
     let mut out = Vec::with_capacity(36);
     write_string(&mut out, OVERWORLD);
@@ -117,22 +140,58 @@ fn minimal_set_default_spawn_position_payload() -> Vec<u8> {
     out
 }
 
-/// 构造 779 Play `minecraft:player_abilities` 的最小有效负载（9B）。
+/// 构造 779 Play `minecraft:player_abilities` 的最小有效负载（9B）；使用生成结构。
 fn minimal_player_abilities_payload() -> Vec<u8> {
-    let mut out = Vec::with_capacity(9);
-    out.push(0); // flags
-    out.extend_from_slice(&0.05_f32.to_bits().to_be_bytes()); // flyingSpeed
-    out.extend_from_slice(&0.1_f32.to_bits().to_be_bytes()); // walkingSpeed
-    out
+    encode_779(&PlayerAbilitiesPlayClientbound26_4_1PlayClientbound {
+        flags: 0,
+        flying_speed: 0.05,
+        walking_speed: 0.1,
+    })
 }
 
-/// 构造 779 Play `minecraft:set_health` 的最小有效负载（9B）。
+/// 构造 779 Play `minecraft:set_health` 的最小有效负载（9B）；使用生成结构。
 fn minimal_set_health_payload() -> Vec<u8> {
-    let mut out = Vec::with_capacity(9);
-    out.extend_from_slice(&20.0_f32.to_bits().to_be_bytes()); // health
-    write_varint(&mut out, 20); // food
-    out.extend_from_slice(&5.0_f32.to_bits().to_be_bytes()); // foodSaturation
-    out
+    encode_779(&SetHealth26_4_1PlayClientbound {
+        health: 20.0,
+        food: VarInt(20),
+        food_saturation: 5.0,
+    })
+}
+
+/// 构造 779 Play `minecraft:set_held_slot` 的最小有效负载；使用生成结构。
+fn minimal_set_held_slot_payload() -> Vec<u8> {
+    encode_779(&SetHeldSlot26_4_1PlayClientbound { slot: VarInt(0) })
+}
+
+/// 构造 779 Play `minecraft:keep_alive` 的最小有效负载（8B i64）；使用生成结构。
+fn minimal_keep_alive_payload() -> Vec<u8> {
+    encode_779(&KeepAlive26_4_1PlayClientbound { id: 0 })
+}
+
+/// 构造 779 Play `minecraft:entity_event` 的最小有效负载；使用生成结构。
+fn minimal_entity_event_payload() -> Vec<u8> {
+    encode_779(&EntityEvent26_4_1PlayClientbound {
+        entity_id: 1,
+        entity_status: 28, // op level event
+    })
+}
+
+/// 构造 779 Play `minecraft:game_event` 的最小有效负载（game_mode=1.0）；使用生成结构。
+fn minimal_game_event_payload() -> Vec<u8> {
+    encode_779(&GameEvent26_4_1PlayClientbound {
+        reason: 3,
+        game_mode: 1.0,
+    })
+}
+
+/// 构造 779 Play `minecraft:custom_payload` 的 `MC|Brand -> qexed` 品牌载荷；使用生成结构。
+fn minimal_brand_payload() -> Vec<u8> {
+    let mut brand_data = Vec::new();
+    write_string(&mut brand_data, "qexed");
+    encode_779(&CustomPayloadPlayClientbound26_4_1PlayClientbound {
+        channel: "MC|Brand".to_string(),
+        data: RestBuffer(brand_data),
+    })
 }
 
 /// 构造 779 Play 初始包序列（按协议分派，全部为 779 权威基准载荷）。
@@ -162,10 +221,6 @@ pub fn initial_play_baseline(
 fn initial_play_baseline_340(
     login: (&'static str, Vec<u8>),
 ) -> Vec<(&'static str, Vec<u8>)> {
-    let mut brand = Vec::new();
-    write_string(&mut brand, "MC|Brand");
-    write_string(&mut brand, "qexed");
-
     vec![
         login,
         ("minecraft:player_position", minimal_player_position_payload()),
@@ -179,16 +234,14 @@ fn initial_play_baseline_340(
         ),
         ("minecraft:player_abilities", minimal_player_abilities_payload()),
         ("minecraft:set_health", minimal_set_health_payload()),
-        ("minecraft:set_held_slot", vec![0]),
-        ("minecraft:custom_payload", brand),
-        ("minecraft:keep_alive", vec![0_u8; 8]),
-        (
-            "minecraft:entity_event",
-            vec![0, 0, 0, 1, 28], // entityId=1, status=28(op)
-        ),
+        ("minecraft:set_held_slot", minimal_set_held_slot_payload()),
+        ("minecraft:custom_payload", minimal_brand_payload()),
+        ("minecraft:keep_alive", minimal_keep_alive_payload()),
+        ("minecraft:entity_event", minimal_entity_event_payload()),
+        // 以下两包在 qexed_protocol 中为 opaque（复杂容器/列表），仅作为 340 投影的占位最小帧。
         ("minecraft:container_set_content", vec![0_u8; 4]),
         ("minecraft:player_info_update", vec![0_u8; 2]),
-        ("minecraft:game_event", vec![3, 0x3f, 0x80, 0, 0]),
+        ("minecraft:game_event", minimal_game_event_payload()),
     ]
 }
 

@@ -12,6 +12,7 @@ edition.workspace = true
 qexed_network.workspace = true
 qexed_packet.workspace = true
 qexed_packet_id_table.workspace = true
+qexed_protocol.workspace = true
 qexed_status.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
