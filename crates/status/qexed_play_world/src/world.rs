@@ -123,18 +123,21 @@ pub struct GameplayHooks {
 const MAX_DIRTY_CHUNKS: usize = 512;
 
 struct WorkQueue {
-    queue: VecDeque<(Uuid, String, (i32, i32))>,
-    /// 与 `queue` 同集合，用于 O(1) 去重（避免大玩家规模下 VecDeque::contains 的 O(n) 扫描）。
-    queued: HashSet<(Uuid, String, (i32, i32))>,
-    inflight: HashSet<(Uuid, String, (i32, i32))>,
+    /// 待处理区块票据队列：每个 `(dimension, coord)` 至多一条。
+    queue: VecDeque<(String, (i32, i32))>,
+    /// 已排队的区块票据：等待该区块载荷的玩家集合。
+    queued: HashMap<(String, (i32, i32)), HashSet<Uuid>>,
+    /// 在途票据（worker 已取出、正在生成/编码）：新等待者直接并入，
+    /// 同一区块只生成并编码一次，完成后向所有等待者扇出。
+    inflight: HashMap<(String, (i32, i32)), HashSet<Uuid>>,
 }
 
 impl WorkQueue {
     fn new() -> Self {
         Self {
             queue: VecDeque::new(),
-            queued: HashSet::new(),
-            inflight: HashSet::new(),
+            queued: HashMap::new(),
+            inflight: HashMap::new(),
         }
     }
 }
@@ -362,13 +365,15 @@ impl PlayWorld {
             let Some(world) = weak.upgrade() else {
                 return;
             };
-            let (uuid, dimension, coord) = {
+            let ((dimension, coord), waiters) = {
                 let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    if let Some(item) = queue.queue.pop_front() {
-                        queue.queued.remove(&item);
-                        queue.inflight.insert(item.clone());
-                        break item;
+                    if let Some(key) = queue.queue.pop_front() {
+                        if let Some(waiters) = queue.queued.remove(&key) {
+                            queue.inflight.insert(key.clone(), waiters.clone());
+                            break (key, waiters);
+                        }
+                        continue;
                     }
                     queue = world
                         .work_cond
@@ -376,42 +381,82 @@ impl PlayWorld {
                         .unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let built = world.build_chunk_frame(&uuid, &dimension, coord);
+            let built = world.build_chunk_payload(&dimension, coord, &waiters);
+            let mut notify = false;
             {
                 let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
-                queue.inflight.remove(&(uuid, dimension.clone(), coord));
+                let key = (dimension.clone(), coord);
+                let final_waiters = queue.inflight.remove(&key).unwrap_or_default();
+                match built {
+                    Some(payload) => {
+                        // 在释放 work 锁前把 ready 入队，避免 drain 观察到
+                        // pending==0 而 ready 尚未写入的竞态。
+                        let online: Vec<Uuid> = {
+                            let players =
+                                world.players.lock().unwrap_or_else(|e| e.into_inner());
+                            final_waiters
+                                .into_iter()
+                                .filter(|uuid| players.contains_key(uuid))
+                                .collect()
+                        };
+                        if !online.is_empty() {
+                            let mut payload = Some(payload);
+                            let mut ready =
+                                world.ready.lock().unwrap_or_else(|e| e.into_inner());
+                            let last = online.len() - 1;
+                            for (index, uuid) in online.into_iter().enumerate() {
+                                let data = if index == last {
+                                    payload.take().unwrap_or_default()
+                                } else {
+                                    payload.as_ref().cloned().unwrap_or_default()
+                                };
+                                ready
+                                    .entry(uuid)
+                                    .or_default()
+                                    .push((dimension.clone(), coord, data));
+                            }
+                        }
+                    }
+                    None => {
+                        // 生成期间新加入的等待者需要重新排队（避免检查与并入之间丢失唤醒）。
+                        let fresh: HashSet<Uuid> = final_waiters
+                            .iter()
+                            .filter(|uuid| !waiters.contains(*uuid))
+                            .copied()
+                            .collect();
+                        if !fresh.is_empty() {
+                            queue.queued.insert(key.clone(), fresh);
+                            queue.queue.push_back(key);
+                            notify = true;
+                        }
+                    }
+                }
             }
-            if let Some(payload) = built {
-                world
-                    .ready
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entry(uuid)
-                    .or_default()
-                    .push((dimension, coord, payload));
+            if notify {
+                world.work_cond.notify_all();
             }
         }
     }
 
-    /// 后台生成单个区块并编码为 779 帧；若玩家已走远/离开/切换维度则跳过。
-    fn build_chunk_frame(
+    /// 后台生成单个区块并编码为 779 帧；若所有等待者都已走远/离开/切换维度则跳过。
+    fn build_chunk_payload(
         &self,
-        uuid: &Uuid,
         dimension: &str,
         coord: (i32, i32),
+        waiters: &HashSet<Uuid>,
     ) -> Option<Vec<u8>> {
-        let (center, already_sent) = {
+        let needed = {
             let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            let session = players.get(uuid)?;
-            if session.dimension != dimension {
-                return None;
-            }
-            (session.center, session.sent.contains(&coord))
+            waiters.iter().any(|uuid| {
+                players.get(uuid).is_some_and(|session| {
+                    session.dimension == dimension
+                        && !session.sent.contains(&coord)
+                        && (session.center.0 - coord.0).abs() <= self.view_radius
+                        && (session.center.1 - coord.1).abs() <= self.view_radius
+                })
+            })
         };
-        if already_sent {
-            return None;
-        }
-        if !Self::surrounding(center.0, center.1, self.view_radius).contains(&coord) {
+        if !needed {
             return None;
         }
         self.chunk_in(dimension, coord.0, coord.1).ok()?;
@@ -474,7 +519,7 @@ impl PlayWorld {
 
     pub fn pending_count(&self) -> usize {
         let queue = self.work.lock().unwrap_or_else(|e| e.into_inner());
-        queue.queue.len() + queue.inflight.len()
+        queue.queued.len() + queue.inflight.len()
     }
 
     pub fn ready_len(&self) -> usize {
@@ -657,16 +702,28 @@ impl PlayWorld {
     }
 
     /// 将尚未发送且未排队的区块交给后台工作线程生成。
+    ///
+    /// 票据按 `(dimension, coord)` 全局去重：多个玩家需要同一区块时只生成/编码一次，
+    /// 完成后向所有等待者扇出。
     fn enqueue_for(&self, uuid: &Uuid, dimension: &str, coords: &[(i32, i32)]) {
         let mut queue = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let mut added = false;
         for &coord in coords {
-            let key = (*uuid, dimension.to_string(), coord);
-            if !queue.queued.contains(&key) && !queue.inflight.contains(&key) {
-                queue.queued.insert(key.clone());
+            let key = (dimension.to_string(), coord);
+            if let Some(waiters) = queue.queued.get_mut(&key) {
+                waiters.insert(*uuid);
+            } else if let Some(waiters) = queue.inflight.get_mut(&key) {
+                waiters.insert(*uuid);
+            } else {
+                queue.queued.insert(key.clone(), HashSet::from([*uuid]));
                 queue.queue.push_back(key);
+                added = true;
             }
         }
-        self.work_cond.notify_all();
+        drop(queue);
+        if added {
+            self.work_cond.notify_all();
+        }
     }
 
     /// 读取主世界方块状态。

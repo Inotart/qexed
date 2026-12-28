@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::BytesMut;
 use qexed_kernel::{ChunkSource, EngineMode, PluginId};
@@ -177,6 +178,80 @@ fn dump_frames(prefix: &str, frames: &[(&'static str, Vec<u8>)]) {
         std::fs::write(dir.join(format!("{short}__{prefix}_{i:02}.bin")), payload)
             .expect("dump frame");
     }
+}
+
+#[test]
+fn shared_chunk_tickets_generate_once_and_fan_out() {
+    struct CountingChunkSource {
+        generated: AtomicUsize,
+    }
+    impl ChunkSource for CountingChunkSource {
+        fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+            self.generated.fetch_add(1, Ordering::Relaxed);
+            FastChunkSource.generate_chunk(x, z)
+        }
+    }
+
+    let core = CoreSdk::new();
+    let source = Arc::new(CountingChunkSource {
+        generated: AtomicUsize::new(0),
+    });
+    core.install_chunk(
+        &PluginId::new("test.counting_chunks"),
+        source.clone(),
+        EngineMode::Compatibility,
+    );
+    let world = PlayWorld::with_view_radius(core, 1);
+    let alice = uuid::Uuid::from_u128(1);
+    let bob = uuid::Uuid::from_u128(2);
+    let mut alice_frames = world.spawn_frames_for(&alice, "Alice");
+    let mut bob_frames = world.spawn_frames_for(&bob, "Bob");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        alice_frames.extend(world.poll_ready_for(&alice));
+        bob_frames.extend(world.poll_ready_for(&bob));
+        if world.pending_count() == 0 && world.ready_len() == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "background chunk generation timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let chunk_frames = |frames: &[(&'static str, Vec<u8>)]| {
+        frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_LEVEL_CHUNK_WITH_LIGHT)
+            .count()
+    };
+    assert_eq!(chunk_frames(&alice_frames), 9);
+    assert_eq!(chunk_frames(&bob_frames), 9);
+    assert_eq!(world.sent_chunks_for(&alice).len(), 9);
+    assert_eq!(world.sent_chunks_for(&bob).len(), 9);
+    assert_eq!(
+        source.generated.load(Ordering::Relaxed),
+        9,
+        "shared chunk tickets must generate each chunk once"
+    );
+
+    // 两个玩家同时跨到同一新中心：新增列同样共享票据。
+    let frame = move_pos_frame(SERVERBOUND_MOVE_PLAYER_POS_ROT, 24.5, 64.0, 8.5);
+    let mut alice_move = world.handle_inbound_for(&alice, &frame);
+    let mut bob_move = world.handle_inbound_for(&bob, &frame);
+    loop {
+        alice_move.extend(world.poll_ready_for(&alice));
+        bob_move.extend(world.poll_ready_for(&bob));
+        if world.pending_count() == 0 && world.ready_len() == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "background chunk generation timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(chunk_frames(&alice_move), 3);
+    assert_eq!(chunk_frames(&bob_move), 3);
+    assert_eq!(
+        source.generated.load(Ordering::Relaxed),
+        12,
+        "only the three new column chunks are generated"
+    );
 }
 
 #[test]
