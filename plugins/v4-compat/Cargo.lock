@@ -2795,6 +2795,7 @@ dependencies = [
  "qexed_network",
  "qexed_packet",
  "qexed_packet_id_table",
+ "qexed_protocol",
  "qexed_status",
  "thiserror 2.0.24",
  "tokio",
