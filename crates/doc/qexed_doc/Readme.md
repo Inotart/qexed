@@ -93,6 +93,49 @@ fn main() {
 
 排序键可通过 `register_doc_config!(Type, order)` 显式指定；未指定时默认为 0，相同键按 `(path, name)` 稳定排序。
 
+## 协议数据包文档
+
+`qexed_doc::protocol` 提供与配置文档并列的**协议数据包文档**模型与渲染器，不依赖 `qexed_protocol`：
+
+- `ProtocolCatalog`：解析 `qexed_protocol` 生成的 `packet_docs.json`（schema v1），包含：
+  - `protocols`（协议号与对应游戏版本列表）、`stages` / `directions` 顺序；
+  - `stats`（组合数、模块数、`typed`/`empty`/`opaque` 分档、字段声明数、partial opaque 数）；
+  - `packets`：每个 `(name, stage, direction)` 的 tier、opaque 原因、协议号列表、每个协议的包 ID、
+    字段声明（字段名、Rust 类型、生效版本区间、说明），按 `(name, stage, direction)` 排序；
+  - `partial_opaque` 字段清单。
+- `ProtocolCatalog::from_json_str` / `to_json_pretty`：JSON 往返；
+- `ProtocolCatalog::validate`：schema 版本与 protocols/ids 一致性校验；
+- `ProtocolCatalog::render_markdown` / `render_index_markdown` / `render_packet_markdown`：
+  单文件或索引页 Markdown；
+- `ProtocolCatalog::render_markdown_pages`：`index.md` + `packets/<slug>.md` 多页面输出；
+- `PacketDoc::fields_at_version("26.4.1")`：按版本过滤生效字段；`PacketFieldDoc::range_label`
+  输出 `1.20.1..=26.4.1` / `26.4.1` 等区间标签。
+
+`qexed_protocol` 的生成器 `tools/gen_packets.py` 会在 `--apply`/`--check` 中同步维护
+`qexed_protocol/src/packet_docs.json`（`qexed_protocol::packet_docs::PACKET_DOCS_JSON` 可直接引用）。
+
+### CLI：`qexed_doc_protocol`
+
+随包提供，读取 `packet_docs.json` 生成 Markdown 或 JSON：
+
+```bash
+# 生成单文件 Markdown
+cargo run -p qexed_doc --bin qexed_doc_protocol -- \
+  --input crates/protocol/qexed_protocol/src/packet_docs.json \
+  --format markdown --out docs/protocol.md
+
+# 生成站点多页面（index.md + packets/*.md）
+cargo run -p qexed_doc --bin qexed_doc_protocol -- \
+  --input crates/protocol/qexed_protocol/src/packet_docs.json \
+  --out-dir docs/protocol
+
+# 从 stdin 生成格式化 JSON
+cargo run -p qexed_doc --bin qexed_doc_protocol -- --input - --format json
+```
+
+`--input` 也可省略（首个非选项参数即输入路径）或使用 `-` 读 stdin；`--out` 省略时写 stdout。
+`--out-dir` 仅支持 Markdown，且会写入 `index.md` 与全部 `packets/*.md` 页面。
+
 ## MSRV
 
 Rust 1.85+（edition 2024）。

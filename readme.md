@@ -27,7 +27,7 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 | --- | --- | --- |
 | `crates/config/` | `qexed_toml`、`qexed_config`、`qexed_config_macros` | TOML 保格式合并、机密字段拆分、声明式配置框架与属性宏 |
 | `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 读写、包编解码与宏、全版本包 ID / 版本数据表 |
-| `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | 配置文档 schema、TypeScript 与值校验 |
+| `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | 配置/协议数据包文档 schema、值校验与协议文档 Markdown/JSON 渲染 |
 | `crates/language/` | `qexed_language` | 多语言翻译与 schema 汉化 |
 | `crates/log/` | `qexed_log` | 全局日志服务（tklog + `log` 门面）、CLI stdout 通道、禁用 `println!`/`print!` 守卫 |
 | `crates/network/` | `qexed_network` | TCP 绑定、帧读写、协议版本协商与转译钩子 |
