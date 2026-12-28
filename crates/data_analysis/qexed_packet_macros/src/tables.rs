@@ -11,11 +11,11 @@ pub fn normalize_version(s: &str) -> Option<String> {
 
 /// 返回 (major, minor, patch, 段数)。
 pub fn parse_version(s: &str) -> Option<(u32, u32, u32, usize)> {
-    let t = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let t = s.trim().trim_start_matches(['v', 'V']);
     if t.is_empty() {
         return None;
     }
-    let mut parts = t.split(|c| c == '.' || c == '_');
+    let mut parts = t.split(['.', '_']);
     let a = parts.next()?.parse::<u32>().ok()?;
     let mut b = 0u32;
     let mut c = 0u32;
