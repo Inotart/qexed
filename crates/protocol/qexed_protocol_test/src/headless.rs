@@ -215,8 +215,10 @@ pub fn find_java_25() -> Result<PathBuf, ProbeError> {
     if let Some(home) = std::env::var_os("JAVA_HOME") {
         candidates.push(java_bin(Path::new(&home)));
     }
-    let home = Path::new(env!("USERPROFILE"));
-    candidates.push(java_bin(&home.join(r".jdks\openjdk-25.0.2")));
+    // 跨平台：Windows 用 USERPROFILE，Linux/macOS 退回 HOME（避免编译期 `env!` 在缺失时报错）。
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        candidates.push(java_bin(&PathBuf::from(home).join(r".jdks\openjdk-25.0.2")));
+    }
     candidates.push(java_bin(Path::new(r"D:\bin\store\25")));
     candidates.push(PathBuf::from(if cfg!(windows) {
         "java.exe"
