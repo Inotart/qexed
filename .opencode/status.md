@@ -351,3 +351,18 @@ s:path 自定义维度回退 overworld 生成器，spawn chunk 失败不再 pani
 - W-C（D1 T3-0/T3-1）：新建 `plugins/bukkit-bridge/`、`qexed-bukkit-bridge-tests/`（独立 workspace，零宿主依赖）；子进程 JVM 桥最小 Bukkit API 子集 + Java 测试插件集 + 真实 JVM 子进程往返测试。
 - W-D（M35 P1/M32 P0）：`crates/world/qexed_world/src/region.rs`、`crates/plugin/qexed_bench_plugins/**`；区块 `.mca` 写放大优化（PR #52 实测 100 chunks 117x）+ 基准阈值收紧。
 文件所有权互不重叠；Docker 独立 volume 分流；不触碰 5 服/用户游戏窗口。每批完成审查/Docker 验收/PR 合并后继续下一批。
+
+## 升级原因与执行状态（2026-12-27 23:10）
+- 免费层全面耗尽：OpenCode Free 4 条并发工作流均报 `Free usage limit reached`；WorkBuddy 免费池（`global:hy4flash-free`/`global:deepseek-v4.1-flash`/`global:hy4.1-flash` Lead 与 `Free-WB-HyGlobal` 叶节点）连续报 `all accounts are temporarily unavailable` 或 `Free usage limit reached`（远超免费尝试 ≥2 次）。按 `.opencode/../commander-model-policy.md` 第三优先级升级到 `Expert-Worker`（DeepSeek V4 Pro，高难度实现/编码/调试），仅覆盖当前受阻的 4 个具体批次；后续常规工作回到免费模型。
+- 4 条 Expert-Worker 并发工作流已启动（文件所有权互不重叠）：W-A（M33 P0-3/4/5）、W-B（T2-B v4-compat 增强）、W-C（T3 JVM 子进程桥 MVP）、W-D（区块写放大优化+基准收紧）；Docker 独立 volume 分流；不启停 5 服/不动桌面。
+
+## 模型约束更新（2026-12-27 23:15）
+- 用户明确要求：**不要使用 deepseek v4 pro**。已中断 3 个 `Expert-Worker`（DeepSeek V4 Pro）会话；4 条工作流全面改用 `workbuddy/global:hy4.1-flash#xhigh`（用户此前指定的 global hy4.1-flash XHigh），通过 subagent 的 `model` 参数显式指定，已成功启动并在跑：W-A（ses_d47d08f3affe8xnApNVxDe1AuW）、W-B（ses_d47d05883ffejLDoDgbqn3PB3p）、W-C（ses_d47d0587fffeJWHE4rn9QBI6VC）、W-D（ses_d47d0587dffeaycYwmVbFwouDQ）。后续所有子 Agent 均不得再使用 `workbuddy/deepseek-v4-pro` / Expert-Worker；免费额度恢复后按免费优先策略回退免费模型。
+
+## 模型统一调整（2026-12-28 00:00）
+- 用户要求「子agent 模型统一使用 hy4.1-flash xHigh」；改用 `workbuddy/hy4.1-flash#xhigh`（此前 `global:hy4.1-flash#xhigh` 报 all accounts unavailable），4 条工作流全部重新启动并成功进入后台：W-A ses_d46ddba0fffeFMh87hMOA7040d、W-B ses_d46dd9c7fffewPm91aXPQrnjOB、W-C ses_d46dd7eabffezI77i1ha4uHoE3、W-D ses_d46dd6072ffeWUUN5XKNCoLrNN。绝不使用 deepseek v4 pro。
+
+## 2026-12-28 00:30 下一波并发工作流（PR #54 CI 运行中）
+- 本地提交（未推送前已 push origin 并在 PR #54）：13ca04b94 T3 JVM桥MVP、0cd7a6355 T2-B增强、7add37ab0 RPG P0-3/4/5、7b5c6e7df 区块写放大优化、d27487b2c 清零 rustc 警告、66530a448 CI零警告门禁、e82c0d3cb 文档。
+- PR #54（https://github.com/qexed/qexed/pull/54）CI 3 job（no-println/clippy/cargo build 零警告）运行中，通过后合并并设置 r1 分支保护要求三检查。
+- 下一波 3 条工作流已启动（文件所有权互不重叠，均用 workbuddy/hy4.1-flash#xhigh）：W-E（ses_d46b50be5ffesNeFhYEyVAhjl3）qexed_bukkit_host + B1≥8/12真实jar门禁；W-F（ses_d46b4e56dffe65FQbplKe3y6pS）rpg1 首批5插件等价进程插件 `plugins/rpg1-compat/`；W-G（ses_d46b4bf09ffejBK1AZtOfDZNPs）合成/熔炉/方块实体 NBT 往返。

@@ -423,3 +423,6 @@
 - 用户设定长期持续执行直到目标达成（对标 Pumpkin/Paper/Folia 完善度），默认接受路线图 U1（T3 子进程 JVM 桥）/U2（B1→B2→B3、拒绝 NMS）/U3（门禁触发允许 wasmtime 入 MIT 宿主）/U5（保留 Paper 回滚副本到 SI-1 解除）。
 - 4 条并发工作流在跑（W-A M33 P0-3/4/5、W-B T2-B 进程桥增强、W-C T3 JVM 桥 MVP、W-D 区块写放大优化），文件所有权见 status.md；Lead 配置 `workbuddy/global:hy4.1-flash#xhigh`，WorkBuddy 免费池偶发不可用时显式用 `opencode/deepseek-v4.1-flash-free` 子 Agent。
 - 纪律：每批 Docker 隔离验证、代码/文档分离提交并 PR 合并；不启停 5 服、不操作用户游戏窗口；`.opencode/{todo,status,context,sync-issues}` 持续更新；未验证项不标完成；SI-3（Doc Bot 凭据）属外部阻塞，SI-2（网易基岩客户端）属环境限制，保持记录。
+
+## 上下文检查点 #23（2026-12-27 23:15）
+- 用户禁止 `deepseek v4 pro`（Expert-Worker）；已取消其会话，改用 `workbuddy/global:hy4.1-flash#xhigh` 显式模型重启 4 条工作流（W-A/W-B/W-C/W-D）。免费层（OpenCode Free + WorkBuddy 免费池）此前耗尽，后续继续按免费优先策略尝试，但绝不使用 deepseek v4 pro。

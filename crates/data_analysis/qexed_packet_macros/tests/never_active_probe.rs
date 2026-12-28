@@ -1,8 +1,13 @@
 //! 恒不活跃字段告警探针。
 //!
-//! 本文件**故意**包含恒不活跃字段声明，编译时必须产出 `deprecated` warning。
-//! 由 `tests/packet_syntax.rs` 中的 `never_active_field_emits_a_real_warning`
-//! 通过捕获本 target 的编译 stderr 来断言告警确实产生（而非被 allow 抑制）。
+//! 本文件**故意**包含恒不活跃字段声明，用于展示宏生成的 deprecated 标记。
+//! 由于 CI 门禁要求 `RUSTFLAGS="-D warnings" cargo build --workspace --all-targets`
+//! 零警告，此处在 crate 级允许 deprecated；并未修改宏生成的弃用语义，
+//! `tests/packet_syntax.rs` 会在隔离的临时 crate（不带 allow）中重新编译同一声明，
+//! 断言告警真实产生且在 `-D deprecated` 下编译失败。
+
+// 仅允许本探针 target 在零警告门禁下通过；宏仍生成真实的 deprecated 常量与告警。
+#![allow(deprecated)]
 
 use qexed_packet_macros::versioned;
 

@@ -58,6 +58,7 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 | 兼容底座 | Paper 语义 `server.properties`、Source RCON（`list`/`version`/`plugins`/`tps` + 插件命令）、Velocity modern forwarding（HMAC-SHA256 验签）、`bungeecord:main` 插件消息与 `/server <name>` |
 | 测试与验证 | 源码含 1296 个 `#[test]` / `#[tokio::test]` 标记、83 个集成测试文件；`--all-versions-parallel` 54/54 通过；34 个协议用 Mojang 官方映射无头原版客户端、20 个协议用社区 Yarn 映射无头原版客户端端到端进服；真实 `Main` 进程 + Java Agent 钩子复验 |
 | 日志规范 | `qexed_log`（tklog + `log` 门面 + i18n 模块名汉化），全仓库禁止 `println!`/`print!`，由测试守卫、CI 与 Clippy 三重强制 |
+| CI 门禁 | GitHub Actions 在 `push` / `pull_request` 到 `r1` 时检查：禁用 `println!`、Clippy `disallowed_macros`、以及 `RUSTFLAGS="-D warnings"` 下根 workspace 与 `plugins/v4-compat` 的 `cargo build --all-targets` 零警告（有 warning 即不允许合并 PR） |
 
 ---
 
@@ -184,7 +185,7 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 | `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_plugin_api`、`qexed_server`、`qexed_plugin_example`、`qexed_play_plugin`、`qexed_world_plugin`、`qexed_bench_plugins`、`qexed_native_abi`、`qexed_native_example` | 加载器/钩子聚合/生命周期、Core SDK、中性外部事件协议、插件化入口、内建与示例插件、基准与原生 ABI |
 | `plugins/v4-compat/` | `qexed_v4_compat`（**独立工作区**） | 独立进程承载 v4 WASM 玩法插件（wasmtime 48、事件/宿主 API、经济与存储），不进入本体构建图 |
 | `.opencode/docs/` | — | 插件系统设计草案（§0–§33）、RPG 插件能力矩阵、引擎参考分析等研发记录 |
-| `.github/workflows/`、`scripts/` | — | 禁止 `println!` 的 CI 扫描、PR 合并 QQ 群通知与配套脚本 |
+| `.github/workflows/`、`scripts/` | — | CI 门禁（`println!` 扫描、Clippy `disallowed_macros`、`cargo build` 零警告）、PR 合并 QQ 群通知与配套脚本 |
 
 分层关系：`qexed_network` 收发 `BytesMut` 帧 → `qexed_translate` 的 `NetworkTranslator` 把客户端帧升级到 779 权威语义、把 779 出站帧投影回客户端协议 → 各阶段 crate 处理状态机 → `qexed_hand` 编排连接 → `qexed_plugin`/`qexed_server` 把插件钩子聚合表与运行时接入 → `qexed_play_world`（经 `qexed_play_plugin`）与 `qexed_world`（经 `qexed_world_plugin`）提供可玩世界。
 

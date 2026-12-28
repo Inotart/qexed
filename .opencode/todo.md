@@ -408,3 +408,4 @@
 - [ ] S35.4.2: 性能与基准（M32 P0 落地：区块/实体流送、空间索引、调度/批量、零拷贝 ABI、红石/网络基准；对标 Folia/Paper 区域化多线程；10k 实体/100k 熔炉/区块流送/连接压测；看门狗/预算/诊断）
 ### T35.5: 质量、测试与交付体系 | status: pending
 - [ ] S35.5.1: workspace 测试/CI（Windows/Linux/Docker）与跨平台修复；基准阈值回归；模糊/压力/并发/回放/回滚；文档/迁移/发布流程；兼容矩阵与限额声明
+- [ ] S35.5.2: GitHub Actions 增加 `RUSTFLAGS="-D warnings"` 的 `cargo build --all-targets` 零警告门禁（根 workspace + v4-compat），清零存量警告并启用 r1 分支保护要求检查通过后才可合并 PR

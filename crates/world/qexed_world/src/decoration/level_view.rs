@@ -115,7 +115,7 @@ pub trait LevelView {
     fn level_random(&mut self) -> &mut crate::noise::random::WorldgenRandom;
 
     /// `WorldGenRegion.ensureCanWrite(pos)` (inside write zone and build height).
-    fn ensure_can_write(&self, x: i32, y: i32, z: i32) -> bool {
+    fn ensure_can_write(&self, _x: i32, y: i32, _z: i32) -> bool {
         self.is_inside_build_height(y)
     }
 

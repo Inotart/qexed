@@ -6,7 +6,7 @@ use std::sync::Arc;
 use qexed_plugin_api::{
     ActionBatch, EventBatch, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose,
 };
-use qexed_v4_compat::{PluginManager, bridge};
+use qexed_v4_compat::{PluginManager, SandboxConfig, bridge};
 
 fn wasm_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("QEXED_V4_WASM_DIR") {
@@ -200,4 +200,46 @@ fn player_move_event_reaches_plugins_without_world_access() {
     };
     let bytes = bridge::dispatch_bytes(&manager, &batch.to_json()).unwrap();
     assert!(ActionBatch::from_json(&bytes).is_ok());
+}
+
+#[test]
+fn compat_sandbox_loads_all_plugins_with_interest_filtering_and_reload_noop() {
+    isolate_config_root();
+    let Some(dir) = require_wasm_dir() else {
+        return;
+    };
+    let manager = Arc::new(PluginManager::load_from_dir_with_sandbox(
+        &dir,
+        SandboxConfig::compat_default(),
+    ));
+    assert_eq!(manager.plugin_count(), 29);
+    assert!(bridge::install(manager.clone()));
+
+    let p = player();
+    let batch = EventBatch {
+        events: vec![
+            ExternalEvent::PlayerJoin { player: p.clone() },
+            ExternalEvent::Command {
+                player: p.clone(),
+                command: "creature menu".to_string(),
+            },
+            ExternalEvent::PlayerLeave { player: p },
+        ],
+    };
+    let bytes = bridge::dispatch_bytes(&manager, &batch.to_json()).unwrap();
+    assert!(ActionBatch::from_json(&bytes).is_ok());
+
+    let stats = manager.stats();
+    assert!(stats.event_dispatches > 0);
+    assert_eq!(stats.candidate_plugins, 29 * stats.event_dispatches);
+    assert!(
+        stats.selected_subscribers < stats.candidate_plugins,
+        "interest filtering must avoid scanning all 29 plugins for every event: {stats:?}"
+    );
+    assert_eq!(stats.plugin_errors, 0, "no plugin should trap under default budget");
+    assert_eq!(stats.capability_denials, 0);
+
+    let reload = manager.reload_changed();
+    assert!(!reload.changed, "unchanged wasm directory must not rebuild");
+    assert_eq!(manager.stats().reloads, 0);
 }

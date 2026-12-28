@@ -4,6 +4,11 @@
 //! 恒不活跃字段告警标记、布局等价类去重（含方向导致的布局差异）、组合覆盖互斥、
 //! JSON 查不到包名报错、槽位零/多命中报错。
 
+// 本测试包含恒不活跃字段声明；CI 门禁要求所有 target 在 `-D warnings` 下零警告，
+// 故在 crate 级允许 deprecated。宏仍生成真实的 deprecated 常量（未改弃用语义），
+// 由下方 `compile_unallowed_never_active_probe` 在无 allow 的隔离 crate 中验证。
+#![allow(deprecated)]
+
 use qexed_packet_macros::versioned;
 
 versioned! {
@@ -163,30 +168,77 @@ fn never_active_field_is_reported_not_silently_dropped() {
     );
 }
 
-#[test]
-fn never_active_field_emits_a_real_warning() {
-    // 断言告警**确实产生**：重新编译探针 target 并捕获 stderr。
-    // 若使用点又带上 `allow(deprecated)`，这里会失败。
+/// 在隔离的临时 crate（无 `#[allow(deprecated)]`）中编译恒不活跃字段探针。
+///
+/// 工作树内的探针 target 为满足 `-D warnings` 零警告门禁已在调用点允许 deprecated；
+/// 这里单独构造不带 allow 的编译单元，确保宏生成的弃用语义没有被削弱。
+fn compile_unallowed_never_active_probe(rustflags: &str, tag: &str) -> std::process::Output {
+    use std::path::Path;
     use std::process::Command;
 
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let out = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--test",
-            "never_active_probe",
-            "--manifest-path",
-            &format!("{}/Cargo.toml", manifest),
-            "--message-format",
-            "short",
-        ])
-        .env("RUSTFLAGS", "")
-        // 强制重新编译，确保拿到完整告警而非缓存的静默输出。
-        .env("CARGO_INCREMENTAL", "0")
-        .output()
-        .expect("failed to run cargo build for the probe target");
+    let workspace = Path::new(manifest)
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("workspace base");
+    let exe = std::env::current_exe().expect("test executable path");
+    let target_dir = exe
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("cargo target dir");
 
+    let probe_dir = std::env::temp_dir().join(format!(
+        "qexed_never_active_probe_{}_{}",
+        std::process::id(),
+        tag
+    ));
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    std::fs::create_dir_all(probe_dir.join("src")).expect("create probe src dir");
+
+    let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
+    let cargo_toml = format!(
+        "[package]\nname = \"qexed_never_active_probe_{tag}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\nqexed_packet_macros = {{ path = \"{}\" }}\nqexed_packet = {{ path = \"{}\" }}\n",
+        toml_path(Path::new(manifest)),
+        toml_path(&workspace.join("crates/data_analysis/qexed_packet")),
+    );
+    std::fs::write(probe_dir.join("Cargo.toml"), cargo_toml).expect("write probe Cargo.toml");
+    std::fs::write(
+        probe_dir.join("src/lib.rs"),
+        "use qexed_packet_macros::versioned;\n\
+         versioned! {\n\
+             #[packet(name = \"minecraft:status_response\", stage = Status, direction = Clientbound)]\n\
+             pub struct ProbeNeverActive {\n\
+                 json_response: String,\n\
+                 #[packet(Serverbound)] never_active: u8,\n\
+             }\n\
+         }\n",
+    )
+    .expect("write probe lib.rs");
+
+    let out = Command::new(env!("CARGO"))
+        .args(["build", "--offline", "--message-format=short"])
+        .current_dir(&probe_dir)
+        .env("RUSTFLAGS", rustflags)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("CARGO_TARGET_DIR", target_dir)
+        .output()
+        .expect("failed to run cargo build for the isolated probe");
+    let _ = std::fs::remove_dir_all(&probe_dir);
+    out
+}
+
+#[test]
+fn never_active_field_emits_a_real_warning() {
+    // 断言告警**确实产生**：在不含 allow 的隔离 crate 中重新编译同一探针并捕获 stderr。
+    let out = compile_unallowed_never_active_probe("", "emits");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "isolated probe should compile without -D deprecated, got:\n{}",
+        stderr
+    );
     assert!(
         stderr.contains("never active"),
         "expected a never-active-field warning in compiler stderr, got:\n{}",
@@ -206,30 +258,19 @@ fn never_active_field_emits_a_real_warning() {
 
 #[test]
 fn never_active_warning_is_not_suppressed_under_deny() {
-    // 在 `-D deprecated` 下，含恒不活跃字段的 target 必须**编译失败**。
-    // 这证明使用点没有 `allow(deprecated)` 把告警抑制掉。
-    use std::process::Command;
-
-    let manifest = env!("CARGO_MANIFEST_DIR");
-    let out = Command::new(env!("CARGO"))
-        .args([
-            "build",
-            "--test",
-            "never_active_probe",
-            "--manifest-path",
-            &format!("{}/Cargo.toml", manifest),
-            "--message-format",
-            "short",
-        ])
-        .env("RUSTFLAGS", "-D deprecated")
-        .env("CARGO_INCREMENTAL", "0")
-        .output()
-        .expect("failed to run cargo build with -D deprecated");
-
+    // 在 `-D deprecated` 下，不含 allow 的恒不活跃字段 target 必须**编译失败**。
+    // 若宏内部加了 `allow(deprecated)` 抑制告警，这里就会失败。
+    let out = compile_unallowed_never_active_probe("-D deprecated", "deny");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),
         "compiling a never-active-field target with `-D deprecated` must fail; \
          the warning is being suppressed"
+    );
+    assert!(
+        stderr.contains("deprecated") && stderr.contains("never_active"),
+        "failure must be caused by the never-active-field deprecation, got:\n{}",
+        stderr
     );
 }
 

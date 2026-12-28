@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use log::{debug, info};
 use qexed_packet::net_types::GameProfile;
 use qexed_plugin_api::{
-    ActionBatch, BlockDropPosition, BlockDropQuery, BlockStepPosition, EventBatch,
-    ExternalAction, ExternalEvent, ExternalPlayer, ItemStackPayload, MiningSpeedQuery,
+    ActionBatch, BedrockFormResponsePayload, BlockDropPosition, BlockDropQuery, BlockStepPosition,
+    EventBatch, ExternalAction, ExternalEvent, ExternalPlayer, ItemStackPayload, MiningSpeedQuery,
     NpcEntityPayload, NpcMutationOp, PlayerAction, PlayerAttackQuery, PlayerClientPayload,
     PlayerInputState, PluginCommandResponse,
 };
@@ -297,12 +297,16 @@ fn actions_from(response: PluginCommandResponse) -> Vec<ExternalAction> {
                 count,
                 name,
                 lore,
+                enchantments,
                 ..
             } => Some(ExternalAction::GiveItem {
                 item,
                 count,
                 name,
                 lore,
+                enchantments,
+                custom_model_data: None,
+                damage: None,
             }),
             PlayerAction::ResetInventory { .. } => Some(ExternalAction::ResetInventory),
             PlayerAction::SetPlayersVisible { visible } => {
@@ -329,7 +333,20 @@ fn actions_from(response: PluginCommandResponse) -> Vec<ExternalAction> {
                 overlay,
             }),
             PlayerAction::RemoveBossBar { id } => Some(ExternalAction::RemoveBossBar { id }),
-            PlayerAction::SpawnProjectile { .. } | PlayerAction::SendBedrockForm { .. } => None,
+            // Floodgate 基岩表单经 `floodgate:form` 插件消息通道下发，JSON 即表单定义。
+            PlayerAction::SendBedrockForm {
+                uuid,
+                username: _,
+                form_id: _,
+                plugin_form_id: _,
+                form_type: _,
+                json,
+            } => Some(ExternalAction::SendPluginMessage {
+                channel: "floodgate:form".to_string(),
+                data: json.into_bytes(),
+                viewer: (!uuid.trim().is_empty()).then_some(uuid),
+            }),
+            PlayerAction::SpawnProjectile { .. } => None,
         })
         .collect()
 }
@@ -522,6 +539,37 @@ impl V4Bridge {
                 let _ = (slot, button);
                 self.manager
                     .emit_click_detected(&current, "container_click".to_string(), 1, 500);
+                Vec::new()
+            }
+            ExternalEvent::PluginMessage {
+                player,
+                channel,
+                data,
+            } => {
+                // v4 `PluginEvent` 42 个变体中没有通用 custom_payload / PluginMessage 事件，
+                // 因此这里只做最小映射：`floodgate:form` 的表单响应 JSON 转入
+                // `PluginEvent::BedrockFormResponse`；其余通道（如 `floodgate:netease`、
+                // `qexed:entity_meta`）由宿主或其它进程插件直接透传，WASM 侧无通用入口。
+                if channel == "floodgate:form" {
+                    #[derive(serde::Deserialize)]
+                    struct FormResponse {
+                        #[serde(default)]
+                        form_id: u16,
+                        #[serde(default)]
+                        plugin_form_id: String,
+                        #[serde(default)]
+                        response: String,
+                    }
+                    if let Ok(body) = serde_json::from_slice::<FormResponse>(data) {
+                        let current = online(player);
+                        self.manager.emit_bedrock_form_response(&BedrockFormResponsePayload {
+                            player: player_payload_owned(&current),
+                            form_id: body.form_id,
+                            plugin_form_id: body.plugin_form_id,
+                            response: body.response,
+                        });
+                    }
+                }
                 Vec::new()
             }
             ExternalEvent::ContainerClose { .. } => Vec::new(),
@@ -1199,7 +1247,7 @@ mod tests {
             ],
         };
         let mapped = actions_from(response);
-        assert_eq!(mapped.len(), 12);
+        assert_eq!(mapped.len(), 13);
         assert_eq!(mapped[0], ExternalAction::SystemMessage("hello".into()));
         assert!(matches!(
             &mapped[1],
@@ -1229,6 +1277,9 @@ mod tests {
                 count: 3,
                 name: "Ticket".into(),
                 lore: vec!["L1".into()],
+                enchantments: Vec::new(),
+                custom_model_data: None,
+                damage: None,
             }
         );
         assert_eq!(mapped[6], ExternalAction::ResetInventory);
@@ -1239,6 +1290,58 @@ mod tests {
         );
         assert!(matches!(&mapped[10], ExternalAction::BossBar { id, .. } if id == "timer"));
         assert_eq!(mapped[11], ExternalAction::RemoveBossBar { id: "timer".into() });
+        assert_eq!(
+            mapped[12],
+            ExternalAction::SendPluginMessage {
+                channel: "floodgate:form".into(),
+                data: b"{}".to_vec(),
+                viewer: None,
+            }
+        );
+    }
+
+    #[test]
+    fn send_bedrock_form_maps_to_floodgate_form_plugin_message() {
+        let response = PluginCommandResponse {
+            handled: true,
+            actions: vec![PlayerAction::SendBedrockForm {
+                uuid: "00000000-0000-0000-0000-000000000009".into(),
+                username: "Steve".into(),
+                form_id: Some(7),
+                plugin_form_id: "shop".into(),
+                form_type: "modal_form".into(),
+                json: "{\"title\":\"Shop\"}".into(),
+            }],
+        };
+        assert_eq!(
+            actions_from(response),
+            vec![ExternalAction::SendPluginMessage {
+                channel: "floodgate:form".into(),
+                data: b"{\"title\":\"Shop\"}".to_vec(),
+                viewer: Some("00000000-0000-0000-0000-000000000009".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn plugin_message_has_no_generic_v4_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(crate::plugins::PluginManager::from_dir(dir.path()));
+        let host = V4BridgeHost::new(manager);
+        let actions = host.dispatch_batch(vec![
+            ExternalEvent::PluginMessage {
+                player: test_player(),
+                channel: "floodgate:netease".into(),
+                data: b"msgpack".to_vec(),
+            },
+            ExternalEvent::PluginMessage {
+                player: test_player(),
+                channel: "floodgate:form".into(),
+                data: br#"{"form_id":7,"plugin_form_id":"shop","response":"0"}"#.to_vec(),
+            },
+        ]);
+        // v4 PluginEvent 无通用 custom_payload 事件；floodgate:form 响应只 emit 到插件，不产生宿主动作。
+        assert!(actions.is_empty());
     }
 
     #[test]

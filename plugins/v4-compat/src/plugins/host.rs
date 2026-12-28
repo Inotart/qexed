@@ -4,6 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
 };
@@ -12,6 +13,7 @@ use wasmtime::Caller;
 
 use super::PluginState;
 use super::economy::{EconomyState, normalize_currency};
+use super::sandbox::Capability;
 use super::structured_storage::StructuredStorageState;
 use qexed_plugin_api::{
     GeyserPlayerInfoQuery, GeyserPlayerInfoResponse, HttpHeader, HttpRequest, HttpResponse,
@@ -39,8 +41,21 @@ const MAX_HTTP_TIMEOUT_MS: u64 = 5000;
 pub(super) const ECONOMY_ASYNC_PENDING: i64 = i64::MIN + 2;
 pub(super) const STRUCTURED_STORAGE_ASYNC_PENDING: i64 = i64::MIN + 2;
 
+/// 派发/沙箱统计计数（跨热重载保留）。
+#[derive(Debug, Default)]
+pub(super) struct DispatchCounters {
+    pub event_dispatches: AtomicU64,
+    pub candidate_plugins: AtomicU64,
+    pub selected_subscribers: AtomicU64,
+    pub plugin_errors: AtomicU64,
+    pub capability_denials: AtomicU64,
+    pub reloads: AtomicU64,
+    pub reload_failures: AtomicU64,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct PluginHostServices {
+    counters: Arc<DispatchCounters>,
     economy: Mutex<EconomyState>,
     economy_async: Mutex<EconomyAsyncState>,
     structured_storage: Mutex<StructuredStorageState>,
@@ -52,6 +67,40 @@ pub(super) struct PluginHostServices {
     entity_control: Mutex<Option<std::sync::Arc<dyn EntityControlService>>>,
     random_pools: Mutex<RandomPoolState>,
     geyser_players: Mutex<GeyserPlayerState>,
+}
+
+impl PluginHostServices {
+    pub(super) fn counters(&self) -> &Arc<DispatchCounters> {
+        &self.counters
+    }
+}
+
+/// 运行期能力门禁（加载期校验之外的兜底降级）。
+///
+/// 未授权时返回 `false` 并对每个插件/能力仅记一次 warn，避免日志刷屏。
+pub(super) fn capability_allowed(
+    caller: &mut Caller<'_, PluginState>,
+    capability: Capability,
+) -> bool {
+    let state = caller.data();
+    if state.capabilities.allows(capability) {
+        return true;
+    }
+    state
+        .counters
+        .capability_denials
+        .fetch_add(1, Ordering::Relaxed);
+    let mut warned = state
+        .denied_warnings
+        .lock()
+        .expect("plugin capability warning state poisoned");
+    if warned.insert(capability) {
+        log::warn!(
+            "WASM plugin capability denied: plugin={}, capability={capability}",
+            state.name
+        );
+    }
+    false
 }
 
 #[derive(Debug, Default)]
@@ -742,6 +791,9 @@ fn http_error(error: String) -> HttpResponse {
 }
 
 pub(super) fn host_log(mut caller: Caller<'_, PluginState>, ptr: i32, len: i32) {
+    if !capability_allowed(&mut caller, Capability::Log) {
+        return;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(bytes) = host_memory_bytes(&mut caller, ptr, len, MAX_HOST_LOG_BYTES) else {
         return;
@@ -763,6 +815,9 @@ pub(super) fn host_localize(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Localize) {
+        return -1;
+    }
     let Some(key) = host_string(&mut caller, key_ptr, key_len, 256) else {
         return -1;
     };
@@ -786,7 +841,10 @@ pub(super) fn host_localize(
     write_host_response(&mut caller, out_ptr, out_len, &bytes)
 }
 
-pub(super) fn host_time_millis() -> i64 {
+pub(super) fn host_time_millis(mut caller: Caller<'_, PluginState>) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Time) {
+        return 0;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(i64::MAX as u128) as i64)
@@ -798,6 +856,9 @@ pub(super) fn host_plugin_service_exists(
     service_ptr: i32,
     service_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::PluginApi) {
+        return -1;
+    }
     let Some(service) = host_string(&mut caller, service_ptr, service_len, 256) else {
         return -1;
     };
@@ -815,6 +876,9 @@ pub(super) fn host_plugin_call(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::PluginApi) {
+        return -1;
+    }
     let caller_name = caller.data().name.clone();
     let Some(service) = host_string(&mut caller, service_ptr, service_len, 256) else {
         return -1;
@@ -849,6 +913,9 @@ pub(super) fn host_http_request(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Http) {
+        return -1;
+    }
     let Some(bytes) = host_memory_bytes(
         &mut caller,
         request_ptr,
@@ -865,6 +932,9 @@ pub(super) fn host_http_request(
 }
 
 pub(super) fn host_config_exists(mut caller: Caller<'_, PluginState>, ptr: i32, len: i32) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Config) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(path) = host_string(&mut caller, ptr, len, MAX_HOST_PATH_BYTES) else {
         return -1;
@@ -882,6 +952,9 @@ pub(super) fn host_config_read(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Config) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(path) = host_string(&mut caller, path_ptr, path_len, MAX_HOST_PATH_BYTES) else {
         return -1;
@@ -905,6 +978,9 @@ pub(super) fn host_config_write(
     data_ptr: i32,
     data_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Config) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(path) = host_string(&mut caller, path_ptr, path_len, MAX_HOST_PATH_BYTES) else {
         return -1;
@@ -926,6 +1002,9 @@ pub(super) fn host_config_write(
 }
 
 pub(super) fn host_storage_exists(mut caller: Caller<'_, PluginState>, ptr: i32, len: i32) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Fs) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, ptr, len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -943,6 +1022,9 @@ pub(super) fn host_storage_get(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Fs) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -966,6 +1048,9 @@ pub(super) fn host_storage_set(
     data_ptr: i32,
     data_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Fs) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -995,6 +1080,9 @@ pub(super) fn host_storage_delete(
     key_ptr: i32,
     key_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Fs) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1014,6 +1102,9 @@ pub(super) fn host_structured_storage_exists(
     ptr: i32,
     len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, ptr, len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1033,6 +1124,9 @@ pub(super) fn host_structured_storage_get(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1057,6 +1151,9 @@ pub(super) fn host_structured_storage_set(
     data_ptr: i32,
     data_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1086,6 +1183,9 @@ pub(super) fn host_structured_storage_delete(
     key_ptr: i32,
     key_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1106,6 +1206,9 @@ pub(super) fn host_structured_storage_exists_async(
     key_ptr: i32,
     key_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1122,6 +1225,9 @@ pub(super) fn host_structured_storage_get_async(
     key_ptr: i32,
     key_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1140,6 +1246,9 @@ pub(super) fn host_structured_storage_set_async(
     data_ptr: i32,
     data_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1165,6 +1274,9 @@ pub(super) fn host_structured_storage_delete_async(
     key_ptr: i32,
     key_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     let plugin_name = caller.data().name.clone();
     let Some(key) = host_string(&mut caller, key_ptr, key_len, MAX_HOST_STORAGE_KEY_BYTES) else {
         return -1;
@@ -1182,6 +1294,9 @@ pub(super) fn host_structured_storage_async_poll(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     match caller.data().services.poll_structured_storage_async(id) {
         PollStructuredStorageResult::Pending => STRUCTURED_STORAGE_ASYNC_PENDING,
         PollStructuredStorageResult::Ready(bytes) => {
@@ -1192,9 +1307,12 @@ pub(super) fn host_structured_storage_async_poll(
 }
 
 pub(super) fn host_structured_storage_async_forget(
-    caller: Caller<'_, PluginState>,
+    mut caller: Caller<'_, PluginState>,
     id: i64,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Storage) {
+        return -1;
+    }
     caller.data().services.forget_structured_storage_async(id)
 }
 
@@ -1208,6 +1326,9 @@ pub(super) fn host_economy_register_currency(
     symbol_len: i32,
     fractional_digits: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Economy) {
+        return -1;
+    }
     let Some(id) = host_string(&mut caller, id_ptr, id_len, 128) else {
         return -1;
     };
@@ -1238,6 +1359,9 @@ pub(super) fn host_economy_currency_info(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Economy) {
+        return -1;
+    }
     let Some(currency) = host_string(&mut caller, currency_ptr, currency_len, 128) else {
         return -1;
     };
@@ -1267,6 +1391,9 @@ pub(super) fn host_economy_storage(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Economy) {
+        return -1;
+    }
     let Some(currency) = host_string(
         &mut caller,
         currency_ptr,
@@ -1292,6 +1419,9 @@ pub(super) fn host_economy_balance(
     currency_ptr: i32,
     currency_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Economy) {
+        return i64::MIN;
+    }
     let Some(player) = host_string(&mut caller, player_ptr, player_len, 128) else {
         return i64::MIN;
     };
@@ -1446,11 +1576,17 @@ pub(super) fn host_economy_withdraw_async(
     )
 }
 
-pub(super) fn host_economy_async_poll(caller: Caller<'_, PluginState>, id: i64) -> i64 {
+pub(super) fn host_economy_async_poll(mut caller: Caller<'_, PluginState>, id: i64) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Economy) {
+        return i64::MIN;
+    }
     caller.data().services.poll_economy_async(id)
 }
 
-pub(super) fn host_economy_async_forget(caller: Caller<'_, PluginState>, id: i64) -> i32 {
+pub(super) fn host_economy_async_forget(mut caller: Caller<'_, PluginState>, id: i64) -> i32 {
+    if !capability_allowed(&mut caller, Capability::Economy) {
+        return -1;
+    }
     caller.data().services.forget_economy_async(id)
 }
 
@@ -1461,6 +1597,9 @@ pub(super) fn host_lottery_roll(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Random) {
+        return -1;
+    }
     let Some(entries) = host_string(&mut caller, entries_ptr, entries_len, MAX_HOST_CONFIG_BYTES)
     else {
         return -1;
@@ -1505,6 +1644,9 @@ pub(super) fn host_pathfinding_find(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Pathfinding) {
+        return -1;
+    }
     let Some(query) = host_string(
         &mut caller,
         query_ptr,
@@ -1526,6 +1668,9 @@ pub(super) fn host_geyser_player_info(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Geyser) {
+        return -1;
+    }
     let Some(bytes) = host_memory_bytes(
         &mut caller,
         query_ptr,
@@ -1549,6 +1694,9 @@ pub(super) fn host_world_set_block(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::WorldEdit) {
+        return -1;
+    }
     let Some(query) = host_string(&mut caller, query_ptr, query_len, MAX_HOST_WORLD_EDIT_BYTES)
     else {
         return -1;
@@ -1561,6 +1709,9 @@ pub(super) fn host_world_set_blocks(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::WorldEdit) {
+        return -1;
+    }
     let Some(query) = host_string(
         &mut caller,
         query_ptr,
@@ -1577,6 +1728,9 @@ pub(super) fn host_world_break_block(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::WorldEdit) {
+        return -1;
+    }
     let Some(query) = host_string(&mut caller, query_ptr, query_len, MAX_HOST_WORLD_EDIT_BYTES)
     else {
         return -1;
@@ -1589,6 +1743,9 @@ pub(super) fn host_world_register_edit_region(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::WorldEdit) {
+        return -1;
+    }
     let Some(query) = host_string(&mut caller, query_ptr, query_len, MAX_HOST_WORLD_EDIT_BYTES)
     else {
         return -1;
@@ -1601,6 +1758,9 @@ pub(super) fn host_entity_upsert(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::EntityControl) {
+        return -1;
+    }
     let Some(query) = host_string(
         &mut caller,
         query_ptr,
@@ -1618,6 +1778,9 @@ pub(super) fn host_entity_move(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::EntityControl) {
+        return -1;
+    }
     let Some(query) = host_string(
         &mut caller,
         query_ptr,
@@ -1635,6 +1798,9 @@ pub(super) fn host_entity_remove(
     query_ptr: i32,
     query_len: i32,
 ) -> i32 {
+    if !capability_allowed(&mut caller, Capability::EntityControl) {
+        return -1;
+    }
     let Some(query) = host_string(
         &mut caller,
         query_ptr,
@@ -1654,6 +1820,9 @@ pub(super) fn host_random_pool_roll(
     out_ptr: i32,
     out_len: i32,
 ) -> i64 {
+    if !capability_allowed(&mut caller, Capability::Random) {
+        return -1;
+    }
     let Some(request) = host_string(
         &mut caller,
         request_ptr,
@@ -1858,6 +2027,9 @@ fn economy_update(
     amount: i64,
     update: EconomyUpdate,
 ) -> i64 {
+    if !capability_allowed(caller, Capability::Economy) {
+        return i64::MIN;
+    }
     let Some(player) = host_string(caller, player_ptr, player_len, 128) else {
         return i64::MIN;
     };
@@ -1880,6 +2052,9 @@ fn economy_async_submit(
     amount: i64,
     update: EconomyUpdate,
 ) -> i64 {
+    if !capability_allowed(caller, Capability::Economy) {
+        return -1;
+    }
     let Some(player) = host_string(caller, player_ptr, player_len, 128) else {
         return i64::MIN;
     };

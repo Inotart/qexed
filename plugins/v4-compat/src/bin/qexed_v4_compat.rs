@@ -125,7 +125,24 @@ fn main() -> io::Result<()> {
                 ),
                 None => (STATUS_ERROR, b"malformed call frame".to_vec()),
             },
-            OP_NOTIFY => (STATUS_OK, Vec::new()),
+            OP_NOTIFY => match read_named(body) {
+                Some(("reload", _)) => {
+                    let report = manager.reload_changed();
+                    log::info!(
+                        "v4 wasm reload notify: changed={} loaded={} preserved={} removed={}",
+                        report.changed,
+                        report.loaded,
+                        report.preserved,
+                        report.removed
+                    );
+                    (STATUS_OK, Vec::new())
+                }
+                Some((event, _)) => {
+                    log::debug!("ignoring unknown notify event `{event}`");
+                    (STATUS_OK, Vec::new())
+                }
+                None => (STATUS_ERROR, b"malformed notify frame".to_vec()),
+            },
             OP_SHUTDOWN => {
                 write_process_frame(&mut stdout, &encode_process_response(seq, STATUS_OK, b""))?;
                 stdout.flush()?;
@@ -166,5 +183,13 @@ mod tests {
         let req = qexed_plugin::process::encode_describe_request(1);
         assert_eq!(req[0], PROTOCOL_VERSION);
         assert_eq!(req[5], OP_DESCRIBE);
+    }
+
+    #[test]
+    fn reload_notify_frame_is_parsed() {
+        let frame = qexed_plugin::process::encode_notify_request(7, "reload", b"");
+        assert_eq!(frame[0], PROTOCOL_VERSION);
+        assert_eq!(frame[5], OP_NOTIFY);
+        assert_eq!(read_named(&frame[6..]), Some(("reload", b"".as_slice())));
     }
 }
