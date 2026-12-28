@@ -70,7 +70,7 @@ where
     fn deserialize(&mut self, r: &mut crate::PacketReader) -> Result<(), PacketError> {
         let mut value = T::default();
         value.deserialize(r)?;
-        *self = Box::new(value);
+        **self = value;
         Ok(())
     }
 }

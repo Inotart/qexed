@@ -262,11 +262,10 @@ fn real_velocity_modern_forwarding_enters_qexed_play_world() {
         thread::spawn(move || {
             let mut seen = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                if let Ok(text) = rcon_query(poll_port, "list") {
-                    if !seen.contains(&text) {
+                if let Ok(text) = rcon_query(poll_port, "list")
+                    && !seen.contains(&text) {
                         seen.push(text);
                     }
-                }
                 thread::sleep(Duration::from_millis(30));
             }
             seen

@@ -68,7 +68,7 @@ fn varint_boundary_bytes_are_correct() {
 #[test]
 fn every_protocol_can_roundtrip_its_first_play_packet() {
     for &protocol in all_protocols() {
-        let group = packets(protocol as u32, Stage::Play, Direction::Clientbound);
+        let group = packets(protocol, Stage::Play, Direction::Clientbound);
         let entry = group
             .first()
             .unwrap_or_else(|| panic!("protocol {protocol} 无 play/clientbound 包"));

@@ -179,7 +179,6 @@ pub async fn run_parallel_matrix(options: MatrixOptions) -> Result<MatrixReport,
 
     for protocol in protocols {
         let permit = sem.clone().acquire_owned().await.expect("semaphore not closed");
-        let addr = addr;
         let options = Arc::clone(&options);
         set.spawn(async move {
             let _permit = permit;

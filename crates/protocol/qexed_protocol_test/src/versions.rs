@@ -53,15 +53,9 @@ pub fn resolve_protocol(input: &str) -> Option<i32> {
         return (MIN_PROTOCOL..=MAX_PROTOCOL).contains(&protocol).then_some(protocol);
     }
     let normalized = normalize_version(raw)?;
-    for protocol in all_supported_protocols() {
-        if versions_of_protocol(protocol as u32)
+    all_supported_protocols().into_iter().find(|&protocol| versions_of_protocol(protocol as u32)
             .iter()
-            .any(|v| normalize_version(v).as_deref() == Some(normalized.as_str()))
-        {
-            return Some(protocol);
-        }
-    }
-    None
+            .any(|v| normalize_version(v).as_deref() == Some(normalized.as_str())))
 }
 
 fn normalize_version(input: &str) -> Option<String> {

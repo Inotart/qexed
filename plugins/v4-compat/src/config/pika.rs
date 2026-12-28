@@ -151,10 +151,8 @@ impl PikaConfig {
                     );
                 }
             }
-            ConnectionMode::Cluster => {
-                if self.nodes.is_empty() {
-                    log::warn!("Pika 闆嗙兢妯″紡寤鸿鎻愪緵澶氫釜鑺傜偣鍦板潃");
-                }
+            ConnectionMode::Cluster if self.nodes.is_empty() => {
+                log::warn!("Pika 闆嗙兢妯″紡寤鸿鎻愪緵澶氫釜鑺傜偣鍦板潃");
             }
             _ => {}
         }

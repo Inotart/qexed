@@ -27,7 +27,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(msg) => {
-            qexed_log::stdout_line(&format!("{msg}"));
+            qexed_log::stdout_line(&msg.to_string());
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -51,13 +51,12 @@ fn parse_opts(args: &[String]) -> HashMap<String, Vec<String>> {
                 }
                 continue;
             }
-            if let Some(val) = args.get(i + 1) {
-                if !val.starts_with("--") {
+            if let Some(val) = args.get(i + 1)
+                && !val.starts_with("--") {
                     out.entry(key.to_string()).or_default().push(val.clone());
                     i += 2;
                     continue;
                 }
-            }
             out.entry(key.to_string()).or_default().push("true".into());
             i += 1;
         } else {
@@ -258,7 +257,7 @@ fn cmd_parity(opts: &HashMap<String, Vec<String>>) -> Result<String, String> {
                 *h.entry(data.blocks.name(s)).or_insert(0) += 1;
             }
             let mut v: Vec<_> = h.into_iter().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|p| std::cmp::Reverse(p.1));
             eprintln!("got hist: {:?}", &v[..v.len().min(15)]);
         }
         let actual_biomes = decode_chunk_biomes(&got, min_y, height).map_err(|e| e.to_string())?;
@@ -363,7 +362,7 @@ fn cmd_parity(opts: &HashMap<String, Vec<String>>) -> Result<String, String> {
     );
     report.push(summary.clone());
     let mut pairs: Vec<_> = diff_pairs.into_iter().collect();
-    pairs.sort_by(|a, b| b.1.cmp(&a.1));
+    pairs.sort_by_key(|p| std::cmp::Reverse(p.1));
     report.push("DIFF PAIRS (expected -> got):".into());
     for ((e, a), n) in pairs.iter().take(100) {
         report.push(format!("  {n:6}  {e} -> {a}"));

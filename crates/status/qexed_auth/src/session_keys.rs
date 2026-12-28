@@ -233,7 +233,7 @@ fn derive_session(
 
     let (server_key_der, client_key_der, server_name, client_name) = if own_server_side {
         (
-            own_encoded.as_ref(),
+            own_encoded,
             peer_encoded.as_slice(),
             own_name,
             peer_name,
@@ -241,7 +241,7 @@ fn derive_session(
     } else {
         (
             peer_encoded.as_slice(),
-            own_encoded.as_ref(),
+            own_encoded,
             peer_name,
             own_name,
         )
@@ -391,14 +391,14 @@ fn write_peer(output: &mut Vec<u8>, name: &str, encoded_key: &[u8]) {
 
 /// Java `SessionKeys26_4.base32Hex`：每 5 字节按大端拼成 40 bit，输出 8 个 5-bit 字符。
 fn base32_hex(data: &[u8]) -> Result<String, AuthError> {
-    if data.len() % 5 != 0 {
+    if !data.len().is_multiple_of(5) {
         return Err(AuthError::KeyExchange(format!(
             "base32hex input length must be a multiple of 5, got {}",
             data.len()
         )));
     }
     let mut output = String::with_capacity(data.len() / 5 * 8);
-    for chunk in data.chunks_exact(5) {
+    for chunk in data.as_chunks::<5>().0 {
         let mut buffer = 0_u64;
         for &byte in chunk {
             buffer = (buffer << 8) | u64::from(byte);
@@ -478,7 +478,7 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        assert!(s.len() % 2 == 0);
+        assert!(s.len().is_multiple_of(2));
         (0..s.len() / 2)
             .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
             .collect()

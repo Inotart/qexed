@@ -146,10 +146,7 @@ pub fn expand(input: VersionedInput) -> TokenStream {
                     ));
                     continue;
                 }
-                match build_new_packet(decl, &mut errors) {
-                    Some(info) => packets.push(info),
-                    None => {}
-                }
+                if let Some(info) = build_new_packet(decl, &mut errors) { packets.push(info) }
             }
         }
     }
@@ -157,7 +154,7 @@ pub fn expand(input: VersionedInput) -> TokenStream {
     // 字段区间与类型支持范围。
     for info in types.values_mut() {
         let mut support = BTreeSet::new();
-        for (_idx, field) in info.fields.iter().enumerate() {
+        for field in info.fields.iter() {
             let range = match tables::range_versions(field.start.as_deref(), field.end.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -367,7 +364,7 @@ pub fn expand(input: VersionedInput) -> TokenStream {
             }
             let mut sig = String::new();
             for (n, ty) in &resolved {
-                sig.push_str(&format!("{}:{};", n, quote!(#ty).to_string()));
+                sig.push_str(&format!("{}:{};", n, quote!(#ty)));
             }
             resolved_fields.entry(sig).or_default().push((version.clone(), resolved));
         }
@@ -397,10 +394,7 @@ pub fn expand(input: VersionedInput) -> TokenStream {
     let ctx = Ctx { types: &types };
     let mut packet_out: Vec<TokenStream> = Vec::new();
     for info in packets.iter_mut() {
-        match resolve_new_packet(info, &ctx, &mut errors) {
-            Some(ts) => packet_out.push(ts),
-            None => {}
-        }
+        if let Some(ts) = resolve_new_packet(info, &ctx, &mut errors) { packet_out.push(ts) }
     }
 
     if !errors.is_empty() {
@@ -542,22 +536,20 @@ fn field_active(
     if !info.field_ranges[idx].iter().any(|v| v == version) {
         return false;
     }
-    if let Some(stages) = &field.stages {
-        if !stages
+    if let Some(stages) = &field.stages
+        && !stages
             .iter()
             .any(|id| normalize_stage_loose(id).as_deref() == Some(stage))
         {
             return false;
         }
-    }
-    if let Some(dirs) = &field.directions {
-        if !dirs
+    if let Some(dirs) = &field.directions
+        && !dirs
             .iter()
             .any(|id| normalize_direction_loose(id).as_deref() == Some(direction))
         {
             return false;
         }
-    }
     true
 }
 
@@ -583,11 +575,11 @@ fn resolve_new_packet(
     for ((stage, direction), versions) in &info.combos {
         for version in versions {
             let mut active_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for idx in 0..info.fields.len() {
+            for (idx, field) in info.fields.iter().enumerate() {
                 if field_active(info, idx, version, stage, direction) {
                     ever_active[idx] = true;
                     active_by_name
-                        .entry(info.fields[idx].name.to_string())
+                        .entry(field.name.to_string())
                         .or_default()
                         .push(idx);
                 }
@@ -657,7 +649,7 @@ fn resolve_new_packet(
             }
             let mut sig = String::new();
             for (n, ty) in &resolved {
-                sig.push_str(&format!("{}:{};", n, quote!(#ty).to_string()));
+                sig.push_str(&format!("{}:{};", n, quote!(#ty)));
             }
             let ci = match sig_index.get(&sig) {
                 Some(i) => *i,

@@ -201,11 +201,9 @@ impl NoiseChunk {
         column.surface_gradient_z = grad_z;
         let block_x = self.volume.block_x(x);
         let block_z = self.volume.block_z(z);
-        let mut density_index = self.volume.index_unchecked(x, 0, z);
-        for y in 0..=max_y {
+        let density_index = self.volume.index_unchecked(x, 0, z);
+        for (y, &density) in (0..=max_y).zip(self.density_buffer[density_index..].iter()) {
             let block_y = self.volume.block_y(y);
-            let density = self.density_buffer[density_index];
-            density_index += 1;
             if density > 0.0 {
                 self.aquifer.should_schedule_fluid_update = false;
                 column.blocks[y as usize] = SOLID;

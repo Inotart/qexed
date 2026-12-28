@@ -76,11 +76,10 @@ impl WorldConfig {
     /// - `QEXED_WORLD_DATA`: 数据包根目录（由 `VanillaData::bundled()` 读取）
     pub fn from_env() -> Self {
         let mut config = Self::default();
-        if let Ok(raw) = std::env::var("QEXED_WORLD_SEED") {
-            if let Ok(seed) = raw.trim().parse::<i64>() {
+        if let Ok(raw) = std::env::var("QEXED_WORLD_SEED")
+            && let Ok(seed) = raw.trim().parse::<i64>() {
                 config.seed = seed;
             }
-        }
         if let Ok(preset) = std::env::var("QEXED_WORLD_PRESET") {
             let preset = preset.trim();
             if !preset.is_empty() {

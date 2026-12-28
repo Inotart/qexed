@@ -185,11 +185,10 @@ pub fn extract_disconnect_text(payload: &[u8]) -> String {
             return text.to_string();
         }
     }
-    if let Ok(Some(map)) = parse_net_nbt(payload) {
-        if let Some(Tag::String(text)) = map.get("text") {
+    if let Ok(Some(map)) = parse_net_nbt(payload)
+        && let Some(Tag::String(text)) = map.get("text") {
             return text.to_string();
         }
-    }
     raw.trim().to_string()
 }
 

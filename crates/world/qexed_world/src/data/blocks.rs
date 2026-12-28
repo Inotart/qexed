@@ -267,18 +267,16 @@ impl BlockStates {
         }
         // Fill unspecified properties from the block's default state so partial
         // property maps (e.g. sparse `properties` in NBT) also resolve.
-        let Some(info) = self.blocks.get(name) else {
-            return None;
-        };
+        let info = self.blocks.get(name)?;
         let default_desc = self.desc(info.default);
         let mut merged: Vec<(String, String)> = Vec::new();
         for (pk, _) in &info.properties {
             if let Some((_, v)) = owned.iter().find(|(k, _)| k == pk) {
                 merged.push((pk.clone(), v.clone()));
-            } else if let Some(dd) = default_desc {
-                if let Some((_, dv)) = dd.props.iter().find(|(dk, _)| dk == pk) {
-                    merged.push((pk.clone(), dv.clone()));
-                }
+            } else if let Some(dd) = default_desc
+                && let Some((_, dv)) = dd.props.iter().find(|(dk, _)| dk == pk)
+            {
+                merged.push((pk.clone(), dv.clone()));
             }
         }
         merged.sort_by(|a, b| a.0.cmp(&b.0));

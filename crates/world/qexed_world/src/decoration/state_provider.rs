@@ -465,10 +465,10 @@ impl BlockStateProvider {
             }
             BlockStateProvider::RuleBased { fallback, rules } => {
                 for (pred, then) in rules {
-                    if pred.test(level, x, y, z) {
-                        if let Some(s) = then.get_optional_state(level, random, x, y, z) {
-                            return Some(s);
-                        }
+                    if pred.test(level, x, y, z)
+                        && let Some(s) = then.get_optional_state(level, random, x, y, z)
+                    {
+                        return Some(s);
                     }
                 }
                 match fallback {
@@ -513,10 +513,10 @@ pub fn copy_properties(data: &VanillaData, base: u32, target: u32) -> u32 {
     let base_props = data.blocks.block_properties(base_name);
     let mut cur = base;
     for (k, allowed) in base_props {
-        if let Some((_, tv)) = target_props.iter().find(|(tk, _)| tk == k) {
-            if allowed.contains(tv) {
-                cur = data.blocks.with_property(cur, k, tv);
-            }
+        if let Some((_, tv)) = target_props.iter().find(|(tk, _)| tk == k)
+            && allowed.contains(tv)
+        {
+            cur = data.blocks.with_property(cur, k, tv);
         }
     }
     let _ = target_name;

@@ -284,11 +284,11 @@ fn do_place_ore(
                         }
                     }
                 }
-                if let Some(new_state) = matched {
-                    if check_air_exposure(level, random, discard, xx, y, zx) {
-                        level.set_block(xx, y, zx, new_state);
-                        placed += 1;
-                    }
+                if let Some(new_state) = matched
+                    && check_air_exposure(level, random, discard, xx, y, zx)
+                {
+                    level.set_block(xx, y, zx, new_state);
+                    placed += 1;
                 }
             }
         }
@@ -335,10 +335,10 @@ pub fn place_scattered_ore(
                 }
             }
         }
-        if let Some(new_state) = matched {
-            if check_air_exposure(level, random, discard, tx, ty, tz) {
-                level.set_block(tx, ty, tz, new_state);
-            }
+        if let Some(new_state) = matched
+            && check_air_exposure(level, random, discard, tx, ty, tz)
+        {
+            level.set_block(tx, ty, tz, new_state);
         }
     }
     true

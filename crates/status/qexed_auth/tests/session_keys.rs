@@ -40,7 +40,7 @@ impl rand_core::TryCryptoRng for TestRng {}
 // ─────────────────────────── 固定向量工具 ───────────────────────────
 
 fn hex(s: &str) -> Vec<u8> {
-    assert!(s.len() % 2 == 0);
+    assert!(s.len().is_multiple_of(2));
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
         .collect()
@@ -576,11 +576,10 @@ impl SessionVerifier for RecordingVerifier {
             if self.fail || username != self.expected_username {
                 return Err(AuthError::SessionNotConfirmed(username.to_string()));
             }
-            if let Some(expected) = &self.expected_hash {
-                if expected != server_hash {
+            if let Some(expected) = &self.expected_hash
+                && expected != server_hash {
                     return Err(AuthError::SessionNotConfirmed(username.to_string()));
                 }
-            }
             Ok(self.profile.clone())
         })
     }

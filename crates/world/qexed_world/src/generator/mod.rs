@@ -186,7 +186,7 @@ impl<'a> WorldGenerator<'a> {
                 s[3].clone(),
                 s[4].clone(),
                 s[5].clone(),
-                self.aquifer_random.clone(),
+                self.aquifer_random,
                 &volume,
                 picker,
                 self.water_state_id,

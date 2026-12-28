@@ -7,11 +7,11 @@ use serde_json::Value;
 
 /// 把 "26.4" / "1.21.11" / "v26_1_0" 统一解析为 (major, minor, patch)
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let t = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let t = s.trim().trim_start_matches(['v', 'V']);
     if t.is_empty() {
         return None;
     }
-    let mut parts = t.split(|c| c == '.' || c == '_');
+    let mut parts = t.split(['.', '_']);
     let a = parts.next()?.parse::<u32>().ok()?;
     let b = match parts.next() {
         Some(p) => p.parse::<u32>().ok()?,
@@ -70,8 +70,7 @@ fn main() {
     let mut g2p: BTreeMap<String, u32> = BTreeMap::new();
     for entry in game_arr {
         let pair = entry.as_array().expect("entry must be an array");
-        let g = pair
-            .get(0)
+        let g = pair.first()
             .and_then(Value::as_str)
             .expect("version must be a string");
         if !is_release_version(g) {
@@ -82,11 +81,10 @@ fn main() {
         patches.insert(t);
         minors.insert((t.0, t.1));
         let norm = format!("{}.{}.{}", t.0, t.1, t.2);
-        if let Some(old) = g2p.insert(norm.clone(), p) {
-            if old != p {
+        if let Some(old) = g2p.insert(norm.clone(), p)
+            && old != p {
                 panic!("conflict: {} maps to {} and {}", norm, old, p);
             }
-        }
     }
 
     // protocol-game-version: 协议号 -> 版本字符串（原样，可能含区间如 "26.1-26.1.2"）
@@ -97,7 +95,7 @@ fn main() {
     let mut p2g: Vec<(u32, String)> = Vec::new();
     for entry in proto_arr {
         let pair = entry.as_array().expect("entry must be an array");
-        let p = pair.get(0).and_then(as_u32).expect("protocol must be u32");
+        let p = pair.first().and_then(as_u32).expect("protocol must be u32");
         let g = pair
             .get(1)
             .and_then(Value::as_str)
@@ -193,11 +191,11 @@ const LOGIC: &str = r#"
 
 /// 解析 "26.4" / "1.21.11" / "v26_1_0"，返回 (x, y, z) 与原始段数
 fn parse_version(s: &str) -> Option<((u32, u32, u32), usize)> {
-    let t = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let t = s.trim().trim_start_matches(['v', 'V']);
     if t.is_empty() {
         return None;
     }
-    let mut parts = t.split(|c| c == '.' || c == '_');
+    let mut parts = t.split(['.', '_']);
     let a = parts.next()?.parse::<u32>().ok()?;
     let mut b = 0u32;
     let mut c = 0u32;
@@ -239,14 +237,14 @@ pub fn patch_versions_of_minor(minor: &str) -> Vec<&'static str> {
     ALL_PATCH_VERSIONS
         .iter()
         .copied()
-        .filter(|v| triplet(*v).map(|t| (t.0, t.1) == (m.0, m.1)).unwrap_or(false))
+        .filter(|v| triplet(v).map(|t| (t.0, t.1) == (m.0, m.1)).unwrap_or(false))
         .collect()
 }
 
 // ---------- 规则3：x -> 该 major 下所有存在的 minor（x.y） ----------
 
 pub fn minor_versions_of_major(major: &str) -> Vec<&'static str> {
-    let t = major.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let t = major.trim().trim_start_matches(['v', 'V']);
     let Ok(m) = t.parse::<u32>() else {
         return Vec::new();
     };
@@ -330,7 +328,7 @@ pub fn versions_in_range(start: &str, end: &str) -> Vec<&'static str> {
             .iter()
             .copied()
             .filter(|v| {
-                let trip = triplet(&format!("{}.0", *v)).unwrap_or((0, 0, 0));
+                let trip = triplet(&format!("{}.0", v)).unwrap_or((0, 0, 0));
                 let n = encode(trip);
                 n >= lo && n <= hi
             })
@@ -340,7 +338,7 @@ pub fn versions_in_range(start: &str, end: &str) -> Vec<&'static str> {
             .iter()
             .copied()
             .filter(|v| {
-                let n = encode(triplet(*v).unwrap_or((0, 0, 0)));
+                let n = encode(triplet(v).unwrap_or((0, 0, 0)));
                 n >= lo && n <= hi
             })
             .collect()

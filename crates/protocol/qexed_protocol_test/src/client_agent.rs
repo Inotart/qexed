@@ -681,12 +681,11 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
         stdout_tail: read_tail(&stdout_path, 8_192),
         stderr_tail: read_tail(&stderr_path, 4_096),
     };
-    if let Some(diag) = report.diagnose() {
-        if attempt == 1 && diag.contains("stalled before game load finished") {
+    if let Some(diag) = report.diagnose()
+        && attempt == 1 && diag.contains("stalled before game load finished") {
             eprintln!("real client agent bootstrap stalled, retrying once: {}", report.summary());
             continue;
         }
-    }
     return Ok(report);
     }
     unreachable!("loop always returns")

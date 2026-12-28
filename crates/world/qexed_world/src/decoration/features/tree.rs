@@ -1097,10 +1097,10 @@ impl<'a> TreeBuilder<'a> {
         let min_clipped = cfg.minimum_size.min_clipped_height();
         let clipped = self.get_max_free_tree_height(tree_height, trunk_origin);
         if clipped >= tree_height || min_clipped.is_some_and(|m| clipped >= m) {
-            if let Some(rp) = &cfg.root_placer {
-                if !self.place_roots(rp, random, origin, trunk_origin) {
-                    return false;
-                }
+            if let Some(rp) = &cfg.root_placer
+                && !self.place_roots(rp, random, origin, trunk_origin)
+            {
+                return false;
             }
             let attachments = self.place_trunk(random, clipped, trunk_origin);
             for att in attachments {
@@ -1294,7 +1294,7 @@ impl<'a> TreeBuilder<'a> {
                 attachments.push(FoliageAttachment::new([tx, ey, tz], 0, true));
                 for ox in -1..=2 {
                     for oz in -1..=2 {
-                        if (ox < 0 || ox > 1 || oz < 0 || oz > 1) && random.next_int_bound(3) <= 0 {
+                        if (!(0..=1).contains(&ox) || !(0..=1).contains(&oz)) && random.next_int_bound(3) <= 0 {
                             let length = random.next_int_bound(3) + 2;
                             for branch_y in 0..length {
                                 self.place_log(random, [x + ox, ey - branch_y - 1, z + oz], None);
@@ -2857,12 +2857,12 @@ impl<'a> TreeBuilder<'a> {
                 origin = *p;
             }
         }
-        if random.next_float() < ground_probability {
-            if let Some(f) = self.reg.configured.get("minecraft:pale_moss_patch") {
-                let reg = self.reg;
-                let level = &mut *self.level;
-                f.place(level, reg, random, origin[0], origin[1] + 1, origin[2]);
-            }
+        if random.next_float() < ground_probability
+            && let Some(f) = self.reg.configured.get("minecraft:pale_moss_patch")
+        {
+            let reg = self.reg;
+            let level = &mut *self.level;
+            f.place(level, reg, random, origin[0], origin[1] + 1, origin[2]);
         }
         for pos in logs {
             if random.next_float() < trunk_probability {
@@ -3022,15 +3022,11 @@ impl<'a> TreeBuilder<'a> {
             return false;
         }
         let is_water = |p: Pos| data.blocks.name(self.block(p)) == "minecraft:water";
-        if is_water(pos)
+        !(is_water(pos)
             || is_water([pos[0] + 1, pos[1], pos[2]])
             || is_water([pos[0] - 1, pos[1], pos[2]])
             || is_water([pos[0], pos[1], pos[2] - 1])
-            || is_water([pos[0], pos[1], pos[2] + 1])
-        {
-            return false;
-        }
-        true
+            || is_water([pos[0], pos[1], pos[2] + 1]))
     }
 
     fn shelf_has_mushroom_at(&self, pos: Pos) -> bool {

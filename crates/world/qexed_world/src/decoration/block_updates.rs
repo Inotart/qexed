@@ -257,8 +257,7 @@ fn mossy_carpet_create_topper_with_side_chance(
     let above_prev = level.get_block(x, y + 1, z);
     let is_carpet_above = is_pale_moss_carpet(data, above_prev);
     let above_is_base_carpet = is_carpet_above && prop_bool(data, above_prev, "bottom");
-    let can_place =
-        if !above_is_base_carpet && (is_carpet_above || data.blocks.can_be_replaced(above_prev)) {
+    if !above_is_base_carpet && (is_carpet_above || data.blocks.can_be_replaced(above_prev)) {
             let default_carpet = data
                 .blocks
                 .default_state("minecraft:pale_moss_carpet")
@@ -278,8 +277,7 @@ fn mossy_carpet_create_topper_with_side_chance(
             }
         } else {
             air_state(data)
-        };
-    can_place
+        }
 }
 
 /// `MossyCarpetBlock.placeAt(level, pos, random, updateType)`.

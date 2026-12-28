@@ -93,7 +93,7 @@ pub const ENV_PROCESS_TIMEOUT: &str = "QEXED_PROCESS_TIMEOUT_MS";
 /// 默认世界种子。
 pub const DEFAULT_SEED: i64 = 12345;
 /// 默认维度。
-pub const DEFAULT_DIMENSION: &'static str = "minecraft:overworld";
+pub const DEFAULT_DIMENSION: &str = "minecraft:overworld";
 /// 世界种子环境变量。
 pub const ENV_SEED: &str = "QEXED_WORLD_SEED";
 /// 维度环境变量。

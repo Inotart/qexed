@@ -88,9 +88,8 @@ pub async fn fetch_qexed(
         .as_deref()
         .ok_or_else(|| LanguageError::AllSourcesFailed("server_url not configured".into()))?;
     let full = format!(
-        "{}{}",
-        base.trim_end_matches('/'),
-        format!("/api/v1/qexed/{commit}/{language}.json")
+        "{}/api/v1/qexed/{commit}/{language}.json",
+        base.trim_end_matches('/')
     );
     fetch(&full).await
 }

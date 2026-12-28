@@ -159,7 +159,7 @@ fn main() {
         .collect::<Vec<_>>()
         .join(",\n    ");
     out.push_str(&format!(
-        "pub static PROTOCOL_META: &[(u32, &'static str, &'static [&'static str])] = &[\n    {}\n];\n\n",
+        "pub static PROTOCOL_META: &[(u32, &str, &[&str])] = &[\n    {}\n];\n\n",
         meta
     ));
 
@@ -216,13 +216,13 @@ fn main() {
         ));
         by_protocol.push(format!("({}, &{})", protocol, array_name));
     }
-    out.push_str("\n");
+    out.push('\n');
     out.push_str(&format!(
-        "pub static PACKETS_BY_PROTOCOL: &[(u32, &'static [PacketEntry])] = &[\n    {},\n];\n\n",
+        "pub static PACKETS_BY_PROTOCOL: &[(u32, &[PacketEntry])] = &[\n    {},\n];\n\n",
         by_protocol.join(",\n    ")
     ));
     out.push_str(&format!(
-        "pub static PACKETS_BY_GROUP: &[(u32, Stage, Direction, &'static [PacketEntry])] = &[\n    {},\n];\n\n",
+        "pub static PACKETS_BY_GROUP: &[(u32, Stage, Direction, &[PacketEntry])] = &[\n    {},\n];\n\n",
         by_group.join(",\n    ")
     ));
     out.push_str(LOGIC);

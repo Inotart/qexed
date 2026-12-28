@@ -8,7 +8,8 @@
 //!   - 778：`key` clientbound 改为 `{salt: i64, server_name: String, public_key: ByteArray, should_authenticate: bool}`，
 //!     `key` serverbound 改为 `{client_key: ByteArray, signature: [u8; 32]}`；`setup_compression` 沿用 `threshold: VarInt`；
 //!     新增 `apply_options { options: u8 }` 与空包 `options_applied`；`login_finished` 尾再加 `options: u8`。
-//!   这些 776+ 布局是推导结论，**未经官方包格式抓包验证**。
+//!
+//! 这些 776+ 布局是推导结论，**未经官方包格式抓包验证**。
 
 use std::collections::HashMap;
 use std::sync::Arc;

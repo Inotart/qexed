@@ -181,7 +181,7 @@ fn placeholder(name: &str, module: &str, stage: &str, direction: &str) -> TokenS
 fn declared_probes(decl: &Declared, stage: &str, direction: &str) -> TokenStream {
     let module_ident = Ident::new(&decl.module, Span::call_site());
     let mut out = TokenStream::new();
-    for (version, _class_idx) in &decl.class_at {
+    for version in decl.class_at.keys() {
         let target = Ident::new(
             &format!(
                 "{}{}{}{}",

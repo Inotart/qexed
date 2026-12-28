@@ -457,25 +457,21 @@ pub fn validate_doc_hints(
 ) -> Vec<String> {
     let mut errors = Vec::new();
     // Select：字符串值做候选检查（文档站同时拿它渲染下拉框）。
-    if !select.is_empty() {
-        if let Some(s) = value.as_str() {
-            if !select.contains(&s) {
+    if !select.is_empty()
+        && let Some(s) = value.as_str()
+            && !select.contains(&s) {
                 errors.push(format!("expected one of {}", select.join(", ")));
             }
-        }
-    }
     // Min/Max：数值边界（含端点）。
     if let Some(n) = value.as_f64() {
-        if let Some(min) = min {
-            if n < min {
+        if let Some(min) = min
+            && n < min {
                 errors.push(format!("must be >= {min}"));
             }
-        }
-        if let Some(max) = max {
-            if n > max {
+        if let Some(max) = max
+            && n > max {
                 errors.push(format!("must be <= {max}"));
             }
-        }
     }
     errors
 }

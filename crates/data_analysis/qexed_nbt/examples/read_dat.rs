@@ -236,12 +236,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 // 检查是否为Gzip压缩
                 let mut buffer = [0u8; 2];
-                if let Ok(mut file) = std::fs::File::open(file_path) {
-                    if file.read_exact(&mut buffer).is_ok() {
+                if let Ok(mut file) = std::fs::File::open(file_path)
+                    && file.read_exact(&mut buffer).is_ok() {
                         let is_gzip = buffer == [0x1F, 0x8B];
                         qexed_log::stdout_line(&format!("  Gzip压缩: {}", if is_gzip { "是" } else { "否" }));
                     }
-                }
             }
 
             // 建议的调试步骤

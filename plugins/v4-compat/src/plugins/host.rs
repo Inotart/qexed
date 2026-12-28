@@ -2082,14 +2082,14 @@ fn economy_update_inner(
         .economy
         .lock()
         .expect("plugin economy state poisoned");
-    let Some(currency) = economy.normalize_existing_currency(&currency) else {
+    let Some(currency) = economy.normalize_existing_currency(currency) else {
         return i64::MIN;
     };
     let result = match update {
         EconomyUpdate::Balance => economy.balance(player, &currency),
-        EconomyUpdate::Set => economy.set_balance(&player, &currency, amount),
-        EconomyUpdate::Deposit => economy.deposit(&player, &currency, amount),
-        EconomyUpdate::Withdraw => match economy.withdraw(&player, &currency, amount) {
+        EconomyUpdate::Set => economy.set_balance(player, &currency, amount),
+        EconomyUpdate::Deposit => economy.deposit(player, &currency, amount),
+        EconomyUpdate::Withdraw => match economy.withdraw(player, &currency, amount) {
             Some(balance) => Some(balance),
             None => return i64::MIN + 1,
         },

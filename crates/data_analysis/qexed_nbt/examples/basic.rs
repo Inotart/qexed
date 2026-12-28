@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 4. 使用 serde_json 来观察序列化结果（仅用于调试，实际使用二进制格式）
     qexed_log::stdout_line("Compound as JSON (debug view):");
-    qexed_log::stdout_line(&format!("{}", serde_json::to_string_pretty(&compound)?));
+    qexed_log::stdout_line(&serde_json::to_string_pretty(&compound)?.to_string());
 
     // 5. 创建同质List
     let pos_list = Tag::new_list(

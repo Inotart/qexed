@@ -232,11 +232,10 @@ pub fn find_java_25() -> Result<PathBuf, ProbeError> {
             continue;
         }
         seen.push(candidate.clone());
-        if let Some(major) = java_major(&candidate) {
-            if major >= 25 {
+        if let Some(major) = java_major(&candidate)
+            && major >= 25 {
                 return Ok(candidate);
             }
-        }
     }
     Err(ProbeError::InvalidArgument(
         "headless vanilla client requires JDK >= 25 (set QEXED_JAVA_HOME)".into(),
@@ -416,11 +415,10 @@ pub fn official_mapped_versions() -> Vec<&'static str> {
         if !has_official_mappings(protocol) {
             continue;
         }
-        if let Ok(version) = crate::vanilla_oracle::vanilla_version_for_protocol(protocol) {
-            if !out.contains(&version) {
+        if let Ok(version) = crate::vanilla_oracle::vanilla_version_for_protocol(protocol)
+            && !out.contains(&version) {
                 out.push(version);
             }
-        }
     }
     out
 }
@@ -448,11 +446,10 @@ pub fn community_mapped_versions() -> Vec<&'static str> {
         if has_official_mappings(protocol) {
             continue;
         }
-        if let Ok(version) = crate::vanilla_oracle::vanilla_version_for_protocol(protocol) {
-            if !out.contains(&version) {
+        if let Ok(version) = crate::vanilla_oracle::vanilla_version_for_protocol(protocol)
+            && !out.contains(&version) {
                 out.push(version);
             }
-        }
     }
     out
 }

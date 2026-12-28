@@ -164,8 +164,7 @@ impl FlatSettings {
 /// `FlatLevelSource.buildTerrain` layer fill onto a chunk (`min_y + layer_index`).
 pub fn fill_flat_layers(chunk: &mut crate::chunk::Chunk, layers: &[u32]) {
     let count = (chunk.height as usize).min(layers.len());
-    for layer_index in 0..count {
-        let state = layers[layer_index];
+    for (layer_index, &state) in layers.iter().enumerate().take(count) {
         let y = chunk.min_y + layer_index as i32;
         for z in 0..16usize {
             for x in 0..16usize {

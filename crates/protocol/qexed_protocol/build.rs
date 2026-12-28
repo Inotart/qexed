@@ -19,11 +19,11 @@ const STAGES: &[&str] = &["handshake", "status", "login", "configuration", "play
 const DIRECTIONS: &[&str] = &["clientbound", "serverbound"];
 
 fn parse_version(s: &str) -> Option<(u32, u32, u32)> {
-    let t = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let t = s.trim().trim_start_matches(['v', 'V']);
     if t.is_empty() {
         return None;
     }
-    let mut parts = t.split(|c| c == '.' || c == '_');
+    let mut parts = t.split(['.', '_']);
     let a = parts.next()?.parse::<u32>().ok()?;
     let b = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);
     let c = parts.next().and_then(|p| p.parse::<u32>().ok()).unwrap_or(0);

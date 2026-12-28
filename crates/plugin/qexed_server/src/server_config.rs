@@ -319,11 +319,10 @@ fn resolve_string(
     if let Some(value) = env(env_name) {
         return value;
     }
-    if let Some(props) = props {
-        if let Some(value) = props.get(prop_name) {
+    if let Some(props) = props
+        && let Some(value) = props.get(prop_name) {
             return value.to_string();
         }
-    }
     default.to_string()
 }
 
@@ -346,12 +345,11 @@ fn resolve_bool(
         return parse_bool(&raw)
             .ok_or_else(|| format!("invalid {env_name} `{raw}` (expected true/false)"));
     }
-    if let Some(props) = props {
-        if let Some(raw) = props.get(prop_name) {
+    if let Some(props) = props
+        && let Some(raw) = props.get(prop_name) {
             return parse_bool(raw)
                 .ok_or_else(|| format!("invalid {prop_name} `{raw}` in server.properties"));
         }
-    }
     Ok(default)
 }
 
@@ -368,11 +366,10 @@ fn resolve_i32(
             .parse::<i32>()
             .map_err(|err| format!("invalid {env_name} `{raw}`: {err}"));
     }
-    if let Some(props) = props {
-        if let Some(value) = prop_i32(props, prop_name)? {
+    if let Some(props) = props
+        && let Some(value) = prop_i32(props, prop_name)? {
             return Ok(value);
         }
-    }
     Ok(default)
 }
 
@@ -389,14 +386,13 @@ fn resolve_u32(
             .parse::<u32>()
             .map_err(|err| format!("invalid {env_name} `{raw}`: {err}"));
     }
-    if let Some(props) = props {
-        if let Some(raw) = props.get(prop_name) {
+    if let Some(props) = props
+        && let Some(raw) = props.get(prop_name) {
             return raw
                 .trim()
                 .parse::<u32>()
                 .map_err(|err| format!("invalid {prop_name} `{raw}` in server.properties: {err}"));
         }
-    }
     Ok(default)
 }
 

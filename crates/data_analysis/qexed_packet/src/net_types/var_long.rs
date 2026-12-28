@@ -1,14 +1,10 @@
 #[derive(Debug, PartialEq, Clone)]
 // VarInt 结构体定义
+#[derive(Default)]
 pub struct VarLong(pub i64);
-impl Default for VarLong {
-    fn default() -> Self {
-        Self(Default::default())
-    }
-}
 impl std::fmt::Display for VarLong {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", &self.0)
+        write!(f, "{}", self.0)
     }
 }
 

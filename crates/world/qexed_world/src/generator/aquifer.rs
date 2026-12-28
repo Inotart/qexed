@@ -146,8 +146,8 @@ impl Aquifer {
 
         let mut aq = Self {
             barrier,
-            fluid_level_floodedness: fluid_level_floodedness,
-            fluid_level_spread: fluid_level_spread,
+            fluid_level_floodedness,
+            fluid_level_spread,
             lava,
             exclusion,
             surface_level,
@@ -184,7 +184,7 @@ impl Aquifer {
         let qx = quart_to_block(quart_from_block(block_x));
         let qz = quart_to_block(quart_from_block(block_z));
         *self.surface_level_cache.entry((qx, qz)).or_insert_with(|| {
-            math::floor_f(self.surface_level.sample_value(ctx, qx, 0, qz)) as i32
+            math::floor_f(self.surface_level.sample_value(ctx, qx, 0, qz))
         })
     }
 

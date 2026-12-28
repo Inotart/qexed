@@ -118,7 +118,7 @@ pub fn apply_biome_decoration(
 
 /// Helper to look up the feature index map for a step (unused externally).
 #[allow(dead_code)]
-pub fn step_index_map<'a>(dim: &'a DimensionFeatureData, step: usize) -> HashMap<&'a str, usize> {
+pub fn step_index_map(dim: &DimensionFeatureData, step: usize) -> HashMap<&str, usize> {
     let mut m = HashMap::new();
     if let Some(list) = dim.steps.get(step) {
         for (i, id) in list.iter().enumerate() {

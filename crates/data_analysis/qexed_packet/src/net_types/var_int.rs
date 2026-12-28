@@ -1,14 +1,10 @@
 #[derive(Debug, PartialEq, Clone)]
 // VarInt 结构体定义
+#[derive(Default)]
 pub struct VarInt(pub i32);
-impl Default for VarInt {
-    fn default() -> Self {
-        Self(Default::default())
-    }
-}
 impl std::fmt::Display for VarInt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", &self.0)
+        write!(f, "{}", self.0)
     }
 }
 

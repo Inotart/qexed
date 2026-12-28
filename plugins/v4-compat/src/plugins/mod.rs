@@ -561,22 +561,24 @@ fn topological_sort_plugins(
     for (i, plugin) in meta.iter().enumerate() {
         let mut add_edges = |deps: &[qexed_plugin_api::PluginDependency]| {
             for dep in deps {
-                if let Some(&from) = id_to_idx.get(dep.id.trim()) {
-                    if from != i && !adj[from].contains(&i) {
-                        adj[from].push(i);
-                        indegree[i] = indegree[i].saturating_add(1);
-                    }
+                if let Some(&from) = id_to_idx.get(dep.id.trim())
+                    && from != i
+                    && !adj[from].contains(&i)
+                {
+                    adj[from].push(i);
+                    indegree[i] = indegree[i].saturating_add(1);
                 }
             }
         };
         add_edges(&plugin.depends);
         add_edges(&plugin.optional_depends);
         for after_id in &plugin.load_after {
-            if let Some(&from) = id_to_idx.get(after_id.trim()) {
-                if from != i && !adj[from].contains(&i) {
-                    adj[from].push(i);
-                    indegree[i] = indegree[i].saturating_add(1);
-                }
+            if let Some(&from) = id_to_idx.get(after_id.trim())
+                && from != i
+                && !adj[from].contains(&i)
+            {
+                adj[from].push(i);
+                indegree[i] = indegree[i].saturating_add(1);
             }
         }
     }

@@ -781,10 +781,11 @@ pub fn can_survive(
                         ""
                     }
                 };
-                family(a) == family(name) && family(name) != ""
+                family(a) == family(name) && !family(name).is_empty()
             };
-            if attached_class == "KelpBlock" || attached_class == "KelpPlantBlock" {
-                if name.contains("kelp") {
+            if (attached_class == "KelpBlock" || attached_class == "KelpPlantBlock")
+                && name.contains("kelp")
+            {
                     // canAttachTo: !state.is(CANNOT_SUPPORT_KELP)
                     if tag("minecraft:cannot_support_kelp", attached) {
                         return false;
@@ -792,7 +793,6 @@ pub fn can_survive(
                     return attached_class == "KelpBlock"
                         || attached_class == "KelpPlantBlock"
                         || data.blocks.is_face_sturdy(attached, dir_up);
-                }
             }
             head_or_body || data.blocks.is_face_sturdy(attached, dir_up)
         }

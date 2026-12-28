@@ -187,7 +187,7 @@ fn compute_heightmaps(data: &VanillaData, chunk: &Chunk) -> HashMap<String, Tag>
     let per_long = 64 / bits;
     let mut out = HashMap::with_capacity(NAMES.len());
     for ((name, _), column_heights) in NAMES.into_iter().zip(values) {
-        let mut packed = Vec::with_capacity((256 + per_long as usize - 1) / per_long as usize);
+        let mut packed = Vec::with_capacity(256_usize.div_ceil(per_long as usize));
         for start in (0..256usize).step_by(per_long as usize) {
             let mut word = 0u64;
             for offset in 0..per_long as usize {
@@ -231,11 +231,11 @@ fn palette_string(entry: &Tag) -> Option<String> {
     // non-compound elements as `{"": tag}` (`wrapIfNeeded`). Unwrap first.
     let mut tag = entry;
     while let Tag::Compound(m) = tag {
-        if m.len() == 1 {
-            if let Some(inner) = m.get("") {
-                tag = inner;
-                continue;
-            }
+        if m.len() == 1
+            && let Some(inner) = m.get("")
+        {
+            tag = inner;
+            continue;
         }
         break;
     }

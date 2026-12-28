@@ -117,7 +117,7 @@ fn read_string(payload: &[u8], cursor: &mut usize) -> Result<String, Configurati
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, ConfigurationError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(ConfigurationError::InvalidData("odd hex length".into()));
     }
     (0..hex.len())
@@ -190,7 +190,7 @@ async fn read_frame<R: AsyncRead + Unpin>(
 fn parse_known_packs(payload: &[u8]) -> Result<Vec<(String, String, String)>, ConfigurationError> {
     let mut cursor = 0_usize;
     let count = read_varint(payload, &mut cursor)?;
-    if count < 0 || count > 64 {
+    if !(0..=64).contains(&count) {
         return Err(ConfigurationError::InvalidData("invalid known_packs count".into()));
     }
     let mut packs = Vec::with_capacity(count as usize);

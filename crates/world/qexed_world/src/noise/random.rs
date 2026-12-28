@@ -131,7 +131,7 @@ impl LegacyRandomSource {
             panic!("Bound must be positive");
         }
         if (bound & (bound - 1)) == 0 {
-            return ((bound as i64) * (self.next_bits(31) as i64) >> 31) as i32;
+            return (((bound as i64) * (self.next_bits(31) as i64)) >> 31) as i32;
         }
         loop {
             let sample = self.next_bits(31);
@@ -568,7 +568,7 @@ impl WorldgenRandom {
             panic!("Bound must be positive");
         }
         if (bound & (bound - 1)) == 0 {
-            return ((bound as i64) * (self.next(31) as i64) >> 31) as i32;
+            return (((bound as i64) * (self.next(31) as i64)) >> 31) as i32;
         }
         loop {
             let sample = self.next(31);

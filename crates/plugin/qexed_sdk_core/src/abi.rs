@@ -433,7 +433,7 @@ pub fn decode_entity_records_into(
     }
     out.clear();
     out.reserve(header.count as usize);
-    for chunk in payload.chunks_exact(EntityRecord::SIZE) {
+    for chunk in payload.as_chunks::<{ EntityRecord::SIZE }>().0 {
         out.push(EntityRecord::decode(chunk)?);
     }
     Ok(())
@@ -459,7 +459,7 @@ pub fn decode_entities_into(
     }
     out.clear();
     out.reserve(header.count as usize);
-    for chunk in payload.chunks_exact(EntityRecord::SIZE) {
+    for chunk in payload.as_chunks::<{ EntityRecord::SIZE }>().0 {
         out.push(EntityRecord::decode(chunk)?.to_state());
     }
     Ok(())
@@ -532,7 +532,7 @@ pub fn decode_blocks_into(bytes: &[u8], out: &mut Vec<BlockState>) -> Result<(),
     }
     out.clear();
     out.reserve(header.count as usize);
-    for chunk in payload.chunks_exact(BlockRecord::SIZE) {
+    for chunk in payload.as_chunks::<{ BlockRecord::SIZE }>().0 {
         out.push(BlockRecord::decode(chunk)?.to_state());
     }
     Ok(())

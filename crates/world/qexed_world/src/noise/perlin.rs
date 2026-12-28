@@ -62,7 +62,7 @@ pub trait Noise: Send + Sync + std::fmt::Debug {
                 let z = volume.block_z(iz) as f64 * xz_scale;
                 for iy in 0..volume.size_y {
                     let y = volume.block_y(iy) as f64 * y_scale;
-                    buffer[index] = buffer[index] + amplitude * self.get(x, y, z);
+                    buffer[index] += amplitude * self.get(x, y, z);
                     index += 1;
                 }
             }
@@ -111,7 +111,7 @@ impl PerlinNoise {
 
     #[inline]
     pub fn permute(&self, x: i32) -> i32 {
-        (self.perms[(x & 0xFF) as usize] & 0xFF) as i32
+        i32::from(self.perms[(x & 0xFF) as usize])
     }
 
     #[inline]
@@ -382,7 +382,7 @@ impl PerlinNoise {
                     d011xz + g011y * ry_m1,
                     d111xz + g111y * ry_m1,
                 );
-            *slot = *slot + value;
+            *slot += value;
         }
     }
 }

@@ -71,12 +71,11 @@ fn system_text(frames: &[(&'static str, Vec<u8>)]) -> String {
     for (name, payload) in frames {
         if *name == PACKET_SYSTEM_CHAT {
             let mut pos = 2;
-            if let Some(len) = read_varint(payload, &mut pos) {
-                if let Ok(text) = std::str::from_utf8(&payload[pos..pos + len as usize]) {
+            if let Some(len) = read_varint(payload, &mut pos)
+                && let Ok(text) = std::str::from_utf8(&payload[pos..pos + len as usize]) {
                     out.push_str(text);
                     out.push('\n');
                 }
-            }
         }
     }
     out

@@ -427,7 +427,7 @@ fn find_on_ground_y(
     let mut current_layer = 0;
     let mut current_block = level.get_block(x, y_start, z);
     let mut y = y_start;
-    while y >= level.min_y() + 1 {
+    while y > level.min_y() {
         let below = level.get_block(x, y - 1, z);
         if !is_empty(below)
             && is_empty(current_block)

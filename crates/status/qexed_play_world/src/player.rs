@@ -984,77 +984,68 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
     let Tag::Compound(root) = tag else {
         return false;
     };
-    if let Some(Tag::String(v)) = root.get("Dimension") {
-        if let Some(normalized) = crate::dimension::normalize(v) {
+    if let Some(Tag::String(v)) = root.get("Dimension")
+        && let Some(normalized) = crate::dimension::normalize(v) {
             session.dimension = normalized;
         }
-    }
-    if let Some(Tag::List(_, pos)) = root.get("Pos") {
-        if pos.len() >= 3 {
+    if let Some(Tag::List(_, pos)) = root.get("Pos")
+        && pos.len() >= 3 {
             let coord = |i: usize| match &pos[i] {
                 Tag::Double(v) => Some(*v),
                 Tag::Float(v) => Some(*v as f64),
                 Tag::Int(v) => Some(*v as f64),
                 _ => None,
             };
-            if let (Some(x), Some(y), Some(z)) = (coord(0), coord(1), coord(2)) {
-                if x.is_finite() && y.is_finite() && z.is_finite() {
+            if let (Some(x), Some(y), Some(z)) = (coord(0), coord(1), coord(2))
+                && x.is_finite() && y.is_finite() && z.is_finite() {
                     session.position = (x, y, z);
                 }
-            }
         }
-    }
     if let Some(Tag::Float(v)) = root.get("Yaw") {
         session.yaw = *v;
     }
     if let Some(Tag::Float(v)) = root.get("Pitch") {
         session.pitch = *v;
     }
-    if let Some(Tag::Int(v)) = root.get("GameMode") {
-        if let Some(mode) = GameMode::from_id(*v) {
+    if let Some(Tag::Int(v)) = root.get("GameMode")
+        && let Some(mode) = GameMode::from_id(*v) {
             session.game_mode = mode;
         }
-    }
     if let Some(Tag::Int(v)) = root.get("Selected") {
         session.inventory.selected = (*v).clamp(0, HOTBAR_SIZE as i32 - 1) as u8;
     }
-    if let Some(Tag::Float(v)) = root.get("MaxHealth") {
-        if v.is_finite() && *v >= 1.0 {
+    if let Some(Tag::Float(v)) = root.get("MaxHealth")
+        && v.is_finite() && *v >= 1.0 {
             session.survival.max_health = *v;
         }
-    }
-    if let Some(Tag::Float(v)) = root.get("AttackDamage") {
-        if v.is_finite() && *v >= 0.0 {
+    if let Some(Tag::Float(v)) = root.get("AttackDamage")
+        && v.is_finite() && *v >= 0.0 {
             session.attack_damage = *v;
         }
-    }
     if let Some(Tag::Compound(map)) = root.get("QexedPdc") {
         let mut meta = BTreeMap::new();
         for (key, value) in map.iter() {
-            if let Tag::String(json) = value {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json.as_ref()) {
+            if let Tag::String(json) = value
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json.as_ref()) {
                     meta.insert(key.clone(), parsed);
                 }
-            }
         }
         session.meta = meta;
     }
-    if let Some(Tag::Float(v)) = root.get("Health") {
-        if v.is_finite() {
+    if let Some(Tag::Float(v)) = root.get("Health")
+        && v.is_finite() {
             session.survival.health = v.clamp(0.0, session.survival.max_health);
             if session.survival.health <= 0.0 {
                 session.survival.reset();
             }
         }
-    }
     if let Some(Tag::Int(v)) = root.get("Food") {
         session.survival.food = (*v).clamp(0, MAX_FOOD);
     }
-    if let Some(Tag::Float(v)) = root.get("Saturation") {
-        if v.is_finite() {
+    if let Some(Tag::Float(v)) = root.get("Saturation")
+        && v.is_finite() {
             session.survival.saturation = v.clamp(0.0, MAX_SATURATION);
         }
-    }
     if let Some(Tag::Float(v)) = root.get("XpProgress") {
         session.xp_progress = v.clamp(0.0, 1.0);
     }

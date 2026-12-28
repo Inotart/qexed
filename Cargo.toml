@@ -19,6 +19,23 @@ members = [
 # （qexed_plugin_sdk / qexed_plugin_api 为 MIT，其余插件按该仓库默认 MITNC 1.1）。
 [workspace.lints.clippy]
 disallowed_macros = "deny"
+# 以下为结构性/风格类 lint 的显式豁免（CI 以 `clippy -- -D warnings` 拦截其余所有警告）：
+# - too_many_arguments / type_complexity / large_enum_variant：协议/世界模拟 API 的既有签名与线格式枚举，
+#   拆分别名或 boxing 会引入无意义的 API/布局 churn。
+# - multiple_bound_locations：serde 等 trait 实现的固定写法。
+# - neg_cmp_op_on_partial_ord：浮点比较需保持与 vanilla 一致的 NaN 语义，禁止改写成 `>=`/`<=`。
+# - if_same_then_else / only_used_in_recursion / assertions_on_constants：用于 vanilla 数值对齐、
+#   递归辅助签名与测试不变量断言。
+too_many_arguments = "allow"
+type_complexity = "allow"
+large_enum_variant = "allow"
+multiple_bound_locations = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+if_same_then_else = "allow"
+only_used_in_recursion = "allow"
+assertions_on_constants = "allow"
+# 数值/世界生成内核常同时索引多个并行数组，索引循环比 zip/iterator 更贴近 vanilla 指令逐条对应。
+needless_range_loop = "allow"
 
 [workspace.package]
 version = "0.0.1"
@@ -83,7 +100,6 @@ flate2 = "1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
 tokio-stream = "0.1"
-async-stream = "0.3"
 log = "0.4"
 chrono = "0.4"
 colored = "2"

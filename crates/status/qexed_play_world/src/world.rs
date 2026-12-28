@@ -501,8 +501,8 @@ impl PlayWorld {
             );
             let local_x = cx.rem_euclid(32);
             let local_z = cz.rem_euclid(32);
-            if let Ok(Some(bytes)) = qexed_world::region::read_chunk(&region, local_x, local_z) {
-                if let Ok(data) = ChunkData::from_nbt(&bytes, self.registry) {
+            if let Ok(Some(bytes)) = qexed_world::region::read_chunk(&region, local_x, local_z)
+                && let Ok(data) = ChunkData::from_nbt(&bytes, self.registry) {
                     let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
                     guard
                         .entry(dimension.clone())
@@ -511,7 +511,6 @@ impl PlayWorld {
                         .or_insert(data);
                     return Ok(());
                 }
-            }
         }
         // 自定义维度为插件通过 `world_set_blocks` 自建的纯 void 场馆：不调用区块引擎，
         // 避免回退 Overworld 地形生成（地下深板岩洞/临时生成区块超时）。
@@ -1299,12 +1298,11 @@ impl PlayWorld {
         frames.extend(self.join_tail_frames(&snap, spawn_y));
         // 客户端 respawn 会清空实体表，因此入服/切维度/重生均补发当前维度已有实体。
         frames.extend(self.entity_spawn_frames_in(&snap.dimension));
-        if emit_join && external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if emit_join && external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let actions = external_bridge::dispatch(ExternalEvent::PlayerJoin { player });
                 frames.extend(self.apply_external_actions(uuid, actions));
             }
-        }
         frames
     }
 
@@ -1532,18 +1530,17 @@ impl PlayWorld {
             out.push((PACKET_FORGET_LEVEL_CHUNK, forget_level_chunk_payload(x, z)));
             session.sent.remove(&(x, z));
             let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(map) = chunks.get_mut(&dimension) {
-                if map.get(&(x, z)).is_some_and(|data| !data.dirty) {
+            if let Some(map) = chunks.get_mut(&dimension)
+                && map.get(&(x, z)).is_some_and(|data| !data.dirty) {
                     map.remove(&(x, z));
                 }
-            }
         }
 
         // 防止区块缓存无限增长：超限时淘汰该维度离当前中心最远的非已发送区块。
         {
             let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(map) = chunks.get_mut(&dimension) {
-                if map.len() > MAX_DIRTY_CHUNKS {
+            if let Some(map) = chunks.get_mut(&dimension)
+                && map.len() > MAX_DIRTY_CHUNKS {
                     let mut keys: Vec<(i32, i32)> = map.keys().copied().collect();
                     keys.sort_by_key(|&(x, z)| {
                         std::cmp::Reverse((x - cx).abs().max((z - cz).abs()))
@@ -1554,7 +1551,6 @@ impl PlayWorld {
                         }
                     }
                 }
-            }
         }
 
         out.push((
@@ -1657,13 +1653,12 @@ impl PlayWorld {
     pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
         let mut frames = self.poll_ready_for(uuid);
         frames.extend(self.tick_furnaces_for(tick));
-        if let Ok(mut map) = self.broadcasts.lock() {
-            if let Some(queue) = map.get_mut(uuid) {
+        if let Ok(mut map) = self.broadcasts.lock()
+            && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
                     frames.extend(batch);
                 }
             }
-        }
         let mut broadcast_batch: ReplyFrames = Vec::new();
         let mut break_outcomes: Vec<BreakOutcome> = Vec::new();
         let mut death_event: Option<ExternalEvent> = None;
@@ -1682,23 +1677,23 @@ impl PlayWorld {
                 let (sync, death) = self.prepare_survival_sync(uuid, session);
                 frames.extend(sync);
                 death_event = death;
-                if !session.survival.dead {
-                    if let Some(dig) = session.pending_dig {
-                        if dig.can_finish(Instant::now()) {
+                if !session.survival.dead
+                    && let Some(dig) = session.pending_dig
+                        && dig.can_finish(Instant::now()) {
                             session.pending_dig = None;
                             if self.player_can_break(
                                 &dimension,
                                 dig.position.0,
                                 dig.position.1,
                                 dig.position.2,
-                            ) {
-                                if let Some(current) = self.get_block_in(
+                            )
+                                && let Some(current) = self.get_block_in(
                                     &dimension,
                                     dig.position.0,
                                     dig.position.1,
                                     dig.position.2,
-                                ) {
-                                    if current != AIR_STATE_ID as u32 && current == dig.state_id {
+                                )
+                                    && current != AIR_STATE_ID as u32 && current == dig.state_id {
                                         let before = frames.len();
                                         break_outcomes.push(self.apply_break(
                                             uuid,
@@ -1711,17 +1706,12 @@ impl PlayWorld {
                                         ));
                                         broadcast_batch.extend(frames[before..].iter().cloned());
                                     }
-                                }
-                            }
                         }
-                    }
-                }
             }
-            if let Some(save) = &self.save_dir {
-                if tick % 100 == 0 {
+            if let Some(save) = &self.save_dir
+                && tick.is_multiple_of(100) {
                     let _ = save_player_data(save, uuid, self.registry, session);
                 }
-            }
         }
         // 在释放 players 锁后再派发外部事件，避免跨进程阻塞与锁顺序风险。
         for outcome in break_outcomes {
@@ -1736,19 +1726,18 @@ impl PlayWorld {
         self.broadcast_except_in(uuid, block_dimension.as_deref(), &block_only);
 
         // 时间同步：每 25 tick（约 1s）发送一次包含 overworld clock 的 set_time（20 tick/s）。
-        if tick > 0 && tick % 25 == 0 {
+        if tick > 0 && tick.is_multiple_of(25) {
             let time = self.world_time.fetch_add(20, Ordering::Relaxed) + 20;
             frames.push((
                 PACKET_SET_TIME,
                 set_time_payload(time, Some((0, time, 0.0, 1.0))),
             ));
         }
-        if external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let actions = external_bridge::dispatch(ExternalEvent::PlayerTick { tick, player });
                 frames.extend(self.apply_external_actions(uuid, actions));
             }
-        }
         frames
     }
 
@@ -1894,13 +1883,12 @@ impl PlayWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(target);
-        if online {
-            if let Ok(mut map) = self.broadcasts.lock() {
+        if online
+            && let Ok(mut map) = self.broadcasts.lock() {
                 map.entry(*target)
                     .or_default()
                     .push_back(frames.to_vec());
             }
-        }
     }
 
     /// 把 `custom_payload` 帧投递给指定 `viewer`（UUID 字符串）；未解析成功时退化为广播。
@@ -1996,12 +1984,11 @@ impl PlayWorld {
         event: Option<ExternalEvent>,
         out: &mut ReplyFrames,
     ) {
-        if let Some(event) = event {
-            if external_bridge::has_sink() {
+        if let Some(event) = event
+            && external_bridge::has_sink() {
                 let actions = external_bridge::dispatch(event);
                 out.extend(self.apply_external_actions(uuid, actions));
             }
-        }
     }
 
     /// 从已持有的 `PlayerSession` 构造外部玩家快照（避免重入 `players` 锁）。
@@ -2336,16 +2323,14 @@ impl PlayWorld {
                 on_ground,
             };
             session.position = (x, y, z);
-            if let Some(yaw) = yaw {
-                if yaw.is_finite() {
+            if let Some(yaw) = yaw
+                && yaw.is_finite() {
                     session.yaw = yaw;
                 }
-            }
-            if let Some(pitch) = pitch {
-                if pitch.is_finite() {
+            if let Some(pitch) = pitch
+                && pitch.is_finite() {
                     session.pitch = pitch;
                 }
-            }
             if session.game_mode.is_survival_like() && !session.survival.dead {
                 if let Some(damage) = session.survival.on_move(y, on_ground) {
                     session.survival.damage(damage);
@@ -2449,11 +2434,10 @@ impl PlayWorld {
 
     /// `ServerboundMovePlayerPacket$StatusOnly`：flags 字节。
     fn handle_move_status_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
-        if let Some(&flags) = payload.first() {
-            if let Ok(mut ground) = self.on_ground.lock() {
+        if let Some(&flags) = payload.first()
+            && let Ok(mut ground) = self.on_ground.lock() {
                 ground.insert(*uuid, flags & 0x01 != 0);
             }
-        }
         Vec::new()
     }
 
@@ -2509,8 +2493,8 @@ impl PlayWorld {
                 // START_DESTROY_BLOCK
                 0 => {
                     if session.game_mode.is_survival_like() && !session.survival.dead {
-                        if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
-                            if prev != AIR_STATE_ID as u32 {
+                        if let Some(prev) = self.get_block_in(&dimension, x, y, z)
+                            && prev != AIR_STATE_ID as u32 {
                                 let name = self
                                     .registry
                                     .block_state_name(prev)
@@ -2544,14 +2528,13 @@ impl PlayWorld {
                                     session.pending_dig = None;
                                 }
                             }
-                        }
                         out.push((
                             PACKET_BLOCK_CHANGED_ACK,
                             block_changed_ack_payload(sequence),
                         ));
                     } else if session.game_mode.is_creative() {
-                        if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
-                            if prev != AIR_STATE_ID as u32
+                        if let Some(prev) = self.get_block_in(&dimension, x, y, z)
+                            && prev != AIR_STATE_ID as u32
                                 && self
                                     .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
                                     .is_some()
@@ -2566,7 +2549,6 @@ impl PlayWorld {
                                     block_break_events.push(event);
                                 }
                             }
-                        }
                         out.push((
                             PACKET_BLOCK_CHANGED_ACK,
                             block_changed_ack_payload(sequence),
@@ -2596,8 +2578,8 @@ impl PlayWorld {
                 // STOP_DESTROY_BLOCK
                 3 => {
                     if session.game_mode.is_creative() {
-                        if let Some(prev) = self.get_block_in(&dimension, x, y, z) {
-                            if prev != AIR_STATE_ID as u32
+                        if let Some(prev) = self.get_block_in(&dimension, x, y, z)
+                            && prev != AIR_STATE_ID as u32
                                 && self
                                     .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
                                     .is_some()
@@ -2612,26 +2594,22 @@ impl PlayWorld {
                                     block_break_events.push(event);
                                 }
                             }
-                        }
                         out.push((
                             PACKET_BLOCK_CHANGED_ACK,
                             block_changed_ack_payload(sequence),
                         ));
                     } else if session.game_mode.is_survival_like() && !session.survival.dead {
                         let pending = session.pending_dig.take();
-                        if let Some(dig) = pending {
-                            if dig.position == (x, y, z) && dig.can_finish(now) {
-                                if let Some(current) = self.get_block_in(&dimension, x, y, z) {
-                                    if current != AIR_STATE_ID as u32 && current == dig.state_id {
+                        if let Some(dig) = pending
+                            && dig.position == (x, y, z) && dig.can_finish(now)
+                                && let Some(current) = self.get_block_in(&dimension, x, y, z)
+                                    && current != AIR_STATE_ID as u32 && current == dig.state_id {
                                         let before = out.len();
                                         break_outcome = Some(self.apply_break(
                                             uuid, session, x, y, z, current, &mut out,
                                         ));
                                         block_broadcast.extend(out[before..].iter().cloned());
                                     }
-                                }
-                            }
-                        }
                         out.push((
                             PACKET_BLOCK_CHANGED_ACK,
                             block_changed_ack_payload(sequence),
@@ -2682,8 +2660,8 @@ impl PlayWorld {
             });
             let required = required_dig_duration(hardness, speed);
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(session) = players.get_mut(uuid) {
-                if session.game_mode.is_survival_like()
+            if let Some(session) = players.get_mut(uuid)
+                && session.game_mode.is_survival_like()
                     && !session.survival.dead
                     && self.get_block_in(&dimension, x, y, z) == Some(prev_state)
                 {
@@ -2701,7 +2679,6 @@ impl PlayWorld {
                         &mut break_outcome,
                     );
                 }
-            }
         }
         self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
         self.dispatch_block_break_events(uuid, block_break_events, &mut out);
@@ -2745,8 +2722,8 @@ impl PlayWorld {
         let (tx, ty, tz) = (x + dx, y + dy, z + dz);
 
         // 先派发 UseItemOn：插件返回动作时取消原版放置（对齐 v4 方块交互）。
-        if external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let dimension = player.dimension.clone();
                 let state = self
                     .get_block_in(&dimension, x, y, z)
@@ -2775,7 +2752,6 @@ impl PlayWorld {
                     return out;
                 }
             }
-        }
 
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
@@ -2810,8 +2786,8 @@ impl PlayWorld {
                     .item(stack.item)
                     .and_then(|info| u32::try_from(info.block_state_id).ok())
             };
-            if let Some(state_id) = state_id {
-                if self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
+            if let Some(state_id) = state_id
+                && self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
                     && self
                         .set_block_in(&dimension, tx, ty, tz, state_id)
                         .is_some()
@@ -2836,7 +2812,6 @@ impl PlayWorld {
                         ));
                     }
                 }
-            }
         }
         out.push((
             PACKET_BLOCK_CHANGED_ACK,
@@ -2844,8 +2819,8 @@ impl PlayWorld {
         ));
         drop(players);
         self.broadcast_except_in(uuid, Some(&dimension), &block_broadcast);
-        if !block_broadcast.is_empty() && external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if !block_broadcast.is_empty() && external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let state = self
                     .get_block_in(&dimension, tx, ty, tz)
                     .unwrap_or(u32::from(AIR_STATE_ID));
@@ -2864,7 +2839,6 @@ impl PlayWorld {
                 });
                 out.extend(self.apply_external_actions(uuid, actions));
             }
-        }
         out
     }
 
@@ -2932,8 +2906,8 @@ impl PlayWorld {
         }
         let mut out = Self::inventory_frames(&session.inventory);
         drop(players);
-        if external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let actions = external_bridge::dispatch(ExternalEvent::ContainerClick {
                     player,
                     slot,
@@ -2941,7 +2915,6 @@ impl PlayWorld {
                 });
                 out.extend(self.apply_external_actions(uuid, actions));
             }
-        }
         out
     }
 
@@ -2998,7 +2971,7 @@ impl PlayWorld {
                 ),
                 _ => {}
             }
-            return vec![
+            vec![
                 (
                     PACKET_CONTAINER_SET_CONTENT,
                     crafting::inventory_crafting_content_payload(grid, &session.inventory),
@@ -3007,7 +2980,7 @@ impl PlayWorld {
                     PACKET_SET_CURSOR_ITEM,
                     set_cursor_item_payload(&session.inventory.cursor),
                 ),
-            ];
+            ]
         }
     }
 
@@ -3052,7 +3025,7 @@ impl PlayWorld {
                     }
                 }
             }
-            return vec![
+            vec![
                 (
                     PACKET_CONTAINER_SET_CONTENT,
                     table_crafting_content_payload(grid, &session.inventory),
@@ -3061,7 +3034,7 @@ impl PlayWorld {
                     PACKET_SET_CURSOR_ITEM,
                     set_cursor_item_payload(&session.inventory.cursor),
                 ),
-            ];
+            ]
         }
     }
 
@@ -3189,14 +3162,13 @@ impl PlayWorld {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
         }
-        if external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let _ = external_bridge::dispatch(ExternalEvent::ContainerClose {
                     player,
                     window_id,
                 });
             }
-        }
         Vec::new()
     }
 
@@ -3216,14 +3188,12 @@ impl PlayWorld {
                     Self::system_msg(out, message);
                 }
                 let target = action.target.trim();
-                if let Some((host, port)) = target.rsplit_once(':') {
-                    if !host.is_empty() {
-                        if let Ok(port) = port.parse::<u16>() {
+                if let Some((host, port)) = target.rsplit_once(':')
+                    && !host.is_empty()
+                        && let Ok(port) = port.parse::<u16>() {
                             out.push((PACKET_TRANSFER, transfer_payload(host, port)));
                             return None;
                         }
-                    }
-                }
                 if commands::validate_server_name(target).is_ok() {
                     out.push((
                         PACKET_CUSTOM_PAYLOAD,
@@ -3545,7 +3515,7 @@ impl PlayWorld {
         }
         let line = format!("<{display}> {text}");
         let frame = (PACKET_SYSTEM_CHAT, system_chat_payload(&line, false));
-        self.broadcast_except(uuid, &[frame.clone()]);
+        self.broadcast_except(uuid, std::slice::from_ref(&frame));
         vec![frame]
     }
 
@@ -4052,9 +4022,9 @@ impl PlayWorld {
                         ));
                     }
                 } else {
-                    if yaw.is_some() || pitch.is_some() {
-                        if let Ok(mut players) = self.players.lock() {
-                            if let Some(session) = players.get_mut(uuid) {
+                    if (yaw.is_some() || pitch.is_some())
+                        && let Ok(mut players) = self.players.lock()
+                            && let Some(session) = players.get_mut(uuid) {
                                 if let Some(yaw) = yaw {
                                     session.yaw = yaw;
                                 }
@@ -4062,8 +4032,6 @@ impl PlayWorld {
                                     session.pitch = pitch;
                                 }
                             }
-                        }
-                    }
                     out.extend(self.teleport_for(uuid, x, y, z));
                 }
             }
@@ -4112,21 +4080,19 @@ impl PlayWorld {
                         stack.enchantments = enchantments;
                         stack.custom_model_data = custom_model_data;
                         stack.damage = damage;
-                        if let Ok(mut players) = self.players.lock() {
-                            if let Some(session) = players.get_mut(uuid) {
+                        if let Ok(mut players) = self.players.lock()
+                            && let Some(session) = players.get_mut(uuid) {
                                 session.inventory.add_stack(stack);
                                 out.extend(Self::inventory_frames(&session.inventory));
                             }
-                        }
                     }
             }
             ExternalAction::ResetInventory => {
-                if let Ok(mut players) = self.players.lock() {
-                    if let Some(session) = players.get_mut(uuid) {
+                if let Ok(mut players) = self.players.lock()
+                    && let Some(session) = players.get_mut(uuid) {
                         session.inventory.clear();
                         out.extend(Self::inventory_frames(&session.inventory));
                     }
-                }
             }
             ExternalAction::Velocity { x, y, z, additive } => {
                 let base = self
@@ -4142,16 +4108,14 @@ impl PlayWorld {
             }
             ExternalAction::DamagePlayer(amount) => {
                 let mut death_event = None;
-                if let Ok(mut players) = self.players.lock() {
-                    if let Some(session) = players.get_mut(uuid) {
-                        if session.survival.damage(amount) {
+                if let Ok(mut players) = self.players.lock()
+                    && let Some(session) = players.get_mut(uuid)
+                        && session.survival.damage(amount) {
                             Self::system_msg(out, &format!("{} died", session.username));
                             let (sync, death) = self.prepare_survival_sync(uuid, session);
                             out.extend(sync);
                             death_event = death;
                         }
-                    }
-                }
                 self.apply_death_event(uuid, death_event, out);
             }
             ExternalAction::SetTitle(text) => Self::title_frames(
@@ -4437,12 +4401,11 @@ impl PlayWorld {
                         entities
                             .values_mut()
                             .find(|record| record.entity_id == entity_id)
-                            .map(|record| {
+                            .and_then(|record| {
                                 record.health = (record.health - amount).max(0.0);
                                 (record.health <= 0.0)
                                     .then(|| (record.key.clone(), record.dimension.clone()))
                             })
-                            .flatten()
                     };
                     if let Some((key, dimension)) = dead {
                         let removed = {
@@ -4583,8 +4546,8 @@ impl PlayWorld {
     }
 
     fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
-        if external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
                 let actions = external_bridge::dispatch(ExternalEvent::Command {
                     player,
                     command: command.to_string(),
@@ -4593,7 +4556,6 @@ impl PlayWorld {
                     return self.apply_external_actions(uuid, actions);
                 }
             }
-        }
         let parsed = commands::parse(command);
         let mut out = ReplyFrames::new();
         match parsed {
@@ -6012,8 +5974,8 @@ message = "正在跳转"
         assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
         assert_eq!(world.get_block_in(dim, 8, -53, 8), Some(stone));
         // (9,-51,8) 仍受 no_plugin 保护，玩家与插件均不可写。
-        assert_eq!(world.player_can_break(dim, 9, -51, 8), false);
-        assert_eq!(world.plugin_can_write(dim, 9, -51, 8), false);
+        assert!(!world.player_can_break(dim, 9, -51, 8));
+        assert!(!world.plugin_can_write(dim, 9, -51, 8));
         external_bridge::clear_test_handler();
     }
 
@@ -6037,8 +5999,8 @@ message = "正在跳转"
 
         // 原版维度默认允许玩家破坏/放置（无区域保护）。
         assert_eq!(world.set_block_in(OVERWORLD, 8, -52, 8, stone), Some(air));
-        assert_eq!(world.player_can_break(OVERWORLD, 8, -52, 8), true);
-        assert_eq!(world.player_can_place(OVERWORLD, 8, -51, 8), true);
+        assert!(world.player_can_break(OVERWORLD, 8, -52, 8));
+        assert!(world.player_can_place(OVERWORLD, 8, -51, 8));
         let frames = world.handle_inbound_for(&alice, &player_action(0, (8, -52, 8), 1));
         assert_eq!(world.get_block_in(OVERWORLD, 8, -52, 8), Some(air));
         assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);

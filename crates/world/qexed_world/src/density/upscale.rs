@@ -376,7 +376,7 @@ impl Upscaler {
                 };
                 let start = v.index_unchecked(x,0,z);
                 let mut first = at(base);
-                for (y, group) in out[start..start+v.stride_z()].chunks_exact_mut(8).enumerate() {
+                for (y, group) in out[start..start+v.stride_z()].as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let next = at(base + y + 1);
                     let step = (next-first)*0.125;
                     for (k, value) in group.iter_mut().enumerate() {

@@ -292,7 +292,7 @@ impl PluginManifest {
             && self
                 .entry
                 .as_deref()
-                .map_or(true, |entry| entry.trim().is_empty())
+                .is_none_or(|entry| entry.trim().is_empty())
         {
             return Err(KernelError::InvalidManifest(format!(
                 "process plugin `{}` requires non-empty `entry` command",

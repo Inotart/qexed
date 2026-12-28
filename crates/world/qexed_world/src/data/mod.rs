@@ -169,10 +169,9 @@ impl VanillaData {
             .registries
             .get_mut("noise_settings")
             .and_then(|m| m.get_mut(&id))
+            && let Some(obj) = raw.as_object_mut()
         {
-            if let Some(obj) = raw.as_object_mut() {
-                obj.insert("sea_level".into(), Value::from(level));
-            }
+            obj.insert("sea_level".into(), Value::from(level));
         }
     }
 }

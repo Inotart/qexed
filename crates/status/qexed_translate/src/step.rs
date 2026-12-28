@@ -16,6 +16,7 @@ use crate::packet::TranslatedPacket;
 /// [`TranslationContext::mappings`](crate::context::TranslationContext::mappings)
 /// 读写有状态映射，不能在跳内持有跨连接状态。
 pub trait ProtocolStep: Send + Sync {
+    #[allow(clippy::wrong_self_convention)]
     fn from_version(&self) -> i32;
     fn to_version(&self) -> i32;
 

@@ -461,10 +461,10 @@ pub fn fill_chunk(
                             }
                             carved_top_block = false;
                         }
-                        if let Some(state) = block {
-                            if state != air {
-                                chunk.set_block(x, block_y, z, state);
-                            }
+                        if let Some(state) = block
+                            && state != air
+                        {
+                            chunk.set_block(x, block_y, z, state);
                         }
                     }
                 }

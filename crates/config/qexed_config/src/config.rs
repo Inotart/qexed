@@ -45,7 +45,7 @@ fn create_file_secret(
     path: &std::path::Path,
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
-    return qexed_toml::create_file(path, config, true);
+    qexed_toml::create_file(path, config, true)
 }
 
 fn load_file(path: &std::path::Path) -> Result<toml_edit::DocumentMut, qexed_toml::TomlError> {
@@ -59,7 +59,7 @@ fn load_file(path: &std::path::Path) -> Result<toml_edit::DocumentMut, qexed_tom
 fn load_file_secret(
     path: &std::path::Path,
 ) -> Result<toml_edit::DocumentMut, qexed_toml::TomlError> {
-    return qexed_toml::load_file(path, true);
+    qexed_toml::load_file(path, true)
 }
 
 fn save_file(
@@ -77,7 +77,7 @@ fn save_file_secret(
     path: &std::path::Path,
     config: &toml_edit::DocumentMut,
 ) -> Result<(), qexed_toml::TomlError> {
-    return qexed_toml::save_file(path, config, true);
+    qexed_toml::save_file(path, config, true)
 }
 
 /// 原子写入：先写同目录临时文件，再 rename 覆盖目标。
@@ -87,11 +87,10 @@ fn atomic_write(
     doc: &toml_edit::DocumentMut,
     write: impl Fn(&std::path::Path, &toml_edit::DocumentMut) -> Result<(), qexed_toml::TomlError>,
 ) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(ConfigError::from)?;
         }
-    }
 
     let name = path
         .file_name()
@@ -153,7 +152,7 @@ pub trait Config: Serialize + for<'de> Deserialize<'de> + Default + Sized {
         if !qexed_toml::has_file(&path)? {
             Self::create_file_at(base, None)?;
         }
-        Ok(Self::load_file_at(base, save)?)
+        Self::load_file_at(base, save)
     }
 
     fn create_file(config: Option<&Self>) -> Result<(), ConfigError> {
@@ -192,13 +191,13 @@ pub trait Config: Serialize + for<'de> Deserialize<'de> + Default + Sized {
 
             // ① 先 secret
             if !secret_doc.as_table().is_empty() {
-                atomic_write(&secret_path, &secret_doc, |p, d| create_file_secret(p, d))?;
+                atomic_write(&secret_path, &secret_doc, create_file_secret)?;
             } else if qexed_toml::has_file(&secret_path)? {
                 std::fs::remove_file(&secret_path).map_err(ConfigError::from)?;
             }
 
             // ② 后主文件
-            atomic_write(&path, &main_doc, |p, d| create_file(p, d))?;
+            atomic_write(&path, &main_doc, create_file)?;
         }
 
         #[cfg(not(feature = "secrets"))]
@@ -268,13 +267,13 @@ pub trait Config: Serialize + for<'de> Deserialize<'de> + Default + Sized {
 
             // ① 先 secret
             if !secret_doc.as_table().is_empty() {
-                atomic_write(&secret_path, &secret_doc, |p, d| save_file_secret(p, d))?;
+                atomic_write(&secret_path, &secret_doc, save_file_secret)?;
             } else if qexed_toml::has_file(&secret_path)? {
                 std::fs::remove_file(&secret_path).map_err(ConfigError::from)?;
             }
 
             // ② 后主文件
-            atomic_write(&path, &main_doc, |p, d| save_file(p, d))?;
+            atomic_write(&path, &main_doc, save_file)?;
         }
 
         #[cfg(not(feature = "secrets"))]

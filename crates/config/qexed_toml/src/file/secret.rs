@@ -106,7 +106,7 @@ pub fn save_file(
 ) -> Result<(), TomlError> {
     if !has_file(path)? {
         // 不存在和新建没区别，我偷个懒咋地
-        return create_file(path, config, secret);
+        create_file(path, config, secret)
     } else {
         write_content(path, &config.to_string(), secret)?;
         // fs::write 会保留旧文件权限，这里显式收紧到机密权限。

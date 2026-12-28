@@ -409,10 +409,10 @@ async fn mongo_client(
     options.max_pool_size = Some(config.max_pool_size);
     options.min_pool_size = Some(config.min_pool_size);
     options.max_idle_time = config.max_idle_time;
-    if let Some(auth_source) = &config.auth_source {
-        if let Some(credential) = &mut options.credential {
-            credential.source = Some(auth_source.clone());
-        }
+    if let Some(auth_source) = &config.auth_source
+        && let Some(credential) = &mut options.credential
+    {
+        credential.source = Some(auth_source.clone());
     }
     Ok(mongodb::Client::with_options(options)?)
 }

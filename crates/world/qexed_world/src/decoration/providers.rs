@@ -461,7 +461,7 @@ impl HeightProvider {
             HeightProvider::BiasedToBottom { min, max, inner } => {
                 let a = min.resolve(min_y, height, sea_level);
                 let b = max.resolve(min_y, height, sea_level);
-                if b - a - inner + 1 <= 0 {
+                if b - a < *inner {
                     a
                 } else {
                     let limit = r.next_int_bound(b - a - inner + 1);
@@ -471,7 +471,7 @@ impl HeightProvider {
             HeightProvider::VeryBiasedToBottom { min, max, inner } => {
                 let a = min.resolve(min_y, height, sea_level);
                 let b = max.resolve(min_y, height, sea_level);
-                if b - a - inner + 1 <= 0 {
+                if b - a < *inner {
                     a
                 } else {
                     let upper = mth_next_int(r, a + inner, b);

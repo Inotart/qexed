@@ -12,7 +12,7 @@ pub use mongodb::MongoConfig;
 pub use mysql::MysqlConfig;
 pub use pika::{ConnectionMode, PikaConfig};
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 pub struct PluginStructuredStorage {
     #[serde(default)]
     pub engine: PluginStructuredStorageEngine,
@@ -20,16 +20,6 @@ pub struct PluginStructuredStorage {
     pub mysql: MysqlConfig,
     #[serde(default)]
     pub mongodb: MongoConfig,
-}
-
-impl Default for PluginStructuredStorage {
-    fn default() -> Self {
-        Self {
-            engine: PluginStructuredStorageEngine::default(),
-            mysql: MysqlConfig::default(),
-            mongodb: MongoConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]

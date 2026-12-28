@@ -115,13 +115,11 @@ fn expand(
 }
 
 fn attr_doc_text(attr: &syn::Attribute) -> String {
-    if let syn::Meta::NameValue(nv) = &attr.meta {
-        if let syn::Expr::Lit(lit) = &nv.value {
-            if let syn::Lit::Str(s) = &lit.lit {
+    if let syn::Meta::NameValue(nv) = &attr.meta
+        && let syn::Expr::Lit(lit) = &nv.value
+            && let syn::Lit::Str(s) = &lit.lit {
                 return s.value();
             }
-        }
-    }
     String::new()
 }
 
@@ -218,14 +216,13 @@ fn parse_args(tokens: proc_macro2::TokenStream) -> syn::Result<ConfigArgs> {
         )
     })?;
 
-    if let Some(ref root) = root {
-        if root.trim().is_empty() {
+    if let Some(ref root) = root
+        && root.trim().is_empty() {
             return Err(syn::Error::new(
                 proc_macro2::Span::call_site(),
                 "app_config: ROOT must not be empty",
             ));
         }
-    }
 
     Ok(ConfigArgs { root, path, name })
 }
@@ -265,15 +262,12 @@ fn serde_rename_of(field: &syn::Field) -> Option<String> {
             attr.parse_args_with(Punctuated::<syn::Meta, Token![,]>::parse_terminated)
         {
             for meta in nested {
-                if let syn::Meta::NameValue(nv) = meta {
-                    if nv.path.is_ident("rename") {
-                        if let syn::Expr::Lit(lit) = &nv.value {
-                            if let syn::Lit::Str(s) = &lit.lit {
+                if let syn::Meta::NameValue(nv) = meta
+                    && nv.path.is_ident("rename")
+                        && let syn::Expr::Lit(lit) = &nv.value
+                            && let syn::Lit::Str(s) = &lit.lit {
                                 return Some(s.value());
                             }
-                        }
-                    }
-                }
             }
         }
     }

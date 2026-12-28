@@ -267,13 +267,15 @@ async fn login_configuration_play_hooks_run_through_hand() {
     assert_eq!(profile.username, TEST_USERNAME);
     assert!(hooks.login_success.load(Ordering::SeqCst));
 
-    let config = hooks.config_outbound.lock().unwrap();
-    assert!(config.iter().any(|n| n == "minecraft:custom_payload"));
-    assert!(config.iter().any(|n| n == "minecraft:update_tags"));
-    assert_eq!(
-        config.iter().filter(|n| n.as_str() == "minecraft:registry_data").count(),
-        34
-    );
+    {
+        let config = hooks.config_outbound.lock().unwrap();
+        assert!(config.iter().any(|n| n == "minecraft:custom_payload"));
+        assert!(config.iter().any(|n| n == "minecraft:update_tags"));
+        assert_eq!(
+            config.iter().filter(|n| n.as_str() == "minecraft:registry_data").count(),
+            34
+        );
+    }
 
     assert!(hooks.play_entered.load(Ordering::SeqCst));
     assert_eq!(hooks.play_baseline_len.load(Ordering::SeqCst), 1);

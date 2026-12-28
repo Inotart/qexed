@@ -439,9 +439,8 @@ pub fn decode_login_disconnect(frame: &BytesMut, protocol: i32) -> String {
     let pkt: LoginDisconnectLayout1 = decode(frame);
     let json: serde_json::Value = serde_json::from_str(&pkt.reason)
         .unwrap_or_else(|err| panic!("protocol {protocol}: login_disconnect reason must be JSON: {err}"));
-    assert_eq!(
+    assert!(
         json["text"].is_string(),
-        true,
         "protocol {protocol}: login_disconnect reason must contain text"
     );
     json["text"].as_str().unwrap().to_string()
@@ -1965,7 +1964,7 @@ pub async fn complete_configuration_and_enter_play_legacy(client: &mut Client, p
 
     // 9) 连接保持：短窗口内无 disconnect 等额外帧。
     let quiet = tokio::time::timeout(Duration::from_millis(120), client.packets.read_packet()).await;
-    assert!(matches!(quiet, Err(_)), "protocol {protocol} Play 连接应保持且无 disconnect");
+    assert!(quiet.is_err(), "protocol {protocol} Play 连接应保持且无 disconnect");
 }
 
 /// 772 兼容入口。

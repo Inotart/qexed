@@ -14,11 +14,11 @@ const STAGES: &[&str] = &["handshake", "status", "login", "configuration", "play
 const DIRECTIONS: &[&str] = &["clientbound", "serverbound"];
 
 fn parse_version(s: &str) -> Option<(u32, u32, u32, usize)> {
-    let t = s.trim().trim_start_matches(|c| c == 'v' || c == 'V');
+    let t = s.trim().trim_start_matches(['v', 'V']);
     if t.is_empty() {
         return None;
     }
-    let mut parts = t.split(|c| c == '.' || c == '_');
+    let mut parts = t.split(['.', '_']);
     let a = parts.next()?.parse::<u32>().ok()?;
     let mut b = 0u32;
     let mut c = 0u32;
@@ -97,10 +97,7 @@ fn main() {
         patches.insert((a, b, c));
         minors.insert((a, b));
         let key = format!("{}.{}.{}", a, b, c);
-        match v2p.insert(key.clone(), p) {
-            Some(old) => assert_eq!(old, p, "conflicting protocol for {}", key),
-            None => {}
-        }
+        if let Some(old) = v2p.insert(key.clone(), p) { assert_eq!(old, p, "conflicting protocol for {}", key) }
     }
 
     let last = json.get("last-version").and_then(Value::as_str).expect("last-version");
@@ -165,10 +162,7 @@ fn main() {
                         (*direction).to_string(),
                         protocol,
                     );
-                    match protocol_ids.insert(pkey.clone(), id) {
-                        Some(old) => assert_eq!(old, id, "conflicting id for {:?}", pkey),
-                        None => {}
-                    }
+                    if let Some(old) = protocol_ids.insert(pkey.clone(), id) { assert_eq!(old, id, "conflicting id for {:?}", pkey) }
                     for v in &versions {
                         let key = (v.clone(), (*stage).to_string(), (*direction).to_string(), name.to_string());
                         if seen.insert(key.clone()) {

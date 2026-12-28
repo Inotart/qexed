@@ -500,11 +500,10 @@ fn expand_doc_value(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream>
                 match &meta {
                     syn::Meta::Path(p) if p.is_ident("skip") => skipped = true,
                     syn::Meta::NameValue(nv) if nv.path.is_ident("rename") => {
-                        if let syn::Expr::Lit(lit) = &nv.value {
-                            if let syn::Lit::Str(s) = &lit.lit {
+                        if let syn::Expr::Lit(lit) = &nv.value
+                            && let syn::Lit::Str(s) = &lit.lit {
                                 explicit_rename = Some(s.value());
                             }
-                        }
                     }
                     _ => {}
                 }
@@ -577,11 +576,10 @@ fn serde_container_attrs(attrs: &[syn::Attribute]) -> syn::Result<SerdeContainer
         for meta in nested {
             match &meta {
                 syn::Meta::NameValue(nv) if nv.path.is_ident("rename_all") => {
-                    if let syn::Expr::Lit(lit) = &nv.value {
-                        if let syn::Lit::Str(s) = &lit.lit {
+                    if let syn::Expr::Lit(lit) = &nv.value
+                        && let syn::Lit::Str(s) = &lit.lit {
                             out.rename_all = Some(s.value());
                         }
-                    }
                 }
                 syn::Meta::Path(p) if p.is_ident("default") => out.default = true,
                 _ => {}
@@ -628,11 +626,10 @@ fn serde_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<SerdeField> {
                 }
                 syn::Meta::NameValue(nv) => {
                     let value = |nv: &syn::MetaNameValue| -> Option<String> {
-                        if let syn::Expr::Lit(lit) = &nv.value {
-                            if let syn::Lit::Str(s) = &lit.lit {
+                        if let syn::Expr::Lit(lit) = &nv.value
+                            && let syn::Lit::Str(s) = &lit.lit {
                                 return Some(s.value());
                             }
-                        }
                         None
                     };
                     if nv.path.is_ident("rename") {
@@ -716,7 +713,7 @@ fn apply_case(ident: &str, rule: &str) -> Result<String, String> {
                 if ch.is_uppercase()
                     && i > 0
                     && (!chars[i - 1].is_uppercase()
-                        || chars.get(i + 1).map_or(false, |n| n.is_lowercase()))
+                        || chars.get(i + 1).is_some_and(|n| n.is_lowercase()))
                 {
                     out.push(cur.clone());
                     cur.clear();
@@ -1023,11 +1020,10 @@ fn attr_flag(block: &str, flag: &str) -> bool {
     while let Some(pos) = rest.find("<Attr") {
         let after = &rest[pos..];
         let Some(end) = after.find("/>") else { break };
-        if let Ok(Some(value)) = attr_value(&after[..end + 2], "name") {
-            if value == flag {
+        if let Ok(Some(value)) = attr_value(&after[..end + 2], "name")
+            && value == flag {
                 return true;
             }
-        }
         rest = &after[end..];
     }
     false

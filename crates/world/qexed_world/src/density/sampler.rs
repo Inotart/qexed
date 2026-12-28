@@ -805,7 +805,7 @@ impl BinarySampler {
         match self.op {
             BinaryOp::Add => {
                 for o in out.iter_mut() {
-                    *o = lc + *o;
+                    *o += lc;
                 }
             }
             BinaryOp::Sub => {
@@ -815,7 +815,7 @@ impl BinarySampler {
             }
             BinaryOp::Mul => {
                 for o in out.iter_mut() {
-                    *o = lc * *o;
+                    *o *= lc;
                 }
             }
             BinaryOp::Div => {
@@ -1201,7 +1201,7 @@ impl FinalDensityFused {
                 let mut first_b =
                     linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
                 let column = &mut out[start..start + size_y];
-                for (gy, group) in column.chunks_exact_mut(8).enumerate() {
+                for (gy, group) in column.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let next = base + gy + 1;
                     let next_m = linear_at(
                         main_cell, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
@@ -1249,6 +1249,7 @@ impl FinalDensityFused {
 }
 
 impl Sampler for FinalDensityFused {
+    #[allow(clippy::collapsible_if)]
     fn sample_volume(&self, ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         let n = volume.size();
         // Fully fused path: main upscale and noodle upscales all share the
@@ -1410,7 +1411,7 @@ impl NoodleFused {
                 let mut first_b =
                     linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
                 let column = &mut out[start..start + size_y];
-                for (gy, group) in column.chunks_exact_mut(8).enumerate() {
+                for (gy, group) in column.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let next = base + gy + 1;
                     let next_in = linear_at(
                         input, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
@@ -1583,6 +1584,7 @@ impl Sampler for IntervalSelectSampler {
                     buffers[i] = Some(b);
                 }
             }
+            #[allow(clippy::manual_memcpy)]
             for i in 0..n {
                 let idx = self.select(input[i]);
                 out[i] = buffers[idx].as_ref().unwrap()[i];
@@ -1855,7 +1857,7 @@ impl LinearLattice {
             cell.lc_valid = false;
         }
         let ix = ((x & 15) >> 2) as usize;
-        let iy = ((y - self.min_y) >> 3) as i32;
+        let iy = (y - self.min_y) >> 3;
         let iz = ((z & 15) >> 2) as usize;
         let ax = (x & 3) as f32 * 0.25;
         let az = (z & 3) as f32 * 0.25;
@@ -1932,7 +1934,7 @@ impl OreVeinDensity {
             return -1.0;
         }
         let toggle = self.toggle.sample_impl(ctx, x, y, z);
-        if toggle >= -0.4f32 && toggle < 0.4f32 {
+        if (-0.4f32..0.4f32).contains(&toggle) {
             return -1.0;
         }
         // The expression only depends on `toggle` and `y`, while the mask
@@ -1948,14 +1950,14 @@ impl OreVeinDensity {
         let t = c * 0.01f32;
         let r = t + (-0.2f32);
         let expr = (tv - 0.4f32) + r;
-        if !(expr >= 0.0f32 && expr < 1_000_000.0f32) {
+        if !(0.0f32..1_000_000.0f32).contains(&expr) {
             return -1.0;
         }
         let a = self.a.sample_impl(ctx, x, y, z);
         let b = self.b.sample_impl(ctx, x, y, z);
         let m = java_max_f(a.abs(), b.abs());
         let mask = 0.08f32 - m;
-        if mask >= 0.0f32 && mask < 1_000_000.0f32 {
+        if (0.0f32..1_000_000.0f32).contains(&mask) {
             self.positive
         } else {
             -1.0
@@ -2493,17 +2495,17 @@ impl<'a> CompileContext<'a> {
 
     /// The root positional random factory (`RandomState.random`).
     pub fn root_positional_factory(&self) -> PositionalRandomFactory {
-        self.random.clone()
+        self.random
     }
 
     /// `RandomState.getOrCreateRandomFactory(Identifier)`.
     pub fn get_or_create_random_factory(&mut self, name: &str) -> PositionalRandomFactory {
         if let Some(f) = self.random_factories.get(name) {
-            return f.clone();
+            return *f;
         }
         let mut r = self.random.from_hash_of(name);
         let f = r.fork_positional();
-        self.random_factories.insert(name.to_string(), f.clone());
+        self.random_factories.insert(name.to_string(), f);
         f
     }
 
@@ -2599,6 +2601,7 @@ impl<'a> CompileContext<'a> {
     /// Returns the compiled in-range branch and the integer Y band where
     /// `min <= y as f32 < max`. Outside the band the full function would
     /// return a non-positive constant, which callers treat as "no contribution".
+    #[allow(clippy::collapsible_if)]
     pub fn compile_y_range_choice(
         &mut self,
         df: &Arc<Df>,

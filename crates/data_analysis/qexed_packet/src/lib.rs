@@ -46,6 +46,6 @@ impl<'a> PacketWriter<'a> {
         Self { buf }
     }
     pub fn serialize<T: PacketCodec>(&mut self, value: &T) -> Result<(), PacketError> {
-        return value.serialize(self);
+        value.serialize(self)
     }
 }

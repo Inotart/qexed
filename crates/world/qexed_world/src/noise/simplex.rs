@@ -42,7 +42,7 @@ impl SimplexNoise {
 
     #[inline]
     fn permute(&self, x: i32) -> i32 {
-        (self.perms[(x & 0xFF) as usize] & 0xFF) as i32
+        i32::from(self.perms[(x & 0xFF) as usize])
     }
 
     fn corner_noise3d(index: i32, x: f64, y: f64, z: f64, base: f64) -> f64 {

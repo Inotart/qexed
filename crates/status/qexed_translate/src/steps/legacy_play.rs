@@ -311,7 +311,7 @@ fn write_packed_longs(out: &mut BytesMut, entries: &[u32], bits: u32) {
 fn expected_long_count(entries_len: usize, bits: u32) -> usize {
     // SimpleBitStorage.valuesPerLong = 64 / bits，long 数 = ceil(size / valuesPerLong)。
     let per_long = (64 / bits) as usize;
-    (entries_len + per_long - 1) / per_long
+    entries_len.div_ceil(per_long)
 }
 
 /// 读取 779 `PalettedContainer$Data`（bits + palette + packed longs，无长度前缀）。

@@ -6,7 +6,7 @@ const SENSITIVE_DISPLAY_VALUE: &str = "<stored in .secrets>";
 
 /// 合并机密字段的内容，合并原内容
 pub fn merge_secrets(raw: &DocumentMut, secret: &DocumentMut) -> Result<DocumentMut, TomlError> {
-    Ok(merge(raw, secret)?)
+    merge(raw, secret)
 }
 
 #[derive(Debug, Clone)]

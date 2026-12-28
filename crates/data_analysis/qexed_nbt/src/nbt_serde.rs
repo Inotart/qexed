@@ -473,7 +473,7 @@ impl<'de> Deserializer<'de> for NbtDeserializer<'de> {
             Tag::Long(v) => visitor.visit_i64(*v),
             Tag::Float(v) => visitor.visit_f32(*v),
             Tag::Double(v) => visitor.visit_f64(*v),
-            Tag::String(v) => visitor.visit_borrowed_str(&*v), // 修复：使用 &*v 而不是 v.as_str()
+            Tag::String(v) => visitor.visit_borrowed_str(v), // 修复：使用 &*v 而不是 v.as_str()
             Tag::ByteArray(v) => {
                 let u8_slice: Vec<u8> = v.iter().map(|&b| b as u8).collect();
                 visitor.visit_bytes(&u8_slice)
@@ -818,7 +818,7 @@ impl<'de> Deserializer<'de> for NbtDeserializer<'de> {
         V: Visitor<'de>,
     {
         match self.tag {
-            Tag::String(s) => visitor.visit_borrowed_str(&*s), // 修复：使用 &*s 而不是 s.as_str()
+            Tag::String(s) => visitor.visit_borrowed_str(s), // 修复：使用 &*s 而不是 s.as_str()
             _ => Err(NbtError::Deserialize(format!(
                 "无法将 {:?} 反序列化为字符串",
                 self.tag
@@ -1020,7 +1020,7 @@ impl<'de> Deserializer<'de> for NbtDeserializer<'de> {
         match self.tag {
             // Borrow the field name straight from the tag instead of allocating
             // a fresh String for every struct field.
-            Tag::String(s) => visitor.visit_borrowed_str(&**s),
+            Tag::String(s) => visitor.visit_borrowed_str(s),
             _ => self.deserialize_string(visitor),
         }
     }

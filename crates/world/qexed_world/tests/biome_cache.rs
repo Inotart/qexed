@@ -18,7 +18,7 @@ fn cached_quart_biomes_match_per_block_reference() {
         let parsed = ParsedDensityFunctions::load(&data).expect("density functions");
         let mut world = World::new(&data, &parsed, seed, "minecraft:normal", "minecraft:overworld")
             .expect("world");
-        let mut chunk = Chunk::new(&mut world.generator, cx, cz);
+        let mut chunk = Chunk::new(&world.generator, cx, cz);
         chunk.compute_biomes(&mut world.generator, &mut SamplerContext::new());
 
         let mut ctx = SamplerContext::new();

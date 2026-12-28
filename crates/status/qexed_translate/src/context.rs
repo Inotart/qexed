@@ -187,9 +187,7 @@ impl MappingData {
             identifier = mappings_generated::diff_entry(cur, next, registry, identifier)
                 .or_else(|| reverse_diff_entry(next, cur, registry, identifier))
                 .unwrap_or(identifier);
-            if mappings_generated::identifier_to_id(next, registry, identifier).is_none() {
-                return None;
-            }
+            mappings_generated::identifier_to_id(next, registry, identifier)?;
             cursor += step;
         }
 

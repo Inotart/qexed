@@ -1150,7 +1150,7 @@ impl RealClient {
                             reason: extract_disconnect_text(payload),
                         });
                     }
-                    let name = name.ok_or_else(|| ProbeError::UnexpectedPacket {
+                    let name = name.ok_or(ProbeError::UnexpectedPacket {
                         protocol,
                         stage: "play",
                         direction: "clientbound",
@@ -1168,8 +1168,8 @@ impl RealClient {
                         "minecraft:player_position" => {
                             validate_play_position(protocol, payload)?
                         }
-                        "minecraft:keep_alive" => {
-                            if self.options.send_play_keep_alive {
+                        "minecraft:keep_alive"
+                            if self.options.send_play_keep_alive => {
                                 let echo = encode_play_keep_alive_sb(protocol, payload)?;
                                 self.send_raw_packet(
                                     "minecraft:keep_alive",
@@ -1180,16 +1180,15 @@ impl RealClient {
                                 .await?;
                                 keep_alive_echo = true;
                             }
-                        }
                         _ => {}
                     }
                     play_packets.push(name);
                 }
             }
         }
-        if self.options.strict_play_sequence {
-            if let Some(expected) = expected_play_initial_frames(protocol) {
-                if play_packets.len() != expected {
+        if self.options.strict_play_sequence
+            && let Some(expected) = expected_play_initial_frames(protocol)
+                && play_packets.len() != expected {
                     return Err(ProbeError::invalid(
                         protocol,
                         format!(
@@ -1198,8 +1197,6 @@ impl RealClient {
                         ),
                     ));
                 }
-            }
-        }
         self.step(format!("play entered ({:?})", play_packets));
 
         let mut keep_alive_sent = keep_alive_echo;

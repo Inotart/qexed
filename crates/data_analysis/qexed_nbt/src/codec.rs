@@ -185,8 +185,10 @@ impl<'a, R: Read + ?Sized> Decoder<'a, R> {
                     self.read_bytes_into_buf(bytes)?;
                     v.extend(
                         self.buf[..bytes]
-                            .chunks_exact(4)
-                            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]])),
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| i32::from_be_bytes(*c)),
                     );
                     remaining -= n;
                 }
@@ -200,9 +202,13 @@ impl<'a, R: Read + ?Sized> Decoder<'a, R> {
                     let n = remaining.min(READ_CHUNK / 8);
                     let bytes = n * 8;
                     self.read_bytes_into_buf(bytes)?;
-                    v.extend(self.buf[..bytes].chunks_exact(8).map(|c| {
-                        i64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
-                    }));
+                    v.extend(
+                        self.buf[..bytes]
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| i64::from_be_bytes(*c)),
+                    );
                     remaining -= n;
                 }
                 Tag::LongArray(Arc::from(v))
@@ -244,11 +250,11 @@ impl<'a> Encoder<'a> {
 
     #[inline]
     fn flush_buf(&mut self) -> Result<(), NbtError> {
-        if let Some(w) = self.w.as_deref_mut() {
-            if !self.buf.is_empty() {
-                w.write_all(&self.buf)?;
-                self.buf.clear();
-            }
+        if let Some(w) = self.w.as_deref_mut()
+            && !self.buf.is_empty()
+        {
+            w.write_all(&self.buf)?;
+            self.buf.clear();
         }
         Ok(())
     }
@@ -352,8 +358,13 @@ impl<'a> Encoder<'a> {
             };
             let start = self.buf.len();
             self.buf.resize(start + n * 4, 0);
-            for (dst, &x) in self.buf[start..].chunks_exact_mut(4).zip(&v[idx..idx + n]) {
-                dst.copy_from_slice(&x.to_be_bytes());
+            for (dst, x) in self.buf[start..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&v[idx..idx + n])
+            {
+                *dst = x.to_be_bytes();
             }
             idx += n;
             if self.is_stream() && self.buf.len() >= WRITE_BUF {
@@ -378,8 +389,13 @@ impl<'a> Encoder<'a> {
             };
             let start = self.buf.len();
             self.buf.resize(start + n * 8, 0);
-            for (dst, &x) in self.buf[start..].chunks_exact_mut(8).zip(&v[idx..idx + n]) {
-                dst.copy_from_slice(&x.to_be_bytes());
+            for (dst, x) in self.buf[start..]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(&v[idx..idx + n])
+            {
+                *dst = x.to_be_bytes();
             }
             idx += n;
             if self.is_stream() && self.buf.len() >= WRITE_BUF {

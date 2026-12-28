@@ -118,7 +118,7 @@ impl PlayHooks for PlayWorldHooks {
         }
         let mut out = self.world.on_tick_for(&profile.uuid, tick);
         // 40ms/tick：进服 5s 后首次 keepalive，之后每 15s 一次，用于存活检测与 ping 测量。
-        if tick == 125 || (tick > 125 && (tick - 125) % 375 == 0) {
+        if tick == 125 || (tick > 125 && (tick - 125).is_multiple_of(375)) {
             let id = self.keep_alive.begin();
             out.push((PACKET_KEEP_ALIVE, keep_alive_payload(id)));
         }
@@ -135,11 +135,11 @@ impl PlayHooks for PlayWorldHooks {
             return Vec::new();
         }
         let mut out = self.world.handle_inbound_for(&profile.uuid, frame);
-        if let Some((id, payload)) = split_inbound(frame) {
-            if id == SERVERBOUND_KEEP_ALIVE {
+        if let Some((id, payload)) = split_inbound(frame)
+            && id == SERVERBOUND_KEEP_ALIVE {
                 let mut pos = 0;
-                if let Some(ack_id) = read_i64_be(payload, &mut pos) {
-                    if let Some(rtt) = self.keep_alive.ack(ack_id) {
+                if let Some(ack_id) = read_i64_be(payload, &mut pos)
+                    && let Some(rtt) = self.keep_alive.ack(ack_id) {
                         let mut uuid = [0_u8; 16];
                         uuid.copy_from_slice(profile.uuid.as_bytes());
                         out.push((
@@ -147,9 +147,7 @@ impl PlayHooks for PlayWorldHooks {
                             player_info_latency_payload(&uuid, &profile.username, rtt),
                         ));
                     }
-                }
             }
-        }
         out
     }
 

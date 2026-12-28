@@ -74,7 +74,7 @@ impl ChunkData {
                 _ => continue,
             };
             let sec_min_y = sy << 4;
-            if sec_min_y < MIN_Y || sec_min_y >= MIN_Y + CHUNK_HEIGHT {
+            if !(MIN_Y..MIN_Y + CHUNK_HEIGHT).contains(&sec_min_y) {
                 continue;
             }
             let sec_base = ((sec_min_y - MIN_Y) as usize) * 256;
@@ -298,7 +298,7 @@ impl ChunkData {
             }
         }
         for (values, ordinal) in values.iter().zip([1usize, 4, 5]) {
-            let mut packed = Vec::with_capacity((256 + per_long - 1) / per_long);
+            let mut packed = Vec::with_capacity(256_usize.div_ceil(per_long));
             for start in (0..256).step_by(per_long) {
                 let mut word = 0u64;
                 for k in 0..per_long {
@@ -374,7 +374,7 @@ impl ChunkData {
         fn pack_indices(indices: &[u32], bits: u32) -> Vec<i64> {
             let per_long = 64 / bits as usize;
             let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-            let mut out = Vec::with_capacity((indices.len() + per_long - 1) / per_long);
+            let mut out = Vec::with_capacity(indices.len().div_ceil(per_long));
             for chunk in indices.chunks(per_long) {
                 let mut word = 0u64;
                 for (k, &idx) in chunk.iter().enumerate() {
@@ -386,7 +386,7 @@ impl ChunkData {
         }
 
         let sections_meta: Vec<(i8, usize)> = (0..(CHUNK_HEIGHT / 16))
-            .map(|i| (((MIN_Y >> 4) + i as i32) as i8, i as usize))
+            .map(|i| (((MIN_Y >> 4) + i) as i8, i as usize))
             .collect();
         let mut sections = Vec::with_capacity(sections_meta.len());
         for (sy, sec_idx) in sections_meta {
@@ -500,12 +500,11 @@ impl ChunkData {
 fn palette_string(entry: &Tag) -> Option<String> {
     let mut tag = entry;
     while let Tag::Compound(m) = tag {
-        if m.len() == 1 {
-            if let Some(inner) = m.get("") {
+        if m.len() == 1
+            && let Some(inner) = m.get("") {
                 tag = inner;
                 continue;
             }
-        }
         break;
     }
     match tag {
@@ -575,7 +574,7 @@ mod tests {
         let plains = registry.biome_id("minecraft:plains").unwrap_or(42);
         assert!(chunk.biomes.iter().all(|&b| b == plains));
         let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
-        let expected_len = (256 + (64 / bits as usize) - 1) / (64 / bits as usize);
+        let expected_len = 256_usize.div_ceil(64 / bits as usize);
         for ordinal in [1usize, 4, 5] {
             assert_eq!(chunk.heightmaps[ordinal].len(), expected_len);
             assert!(chunk.heightmaps[ordinal].iter().all(|&w| w == 0));

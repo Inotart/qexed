@@ -73,20 +73,20 @@ const EXPECTED_CORE_VERSIONS: &[(i32, &str)] = &[
 /// 校验和为 128 位双混合 FNV 内容校验和（见 `content_checksum`），
 /// 直接从 `data/<p>/{registries,tags}.json` 原始字节计算，不依赖被测函数。
 const EXPECTED_SNAPSHOT_DIGESTS: &[(i32, &str, &str, usize, usize, usize)] = &[
-    (764, "5a10ad4743c15d980aa705ecc53e36b2", "ff07680e7475faae2b86c44e2a71dc98", 19, 10, 6),
-    (765, "add2acbab9a0a0aad24a88cccb86f05d", "95dc9974f855d1d8202ca0228a166388", 19, 10, 6),
-    (766, "149aa19a7bfefc815008ac35007a61e9", "399258f70539631e196507d023a85ca1", 8, 8, 6),
-    (767, "54671443eec2720fb08d6bff69facf01", "15a273269c0c9f4ccedfd7af6f79a43c", 11, 13, 7),
-    (768, "aa950c27a5e959965d9745b9494abb3d", "e56497ce8e76cb792014d2b65b35bc74", 12, 13, 7),
-    (769, "087cf7c5ee16cea8454fd7bfca2763d5", "62f259b1da1cac4807d7f2d7ce171404", 12, 13, 7),
-    (770, "3565ae4681be0f0b76b8c3e4219be382", "178e084d3bec929c4aa70a0bc9f3e2e3", 20, 12, 7),
-    (771, "84fea94d491b65471814b231fdee9ca3", "30df48a4fbd21ef9b61887c802b80bde", 21, 13, 7),
-    (772, "8571bd6b22bf987f4fa44cc4b65b2b11", "8e3e74e9e840e9be3aa010316b64ac88", 22, 13, 7),
-    (773, "74f9f1d4a6ff0b2cb1a67632b44859ca", "db8310a064b1d8127d1f6e0b78ddff6d", 21, 13, 7),
-    (774, "ed30feec17d50673f51f4a7f1b187901", "242ecd34f2919324bac19ead2b892b01", 23, 14, 7),
-    (775, "770d3c05be3a778fc8ca2f8555f6ad2a", "b3586633ca45f5d737c8c540f141d2a6", 28, 15, 7),
-    (776, "30a99ac4bf3213cbf222ccf035aafe6c", "7ae01372225abc48c390cdc3c436d7c6", 29, 15, 8),
-    (777, "6ae83ee949e7e441e36d54dba2d736bf", "844996f6d8c5c604b224eeb2785655a0", 32, 15, 8),
+    (764, "cfb0501ff1716783901f35ca4fc1f4e6", "1002909874cac37543e01f52b93f5c97", 19, 10, 6),
+    (765, "fa7c92b6470c21f135670c033728e9b4", "cdc5e80f91ee82437987609e6a0d41c3", 19, 10, 6),
+    (766, "5fb725decf7068a4d3ead08124e83831", "1e17dad2aa1721458af78612e3e150f8", 8, 8, 6),
+    (767, "44541185bf398326ebcad4968e5c6650", "7673473a59cfcaa7c975360da39e2c0a", 11, 13, 7),
+    (768, "fe643611286664fd0aa9d34207943eab", "f86b3b87d4c731dcc0df0c37a954ab4e", 12, 13, 7),
+    (769, "86fa56f418ad0a3377348a145142c5f5", "556bd531413ca613cacd3e3bd3d46e7f", 12, 13, 7),
+    (770, "a777f00beea4a9c24d25e42ed3a494e9", "7cdfd48e01e7421704482cfa7bb28cc0", 20, 12, 7),
+    (771, "85b2e65eed55f6fe3b9e54a36f40519c", "c93ae48b4441d05cc1ce6ad5d0cbb4ea", 21, 13, 7),
+    (772, "8571bd6b22bf987f4fa44cc4b65b2b11", "0106b54bddcff025786f70db7af67c49", 22, 13, 7),
+    (773, "d64b570a7e52ff4750c54e1f68e0d83f", "421eba63d38148f95fd16b41b568c426", 21, 13, 7),
+    (774, "d2de91803f9d10cacec7c67511002421", "1f2b4954472dab5f8152387d3c120644", 23, 14, 7),
+    (775, "8cdf40fd1217a7a668584dcd602399d3", "e4932af61d4d3c2eb039f30422602ed9", 28, 15, 7),
+    (776, "e37b0473cca6b202615a53d69b57d611", "74004733765e5613bc1e04386179ff8b", 29, 15, 8),
+    (777, "191f6f0f3fba81e4456246ad34bf239b", "eb0c438a471e7cff840d6d836bb5a3ad", 32, 15, 8),
 ];
 
 fn content_checksum(bytes: &[u8]) -> String {
@@ -949,11 +949,10 @@ fn static_block_id(p: i32, src: u32) -> u32 {
     while cursor > p {
         if let Some(next) = diff_entry(cursor, cursor - 1, "blockstates", &bridged) {
             bridged = next.to_string();
-        } else if let Some((base, props)) = bridged.split_once('[') {
-            if let Some(next) = diff_entry(cursor, cursor - 1, "blockstates", base) {
+        } else if let Some((base, props)) = bridged.split_once('[')
+            && let Some(next) = diff_entry(cursor, cursor - 1, "blockstates", base) {
                 bridged = format!("{next}{props}");
             }
-        }
         cursor -= 1;
     }
     let canonical = match bridged.split_once('[') {
@@ -1084,7 +1083,7 @@ fn write_paletted_container(
         }
     }
     let per_long = (64 / bits) as usize;
-    let longs = (entries.len() + per_long - 1) / per_long;
+    let longs = entries.len().div_ceil(per_long);
     if long_prefix {
         write_varint(out, longs as i32);
     }

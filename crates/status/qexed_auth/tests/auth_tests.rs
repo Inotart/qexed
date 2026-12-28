@@ -168,13 +168,12 @@ impl SessionVerifier for MockVerifier {
             if username != self.expected_username {
                 return Err(AuthError::SessionNotConfirmed(username.to_string()));
             }
-            if let Some(expected) = &self.expected_hash {
-                if expected != server_hash {
+            if let Some(expected) = &self.expected_hash
+                && expected != server_hash {
                     return Err(AuthError::Parse(format!(
                         "unexpected server hash: {server_hash}"
                     )));
                 }
-            }
             Ok(self.profile.clone())
         })
     }

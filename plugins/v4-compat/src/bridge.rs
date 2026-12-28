@@ -262,7 +262,7 @@ fn actions_from(response: PluginCommandResponse) -> Vec<ExternalAction> {
                 } else {
                     text
                 };
-                (!message.trim().is_empty()).then(|| ExternalAction::SystemMessage(message))
+                (!message.trim().is_empty()).then_some(ExternalAction::SystemMessage(message))
             }
             PlayerAction::Teleport {
                 dimension,

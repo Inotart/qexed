@@ -3,12 +3,14 @@ use crate::{PacketCodec, PacketReader, PacketWriter, error::PacketError, net_typ
 
 impl PacketCodec for RestBuffer {
     fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
-        Ok(w.buf.put_slice(&self.0))
+        w.buf.put_slice(&self.0);
+        Ok(())
     }
 
     fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
         let len = r.buf.remaining();
         let bytes = r.buf.copy_to_bytes(len);
-        Ok(*self = RestBuffer(bytes.to_vec()))
+        let _: () = *self = RestBuffer(bytes.to_vec());
+        Ok(())
     }
 }

@@ -62,20 +62,20 @@ fn wasm_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("QEXED_V4_WASM_DIR") {
         return PathBuf::from(dir);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let local = parent.join("wasm");
-            if local.is_dir() {
-                return local;
-            }
-            if let Some(root) = parent.parent() {
-                let sibling = root.join("wasm");
-                if sibling.is_dir() {
-                    return sibling;
-                }
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let local = parent.join("wasm");
+        if local.is_dir() {
             return local;
         }
+        if let Some(root) = parent.parent() {
+            let sibling = root.join("wasm");
+            if sibling.is_dir() {
+                return sibling;
+            }
+        }
+        return local;
     }
     PathBuf::from("wasm")
 }

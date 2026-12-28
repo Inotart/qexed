@@ -749,7 +749,7 @@ pub fn default_inventory(registry: &Registry) -> Vec<(u32, i32)> {
 fn static_light_data() -> Vec<u8> {
     const LIGHT_ARRAY_BYTES: usize = 2048;
     // BitSet(0..24).toByteArray() = [0xFF, 0xFF, 0xFF]
-    let full_mask = [0xff_u8; (SECTION_COUNT + 7) / 8];
+    let full_mask = [0xff_u8; SECTION_COUNT.div_ceil(8)];
     let mut out = Vec::with_capacity(8 + SECTION_COUNT * (1 + LIGHT_ARRAY_BYTES));
     write_varint(&mut out, full_mask.len() as i32); // skyYMask
     out.extend_from_slice(&full_mask);
@@ -980,8 +980,8 @@ fn write_component_compound_body(out: &mut Vec<u8>, value: &serde_json::Value) {
             }
         }
     }
-    if let Some(serde_json::Value::Array(extra)) = map.get("extra") {
-        if !extra.is_empty() {
+    if let Some(serde_json::Value::Array(extra)) = map.get("extra")
+        && !extra.is_empty() {
             out.push(0x09);
             write_nbt_string(out, "extra");
             out.push(0x0a);
@@ -990,7 +990,6 @@ fn write_component_compound_body(out: &mut Vec<u8>, value: &serde_json::Value) {
                 write_component_compound_body(out, item);
             }
         }
-    }
 }
 
 fn json_scalar_text(value: &serde_json::Value) -> String {
@@ -1373,7 +1372,7 @@ mod tests {
         write_paletted_container(&mut out, &[2u32; 4096], 4, false, &[1, 2, 3]);
         assert_eq!(out[0], 4);
         assert_eq!(out[1], 3); // palette size
-        assert_eq!(out.len(), 1 + 1 + 3 * 1 + 256 * 8);
+        assert_eq!(out.len(), 1 + 1 + 3 + 256 * 8);
     }
 
     #[test]

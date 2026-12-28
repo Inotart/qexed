@@ -194,7 +194,7 @@ pub(crate) fn write_light_bit_set_as_long_array(
     what: &str,
 ) -> Result<(), TranslateError> {
     let bytes = read_byte_array(reader, 1_024, what)?;
-    let mut words = Vec::with_capacity((bytes.len() + 7) / 8);
+    let mut words = Vec::with_capacity(bytes.len().div_ceil(8));
     for chunk in bytes.chunks(8) {
         let mut raw = [0_u8; 8];
         raw[..chunk.len()].copy_from_slice(chunk);
@@ -356,7 +356,7 @@ pub fn tags_doc(protocol: i32) -> &'static serde_json::Value {
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, TranslateError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(TranslateError::FrameDecode(format!("NBT hex 长度为奇数: {}", hex.len())));
     }
     (0..hex.len())
@@ -1103,7 +1103,7 @@ impl ProtocolStep for ProtocolStepLegacy {
             _ => {}
         }
         if DROP_PLAY_SERVERBOUND.contains(&name)
-            || protocol_id_of_packet(779, packet.stage, Direction::Serverbound, &name).is_none()
+            || protocol_id_of_packet(779, packet.stage, Direction::Serverbound, name).is_none()
         {
             Self::drop_packet(packet, ctx);
         }
