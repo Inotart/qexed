@@ -1,4 +1,4 @@
-﻿//! Compiled density function samplers (26.4.1 semantics).
+//! Compiled density function samplers (26.4.1 semantics).
 
 use std::collections::HashMap;
 use std::fmt::Debug;

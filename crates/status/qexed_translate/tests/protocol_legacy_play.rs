@@ -1,4 +1,4 @@
-﻿//! G1..G13（4/5/47 与 107..763 共 37 个协议）`ProtocolStepLegacyPlay` 字节级验收。
+//! G1..G13（4/5/47 与 107..763 共 37 个协议）`ProtocolStepLegacyPlay` 字节级验收。
 //!
 //! 期望 hex 为独立字面量，来源：`notes-g1-g2.md` §0/§5、`notes-legacy-layouts.md` §1/§2.2/§2.3 与
 //! `cache/md_{1.7,1.8,1.9,1.9.2,1.13,1.14,1.15,1.16,1.16.2,1.17,1.18,1.19,1.19.4,1.20}_protocol.json`

@@ -1,4 +1,4 @@
-﻿//! `qexed_play_plugin` 集成测试：26.4.1 Play 插件注册、主版本门控、清理回滚与退化。
+//! `qexed_play_plugin` 集成测试：26.4.1 Play 插件注册、主版本门控、清理回滚与退化。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
