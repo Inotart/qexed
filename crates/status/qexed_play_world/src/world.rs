@@ -56,6 +56,7 @@ use crate::codec::{
     unpack_block_pos, MenuItemStack,
 };
 use crate::commands::{self, Command};
+use crate::containers::{self, CONTAINER_WINDOW_ID};
 use crate::crafting::{
     self, CRAFTING_TABLE_WINDOW_ID, CraftingGrid, table_crafting_content_payload,
     table_slot_to_inventory,
@@ -273,6 +274,8 @@ pub struct PlayWorld {
     crafting_grids: Mutex<HashMap<Uuid, (CraftingGrid, CraftingGrid)>>,
     /// 当前打开的熔炉方块实体坐标：`uuid -> (dimension, x, y, z)`。
     active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
+    active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_furnace_tick: AtomicU64,
     /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
@@ -453,6 +456,7 @@ impl PlayWorld {
             on_ground: Mutex::new(HashMap::new()),
             crafting_grids: Mutex::new(HashMap::new()),
             active_furnace: Mutex::new(HashMap::new()),
+            active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_entity_tick: AtomicU64::new(u64::MAX),
             admin: Mutex::new(ServerAdmin::load(admin_dir, whitelist_enabled)),
@@ -1486,6 +1490,50 @@ impl PlayWorld {
         out
     }
 
+    /// 打开方块容器（箱子/木桶/潜影盒）窗口并绑定方块实体坐标。
+    pub fn open_container_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let Some(entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        if !containers::is_container_block_entity(&entity) {
+            return Vec::new();
+        }
+        let size = entity.container_size();
+        if size == 0 || size % 9 != 0 {
+            return Vec::new();
+        }
+        let items = entity.items(self.registry);
+        self.active_container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, (dimension.clone(), x, y, z));
+        let mut out =
+            containers::container_open_frames(containers::container_title(&entity), size);
+        let inventory = self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|session| session.inventory.clone());
+        if let Some(inventory) = inventory {
+            out.push((
+                PACKET_CONTAINER_SET_CONTENT,
+                containers::container_content_payload(&items, &inventory),
+            ));
+        }
+        out
+    }
+
     /// 将 v4 WASM 插件的世界编辑广播给当前维度在线玩家（不回环给插件）。
     pub fn broadcast_external_block_update(
         &self,
@@ -2202,6 +2250,9 @@ impl PlayWorld {
             map.remove(uuid);
         }
         if let Ok(mut active) = self.active_menu.lock() {
+            active.remove(uuid);
+        }
+        if let Ok(mut active) = self.active_container.lock() {
             active.remove(uuid);
         }
         if let Ok(mut hidden) = self.hidden_players.lock() {
@@ -3181,6 +3232,27 @@ impl PlayWorld {
                 }
             }
 
+        // 右键方块容器（箱子/木桶/潜影盒）：优先打开容器窗口，不触发放置。
+        let dimension = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get(uuid) else {
+                return Vec::new();
+            };
+            session.dimension.clone()
+        };
+        if let Some(entity) = self.block_entity(&dimension, x, y, z)
+            && containers::is_container_block_entity(&entity)
+        {
+            let mut container_out = self.open_container_for(uuid, &dimension, x, y, z);
+            if !container_out.is_empty() {
+                container_out.push((
+                    PACKET_BLOCK_CHANGED_ACK,
+                    block_changed_ack_payload(sequence),
+                ));
+                return container_out;
+            }
+        }
+
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
@@ -3296,7 +3368,8 @@ impl PlayWorld {
         if !(container_id == 0
             || container_id == menu_window_id()
             || container_id == CRAFTING_TABLE_WINDOW_ID
-            || container_id == FURNACE_WINDOW_ID)
+            || container_id == FURNACE_WINDOW_ID
+            || container_id == CONTAINER_WINDOW_ID)
         {
             return Vec::new();
         }
@@ -3320,6 +3393,9 @@ impl PlayWorld {
         }
         if container_id == FURNACE_WINDOW_ID {
             return self.handle_furnace_click_for(uuid, slot, button);
+        }
+        if container_id == CONTAINER_WINDOW_ID {
+            return self.handle_block_container_click_for(uuid, slot, button);
         }
         if (0..=4).contains(&slot) {
             return self.handle_inventory_crafting_click_for(uuid, slot, button, input);
@@ -3466,6 +3542,58 @@ impl PlayWorld {
         }
     }
 
+    /// 方块容器窗口点击（`0..size` 容器格，随后 27 主背包 + 9 快捷栏）。
+    fn handle_block_container_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+    ) -> ReplyFrames {
+        let Some((dimension, x, y, z)) = self
+            .active_container
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let Some(mut entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        if !containers::is_container_block_entity(&entity) {
+            return Vec::new();
+        }
+        let size = entity.container_size();
+        let mut items = entity.items(self.registry);
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if slot >= 0 && (slot as usize) < size {
+            apply_furnace_slot_click(
+                &mut items[slot as usize],
+                &mut session.inventory.cursor,
+                button == 1,
+            );
+        } else if let Some(index) = containers::container_slot_to_inventory(slot, size) {
+            let creative = session.game_mode.is_creative();
+            let menu_slot = inventory_to_menu_slot(index);
+            let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+        } else {
+            return Vec::new();
+        }
+        let content = containers::container_content_payload(&items, &session.inventory);
+        let cursor = set_cursor_item_payload(&session.inventory.cursor);
+        drop(players);
+        entity.set_items(&items, self.registry);
+        let _ = self.set_block_entity(&dimension, entity);
+        vec![
+            (PACKET_CONTAINER_SET_CONTENT, content),
+            (PACKET_SET_CURSOR_ITEM, cursor),
+        ]
+    }
+
     /// 熔炉窗口点击（0 输入、1 燃料、2 产物、3..38 玩家背包）。
     fn handle_furnace_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
         let active = self
@@ -3586,6 +3714,12 @@ impl PlayWorld {
         };
         if window_id == menu_window_id() {
             self.active_menu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+        }
+        if window_id == CONTAINER_WINDOW_ID {
+            self.active_container
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
@@ -5951,6 +6085,61 @@ message = "正在跳转"
             )
             .is_empty());
         external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn chest_container_window_moves_items_and_persists_to_block_entity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(605);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        let chest_state = registry.block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, chest_state);
+        let mut chest = BlockEntity::chest(8, 64, 8, 27, None);
+        chest.set_items(&[ItemStack::new(diamond, 5)], registry);
+        let _ = world.set_block_entity(OVERWORLD, chest);
+
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, crate::codec::PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&opened, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&opened, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert!(world.active_container.lock().unwrap().contains_key(&alice));
+
+        // 容器格 0 -> 光标。
+        let click = world.handle_inbound_for(&alice, &container_click(CONTAINER_WINDOW_ID, 0, 0));
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&click, PACKET_SET_CURSOR_ITEM), 1);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.cursor.item, diamond);
+        assert_eq!(snapshot.inventory.cursor.count, 5);
+        assert!(
+            world
+                .block_entity(OVERWORLD, 8, 64, 8)
+                .unwrap()
+                .items(registry)[0]
+                .is_empty()
+        );
+
+        // 光标 -> 容器格 1。
+        let click = world.handle_inbound_for(&alice, &container_click(CONTAINER_WINDOW_ID, 1, 0));
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_CONTENT), 1);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.inventory.cursor.is_empty());
+        let stored = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        let items = stored.items(registry);
+        assert!(items[0].is_empty());
+        assert_eq!(items[1].item, diamond);
+        assert_eq!(items[1].count, 5);
+
+        // 关闭窗口解除绑定。
+        let mut close_body = Vec::new();
+        write_varint(&mut close_body, CONTAINER_WINDOW_ID);
+        let closed =
+            world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close_body));
+        assert!(closed.is_empty());
+        assert!(!world.active_container.lock().unwrap().contains_key(&alice));
     }
 
     #[test]

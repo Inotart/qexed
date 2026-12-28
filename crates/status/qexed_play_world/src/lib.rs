@@ -12,6 +12,7 @@ pub mod admin;
 pub mod block_entities;
 pub mod codec;
 pub mod commands;
+pub mod containers;
 pub mod crafting;
 pub mod dimension;
 pub mod external_bridge;
