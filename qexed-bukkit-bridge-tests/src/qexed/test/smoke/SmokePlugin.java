@@ -63,11 +63,11 @@ public final class SmokePlugin extends JavaPlugin implements Listener {
     public void scheduleProbe(CommandSender sender) {
         getScheduler().runTask(this, () -> sender.sendMessage("TBSCHED:now"));
         getScheduler().runTaskLater(this, () -> sender.sendMessage("TBSCHED:later"), 2);
-        int[] timerId = new int[1];
-        timerId[0] = getScheduler().runTaskTimer(this, () -> {
+        org.bukkit.scheduler.BukkitTask[] timer = new org.bukkit.scheduler.BukkitTask[1];
+        timer[0] = getScheduler().runTaskTimer(this, () -> {
             scheduledRuns++;
             sender.sendMessage("TBSCHED:timer:" + scheduledRuns);
-            if (scheduledRuns >= 2) getScheduler().cancelTask(timerId[0]);
+            if (scheduledRuns >= 2 && timer[0] != null) timer[0].cancel();
         }, 1, 2);
     }
 }

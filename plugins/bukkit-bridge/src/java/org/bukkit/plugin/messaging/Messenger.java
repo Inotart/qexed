@@ -5,7 +5,7 @@ import org.bukkit.plugin.Plugin;
 
 /** Minimal Messenger contract for incoming/outgoing plugin channels. */
 public interface Messenger {
-    void registerIncomingPluginChannel(Plugin plugin, String channel, PluginMessageListener listener);
+    PluginMessageListenerRegistration registerIncomingPluginChannel(Plugin plugin, String channel, PluginMessageListener listener);
     void registerOutgoingPluginChannel(Plugin plugin, String channel);
     void unregisterIncomingPluginChannel(Plugin plugin, String channel, PluginMessageListener listener);
     void unregisterIncomingPluginChannel(Plugin plugin, String channel);

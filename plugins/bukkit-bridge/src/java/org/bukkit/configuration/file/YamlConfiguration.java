@@ -8,6 +8,17 @@ import java.nio.charset.StandardCharsets;
 /** Minimal YamlConfiguration implementation (no SnakeYAML dependency). */
 public class YamlConfiguration extends FileConfiguration {
 
+    /** Paper-compatible YamlConfiguration.isSet(String). */
+    public boolean isSet(String path) { return contains(path); }
+
+    /** Paper-compatible YamlConfiguration.options(). */
+    public YamlConfigurationOptions options() { return new YamlConfigurationOptions(this); }
+
+    /** Paper-compatible YamlConfiguration.addDefault(String, Object). */
+    public void addDefault(String path, Object value) {
+        if (path != null && !contains(path)) set(path, value);
+    }
+
     public static YamlConfiguration loadConfiguration(File file) throws IOException {
         YamlConfiguration config = new YamlConfiguration();
         if (file.isFile()) {

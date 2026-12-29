@@ -22,4 +22,11 @@ public interface Player extends LivingEntity, CommandSender {
     void sendTitle(String title, String subtitle);
     void sendActionBar(String message);
     void teleport(Location location);
+    Spigot spigot();
+
+    /** Spigot compatibility facade subset. */
+    interface Spigot {
+        String getLocale();
+        void sendMessage(String message);
+    }
 }

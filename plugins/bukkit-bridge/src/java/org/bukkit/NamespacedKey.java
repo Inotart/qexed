@@ -2,6 +2,7 @@ package org.bukkit;
 
 import java.util.Locale;
 import java.util.Objects;
+import org.bukkit.plugin.Plugin;
 
 /** Minimal namespaced key. */
 public final class NamespacedKey {
@@ -14,6 +15,11 @@ public final class NamespacedKey {
         if (this.namespace.isEmpty() || this.key.isEmpty()) {
             throw new IllegalArgumentException("namespace and key must be non-empty");
         }
+    }
+
+    /** Paper-compatible (Plugin, String) constructor. */
+    public NamespacedKey(Plugin plugin, String key) {
+        this(plugin == null ? "minecraft" : plugin.getName().toLowerCase(Locale.ROOT), key);
     }
 
     public static NamespacedKey minecraft(String key) {

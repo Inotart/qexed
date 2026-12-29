@@ -9,7 +9,9 @@ import org.bukkit.Server;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
+import org.bukkit.command.PluginCommand;
 import org.bukkit.command.TabCompleter;
+import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginDescriptionFile;
@@ -82,8 +84,16 @@ public abstract class JavaPlugin implements Plugin, CommandExecutor, TabComplete
     public final void setEnabled(boolean enabled) { this.enabled = enabled; }
     @Override public Server getServer() { return Bukkit.getServer(); }
     @Override public String getName() { return description == null ? getClass().getSimpleName() : description.getName(); }
+    /** Paper-compatible descriptor: PluginCommand. */
+    public PluginCommand getCommand(String name) {
+        if (bridge == null || name == null) return null;
+        qexed.bridge.BridgeCommand command = bridge.getCommands().get(name);
+        return command != null && command.getPlugin() == this ? command : null;
+    }
+
     public PluginManager getPluginManager() { return Bukkit.getPluginManager(); }
     public BukkitScheduler getScheduler() { return Bukkit.getScheduler(); }
     public Messenger getMessenger() { return Bukkit.getMessenger(); }
-    public YamlConfiguration getConfig() { return config; }
+    /** Paper-compatible descriptor: FileConfiguration (covariant override not used). */
+    public FileConfiguration getConfig() { return config; }
 }

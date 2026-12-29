@@ -158,6 +158,12 @@ public class MemorySection implements ConfigurationSection {
     }
 
     @Override
+    public boolean isConfigurationSection(String path) {
+        Object value = get(path);
+        return value instanceof ConfigurationSection || value instanceof Map<?, ?>;
+    }
+
+    @Override
     @SuppressWarnings("unchecked")
     public void set(String path, Object value) {
         if (path == null || path.isEmpty()) return;

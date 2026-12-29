@@ -27,6 +27,7 @@ import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.ServicesManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /** Central bridge state: plugins, commands, event bus, scheduler, messenger, action batch. */
@@ -39,7 +40,10 @@ public final class Bridge {
     private final Path pluginsDir;
     private final BridgeServer server;
     private final BridgeEventBus eventBus;
+    private final ServicesManager services = new BridgeServicesManager();
     private final BridgeScheduler scheduler;
+    private final BridgeGlobalRegionScheduler globalRegionScheduler = new BridgeGlobalRegionScheduler(this);
+    private final BridgeAsyncScheduler asyncScheduler = new BridgeAsyncScheduler(this);
     private final BridgeMessenger messenger;
     private final BridgeConsoleSender consoleSender;
     private final PluginLoader loader;
@@ -76,7 +80,10 @@ public final class Bridge {
     public Path getPluginsDir() { return pluginsDir; }
     public BridgeServer server() { return server; }
     public BridgeEventBus eventBus() { return eventBus; }
+    public ServicesManager services() { return services; }
     public BridgeScheduler scheduler() { return scheduler; }
+    public BridgeGlobalRegionScheduler globalRegionScheduler() { return globalRegionScheduler; }
+    public BridgeAsyncScheduler asyncScheduler() { return asyncScheduler; }
     public BridgeMessenger messenger() { return messenger; }
     public BridgeConsoleSender consoleSender() { return consoleSender; }
 
@@ -86,6 +93,7 @@ public final class Bridge {
     public void recordCallback() { callbacks++; }
 
     public Map<String, JavaPlugin> getPlugins() { return Collections.unmodifiableMap(plugins); }
+    public List<PluginClassLoader> classLoaders() { return Collections.unmodifiableList(loader.classLoaders()); }
     public Map<String, BridgePlayer> getPlayers() { return Collections.unmodifiableMap(players); }
     public JavaPlugin getPlugin(String name) { return plugins.get(name); }
     public List<String> getFailedPlugins() { return Collections.unmodifiableList(failedPlugins); }

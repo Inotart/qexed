@@ -34,6 +34,8 @@ public final class PluginLoader {
     private final List<JavaPlugin> loadedOrder = new ArrayList<>();
     private final List<PluginClassLoader> classLoaders = new ArrayList<>();
 
+    public List<PluginClassLoader> classLoaders() { return classLoaders; }
+
     public PluginLoader(Bridge bridge) { this.bridge = bridge; }
 
     public void loadAll() {
@@ -165,6 +167,7 @@ public final class PluginLoader {
                     : new URL[]{candidate.path().resolve("classes").toUri().toURL(),
                             candidate.path().toUri().toURL()};
             PluginClassLoader classLoader = new PluginClassLoader(name, urls, Main.class.getClassLoader());
+            classLoader.setBridge(bridge);
             Class<?> mainClass = Class.forName(description.getMain(), true, classLoader);
             if (!JavaPlugin.class.isAssignableFrom(mainClass)) {
                 throw new IllegalArgumentException("main class does not extend JavaPlugin: " + description.getMain());
@@ -184,8 +187,7 @@ public final class PluginLoader {
             classLoaders.add(classLoader);
             loadedOrder.add(plugin);
             logger.info("enabled " + name + " " + description.getVersion());
-        } catch (ClassNotFoundException | InstantiationException | IllegalAccessException
-                 | InvocationTargetException | NoSuchMethodException | IOException | RuntimeException ex) {
+        } catch (Throwable ex) {
             Throwable cause = ex instanceof InvocationTargetException invocation
                     ? invocation.getTargetException() : ex;
             bridge.addFailedPlugin(name + ": " + cause);

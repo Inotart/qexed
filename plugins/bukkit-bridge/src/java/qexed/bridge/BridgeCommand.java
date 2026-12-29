@@ -9,12 +9,13 @@ import org.bukkit.command.TabCompleter;
 import org.bukkit.plugin.Plugin;
 
 /** Bridge-owned command registered from plugin.yml commands. */
-public final class BridgeCommand extends Command implements PluginCommand, CommandExecutor {
+public final class BridgeCommand extends PluginCommand implements CommandExecutor {
     private final Plugin plugin;
     private final TabCompleter tabCompleter;
 
     public BridgeCommand(Plugin plugin, String name, CommandExecutor executor, TabCompleter tabCompleter) {
         super(name);
+        setPlugin(plugin);
         this.plugin = plugin;
         this.tabCompleter = tabCompleter;
         setExecutor(executor);

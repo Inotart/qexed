@@ -3,6 +3,7 @@ package qexed.bridge;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -15,8 +16,12 @@ import org.bukkit.command.ConsoleCommandSender;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginManager;
+import org.bukkit.plugin.ServicesManager;
 import org.bukkit.plugin.messaging.Messenger;
 import org.bukkit.scheduler.BukkitScheduler;
+import io.papermc.paper.threadedregions.scheduler.AsyncScheduler;
+import io.papermc.paper.threadedregions.scheduler.GlobalRegionScheduler;
+import io.papermc.paper.threadedregions.scheduler.RegionScheduler;
 
 /** Bridge-owned Server facade. */
 public final class BridgeServer implements Server {
@@ -43,7 +48,11 @@ public final class BridgeServer implements Server {
     @Override public String getBukkitVersion() { return "qexed-bridge-1.0"; }
     @Override public Logger getLogger() { return logger; }
     @Override public PluginManager getPluginManager() { return bridge.eventBus(); }
+    @Override public ServicesManager getServicesManager() { return bridge.services(); }
     @Override public BukkitScheduler getScheduler() { return bridge.scheduler(); }
+    @Override public GlobalRegionScheduler getGlobalRegionScheduler() { return bridge.globalRegionScheduler(); }
+    @Override public RegionScheduler getRegionScheduler() { return bridge.globalRegionScheduler().regionScheduler(); }
+    @Override public AsyncScheduler getAsyncScheduler() { return bridge.asyncScheduler(); }
     @Override public Messenger getMessenger() { return bridge.messenger(); }
     @Override public ConsoleCommandSender getConsoleSender() { return bridge.consoleSender(); }
     @Override public Plugin getPlugin(String name) { return bridge.getPlugin(name); }
@@ -61,6 +70,7 @@ public final class BridgeServer implements Server {
         String key = name == null || name.isBlank() ? "minecraft:overworld" : name;
         return worlds.computeIfAbsent(key, BridgeWorld::new);
     }
+    @Override public List<World> getWorlds() { return List.copyOf(worlds.values()); }
     @Override public boolean dispatchCommand(CommandSender sender, String commandLine) {
         return bridge.executeCommand(commandLine, sender, true);
     }

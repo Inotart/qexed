@@ -125,4 +125,11 @@ public final class BridgePlayer implements Player {
         payload.put("pitch", location.getPitch());
         bridge.action("Teleport", payload);
     }
+
+    @Override public Spigot spigot() {
+        return new Spigot() {
+            @Override public String getLocale() { return "zh-CN"; }
+            @Override public void sendMessage(String message) { BridgePlayer.this.sendMessage(message); }
+        };
+    }
 }

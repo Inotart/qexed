@@ -10,6 +10,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.messaging.Messenger;
 import org.bukkit.plugin.messaging.PluginMessageListener;
+import org.bukkit.plugin.messaging.PluginMessageListenerRegistration;
 
 /** Plugin messaging channels: incoming via Notify(PluginMessage), outgoing via STATUS_PUSH(SendPluginMessage). */
 public final class BridgeMessenger implements Messenger {
@@ -20,9 +21,10 @@ public final class BridgeMessenger implements Messenger {
     public BridgeMessenger(Bridge bridge) { this.bridge = bridge; }
 
     @Override
-    public void registerIncomingPluginChannel(Plugin plugin, String channel, PluginMessageListener listener) {
-        if (plugin == null || channel == null || listener == null) return;
+    public PluginMessageListenerRegistration registerIncomingPluginChannel(Plugin plugin, String channel, PluginMessageListener listener) {
+        if (plugin == null || channel == null || listener == null) return null;
         incoming.computeIfAbsent(channel, key -> new java.util.ArrayList<>()).add(listener);
+        return new PluginMessageListenerRegistration(plugin, channel, listener);
     }
 
     @Override

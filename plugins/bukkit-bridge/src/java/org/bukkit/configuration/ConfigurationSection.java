@@ -24,6 +24,7 @@ public interface ConfigurationSection {
     List<String> getStringList(String path);
     List<?> getList(String path);
     ConfigurationSection getConfigurationSection(String path);
+    boolean isConfigurationSection(String path);
     void set(String path, Object value);
     boolean contains(String path);
 }

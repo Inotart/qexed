@@ -8,6 +8,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import org.bukkit.scheduler.BukkitTask;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitScheduler;
 import org.bukkit.scheduler.BukkitTask;
@@ -55,27 +56,27 @@ public final class BridgeScheduler implements BukkitScheduler {
 
     public long getCurrentTick() { return currentTick; }
 
-    private int schedule(Plugin plugin, Runnable runnable, long delay, long period, boolean async) {
+    private BukkitTask schedule(Plugin plugin, Runnable runnable, long delay, long period, boolean async) {
         if (plugin == null || runnable == null) throw new IllegalArgumentException("plugin and task are required");
         int id = ++nextId;
         tasks.put(id, new Task(id, plugin, runnable, delay, period, async));
-        return id;
+        return new BridgeBukkitTask(this, id, plugin, !async);
     }
 
-    @Override public int runTask(Plugin plugin, Runnable task) { return schedule(plugin, task, 0, 0, false); }
-    @Override public int runTaskLater(Plugin plugin, Runnable task, long delay) {
+    @Override public BukkitTask runTask(Plugin plugin, Runnable task) { return schedule(plugin, task, 0, 0, false); }
+    @Override public BukkitTask runTaskLater(Plugin plugin, Runnable task, long delay) {
         return schedule(plugin, task, Math.max(1, delay), 0, false);
     }
-    @Override public int runTaskTimer(Plugin plugin, Runnable task, long delay, long period) {
+    @Override public BukkitTask runTaskTimer(Plugin plugin, Runnable task, long delay, long period) {
         return schedule(plugin, task, delay, Math.max(1, period), false);
     }
-    @Override public int runTaskAsynchronously(Plugin plugin, Runnable task) {
+    @Override public BukkitTask runTaskAsynchronously(Plugin plugin, Runnable task) {
         return schedule(plugin, task, 0, 0, true);
     }
-    @Override public int runTaskLaterAsynchronously(Plugin plugin, Runnable task, long delay) {
+    @Override public BukkitTask runTaskLaterAsynchronously(Plugin plugin, Runnable task, long delay) {
         return schedule(plugin, task, Math.max(1, delay), 0, true);
     }
-    @Override public int runTaskTimerAsynchronously(Plugin plugin, Runnable task, long delay, long period) {
+    @Override public BukkitTask runTaskTimerAsynchronously(Plugin plugin, Runnable task, long delay, long period) {
         return schedule(plugin, task, delay, Math.max(1, period), true);
     }
 
@@ -120,6 +121,8 @@ public final class BridgeScheduler implements BukkitScheduler {
             }
         }
     }
+
+    public synchronized boolean isTaskRunning(int taskId) { return tasks.containsKey(taskId); }
 
     @Override public synchronized void cancelTask(int taskId) {
         Task task = tasks.get(taskId);
