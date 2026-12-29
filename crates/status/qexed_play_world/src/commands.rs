@@ -45,6 +45,8 @@ pub enum Command {
     GameRule { name: Option<String>, value: Option<RuleValue> },
     /// `/effect give|clear ...`：给予或清除状态效果。
     Effect(EffectAction),
+    /// `/enchant [player] <enchantment> [level]`：给选中物品附魔。
+    Enchant { target: Option<String>, enchantment: String, level: i32 },
     Unknown(String),
 }
 
@@ -104,6 +106,7 @@ pub fn help_lines() -> Vec<String> {
         "/difficulty [peaceful|easy|normal|hard] - 查询或设置难度".to_string(),
         "/gamerule [name] [true|false|int] - 列出/查询/设置游戏规则".to_string(),
         "/effect give <effect> [seconds] [amplifier] | /effect clear - 给予/清除状态效果".to_string(),
+        "/enchant [player] <enchantment> [level] - 给选中物品附魔".to_string(),
     ]
 }
 
@@ -317,6 +320,33 @@ pub fn parse(input: &str) -> Command {
             )),
             _ => Command::Effect(EffectAction::Usage),
         },
+        "enchant" => {
+            let (target, name, level) = match args.first() {
+                None => return Command::Unknown("用法：/enchant [player] <enchantment> [level]".into()),
+                Some(first) => {
+                    if crate::enchantment::enchantment_by_name(first).is_some() {
+                        (
+                            None,
+                            (*first).to_string(),
+                            args.get(1).and_then(|raw| raw.parse::<i32>().ok()).unwrap_or(1).clamp(1, 255),
+                        )
+                    } else if let Some(second) = args.get(1) {
+                        (
+                            Some((*first).to_string()),
+                            (*second).to_string(),
+                            args.get(2).and_then(|raw| raw.parse::<i32>().ok()).unwrap_or(1).clamp(1, 255),
+                        )
+                    } else {
+                        return Command::Unknown("用法：/enchant [player] <enchantment> [level]".into());
+                    }
+                }
+            };
+            Command::Enchant {
+                target,
+                enchantment: name,
+                level,
+            }
+        }
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -496,6 +526,22 @@ mod tests {
         assert_eq!(
             parse("/effect clear Alice"),
             Command::Effect(EffectAction::Clear(Some("Alice".into())))
+        );
+        assert_eq!(
+            parse("/enchant sharpness 5"),
+            Command::Enchant {
+                target: None,
+                enchantment: "sharpness".into(),
+                level: 5
+            }
+        );
+        assert_eq!(
+            parse("/enchant Alice unbreaking 3"),
+            Command::Enchant {
+                target: Some("Alice".into()),
+                enchantment: "unbreaking".into(),
+                level: 3
+            }
         );
         // 未知命令与 /server 前缀词不混淆。
         assert!(matches!(parse("/serverlist"), Command::Unknown(_)));

@@ -67,6 +67,7 @@ use crate::crafting::{
 use crate::dimension::{self, OVERWORLD};
 use crate::durability;
 use crate::effects::{self, EffectSet};
+use crate::enchantment;
 use crate::food;
 use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
@@ -1705,6 +1706,21 @@ impl PlayWorld {
         for (dx, dy, dz) in fluid::NEIGHBORS {
             queue.insert((dimension.to_string(), x + dx, y + dy, z + dz));
         }
+    }
+
+    /// 给玩家当前选中物品附加附魔；返回是否成功（物品不适用/附魔未知时返回 false）。
+    pub fn enchant_selected(&self, uuid: &Uuid, raw: &str, level: i32) -> bool {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return false;
+        };
+        let slot = session.inventory.selected_index();
+        let mut stack = session.inventory.get(slot);
+        if !enchantment::apply_enchantment(&mut stack, raw, level) {
+            return false;
+        }
+        session.inventory.set(slot, stack);
+        true
     }
 
     /// 玩家当前活跃状态效果快照。
@@ -6365,6 +6381,7 @@ impl PlayWorld {
                 | Command::Difficulty { .. }
                 | Command::GameRule { .. }
                 | Command::Effect(_)
+                | Command::Enchant { .. }
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -6895,6 +6912,44 @@ impl PlayWorld {
                     "用法：/effect give <effect> [seconds] [amplifier] | /effect clear [player]",
                 ),
             },
+            Command::Enchant {
+                target,
+                enchantment: name,
+                level,
+            } => {
+                let target_uuid = match target {
+                    Some(name) => match self.resolve_online_player(&name) {
+                        Some((uuid, _)) => uuid,
+                        None => {
+                            Self::system_msg(&mut out, &format!("玩家 {name} 不在线"));
+                            return out;
+                        }
+                    },
+                    None => *uuid,
+                };
+                if self.enchant_selected(&target_uuid, &name, level) {
+                    let frames = {
+                        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        players
+                            .get(&target_uuid)
+                            .map(|session| Self::inventory_frames(&session.inventory))
+                            .unwrap_or_default()
+                    };
+                    self.deliver_to_player(uuid, &target_uuid, &frames, &mut out);
+                    Self::system_msg(
+                        &mut out,
+                        &format!(
+                            "已为 {} 的选中物品附加 {name} {level}",
+                            self.actor_name(&target_uuid)
+                        ),
+                    );
+                } else {
+                    Self::system_msg(
+                        &mut out,
+                        &format!("无法将 {name} 应用到 {} 的选中物品", self.actor_name(&target_uuid)),
+                    );
+                }
+            }
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
             }
@@ -8199,6 +8254,51 @@ message = "正在跳转"
                 .iter()
                 .any(|stack| stack.item == apple && stack.count == 2)
         );
+    }
+
+    #[test]
+    fn enchant_command_applies_component_to_selected_item() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(631);
+        world.spawn_frames_for(&alice, "Alice");
+        assert!(world.set_operator_for(Some(alice), "Alice", true));
+        let sword = world.registry().item_id("minecraft:diamond_sword").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(sword, 1));
+        }
+        let reply = world.execute_command_for(&alice, "enchant sharpness 9");
+        assert!(
+            reply
+                .iter()
+                .any(|(name, _)| *name == PACKET_CONTAINER_SET_CONTENT)
+        );
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        let stack = snapshot.inventory.get(snapshot.inventory.selected_index());
+        assert_eq!(stack.enchantments.len(), 1);
+        assert_eq!(stack.enchantments[0].id, "sharpness");
+        assert_eq!(stack.enchantments[0].level, 5);
+
+        let denied = world.execute_command_for(&alice, "enchant fortune 3");
+        assert!(system_texts(&denied).join("\n").contains("无法将"));
+        assert_eq!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .get(snapshot.inventory.selected_index())
+                .enchantments
+                .len(),
+            1
+        );
+
+        let _ = world.execute_command_for(&alice, "enchant unbreaking 3");
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        let stack = snapshot.inventory.get(snapshot.inventory.selected_index());
+        assert_eq!(stack.enchantments.len(), 2);
     }
 
     #[test]
