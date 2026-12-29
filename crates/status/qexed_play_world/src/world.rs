@@ -341,6 +341,8 @@ pub struct PlayWorld {
     redstone_queue: Mutex<RedstoneQueue>,
     /// 按钮自动复位计划：`(到期 tick, dimension, x, y, z)`。
     button_releases: Mutex<Vec<(u64, String, i32, i32, i32)>>,
+    /// 中继器延时输出计划：`(到期 tick, dimension, x, y, z, powered)`。
+    repeater_schedule: Mutex<Vec<(u64, String, i32, i32, i32, bool)>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -548,6 +550,7 @@ impl PlayWorld {
             world_tick: AtomicU64::new(0),
             redstone_queue: Mutex::new(RedstoneQueue::default()),
             button_releases: Mutex::new(Vec::new()),
+            repeater_schedule: Mutex::new(Vec::new()),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -1573,6 +1576,17 @@ impl PlayWorld {
         }
     }
 
+    fn schedule_repeater(&self, dimension: &str, x: i32, y: i32, z: i32, at_tick: u64, powered: bool) {
+        let mut schedule = self
+            .repeater_schedule
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        schedule.retain(|entry| {
+            !(entry.1 == dimension && entry.2 == x && entry.3 == y && entry.4 == z)
+        });
+        schedule.push((at_tick, dimension.to_string(), x, y, z, powered));
+    }
+
     /// 世界每 tick 推进基础红石信号传播：电源 → 红石粉衰减 → 受电方块，
     /// 结果经 `set_block_in` 落盘并广播 `block_update`。每 tick 上限 256 个方块，防震荡。
     pub fn tick_redstone_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
@@ -1601,6 +1615,36 @@ impl PlayWorld {
             }
         }
         let mut out: HashMap<String, ReplyFrames> = HashMap::new();
+        let due_repeaters: Vec<(String, i32, i32, i32, bool)> = {
+            let mut schedule = self
+                .repeater_schedule
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            let mut keep = Vec::with_capacity(schedule.len());
+            for entry in schedule.drain(..) {
+                if entry.0 <= tick {
+                    due.push((entry.1, entry.2, entry.3, entry.4, entry.5));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *schedule = keep;
+            due
+        };
+        for (dimension, x, y, z, powered) in due_repeaters {
+            if let Some(state) = self.get_block_in(&dimension, x, y, z)
+                && let Some(name) = self.registry.block_state_name(state)
+                && let Some(next) = redstone::set_bool_prop(self.registry, name, "powered", powered)
+                && next != state
+                && self.set_block_in(&dimension, x, y, z, next).is_some()
+            {
+                out.entry(dimension.clone())
+                    .or_default()
+                    .push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next)));
+                self.enqueue_redstone(&dimension, x, y, z);
+            }
+        }
         let mut processed = 0_usize;
         loop {
             let pos = {
@@ -1651,6 +1695,13 @@ impl PlayWorld {
                 })
                 .max()
                 .unwrap_or(0);
+            let back_input = |facing: &str| -> u8 {
+                let (dx, dy, dz) = redstone::facing_offset(facing);
+                self.get_block_in(&dimension, x - dx, y - dy, z - dz)
+                    .and_then(|state| self.registry.block_state_name(state))
+                    .map(redstone::strong_signal)
+                    .unwrap_or(0)
+            };
             let next_state = if redstone::is_redstone_wire(base) {
                 let current = props
                     .get("power")
@@ -1675,6 +1726,35 @@ impl PlayWorld {
                 } else {
                     None
                 }
+            } else if redstone::is_repeater(base) {
+                if props.get("locked") == Some(&"true") {
+                    None
+                } else {
+                    let facing = props.get("facing").copied().unwrap_or("north");
+                    let want = back_input(facing) > 0;
+                    let current = props.get("powered") == Some(&"true");
+                    if current != want {
+                        let delay = redstone::repeater_delay(&props) as u64;
+                        self.schedule_repeater(
+                            &dimension,
+                            x,
+                            y,
+                            z,
+                            self.world_tick.load(Ordering::Relaxed) + delay,
+                            want,
+                        );
+                    }
+                    None
+                }
+            } else if redstone::is_comparator(base) {
+                let facing = props.get("facing").copied().unwrap_or("north");
+                let want = back_input(facing) > 0;
+                let current = props.get("powered") == Some(&"true");
+                if current == want {
+                    None
+                } else {
+                    redstone::set_bool_prop(self.registry, name, "powered", want)
+                }
             } else if redstone::is_powered_consumer(base) {
                 let key = if props.contains_key("lit") {
                     "lit"
@@ -1691,7 +1771,19 @@ impl PlayWorld {
                     if current == active {
                         None
                     } else {
-                        redstone::set_bool_prop(self.registry, name, key, active)
+                        let mut changes: Vec<(&str, &str)> = vec![(
+                            key,
+                            if active { "true" } else { "false" },
+                        )];
+                        if active
+                            && props.contains_key("open")
+                            && (base.contains("_door")
+                                || base.contains("_trapdoor")
+                                || base.contains("_fence_gate"))
+                        {
+                            changes.push(("open", "true"));
+                        }
+                        redstone::state_id_with_props(self.registry, name, &changes)
                     }
                 }
             } else {
@@ -7256,6 +7348,45 @@ message = "正在跳转"
             Some("minecraft:redstone_torch[lit=true]")
         );
         assert_eq!(wire_power(), 15);
+    }
+
+    #[test]
+    fn redstone_repeater_delays_and_powered_door_opens() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(619);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+        let props_at = |x: i32, y: i32, z: i32| -> HashMap<&'static str, String> {
+            let id = world.get_block(x, y, z).unwrap();
+            let (_, props) = redstone::parse_state_name(r.block_state_name(id).unwrap());
+            props.into_iter().map(|(k, v)| (k, v.to_string())).collect()
+        };
+
+        world.set_block(8, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=false]"));
+        world.set_block(9, 64, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
+        world.set_block(10, 64, 8, state("minecraft:repeater[delay=2,facing=east,locked=false,powered=false]"));
+        world.set_block(11, 64, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
+        world.set_block(12, 64, 8, state("minecraft:redstone_lamp[lit=false]"));
+        world.set_block(8, 65, 8, state("minecraft:iron_door[facing=north,half=lower,hinge=left,open=false,powered=false]"));
+
+        world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        world.on_tick_for(&alice, 1);
+        assert_eq!(props_at(9, 64, 8).get("power").map(String::as_str), Some("15"));
+        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
+        assert_eq!(props_at(11, 64, 8).get("power").map(String::as_str), Some("0"));
+        assert_eq!(props_at(8, 65, 8).get("opened").map(String::as_str), None);
+        assert_eq!(props_at(8, 65, 8).get("open").map(String::as_str), Some("true"));
+        assert_eq!(props_at(8, 65, 8).get("powered").map(String::as_str), Some("true"));
+
+        world.on_tick_for(&alice, 2);
+        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
+        world.on_tick_for(&alice, 3);
+        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("true"));
+        world.on_tick_for(&alice, 4);
+        assert_eq!(props_at(11, 64, 8).get("power").map(String::as_str), Some("15"));
+        assert_eq!(props_at(12, 64, 8).get("lit").map(String::as_str), Some("true"));
     }
 
     #[test]

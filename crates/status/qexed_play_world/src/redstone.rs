@@ -86,6 +86,34 @@ pub fn is_redstone_torch(base: &str) -> bool {
     base == "minecraft:redstone_torch" || base == "minecraft:redstone_wall_torch"
 }
 
+pub fn is_repeater(base: &str) -> bool {
+    base == "minecraft:repeater"
+}
+
+pub fn is_comparator(base: &str) -> bool {
+    base == "minecraft:comparator"
+}
+
+/// 水平朝向向量（与方块状态 `facing` 属性一致）。
+pub fn facing_offset(facing: &str) -> (i32, i32, i32) {
+    match facing {
+        "north" => (0, 0, -1),
+        "south" => (0, 0, 1),
+        "east" => (1, 0, 0),
+        "west" => (-1, 0, 0),
+        _ => (0, 0, -1),
+    }
+}
+
+/// 中继器延迟（1..4 tick）。
+pub fn repeater_delay(props: &HashMap<&str, &str>) -> u32 {
+    props
+        .get("delay")
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(1)
+        .clamp(1, 4)
+}
+
 pub fn is_wire_or_source(base: &str, props: &HashMap<&str, &str>) -> bool {
     match base {
         "minecraft:redstone_wire"
@@ -244,5 +272,8 @@ mod tests {
         assert_eq!(strong_signal("minecraft:redstone_wire[east=up,north=up,power=7,south=up,west=up]"), 7);
         assert!(is_powered_consumer("minecraft:redstone_lamp"));
         assert!(!is_powered_consumer("minecraft:stone"));
+        assert_eq!(facing_offset("east"), (1, 0, 0));
+        assert_eq!(facing_offset("south"), (0, 0, 1));
+        assert_eq!(repeater_delay(&parse_state_name("minecraft:repeater[delay=3,facing=north,locked=false,powered=false]").1), 3);
     }
 }
