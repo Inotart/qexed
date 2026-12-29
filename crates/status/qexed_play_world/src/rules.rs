@@ -38,6 +38,8 @@ pub struct ServerRules {
     pub do_daylight_cycle: bool,
     #[serde(default = "default_true")]
     pub do_mob_spawning: bool,
+    #[serde(default = "default_true")]
+    pub do_weather_cycle: bool,
     #[serde(default = "default_random_tick_speed")]
     pub random_tick_speed: i32,
 }
@@ -52,6 +54,7 @@ impl Default for ServerRules {
             fall_damage: true,
             do_daylight_cycle: true,
             do_mob_spawning: true,
+            do_weather_cycle: true,
             random_tick_speed: default_random_tick_speed(),
         }
     }
@@ -135,6 +138,7 @@ impl ServerRules {
             "falldamage" => Some(self.fall_damage),
             "dodaylightcycle" => Some(self.do_daylight_cycle),
             "domobspawning" => Some(self.do_mob_spawning),
+            "doweathercycle" => Some(self.do_weather_cycle),
             _ => None,
         }
     }
@@ -152,6 +156,7 @@ impl ServerRules {
             "falldamage" => Self::set_bool_rule(value, &mut self.fall_damage),
             "dodaylightcycle" => Self::set_bool_rule(value, &mut self.do_daylight_cycle),
             "domobspawning" => Self::set_bool_rule(value, &mut self.do_mob_spawning),
+            "doweathercycle" => Self::set_bool_rule(value, &mut self.do_weather_cycle),
             "pvp" => Self::set_bool_rule(value, &mut self.pvp),
             "randomtickspeed" => match value {
                 crate::commands::RuleValue::Int(speed) => {
@@ -175,9 +180,10 @@ impl ServerRules {
     }
 
     /// 所有支持的布尔规则名（规范大小写，按字典序）。
-    pub const GAMERULES: [&'static str; 6] = [
+    pub const GAMERULES: [&'static str; 7] = [
         "doDaylightCycle",
         "doMobSpawning",
+        "doWeatherCycle",
         "fallDamage",
         "keepInventory",
         "naturalRegeneration",

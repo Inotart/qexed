@@ -2,6 +2,7 @@
 
 use crate::codec::{write_string, write_varint};
 use crate::player::GameMode;
+use crate::weather::Weather;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -52,6 +53,11 @@ pub enum Command {
     WorldBorder(WorldBorderAction),
     /// `/spawnpoint [x y z]`：设置个人重生点到当前或指定坐标。
     SpawnPoint { position: Option<(f64, f64, f64)> },
+    /// `/weather clear|rain|thunder [seconds]`：设置天气与持续时间。
+    Weather {
+        kind: Weather,
+        duration: Option<u64>,
+    },
     Unknown(String),
 }
 
@@ -192,6 +198,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
         subs: &[("get", false), ("set", true), ("center", true), ("damage", true), ("warning", true)],
     },
     CommandSpec { name: "spawnpoint", args: true, subs: &[] },
+    CommandSpec { name: "weather", args: true, subs: &[] },
 ];
 
 fn push_literal(nodes: &mut Vec<CommandNode>, name: &str, executable: bool) -> i32 {
@@ -462,6 +469,13 @@ fn option_candidates(
             }
         }
         "spawnpoint" | "tp" | "teleport" => collect_matches(&["0", "64", "100"], token),
+        "weather" => {
+            if current_arg == 0 {
+                collect_matches(&["clear", "rain", "thunder"], token)
+            } else {
+                Vec::new()
+            }
+        }
         _ => Vec::new(),
     };
     candidates
@@ -532,6 +546,7 @@ pub fn help_lines() -> Vec<String> {
         "/enchant [player] <enchantment> [level] - 给选中物品附魔".to_string(),
         "/worldborder get|set <size> [seconds]|center <x> <z>|damage <amount> [buffer]|warning <distance> [time] - 世界边界".to_string(),
         "/spawnpoint [x y z] - 设置个人重生点".to_string(),
+        "/weather clear|rain|thunder [seconds] - 设置天气与持续时间".to_string(),
     ]
 }
 
@@ -830,6 +845,26 @@ pub fn parse(input: &str) -> Command {
                 _ => Command::Unknown("用法：/spawnpoint [x y z]".to_string()),
             },
             _ => Command::Unknown("用法：/spawnpoint [x y z]".to_string()),
+        },
+        "weather" => match args.len() {
+            0 | 1 => match args.first().and_then(|raw| Weather::from_name(raw)) {
+                Some(kind) => Command::Weather {
+                    kind,
+                    duration: None,
+                },
+                None => Command::Unknown("用法：/weather clear|rain|thunder [seconds]".to_string()),
+            },
+            2 => match (
+                Weather::from_name(args[0]),
+                args[1].parse::<u64>().ok().filter(|v| *v > 0),
+            ) {
+                (Some(kind), Some(seconds)) => Command::Weather {
+                    kind,
+                    duration: Some(seconds.saturating_mul(20)),
+                },
+                _ => Command::Unknown("用法：/weather clear|rain|thunder [seconds]".to_string()),
+            },
+            _ => Command::Unknown("用法：/weather clear|rain|thunder [seconds]".to_string()),
         },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }

@@ -28,7 +28,8 @@ use crate::codec::{
     PACKET_COMMAND_SUGGESTIONS, PACKET_COMMANDS, PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT,
     PACKET_CONTAINER_SET_SLOT,
     PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
-    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_OPEN_SIGN_EDITOR, PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_LEVEL_EVENT, PACKET_OPEN_SIGN_EDITOR,
+    PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
     PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
     PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM, PACKET_SET_DEFAULT_SPAWN_POSITION,
@@ -54,6 +55,7 @@ use crate::codec::{
     container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
     disconnect_payload,
     entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
+    level_event_payload,
     inventory_to_menu_slot, menu_slot_to_inventory, open_sign_editor_payload, parse_custom_payload,
     player_abilities_payload_for, player_combat_kill_payload,
     player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
@@ -94,6 +96,7 @@ use crate::random_ticks;
 use crate::redstone::{self, RedstoneQueue};
 use crate::registry::{AIR_STATE_ID, Registry};
 use crate::rules::{self, ServerRules};
+use crate::weather::{self, WeatherState};
 use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
 
 pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
@@ -424,6 +427,10 @@ pub struct PlayWorld {
     border: Mutex<WorldBorder>,
     /// 世界边界最近推进的世界 tick。
     last_border_tick: AtomicU64,
+    /// 当前天气与剩余时间（`/weather` 与自然周期）。
+    weather: Mutex<WeatherState>,
+    /// 天气最近推进的世界 tick。
+    last_weather_tick: AtomicU64,
     /// 当前世界 tick（供按钮自动复位等延时计划使用）。
     world_tick: AtomicU64,
     /// 红石待传播方块队列（按坐标去重）。
@@ -669,6 +676,8 @@ impl PlayWorld {
             rules: Mutex::new(rules),
             border: Mutex::new(border),
             last_border_tick: AtomicU64::new(u64::MAX),
+            weather: Mutex::new(WeatherState::default()),
+            last_weather_tick: AtomicU64::new(u64::MAX),
             world_tick: AtomicU64::new(0),
             redstone_queue: Mutex::new(RedstoneQueue::default()),
             button_releases: Mutex::new(Vec::new()),
@@ -844,6 +853,62 @@ impl PlayWorld {
         let mut border = self.border.lock().unwrap_or_else(|e| e.into_inner());
         border.tick();
         Vec::new()
+    }
+
+    fn weather_event_frames(events: &[i32]) -> ReplyFrames {
+        events
+            .iter()
+            .map(|&event| {
+                (
+                    PACKET_LEVEL_EVENT,
+                    level_event_payload(event, (0, 0, 0), 0, true),
+                )
+            })
+            .collect()
+    }
+
+    fn emit_weather_events(&self, actor: &Uuid, events: &[i32]) -> ReplyFrames {
+        let frames = Self::weather_event_frames(events);
+        let mut out = ReplyFrames::new();
+        self.broadcast_global_frames(actor, &frames, &mut out);
+        out
+    }
+
+    /// 玩家入服/切维度/重生时同步当前天气。
+    pub fn weather_frames_for(&self) -> ReplyFrames {
+        let state = self.weather.lock().unwrap_or_else(|e| e.into_inner());
+        Self::weather_event_frames(&weather::current_events(state.kind))
+    }
+
+    /// 设置天气与持续时间，向全部在线玩家广播 `level_event`。
+    pub fn set_weather_for(
+        &self,
+        actor: &Uuid,
+        kind: weather::Weather,
+        duration_ticks: Option<u64>,
+    ) -> ReplyFrames {
+        let events = {
+            let mut state = self.weather.lock().unwrap_or_else(|e| e.into_inner());
+            state.set(kind, duration_ticks)
+        };
+        self.emit_weather_events(actor, &events)
+    }
+
+    /// 推进天气（到期与 `doWeatherCycle` 自然周期），同一 tick 只推进一次。
+    pub fn tick_weather_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_weather_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let do_cycle = self
+            .rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .do_weather_cycle;
+        let events = {
+            let mut state = self.weather.lock().unwrap_or_else(|e| e.into_inner());
+            state.tick(tick, do_cycle, self.seed)
+        };
+        self.emit_weather_events(actor, &events)
     }
 
     fn broadcast_global_frames(
@@ -3618,7 +3683,7 @@ impl PlayWorld {
         let time = self.world_time.load(Ordering::Relaxed);
         let border_frame = self.world_border_snapshot().initialize_frame();
         let commands_payload = commands::command_tree_payload();
-        vec![
+        let mut frames = vec![
             (
                 PACKET_PLAYER_POSITION,
                 player_position_payload(
@@ -3657,7 +3722,9 @@ impl PlayWorld {
             (PACKET_COMMANDS, commands_payload),
             border_frame,
             (PACKET_SET_HELD_SLOT, set_held_slot_payload(snap.selected)),
-        ]
+        ];
+        frames.extend(self.weather_frames_for());
+        frames
     }
 
     /// 生成进入 Play 的初始世界帧（视距、出生区块、出生点、背包、游戏模式）。
@@ -4243,6 +4310,7 @@ impl PlayWorld {
         frames.extend(self.tick_hoppers_for(tick));
         frames.extend(self.tick_brewing_for(tick));
         frames.extend(self.tick_world_border_for(tick));
+        frames.extend(self.tick_weather_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -8703,6 +8771,7 @@ impl PlayWorld {
                 | Command::Enchant { .. }
                 | Command::WorldBorder(_)
                 | Command::SpawnPoint { .. }
+                | Command::Weather { .. }
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -9298,6 +9367,10 @@ impl PlayWorld {
                         &format!("已将重生点设置为 ({x}, {y}, {z})"),
                     );
                 }
+            }
+            Command::Weather { kind, duration } => {
+                out.extend(self.set_weather_for(uuid, kind, duration));
+                Self::system_msg(&mut out, &format!("天气已设为 {}", kind.as_str()));
             }
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
@@ -13561,6 +13634,73 @@ message = "正在跳转"
         assert_eq!(actionbar.len(), 1);
         assert_eq!(actionbar[0].0, PACKET_SET_ACTION_BAR_TEXT);
         assert_eq!(actionbar[0].1, set_action_bar_text_payload("HP 30/50"));
+    }
+
+    #[test]
+    fn weather_command_broadcasts_level_events_and_syncs_joiners() {
+        use crate::weather::{EVENT_BEGIN_RAIN, EVENT_BEGIN_THUNDER, EVENT_END_RAIN, EVENT_END_THUNDER};
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(700);
+        let bob = Uuid::from_u128(701);
+        let op = Uuid::from_u128(702);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+
+        let denied = world.execute_command_for(&alice, "weather rain 30");
+        assert!(system_texts(&denied).join("\n").contains("权限"));
+        assert!(world.weather_frames_for().is_empty());
+
+        let rain = world.execute_command_for(&op, "weather rain 30");
+        assert_eq!(frame_count(&rain, PACKET_LEVEL_EVENT), 1);
+        assert_eq!(
+            rain.iter()
+                .find(|(name, _)| *name == PACKET_LEVEL_EVENT)
+                .unwrap()
+                .1,
+            level_event_payload(EVENT_BEGIN_RAIN, (0, 0, 0), 0, true)
+        );
+        // 其他在线玩家通过广播队列收到同一事件。
+        let bob_tick = world.on_tick_for(&bob, 1);
+        assert_eq!(frame_count(&bob_tick, PACKET_LEVEL_EVENT), 1);
+        // 新入服玩家同步当前天气。
+        let carol = Uuid::from_u128(703);
+        let join = world.spawn_frames_for(&carol, "Carol");
+        assert_eq!(frame_count(&join, PACKET_LEVEL_EVENT), 1);
+        assert_eq!(
+            join.iter()
+                .find(|(name, _)| *name == PACKET_LEVEL_EVENT)
+                .unwrap()
+                .1,
+            level_event_payload(EVENT_BEGIN_RAIN, (0, 0, 0), 0, true)
+        );
+
+        // Rain -> Thunder 只补发 begin thunder。
+        let thunder = world.execute_command_for(&op, "weather thunder 5");
+        assert_eq!(frame_count(&thunder, PACKET_LEVEL_EVENT), 1);
+        assert_eq!(
+            thunder[0].1,
+            level_event_payload(EVENT_BEGIN_THUNDER, (0, 0, 0), 0, true)
+        );
+
+        // 30 秒（600 tick）后自动结束天气，发送 end thunder + end rain。
+        let mut last_events = ReplyFrames::new();
+        for tick in 2..=602 {
+            let frames = world.tick_weather_for(&op, tick);
+            let events: ReplyFrames = frames
+                .into_iter()
+                .filter(|(name, _)| *name == PACKET_LEVEL_EVENT)
+                .collect();
+            if !events.is_empty() {
+                last_events = events;
+            }
+        }
+        assert_eq!(last_events.len(), 2);
+        assert_eq!(last_events[0].1, level_event_payload(EVENT_END_THUNDER, (0, 0, 0), 0, true));
+        assert_eq!(last_events[1].1, level_event_payload(EVENT_END_RAIN, (0, 0, 0), 0, true));
+        assert!(world.weather_frames_for().is_empty());
     }
 }
 

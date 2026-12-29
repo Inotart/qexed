@@ -32,6 +32,7 @@ pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
 pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
+pub const PACKET_LEVEL_EVENT: &str = "minecraft:level_event";
 pub const PACKET_PLAYER_ABILITIES: &str = "minecraft:player_abilities";
 pub const PACKET_PLAYER_COMBAT_KILL: &str = "minecraft:player_combat_kill";
 pub const PACKET_PLAYER_INFO_UPDATE: &str = "minecraft:player_info_update";
@@ -552,6 +553,21 @@ pub fn game_event_payload(event: u8, param: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(5);
     out.push(event);
     out.extend_from_slice(&param.to_bits().to_be_bytes());
+    out
+}
+
+/// 26.4.1 `ClientboundLevelEventPacket`：type i32 + BlockPos i64 + data i32 + globalEvent bool。
+pub fn level_event_payload(
+    event_type: i32,
+    pos: (i32, i32, i32),
+    data: i32,
+    global_event: bool,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(17);
+    out.extend_from_slice(&event_type.to_be_bytes());
+    out.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+    out.extend_from_slice(&data.to_be_bytes());
+    out.push(u8::from(global_event));
     out
 }
 
@@ -1467,6 +1483,23 @@ pub fn container_set_slot_payload_for(
 mod tests {
     use super::*;
     use crate::player::ItemStack;
+
+    #[test]
+    fn level_event_payload_matches_official_26_4_1_layout() {
+        assert_eq!(
+            hex(&level_event_payload(1001, (0, 0, 0), 0, true)),
+            "000003e900000000000000000000000001"
+        );
+        let pos = (1, 64, -3);
+        let payload = level_event_payload(1002, pos, 7, false);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&1002_i32.to_be_bytes());
+        expected.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+        expected.extend_from_slice(&7_i32.to_be_bytes());
+        expected.push(0);
+        assert_eq!(payload, expected);
+        assert_eq!(payload.len(), 17);
+    }
 
     #[test]
     fn entity_data_serializer_ids_and_indices_match_26_4_1() {
