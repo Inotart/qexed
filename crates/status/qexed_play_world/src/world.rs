@@ -4738,6 +4738,7 @@ impl PlayWorld {
         }
         let mut out = ReplyFrames::new();
         let mut potion_effects: Vec<(u32, i32, i32)> = Vec::new();
+        let mut clear_effects = false;
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
@@ -4783,6 +4784,24 @@ impl PlayWorld {
                     }
                 }
             } else {
+                if item.name == "minecraft:milk_bucket" {
+                    let bucket = self.registry.item_id("minecraft:bucket");
+                    let mut updated = stack;
+                    updated.count -= 1;
+                    if updated.count <= 0 {
+                        updated = ItemStack::empty();
+                    }
+                    session.inventory.set(slot_index, updated);
+                    if let Some(bucket) = bucket {
+                        session.inventory.add_item(bucket, 1);
+                    }
+                    out.push((
+                        PACKET_BLOCK_CHANGED_ACK,
+                        block_changed_ack_payload(sequence),
+                    ));
+                    out.extend(Self::inventory_frames(&session.inventory));
+                    clear_effects = true;
+                } else {
                 if session.survival.food >= crate::player::MAX_FOOD {
                     return Vec::new();
                 }
@@ -4806,7 +4825,20 @@ impl PlayWorld {
                 out.extend(Self::inventory_frames(&session.inventory));
                 let (sync, _) = self.prepare_survival_sync(uuid, session);
                 out.extend(sync);
+                for effect in food::food_effects(item.name) {
+                    if let Some(effect_id) = effects::effect_id(effect.effect) {
+                        potion_effects.push((
+                            effect_id,
+                            effect.amplifier,
+                            effect.duration_ticks,
+                        ));
+                    }
+                }
+                }
             }
+        }
+        if clear_effects {
+            out.extend(self.clear_effects(uuid));
         }
         for (effect_id, amplifier, duration) in potion_effects {
             out.extend(self.apply_effect(uuid, effect_id, amplifier, duration));
@@ -10155,6 +10187,57 @@ message = "正在跳转"
                 .get(snapshot.inventory.selected_index())
                 .damage,
             Some(1)
+        );
+    }
+
+    #[test]
+    fn golden_apple_applies_effects_and_milk_clears_them() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(627);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let golden_apple = registry.item_id("minecraft:golden_apple").unwrap();
+        let milk = registry.item_id("minecraft:milk_bucket").unwrap();
+        let bucket = registry.item_id("minecraft:bucket").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            session.inventory.slots[0] = ItemStack::new(golden_apple, 1);
+            session.inventory.selected = 0;
+            session.survival.food = 10;
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 0));
+        let effects_list = world.effect_snapshot(&alice);
+        assert!(
+            effects_list
+                .iter()
+                .any(|effect| effect.effect_id == effects::effect_id("absorption").unwrap())
+        );
+        assert!(
+            effects_list
+                .iter()
+                .any(|effect| effect.effect_id == effects::effect_id("regeneration").unwrap())
+        );
+        assert!(world.session_snapshot(&alice).unwrap().inventory.slots[0].is_empty());
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.food = crate::player::MAX_FOOD;
+            session.inventory.slots[0] = ItemStack::new(milk, 1);
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 1));
+        assert!(world.effect_snapshot(&alice).is_empty());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(
+            snapshot
+                .inventory
+                .slots
+                .iter()
+                .any(|stack| stack.item == bucket && stack.count == 1)
         );
     }
 

@@ -33,6 +33,68 @@ pub fn food_properties(item_name: &str) -> Option<(i32, f32)> {
     Some(values)
 }
 
+/// 食物附带状态效果：`(效果名, 放大器 0 起, 持续刻)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoodEffect {
+    pub effect: &'static str,
+    pub amplifier: i32,
+    pub duration_ticks: i32,
+}
+
+pub fn food_effects(item_name: &str) -> &'static [FoodEffect] {
+    const GOLDEN_APPLE: &[FoodEffect] = &[
+        FoodEffect {
+            effect: "absorption",
+            amplifier: 0,
+            duration_ticks: 2400,
+        },
+        FoodEffect {
+            effect: "regeneration",
+            amplifier: 1,
+            duration_ticks: 100,
+        },
+    ];
+    const ENCHANTED_GOLDEN_APPLE: &[FoodEffect] = &[
+        FoodEffect {
+            effect: "absorption",
+            amplifier: 3,
+            duration_ticks: 2400,
+        },
+        FoodEffect {
+            effect: "regeneration",
+            amplifier: 1,
+            duration_ticks: 400,
+        },
+        FoodEffect {
+            effect: "resistance",
+            amplifier: 0,
+            duration_ticks: 6000,
+        },
+        FoodEffect {
+            effect: "fire_resistance",
+            amplifier: 0,
+            duration_ticks: 6000,
+        },
+    ];
+    const ROTTEN_FLESH: &[FoodEffect] = &[FoodEffect {
+        effect: "hunger",
+        amplifier: 0,
+        duration_ticks: 600,
+    }];
+    const SPIDER_EYE: &[FoodEffect] = &[FoodEffect {
+        effect: "poison",
+        amplifier: 0,
+        duration_ticks: 80,
+    }];
+    match item_name {
+        "minecraft:golden_apple" => GOLDEN_APPLE,
+        "minecraft:enchanted_golden_apple" => ENCHANTED_GOLDEN_APPLE,
+        "minecraft:rotten_flesh" => ROTTEN_FLESH,
+        "minecraft:spider_eye" => SPIDER_EYE,
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
