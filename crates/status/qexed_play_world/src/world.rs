@@ -518,7 +518,7 @@ pub struct PlayWorld {
     /// 中继器延时输出计划：`(到期 tick, dimension, x, y, z, powered)`。
     repeater_schedule: Mutex<Vec<(u64, String, i32, i32, i32, bool)>>,
     /// 随机刻最近推进的世界 tick（避免多玩家同 tick 重复推进）。
-    last_random_tick: AtomicU64,
+    last_random_tick: Vec<AtomicU64>,
     /// 流体待检查位置（按维度去重）。
     fluid_queue: Mutex<HashSet<(String, i32, i32, i32)>>,
     /// 流体最近推进的世界 tick（避免多玩家同 tick 重复推进）。
@@ -784,7 +784,9 @@ impl PlayWorld {
             redstone_queue: Mutex::new(RedstoneQueue::default()),
             button_releases: Mutex::new(Vec::new()),
             repeater_schedule: Mutex::new(Vec::new()),
-            last_random_tick: AtomicU64::new(u64::MAX),
+            last_random_tick: (0..TICK_BUCKETS)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
             fluid_queue: Mutex::new(HashSet::new()),
             last_fluid_tick: AtomicU64::new(u64::MAX),
             dirty_chunks: Mutex::new(HashSet::new()),
@@ -3636,7 +3638,21 @@ impl PlayWorld {
     /// 已加载区块的确定性随机刻：每 tick 最多采样 32 个区块 × `speed` 个水平位置 × 5 个高度，
     /// 命中的未成熟作物按 1/4 概率推进 1 个 age，返回 `block_update` 帧。
     pub fn tick_random_ticks_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
-        if self.last_random_tick.swap(tick, Ordering::Relaxed) == tick {
+        self.tick_random_ticks_for_bucket(actor, tick, None)
+    }
+
+    fn tick_random_ticks_for_bucket(
+        &self,
+        actor: &Uuid,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        let buckets: Vec<usize> = buckets
+            .unwrap_or_else(|| (0..TICK_BUCKETS).collect())
+            .into_iter()
+            .filter(|&b| self.last_random_tick[b].swap(tick, Ordering::Relaxed) != tick)
+            .collect();
+        if buckets.is_empty() {
             return Vec::new();
         }
         let speed = self.rules_snapshot().random_tick_speed;
@@ -3646,6 +3662,9 @@ impl PlayWorld {
         let chunks: Vec<(String, i32, i32)> = self
             .all_chunk_entries()
             .into_iter()
+            .filter(|(dimension, cx, cz, _)| {
+                buckets.contains(&region_tick_bucket(dimension, *cx, *cz))
+            })
             .map(|(dimension, cx, cz, _)| (dimension, cx, cz))
             .collect();
         if chunks.is_empty() {
@@ -5603,15 +5622,18 @@ impl PlayWorld {
         frames.extend(self.tick_weather_for(uuid, tick));
         frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets.clone())));
         frames.extend(self.tick_natural_spawns_for(uuid, tick));
-        frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets)));
+        frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets.clone())));
         frames.extend(self.tick_dropped_items_for(uuid, tick));
         frames.extend(self.tick_projectiles_for(uuid, tick));
         frames.extend(self.tick_xp_orbs_for(uuid, tick));
         frames.extend(self.tick_tnt_fuses_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
-        frames.extend(self.tick_redstone_for(uuid, tick));
-        frames.extend(self.tick_random_ticks_for(uuid, tick));
-        frames.extend(self.tick_fluids_for(uuid, tick));
+        // 全局队列型系统按 tick 轮换连接线程归属，避免所有玩家 tick 集中在单一连接上。
+        if buckets.contains(&((tick as usize) % TICK_BUCKETS)) {
+            frames.extend(self.tick_redstone_for(uuid, tick));
+            frames.extend(self.tick_fluids_for(uuid, tick));
+        }
+        frames.extend(self.tick_random_ticks_for_bucket(uuid, tick, Some(buckets)));
         frames.extend(self.tick_effects_for(uuid, tick));
         if tick.is_multiple_of(20) {
             self.flush_dirty_chunks();
