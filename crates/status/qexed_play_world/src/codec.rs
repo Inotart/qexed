@@ -71,6 +71,8 @@ pub const SERVERBOUND_CHAT: i32 = 9;
 pub const SERVERBOUND_CHAT_ACK: i32 = 6;
 pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
 pub const SERVERBOUND_CLIENT_COMMAND: i32 = 12;
+/// 779 Play Serverbound `minecraft:container_button_click`（附魔台选项等）。
+pub const SERVERBOUND_CONTAINER_BUTTON_CLICK: i32 = 17;
 pub const SERVERBOUND_CONTAINER_CLICK: i32 = 18;
 pub const SERVERBOUND_CONTAINER_CLOSE: i32 = 19;
 /// 779 Play Serverbound `minecraft:custom_payload` 的包 ID（1.20.2+ 为 22）。

@@ -19,6 +19,7 @@ pub mod dimension;
 pub mod durability;
 pub mod effects;
 pub mod enchantment;
+pub mod enchanting;
 pub mod external_bridge;
 pub mod food;
 pub mod fluid;

@@ -34,7 +34,8 @@ use crate::codec::{
     PACKET_UPDATE_MOB_EFFECT, PACKET_REMOVE_MOB_EFFECT,
     SERVERBOUND_ATTACK, SERVERBOUND_CHANGE_GAME_MODE, SERVERBOUND_CHAT_COMMAND,
     SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT, SERVERBOUND_CLIENT_COMMAND,
-    SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE, SERVERBOUND_CUSTOM_PAYLOAD,
+    SERVERBOUND_CONTAINER_BUTTON_CLICK, SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE,
+    SERVERBOUND_CUSTOM_PAYLOAD,
     SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_RENAME_ITEM,
@@ -69,6 +70,7 @@ use crate::crafting::{
 use crate::dimension::{self, OVERWORLD};
 use crate::durability;
 use crate::effects::{self, EffectSet};
+use crate::enchanting::{self, ENCHANTING_WINDOW_ID, EnchantingSession};
 use crate::enchantment;
 use crate::food;
 use crate::fluid;
@@ -336,6 +338,8 @@ pub struct PlayWorld {
     active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开的铁砧会话（含左右输入与重命名文本）。
     anvils: Mutex<HashMap<Uuid, AnvilSession>>,
+    /// 当前打开的附魔台会话（物品/青金石与三档选项）。
+    enchanting_sessions: Mutex<HashMap<Uuid, EnchantingSession>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
@@ -576,6 +580,7 @@ impl PlayWorld {
             crafting_grids: Mutex::new(HashMap::new()),
             active_furnace: Mutex::new(HashMap::new()),
             anvils: Mutex::new(HashMap::new()),
+            enchanting_sessions: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_hopper_tick: AtomicU64::new(u64::MAX),
@@ -2544,6 +2549,41 @@ impl PlayWorld {
         out
     }
 
+    /// 打开附魔台窗口：创建会话（物品/青金石槽与三档选项）并下发内容与数据属性。
+    pub fn open_enchanting_table_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let seed = (self.seed as u64
+            ^ (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (z as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (uuid.as_u128() as u64)) as i64;
+        let mut session = EnchantingSession::new(dimension, x, y, z, seed);
+        session.recompute();
+        self.enchanting_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, session.clone());
+        let mut out = enchanting::enchanting_open_frames();
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = players.get(uuid) {
+            out.push(enchanting::enchanting_content_frame(
+                &session,
+                &player.inventory,
+            ));
+            out.extend(enchanting::enchanting_data_frames(&session));
+        }
+        out
+    }
+
     /// 打开方块容器（箱子/木桶/潜影盒）窗口并绑定方块实体坐标。
     pub fn open_container_for(
         &self,
@@ -3132,6 +3172,9 @@ impl PlayWorld {
             SERVERBOUND_SET_CARRIED_ITEM => self.handle_set_carried_item_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLICK => self.handle_container_click_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLOSE => self.handle_container_close_for(uuid, payload),
+            SERVERBOUND_CONTAINER_BUTTON_CLICK => {
+                self.handle_container_button_click_for(uuid, payload)
+            }
             SERVERBOUND_RENAME_ITEM => self.handle_rename_item_for(uuid, payload),
             SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
             SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
@@ -4462,6 +4505,8 @@ impl PlayWorld {
             "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil"
         ) {
             Some(self.open_anvil_for(uuid, &dimension, x, y, z))
+        } else if base_block == "minecraft:enchanting_table" {
+            Some(self.open_enchanting_table_for(uuid, &dimension, x, y, z))
         } else if matches!(
             base_block.as_str(),
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
@@ -4615,6 +4660,7 @@ impl PlayWorld {
             || container_id == CRAFTING_TABLE_WINDOW_ID
             || container_id == FURNACE_WINDOW_ID
             || container_id == ANVIL_WINDOW_ID
+            || container_id == ENCHANTING_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
             return Vec::new();
@@ -4642,6 +4688,9 @@ impl PlayWorld {
         }
         if container_id == ANVIL_WINDOW_ID {
             return self.handle_anvil_click_for(uuid, slot, button);
+        }
+        if container_id == ENCHANTING_WINDOW_ID {
+            return self.handle_enchanting_click_for(uuid, slot, button);
         }
         if container_id == CONTAINER_WINDOW_ID {
             return self.handle_block_container_click_for(uuid, slot, button);
@@ -5052,6 +5101,141 @@ impl PlayWorld {
         out
     }
 
+    /// 附魔台选项按钮包（`minecraft:container_button_click`）。
+    fn handle_container_button_click_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(window_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(button) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        if window_id == ENCHANTING_WINDOW_ID {
+            return self.handle_enchanting_button_for(uuid, button);
+        }
+        Vec::new()
+    }
+
+    /// 附魔台窗口点击（0 物品、1 青金石、2..37 玩家背包）。
+    fn handle_enchanting_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(player) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut sessions = self
+            .enchanting_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(session) = sessions.get_mut(uuid) else {
+            return Vec::new();
+        };
+        match slot {
+            0 => {
+                apply_furnace_slot_click(
+                    &mut session.item,
+                    &mut player.inventory.cursor,
+                    button == 1,
+                );
+                session.recompute();
+            }
+            1 => {
+                let cursor = &player.inventory.cursor;
+                if cursor.is_empty() || EnchantingSession::is_lapis(cursor) {
+                    apply_furnace_slot_click(
+                        &mut session.lapis,
+                        &mut player.inventory.cursor,
+                        button == 1,
+                    );
+                    session.recompute();
+                }
+            }
+            _ => {
+                let inv_index = match slot {
+                    2..=28 => Some((slot - 2) as usize + 9),
+                    29..=37 => Some((slot - 29) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let creative = player.game_mode.is_creative();
+                    let menu_slot = inventory_to_menu_slot(index);
+                    let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+                }
+            }
+        }
+        let content_frame = enchanting::enchanting_content_frame(session, &player.inventory);
+        let data_frames = enchanting::enchanting_data_frames(session);
+        let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
+        drop(sessions);
+        drop(players);
+        let mut out = vec![content_frame];
+        out.extend(data_frames);
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out
+    }
+
+    /// 附魔台按钮 0..=2：校验青金石与等级、随机附魔并扣费刷新。
+    fn handle_enchanting_button_for(&self, uuid: &Uuid, button: i32) -> ReplyFrames {
+        let Ok(index) = usize::try_from(button) else {
+            return Vec::new();
+        };
+        if index >= enchanting::OPTION_COUNT {
+            return Vec::new();
+        }
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(player) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut sessions = self
+            .enchanting_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(session) = sessions.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let Some(option) = session.options[index] else {
+            return Vec::new();
+        };
+        let survival = player.game_mode.is_survival_like();
+        if survival
+            && (player.xp_level < option.cost_levels || session.lapis.count < option.lapis_cost)
+        {
+            return Vec::new();
+        }
+        let Some(new_stack) = session.roll_option(index) else {
+            return Vec::new();
+        };
+        session.item = new_stack;
+        let mut xp_frames = ReplyFrames::new();
+        if survival {
+            session.lapis.count -= option.lapis_cost;
+            if session.lapis.count <= 0 {
+                session.lapis = ItemStack::empty();
+            }
+            let new_level = (player.xp_level - option.cost_levels).max(0);
+            let total = xp_total_for_level_progress(new_level, player.xp_progress);
+            let (progress, level, total) = xp_state_for_total(total);
+            player.xp_progress = progress;
+            player.xp_level = level;
+            player.xp_total = total;
+            player.last_xp_sent = (progress, level, total);
+            xp_frames.push((
+                PACKET_SET_EXPERIENCE,
+                set_experience_payload(progress, level, total),
+            ));
+        }
+        session.recompute();
+        let content_frame = enchanting::enchanting_content_frame(session, &player.inventory);
+        let data_frames = enchanting::enchanting_data_frames(session);
+        let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
+        drop(sessions);
+        drop(players);
+        let mut out = vec![content_frame];
+        out.extend(data_frames);
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out.extend(xp_frames);
+        out
+    }
+
     /// 配置箱子菜单点击：清光标、重同步内容、执行槽位动作。
     fn handle_menu_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
         let active = self
@@ -5126,6 +5310,23 @@ impl PlayWorld {
                 let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.left, session.right] {
+                        if !stack.is_empty() {
+                            let _ = player.inventory.add_stack(stack);
+                        }
+                    }
+                }
+            }
+        }
+        if window_id == ENCHANTING_WINDOW_ID {
+            let session = self
+                .enchanting_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+            if let Some(session) = session {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(player) = players.get_mut(uuid) {
+                    for stack in [session.item, session.lapis] {
                         if !stack.is_empty() {
                             let _ = player.inventory.add_stack(stack);
                         }
@@ -7834,6 +8035,80 @@ message = "正在跳转"
                 .iter()
                 .any(|stack| stack.item == iron_ingot && stack.count == 1)
         );
+    }
+
+    #[test]
+    fn enchanting_table_menu_enchants_and_charges_levels_and_lapis() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(617);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let lapis = registry.item_id("minecraft:lapis_lazuli").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.xp_level = 10;
+            session.xp_total = 0;
+            session.xp_progress = 0.0;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(sword, 1);
+        }
+
+        let opened = world.open_enchanting_table_for(&alice, OVERWORLD, 8, 63, 8);
+        assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(lapis, 3);
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 1, 0));
+
+        let mut body = Vec::new();
+        write_varint(&mut body, ENCHANTING_WINDOW_ID);
+        write_varint(&mut body, 0);
+        let reply = world.handle_inbound_for(
+            &alice,
+            &inbound(SERVERBOUND_CONTAINER_BUTTON_CLICK, &body),
+        );
+        assert!(reply.iter().any(|(name, _)| *name == PACKET_SET_EXPERIENCE));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.xp_level, 5);
+        {
+            let sessions = world.enchanting_sessions.lock().unwrap();
+            let session = sessions.get(&alice).unwrap();
+            assert!(!session.item.enchantments.is_empty());
+            assert_eq!(session.lapis.count, 2);
+        }
+
+        let mut expensive = Vec::new();
+        write_varint(&mut expensive, ENCHANTING_WINDOW_ID);
+        write_varint(&mut expensive, 2);
+        let refused = world.handle_inbound_for(
+            &alice,
+            &inbound(SERVERBOUND_CONTAINER_BUTTON_CLICK, &expensive),
+        );
+        assert!(refused.is_empty());
+
+        let mut close = Vec::new();
+        write_varint(&mut close, ENCHANTING_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.enchanting_sessions.lock().unwrap().get(&alice).is_none());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(
+            snapshot
+                .inventory
+                .slots
+                .iter()
+                .any(|s| s.item == sword && !s.enchantments.is_empty())
+        );
+        assert!(snapshot.inventory.slots.iter().any(|s| s.item == lapis && s.count == 2));
     }
 
     #[test]
