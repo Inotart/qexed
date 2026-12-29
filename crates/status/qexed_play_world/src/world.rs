@@ -2677,8 +2677,10 @@ impl PlayWorld {
                     };
                     let entity_id = u64::from(record.entity_id as u32);
                     let mut dead = !state.alive || removals.contains(&entity_id);
+                    let mut damaged = false;
                     if let Some((_, amount)) = damage.iter().find(|(id, _)| *id == entity_id) {
                         record.health = (record.health - amount.max(0.0)).max(0.0);
+                        damaged = *amount > 0.0;
                         if record.health <= 0.0 {
                             dead = true;
                         }
@@ -2691,6 +2693,12 @@ impl PlayWorld {
                             ));
                         }
                         continue;
+                    }
+                    if damaged {
+                        frames.push((
+                            PACKET_SET_ENTITY_DATA,
+                            entity_health_payload(record.entity_id, record.health),
+                        ));
                     }
                     if record.x != state.pos[0]
                         || record.y != state.pos[1]
@@ -8360,7 +8368,7 @@ impl PlayWorld {
                 // 不提前 return：cancel 或实体不存在都只跳过本次扣血，保证同一批后续动作继续处理。
                 if !cancel {
                     let amount = damage.unwrap_or(1.0).max(0.0);
-                    let dead = {
+                    let damaged = {
                         let mut entities = self
                             .entities
                             .lock()
@@ -8368,24 +8376,31 @@ impl PlayWorld {
                         entities
                             .values_mut()
                             .find(|record| record.entity_id == entity_id)
-                            .and_then(|record| {
+                            .map(|record| {
                                 record.health = (record.health - amount).max(0.0);
-                                (record.health <= 0.0)
-                                    .then(|| (record.key.clone(), record.dimension.clone()))
+                                (record.key.clone(), record.dimension.clone(), record.health)
                             })
                     };
-                    if let Some((key, dimension)) = dead {
-                        let removed = {
-                            let mut entities = self
-                                .entities
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            entities.remove(&key)
-                        };
-                        if removed.is_some() {
+                    if let Some((key, dimension, health)) = damaged {
+                        if health <= 0.0 {
+                            let removed = {
+                                let mut entities = self
+                                    .entities
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                entities.remove(&key)
+                            };
+                            if removed.is_some() {
+                                let frames = vec![(
+                                    PACKET_REMOVE_ENTITIES,
+                                    remove_entities_payload(&[entity_id]),
+                                )];
+                                self.deliver_frames_in_dimension(uuid, &dimension, &frames, out);
+                            }
+                        } else if amount > 0.0 {
                             let frames = vec![(
-                                PACKET_REMOVE_ENTITIES,
-                                remove_entities_payload(&[entity_id]),
+                                PACKET_SET_ENTITY_DATA,
+                                entity_health_payload(entity_id, health),
                             )];
                             self.deliver_frames_in_dimension(uuid, &dimension, &frames, out);
                         }
