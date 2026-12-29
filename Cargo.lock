@@ -1095,9 +1095,7 @@ name = "qexed_config_macros"
 version = "0.1.1"
 dependencies = [
  "proc-macro2",
- "qexed_config",
  "quote",
- "serde",
  "syn",
 ]
 
@@ -1282,9 +1280,7 @@ dependencies = [
 name = "qexed_packet_macros"
 version = "0.2.0"
 dependencies = [
- "bytes",
  "proc-macro2",
- "qexed_packet",
  "quote",
  "serde_json",
  "syn",

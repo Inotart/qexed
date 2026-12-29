@@ -4,19 +4,19 @@
 use qexed_config::Config;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-#[qexed_config_macros::app_config(ROOT = "./custom_root", PATH = "/", NAME = "rooted")]
+#[qexed_config::app_config(ROOT = "./custom_root", PATH = "/", NAME = "rooted")]
 struct Rooted {
     name: String,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-#[qexed_config_macros::app_config(ROOT = "./mixed_root", "/", "mixed")]
+#[qexed_config::app_config(ROOT = "./mixed_root", "/", "mixed")]
 struct Mixed {
     name: String,
 }
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-#[qexed_config_macros::app_config(PATH = "/", NAME = "named_only", ROOT = "./named_root")]
+#[qexed_config::app_config(PATH = "/", NAME = "named_only", ROOT = "./named_root")]
 struct NamedOnly {
     name: String,
 }
@@ -50,7 +50,7 @@ fn root_override_roundtrip_without_global_init() {
     let _ = std::fs::remove_dir_all(ROOT);
 
     #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-    #[qexed_config_macros::app_config(ROOT = "macros_root_test_tmp", PATH = "sub", NAME = "roundtrip")]
+    #[qexed_config::app_config(ROOT = "macros_root_test_tmp", PATH = "sub", NAME = "roundtrip")]
     struct RoundTrip {
         name: String,
     }

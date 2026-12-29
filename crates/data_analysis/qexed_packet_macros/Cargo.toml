@@ -22,9 +22,5 @@ syn = { workspace = true, features = ["full", "extra-traits"] }
 [build-dependencies]
 serde_json.workspace = true
 
-[dev-dependencies]
-qexed_packet.workspace = true
-bytes.workspace = true
-
 [lints]
 workspace = true

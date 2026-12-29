@@ -9,7 +9,7 @@
 // 由下方 `compile_unallowed_never_active_probe` 在无 allow 的隔离 crate 中验证。
 #![allow(deprecated)]
 
-use qexed_packet_macros::versioned;
+use qexed_packet::versioned;
 
 versioned! {
     // 普通 struct 原样透传。
@@ -177,11 +177,6 @@ fn compile_unallowed_never_active_probe(rustflags: &str, tag: &str) -> std::proc
     use std::process::Command;
 
     let manifest = env!("CARGO_MANIFEST_DIR");
-    let workspace = Path::new(manifest)
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .expect("workspace base");
     let exe = std::env::current_exe().expect("test executable path");
     let target_dir = exe
         .parent()
@@ -199,14 +194,13 @@ fn compile_unallowed_never_active_probe(rustflags: &str, tag: &str) -> std::proc
 
     let toml_path = |p: &Path| p.to_string_lossy().replace('\\', "\\\\");
     let cargo_toml = format!(
-        "[package]\nname = \"qexed_never_active_probe_{tag}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\nqexed_packet_macros = {{ path = \"{}\" }}\nqexed_packet = {{ path = \"{}\" }}\n",
+        "[package]\nname = \"qexed_never_active_probe_{tag}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\nqexed_packet = {{ path = \"{}\" }}\n",
         toml_path(Path::new(manifest)),
-        toml_path(&workspace.join("crates/data_analysis/qexed_packet")),
     );
     std::fs::write(probe_dir.join("Cargo.toml"), cargo_toml).expect("write probe Cargo.toml");
     std::fs::write(
         probe_dir.join("src/lib.rs"),
-        "use qexed_packet_macros::versioned;\n\
+        "use qexed_packet::versioned;\n\
          versioned! {\n\
              #[packet(name = \"minecraft:status_response\", stage = Status, direction = Clientbound)]\n\
              pub struct ProbeNeverActive {\n\

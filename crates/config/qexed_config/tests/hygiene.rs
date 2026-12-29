@@ -16,7 +16,7 @@ struct HygieneConfig {
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-#[qexed_config_macros::app_config("/", "hygiene")]
+#[::qexed_config::app_config("/", "hygiene")]
 struct HygieneConfig2 {
     name: String,
 }

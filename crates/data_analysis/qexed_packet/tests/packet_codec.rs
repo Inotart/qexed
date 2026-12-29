@@ -7,7 +7,7 @@
 use bytes::{Buf as _, Bytes, BytesMut};
 use qexed_packet::net_types::VarInt;
 use qexed_packet::{Packet, PacketCodec, PacketReader, PacketWriter};
-use qexed_packet_macros::versioned;
+use qexed_packet::versioned;
 
 versioned! {
     /// 普通透传元组 struct 标 `#[codec]`：derive + PacketCodec（不实现 Packet）。

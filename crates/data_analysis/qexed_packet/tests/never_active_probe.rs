@@ -9,7 +9,7 @@
 // 仅允许本探针 target 在零警告门禁下通过；宏仍生成真实的 deprecated 常量与告警。
 #![allow(deprecated)]
 
-use qexed_packet_macros::versioned;
+use qexed_packet::versioned;
 
 versioned! {
     #[packet(name = "minecraft:status_response", stage = Status, direction = Clientbound)]

@@ -1,4 +1,4 @@
-use qexed_packet_macros::{packet_id, versioned};
+use qexed_packet::{packet_id, versioned};
 
 versioned! {
     #[codec]
