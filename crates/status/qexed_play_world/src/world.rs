@@ -9783,6 +9783,7 @@ impl PlayWorld {
                 | Command::WorldBorder(_)
                 | Command::SpawnPoint { .. }
                 | Command::Weather { .. }
+                | Command::Summon { .. }
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -10382,6 +10383,54 @@ impl PlayWorld {
             Command::Weather { kind, duration } => {
                 out.extend(self.set_weather_for(uuid, kind, duration));
                 Self::system_msg(&mut out, &format!("天气已设为 {}", kind.as_str()));
+            }
+            Command::Summon { name, position } => {
+                let Some((entity_type, hostile, max_health)) = spawning::mob_kind_by_name(&name)
+                else {
+                    Self::system_msg(&mut out, &format!("未知生物：{name}"));
+                    return out;
+                };
+                let (x, y, z) = position.unwrap_or_else(|| {
+                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    players
+                        .get(uuid)
+                        .map(|s| {
+                            let yaw = (s.yaw as f64).to_radians();
+                            (
+                                s.position.0 + yaw.sin() * 3.0,
+                                s.position.1,
+                                s.position.2 - yaw.cos() * 3.0,
+                            )
+                        })
+                        .unwrap_or((8.5, 64.0, 8.5))
+                });
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    Self::system_msg(&mut out, "坐标无效");
+                    return out;
+                }
+                let bx = x.floor() as i32;
+                let bz = z.floor() as i32;
+                let entity_id = self.natural_mobs.allocate_id();
+                let bucket = region_tick_bucket(OVERWORLD, bx, bz);
+                let mob = spawning::NaturalMob {
+                    entity_id,
+                    uuid: spawning::NaturalMobStore::stable_uuid(entity_id),
+                    dimension: OVERWORLD.to_string(),
+                    entity_type,
+                    hostile,
+                    x: x + 0.5,
+                    y,
+                    z: z + 0.5,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    health: max_health,
+                    max_health,
+                    bucket,
+                };
+                let spawn = mob.spawn_frames();
+                self.natural_mobs.insert(mob);
+                self.broadcast_global_frames(uuid, &spawn, &mut out);
+                Self::system_msg(&mut out, &format!("已生成 {name} (#{entity_id})"));
             }
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
@@ -14798,6 +14847,31 @@ message = "正在跳转"
         assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
         let snapshot = world.session_snapshot(&alice).unwrap();
         assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn summon_command_spawns_official_mob_with_op_gate() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(770);
+        let op = Uuid::from_u128(771);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&op, "Op");
+        assert!(world.set_operator_for(Some(op), "Op", true));
+        assert!(system_texts(&world.execute_command_for(&alice, "summon zombie 8 64 8"))
+            .join("\n")
+            .contains("权限"));
+        let frames = world.execute_command_for(&op, "summon zombie 8 64 8");
+        assert_eq!(frame_count(&frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&frames, PACKET_SET_ENTITY_DATA), 1);
+        let mobs = world.natural_mobs.snapshot_all();
+        assert_eq!(mobs.len(), 1);
+        assert_eq!(mobs[0].entity_type, spawning::ENTITY_ZOMBIE);
+        assert!(mobs[0].hostile);
+        assert_eq!(mobs[0].max_health, 20.0);
+        assert!(system_texts(&world.execute_command_for(&op, "summon bogus 8 64 8"))
+            .join("\n")
+            .contains("未知生物"));
     }
 
     #[test]

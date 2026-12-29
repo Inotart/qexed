@@ -308,6 +308,36 @@ pub fn pick_mob_kind(tick: u64, seed: i64, bucket: usize, hostile: bool) -> Opti
     Some((kind.0, kind.1, kind.2))
 }
 
+/// 生物短名 → 26.4.1 实体类型 ID（与 `MOB_KINDS` 一一对应）。
+pub const MOB_NAME_IDS: [(&str, i32); 15] = [
+    ("pig", ENTITY_PIG),
+    ("cow", ENTITY_COW),
+    ("sheep", ENTITY_SHEEP),
+    ("chicken", ENTITY_CHICKEN),
+    ("goat", ENTITY_GOAT),
+    ("horse", ENTITY_HORSE),
+    ("wolf", ENTITY_WOLF),
+    ("rabbit", ENTITY_RABBIT),
+    ("zombie", ENTITY_ZOMBIE),
+    ("skeleton", ENTITY_SKELETON),
+    ("spider", ENTITY_SPIDER),
+    ("creeper", ENTITY_CREEPER),
+    ("enderman", ENTITY_ENDERMAN),
+    ("slime", ENTITY_SLIME),
+    ("drowned", ENTITY_DROWNED),
+];
+
+/// 按生物名（支持 `minecraft:` 前缀或短名）解析 26.4.1 实体类型与最大生命。
+pub fn mob_kind_by_name(raw: &str) -> Option<(i32, bool, f32)> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let short = lowered.strip_prefix("minecraft:").unwrap_or(&lowered);
+    let entity_type = MOB_NAME_IDS
+        .iter()
+        .find(|(name, _)| *name == short)
+        .map(|(_, id)| *id)?;
+    mob_kind(entity_type).map(|(hostile, max_health, ..)| (entity_type, hostile, max_health))
+}
+
 pub fn is_hostile(entity_type: i32) -> bool {
     mob_kind(entity_type).is_some_and(|(hostile, ..)| hostile)
 }

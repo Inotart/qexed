@@ -3,6 +3,7 @@
 use crate::codec::{write_string, write_varint};
 use crate::player::GameMode;
 use crate::weather::Weather;
+use crate::spawning;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
@@ -57,6 +58,11 @@ pub enum Command {
     Weather {
         kind: Weather,
         duration: Option<u64>,
+    },
+    /// `/summon <mob> [x y z]`：生成原版生物。
+    Summon {
+        name: String,
+        position: Option<(f64, f64, f64)>,
     },
     Unknown(String),
 }
@@ -199,6 +205,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec { name: "spawnpoint", args: true, subs: &[] },
     CommandSpec { name: "weather", args: true, subs: &[] },
+    CommandSpec { name: "summon", args: true, subs: &[] },
 ];
 
 fn push_literal(nodes: &mut Vec<CommandNode>, name: &str, executable: bool) -> i32 {
@@ -476,6 +483,14 @@ fn option_candidates(
                 Vec::new()
             }
         }
+        "summon" => {
+            if current_arg == 0 {
+                let names: Vec<&str> = spawning::MOB_NAME_IDS.iter().map(|(n, _)| *n).collect();
+                collect_matches(&names, token)
+            } else {
+                collect_matches(&["0", "64", "100"], token)
+            }
+        }
         _ => Vec::new(),
     };
     candidates
@@ -547,6 +562,7 @@ pub fn help_lines() -> Vec<String> {
         "/worldborder get|set <size> [seconds]|center <x> <z>|damage <amount> [buffer]|warning <distance> [time] - 世界边界".to_string(),
         "/spawnpoint [x y z] - 设置个人重生点".to_string(),
         "/weather clear|rain|thunder [seconds] - 设置天气与持续时间".to_string(),
+        "/summon <mob> [x y z] - 在原版主世界生成生物（支持 /summon zombie 等）".to_string(),
     ]
 }
 
@@ -866,6 +882,26 @@ pub fn parse(input: &str) -> Command {
             },
             _ => Command::Unknown("用法：/weather clear|rain|thunder [seconds]".to_string()),
         },
+        "summon" => {
+            let position = match args.len() {
+                1 => None,
+                4 => match (
+                    args[1].parse::<f64>(),
+                    args[2].parse::<f64>(),
+                    args[3].parse::<f64>(),
+                ) {
+                    (Ok(x), Ok(y), Ok(z)) if x.is_finite() && y.is_finite() && z.is_finite() => {
+                        Some((x, y, z))
+                    }
+                    _ => return Command::Unknown("用法：/summon <mob> [x y z]".to_string()),
+                },
+                _ => return Command::Unknown("用法：/summon <mob> [x y z]".to_string()),
+            };
+            Command::Summon {
+                name: args[0].to_string(),
+                position,
+            }
+        }
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
