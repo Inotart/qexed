@@ -30,6 +30,7 @@ use crate::codec::{
     PACKET_SET_ENTITY_DATA, PACKET_SET_EXPERIENCE, PACKET_SET_HEALTH, PACKET_SET_HELD_SLOT,
     PACKET_SET_SUBTITLE_TEXT, PACKET_SET_TITLE_TEXT, PACKET_SET_TITLES_ANIMATION,
     PACKET_CLEAR_TITLES, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, PACKET_TELEPORT_ENTITY, PACKET_TRANSFER,
+    PACKET_UPDATE_MOB_EFFECT, PACKET_REMOVE_MOB_EFFECT,
     SERVERBOUND_ATTACK, SERVERBOUND_CHANGE_GAME_MODE, SERVERBOUND_CHAT_COMMAND,
     SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT, SERVERBOUND_CLIENT_COMMAND,
     SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE, SERVERBOUND_CUSTOM_PAYLOAD,
@@ -48,13 +49,14 @@ use crate::codec::{
     player_abilities_payload_for, player_combat_kill_payload,
     player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
     read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, remove_entities_payload,
+    remove_mob_effect_payload,
     respawn_payload_in, set_action_bar_text_payload, set_chunk_cache_center_payload,
     set_chunk_cache_radius_payload, set_cursor_item_payload, set_default_spawn_position_payload, set_experience_payload,
     set_health_payload_values, set_held_slot_payload, set_subtitle_text_payload,
     set_time_payload, set_title_text_payload, set_titles_animation_payload,
     clear_titles_payload, split_inbound,
     stable_uuid_bytes, system_chat_payload, teleport_entity_payload, transfer_payload,
-    unpack_block_pos, MenuItemStack,
+    unpack_block_pos, update_mob_effect_payload, MenuItemStack,
 };
 use crate::commands::{self, Command};
 use crate::containers::{self, CONTAINER_WINDOW_ID};
@@ -64,6 +66,7 @@ use crate::crafting::{
 };
 use crate::dimension::{self, OVERWORLD};
 use crate::durability;
+use crate::effects::{self, EffectSet};
 use crate::food;
 use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
@@ -351,6 +354,8 @@ pub struct PlayWorld {
     fluid_queue: Mutex<HashSet<(String, i32, i32, i32)>>,
     /// 流体最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_fluid_tick: AtomicU64,
+    /// 玩家活跃状态效果（药水效果）。
+    player_effects: Mutex<HashMap<Uuid, EffectSet>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -562,6 +567,7 @@ impl PlayWorld {
             last_random_tick: AtomicU64::new(u64::MAX),
             fluid_queue: Mutex::new(HashSet::new()),
             last_fluid_tick: AtomicU64::new(u64::MAX),
+            player_effects: Mutex::new(HashMap::new()),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -1644,6 +1650,172 @@ impl PlayWorld {
         }
     }
 
+    /// 玩家当前活跃状态效果快照。
+    pub fn effect_snapshot(&self, uuid: &Uuid) -> Vec<effects::ActiveEffect> {
+        self.player_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|set| set.all().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// 应用药水效果（含瞬间治疗/伤害），返回需要下发给玩家的包；未知效果返回空帧。
+    pub fn apply_effect(
+        &self,
+        uuid: &Uuid,
+        effect_id: u32,
+        amplifier: i32,
+        duration_ticks: i32,
+    ) -> ReplyFrames {
+        if effects::effect_name(effect_id).is_none() || duration_ticks <= 0 {
+            return Vec::new();
+        }
+        let mut out = ReplyFrames::new();
+        if effect_id == 5 || effect_id == 6 {
+            let delta = ((amplifier.max(0) + 1) * 4) as f32;
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            if session.survival.dead {
+                return Vec::new();
+            }
+            if effect_id == 5 {
+                session.survival.health = (session.survival.health + delta).min(session.survival.max_health);
+            } else {
+                session.survival.damage(delta);
+            }
+            let (sync, _) = self.prepare_survival_sync(uuid, session);
+            out.extend(sync);
+            return out;
+        }
+        {
+            let mut map = self.player_effects.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(applied) = map
+                .entry(*uuid)
+                .or_default()
+                .apply(effect_id, amplifier, duration_ticks)
+            else {
+                return Vec::new();
+            };
+            out.push((
+                PACKET_UPDATE_MOB_EFFECT,
+                update_mob_effect_payload(
+                    1,
+                    applied.effect_id,
+                    applied.amplifier,
+                    applied.remaining_ticks,
+                    0x06,
+                ),
+            ));
+        }
+        // 力量/虚弱影响玩家攻击伤害属性。
+        if matches!(effect_id, 4 | 17) {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get_mut(uuid) {
+                let strength = self
+                    .effect_snapshot(uuid)
+                    .into_iter()
+                    .find(|effect| effect.effect_id == 4)
+                    .map(|effect| 0.5 * (effect.amplifier + 1) as f32)
+                    .unwrap_or(0.0);
+                let weakness = self
+                    .effect_snapshot(uuid)
+                    .into_iter()
+                    .find(|effect| effect.effect_id == 17)
+                    .map(|effect| 0.5 * (effect.amplifier + 1) as f32)
+                    .unwrap_or(0.0);
+                session.attack_damage = (1.0 + strength - weakness).max(0.5);
+            }
+        }
+        out
+    }
+
+    /// 清除玩家全部状态效果并返回移除帧。
+    pub fn clear_effects(&self, uuid: &Uuid) -> ReplyFrames {
+        let ids = self
+            .player_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(uuid)
+            .map(|set| set.clear())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = players.get_mut(uuid) {
+            session.attack_damage = 1.0;
+        }
+        ids.into_iter()
+            .map(|id| (PACKET_REMOVE_MOB_EFFECT, remove_mob_effect_payload(1, id)))
+            .collect()
+    }
+
+    /// 每 tick 递减状态效果持续时间，处理周期作用（再生/中毒/凋零/饥饿）并同步血量。
+    pub fn tick_effects_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        let _ = tick;
+        let (expired, periodic) = {
+            let mut map = self.player_effects.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(set) = map.get_mut(uuid) else {
+                return Vec::new();
+            };
+            let expired = set.tick();
+            let periodic: Vec<effects::ActiveEffect> = set
+                .all()
+                .iter()
+                .copied()
+                .filter(|effect| effects::EffectSet::periodic_interval(effect.effect_id, effect.amplifier).is_some())
+                .collect();
+            (expired, periodic)
+        };
+        let mut out: ReplyFrames = expired
+            .into_iter()
+            .map(|id| (PACKET_REMOVE_MOB_EFFECT, remove_mob_effect_payload(1, id)))
+            .collect();
+        for effect in &periodic {
+            if let Some(interval) =
+                effects::EffectSet::periodic_interval(effect.effect_id, effect.amplifier)
+                && !tick.is_multiple_of(interval as u64)
+            {
+                continue;
+            }
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                continue;
+            };
+            if session.survival.dead {
+                continue;
+            }
+            match effect.effect_id {
+                9 => {
+                    session.survival.health =
+                        (session.survival.health + 1.0).min(session.survival.max_health);
+                }
+                18 | 19 => {
+                    session.survival.health = (session.survival.health - 1.0).max(0.5);
+                }
+                16 => {
+                    if session.survival.saturation > 0.0 {
+                        session.survival.saturation = (session.survival.saturation - 1.0).max(0.0);
+                    } else if session.survival.food > 0 {
+                        session.survival.food -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !periodic.is_empty() {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get_mut(uuid) {
+                let (sync, _) = self.prepare_survival_sync(uuid, session);
+                out.extend(sync);
+            }
+        }
+        out
+    }
+
     /// 世界流体推进：每 5 tick 至多处理 64 个排队位置；
     /// 源/流动方块按重力优先、水平 level 衰减扩散，无上游支撑的流动方块消散为空气。
     pub fn tick_fluids_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
@@ -1733,10 +1905,14 @@ impl PlayWorld {
         delivered
     }
 
-    /// 已加载区块的确定性随机刻：每 tick 每区块采样 3 个水平位置 × 5 个高度，
+    /// 已加载区块的确定性随机刻：每 tick 最多采样 16 个区块 × `speed` 个水平位置 × 5 个高度，
     /// 命中的未成熟作物按 1/4 概率推进 1 个 age，返回 `block_update` 帧。
     pub fn tick_random_ticks_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
         if self.last_random_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let speed = self.rules_snapshot().random_tick_speed;
+        if speed <= 0 {
             return Vec::new();
         }
         let chunks: Vec<(String, i32, i32)> = {
@@ -1749,7 +1925,17 @@ impl PlayWorld {
                 })
                 .collect()
         };
-        let speed = self.rules_snapshot().random_tick_speed;
+        if chunks.is_empty() {
+            return Vec::new();
+        }
+        let chunks_len = chunks.len();
+        let offset = (tick as usize).wrapping_mul(7) % chunks_len;
+        let chunks: Vec<(String, i32, i32)> = chunks
+            .into_iter()
+            .cycle()
+            .skip(offset)
+            .take(16.min(chunks_len))
+            .collect();
         let mut out: HashMap<String, ReplyFrames> = HashMap::new();
         for (dimension, cx, cz) in chunks {
             for (index, (x, y, z)) in
@@ -2896,6 +3082,7 @@ impl PlayWorld {
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
         frames.extend(self.tick_fluids_for(uuid, tick));
+        frames.extend(self.tick_effects_for(uuid, tick));
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -3043,6 +3230,9 @@ impl PlayWorld {
         }
         if let Ok(mut active) = self.active_container.lock() {
             active.remove(uuid);
+        }
+        if let Ok(mut effects) = self.player_effects.lock() {
+            effects.remove(uuid);
         }
         if let Ok(mut hidden) = self.hidden_players.lock() {
             hidden.remove(uuid);
@@ -6127,6 +6317,7 @@ impl PlayWorld {
                 | Command::Pardon { .. }
                 | Command::Difficulty { .. }
                 | Command::GameRule { .. }
+                | Command::Effect(_)
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -6602,6 +6793,60 @@ impl PlayWorld {
                     }
                     Err(message) => Self::system_msg(&mut out, &message),
                 },
+            },
+            Command::Effect(action) => match action {
+                commands::EffectAction::Give {
+                    player,
+                    effect,
+                    seconds,
+                    amplifier,
+                } => {
+                    let Some(id) = effects::effect_id(&effect) else {
+                        Self::system_msg(&mut out, &format!("未知状态效果：{effect}"));
+                        return out;
+                    };
+                    let target = match player {
+                        Some(name) => match self.resolve_online_player(&name) {
+                            Some((uuid, _)) => uuid,
+                            None => {
+                                Self::system_msg(&mut out, &format!("玩家 {name} 不在线"));
+                                return out;
+                            }
+                        },
+                        None => *uuid,
+                    };
+                    let frames = self.apply_effect(&target, id, amplifier, seconds * 20);
+                    self.deliver_to_player(uuid, &target, &frames, &mut out);
+                    Self::system_msg(
+                        &mut out,
+                        &format!(
+                            "已给予 {} 状态效果 {}（{} 秒，等级 {}）",
+                            self.actor_name(&target),
+                            effects::effect_name(id).unwrap_or("?"),
+                            seconds,
+                            amplifier
+                        ),
+                    );
+                }
+                commands::EffectAction::Clear(player) => {
+                    let target = match player {
+                        Some(name) => match self.resolve_online_player(&name) {
+                            Some((uuid, _)) => uuid,
+                            None => {
+                                Self::system_msg(&mut out, &format!("玩家 {name} 不在线"));
+                                return out;
+                            }
+                        },
+                        None => *uuid,
+                    };
+                    let frames = self.clear_effects(&target);
+                    self.deliver_to_player(uuid, &target, &frames, &mut out);
+                    Self::system_msg(&mut out, &format!("已清除 {} 的状态效果", self.actor_name(&target)));
+                }
+                commands::EffectAction::Usage => Self::system_msg(
+                    &mut out,
+                    "用法：/effect give <effect> [seconds] [amplifier] | /effect clear [player]",
+                ),
             },
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
@@ -7844,6 +8089,84 @@ message = "正在跳转"
                 .iter()
                 .any(|stack| stack.item == apple && stack.count == 2)
         );
+    }
+
+    #[test]
+    fn effect_commands_apply_periodic_effects_and_expire() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(624);
+        let op = Uuid::from_u128(625);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+        assert!(world.set_operator_for(Some(alice), "Alice", true));
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 10.0;
+            session.survival.food = 20;
+        }
+
+        let applied = world.execute_command_for(&op, "effect give Alice regeneration 10 1");
+        assert!(
+            applied
+                .iter()
+                .any(|(name, _)| *name == PACKET_SYSTEM_CHAT)
+        );
+        assert_eq!(world.effect_snapshot(&alice).len(), 1);
+        assert_eq!(world.effect_snapshot(&alice)[0].remaining_ticks, 200);
+        let first_tick = world.on_tick_for(&alice, 1);
+        assert!(
+            first_tick
+                .iter()
+                .any(|(name, _)| *name == PACKET_UPDATE_MOB_EFFECT)
+        );
+        for tick in 2..=25 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 11.0);
+        assert_eq!(world.effect_snapshot(&alice)[0].remaining_ticks, 175);
+
+        // 力量提升攻击伤害，清除后恢复默认。
+        world.execute_command_for(&op, "effect give Alice strength 10 0");
+        assert_eq!(world.session_snapshot(&alice).unwrap().attack_damage, 1.5);
+        let cleared = world.execute_command_for(&alice, "effect clear");
+        assert!(
+            cleared
+                .iter()
+                .any(|(name, _)| *name == PACKET_REMOVE_MOB_EFFECT)
+        );
+        assert!(world.effect_snapshot(&alice).is_empty());
+        assert_eq!(world.session_snapshot(&alice).unwrap().attack_damage, 1.0);
+
+        // 瞬间治疗立即回血，不进入活跃效果表。
+        world.execute_command_for(&op, "effect give Alice instant_health 0 2");
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+        assert!(world.effect_snapshot(&alice).is_empty());
+
+        // 效果到期发送 remove_mob_effect。
+        let applied = world.apply_effect(&alice, 0, 0, 3);
+        assert_eq!(
+            applied
+                .iter()
+                .filter(|(name, _)| *name == PACKET_UPDATE_MOB_EFFECT)
+                .count(),
+            1
+        );
+        let mut expired = Vec::new();
+        for tick in 26..=28 {
+            expired.extend(world.tick_effects_for(&alice, tick));
+        }
+        assert_eq!(
+            expired
+                .iter()
+                .filter(|(name, _)| *name == PACKET_REMOVE_MOB_EFFECT)
+                .count(),
+            1
+        );
+        assert!(world.effect_snapshot(&alice).is_empty());
     }
 
     #[test]

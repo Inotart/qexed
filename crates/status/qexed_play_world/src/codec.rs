@@ -58,6 +58,8 @@ pub const PACKET_OPEN_SCREEN: &str = "minecraft:open_screen";
 pub const PACKET_PLAYER_INFO_REMOVE: &str = "minecraft:player_info_remove";
 pub const PACKET_REMOVE_ENTITIES: &str = "minecraft:remove_entities";
 pub const PACKET_SET_ENTITY_DATA: &str = "minecraft:set_entity_data";
+pub const PACKET_UPDATE_MOB_EFFECT: &str = "minecraft:update_mob_effect";
+pub const PACKET_REMOVE_MOB_EFFECT: &str = "minecraft:remove_mob_effect";
 pub const PACKET_TELEPORT_ENTITY: &str = "minecraft:teleport_entity";
 pub const PACKET_TRANSFER: &str = "minecraft:transfer";
 
@@ -1213,6 +1215,32 @@ pub fn transfer_payload(host: &str, port: u16) -> Vec<u8> {
 /// 动作栏文本 `ClientboundSetActionBarTextPacket`：Component NBT。
 pub fn set_action_bar_text_payload(text: &str) -> Vec<u8> {
     component_from_display_name(text)
+}
+
+/// `ClientboundUpdateMobEffectPacket`（26.4.1）：entityId VarInt + effect VarInt +
+/// amplifier VarInt + duration VarInt + flags u8（0x01 ambient / 0x02 particles / 0x04 icon）。
+pub fn update_mob_effect_payload(
+    entity_id: i32,
+    effect_id: u32,
+    amplifier: i32,
+    duration: i32,
+    flags: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    write_varint(&mut out, entity_id);
+    write_varint(&mut out, effect_id as i32);
+    write_varint(&mut out, amplifier);
+    write_varint(&mut out, duration);
+    out.push(flags);
+    out
+}
+
+/// `ClientboundRemoveMobEffectPacket`（26.4.1）：entityId VarInt + effect VarInt。
+pub fn remove_mob_effect_payload(entity_id: i32, effect_id: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    write_varint(&mut out, entity_id);
+    write_varint(&mut out, effect_id as i32);
+    out
 }
 
 /// `ClientboundSetTitleTextPacket`：Component NBT。

@@ -16,6 +16,7 @@ pub mod containers;
 pub mod crafting;
 pub mod dimension;
 pub mod durability;
+pub mod effects;
 pub mod external_bridge;
 pub mod food;
 pub mod fluid;

@@ -43,7 +43,22 @@ pub enum Command {
     Difficulty { value: Option<String> },
     /// `/gamerule [name] [true|false|int]`：列出/查询/设置游戏规则。
     GameRule { name: Option<String>, value: Option<RuleValue> },
+    /// `/effect give|clear ...`：给予或清除状态效果。
+    Effect(EffectAction),
     Unknown(String),
+}
+
+/// `/effect` 子命令。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectAction {
+    Give {
+        player: Option<String>,
+        effect: String,
+        seconds: i32,
+        amplifier: i32,
+    },
+    Clear(Option<String>),
+    Usage,
 }
 
 /// `/gamerule` 值（布尔或整数，如 `randomTickSpeed`）。
@@ -87,7 +102,8 @@ pub fn help_lines() -> Vec<String> {
         "/ban <player> [reason] | /pardon <player> - 封禁/解封".to_string(),
         "/kick <player> [reason] - 踢出在线玩家".to_string(),
         "/difficulty [peaceful|easy|normal|hard] - 查询或设置难度".to_string(),
-        "/gamerule [name] [true|false] - 列出/查询/设置游戏规则".to_string(),
+        "/gamerule [name] [true|false|int] - 列出/查询/设置游戏规则".to_string(),
+        "/effect give <effect> [seconds] [amplifier] | /effect clear - 给予/清除状态效果".to_string(),
     ]
 }
 
@@ -264,6 +280,43 @@ pub fn parse(input: &str) -> Command {
                 }
             }
         },
+        "effect" => match args.first().map(|raw| raw.to_ascii_lowercase()).as_deref() {
+            Some("give") => {
+                let rest = &args[1..];
+                if rest.is_empty() {
+                    Command::Effect(EffectAction::Usage)
+                } else {
+                    // 若首参是效果名则目标为命令发送者；否则首参为目标玩家名。
+                    let (player, effect_raw, offset) = if crate::effects::effect_id(rest[0]).is_some() {
+                        (None, rest[0], 0_usize)
+                    } else if rest.len() >= 2 {
+                        (Some(rest[0].to_string()), rest[1], 1_usize)
+                    } else {
+                        return Command::Unknown("用法：/effect give <effect> [seconds] [amplifier]".into());
+                    };
+                    let seconds = rest
+                        .get(1 + offset)
+                        .and_then(|raw| raw.parse::<i32>().ok())
+                        .unwrap_or(30)
+                        .clamp(1, 3600);
+                    let amplifier = rest
+                        .get(2 + offset)
+                        .and_then(|raw| raw.parse::<i32>().ok())
+                        .unwrap_or(0)
+                        .clamp(0, 255);
+                    Command::Effect(EffectAction::Give {
+                        player,
+                        effect: effect_raw.to_string(),
+                        seconds,
+                        amplifier,
+                    })
+                }
+            }
+            Some("clear") => Command::Effect(EffectAction::Clear(
+                args.get(1).map(|raw| (*raw).to_string()),
+            )),
+            _ => Command::Effect(EffectAction::Usage),
+        },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -421,6 +474,28 @@ mod tests {
                 name: None,
                 value: None
             }
+        );
+        assert_eq!(
+            parse("/effect give regeneration 10 1"),
+            Command::Effect(EffectAction::Give {
+                player: None,
+                effect: "regeneration".into(),
+                seconds: 10,
+                amplifier: 1
+            })
+        );
+        assert_eq!(
+            parse("/effect give Alice strength 30 2"),
+            Command::Effect(EffectAction::Give {
+                player: Some("Alice".into()),
+                effect: "strength".into(),
+                seconds: 30,
+                amplifier: 2
+            })
+        );
+        assert_eq!(
+            parse("/effect clear Alice"),
+            Command::Effect(EffectAction::Clear(Some("Alice".into())))
         );
         // 未知命令与 /server 前缀词不混淆。
         assert!(matches!(parse("/serverlist"), Command::Unknown(_)));
