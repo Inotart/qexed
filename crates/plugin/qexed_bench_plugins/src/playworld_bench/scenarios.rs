@@ -339,13 +339,12 @@ pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<Scenar
                 }
                 expected.insert((x, y, z), state);
             }
-            // 直接采集 `qexed_world::region` 的真实写盘字节计数（含扇区 + 头表 + 文件扩展）。
-            // PR #52 基线口径为每次编辑后 region 文件大小之和，对应 Legacy 模式。
+            // 异步批持久化在 on_exit/每 20 tick 刷盘；需在退出后采集真实写盘字节。
+            world.on_exit(&uuid);
+            drop(world);
             let written_bytes = region::region_write_bytes();
             let write_calls = region::region_write_calls() - write_calls_before;
             let region_end = region_dir_bytes(&region_path);
-            world.on_exit(&uuid);
-            drop(world);
 
             let (reload_core, _) = fast_core(ChunkVariant::Uniform);
             let reloaded = PlayWorld::with_save_dir(reload_core, 0, Some(tmp.clone()));

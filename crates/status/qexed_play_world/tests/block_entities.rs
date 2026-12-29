@@ -242,6 +242,7 @@ fn mca_region_reload_does_not_lose_container_contents_or_furnace_progress() {
         assert!(world.tick_furnace_at(dim, 7, 64, 6));
         let _ = state.tick();
         assert_eq!(world.furnace_state_at(dim, 7, 64, 6), Some(state.clone()));
+        world.flush_dirty_chunks();
     }
 
     // 直接检查 .mca 区块载荷含 block_entities

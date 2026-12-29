@@ -176,6 +176,12 @@ impl WorkQueue {
     }
 }
 
+/// 区块工作队列与条件变量：独立 `Arc` 使后台 worker 在等待时无需持有 `PlayWorld` 强引用。
+struct WorkQueueShared {
+    inner: Mutex<WorkQueue>,
+    cond: Condvar,
+}
+
 struct SpawnSnapshot {
     dimension: String,
     cx: i32,
@@ -306,8 +312,7 @@ pub struct PlayWorld {
     /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。
     loading: Mutex<HashSet<(String, (i32, i32))>>,
     loading_cond: Condvar,
-    work: Mutex<WorkQueue>,
-    work_cond: Condvar,
+    work: Arc<WorkQueueShared>,
     /// 后台就绪区块：按玩家 UUID 分桶，`poll_ready_for` 只取自己的队列（避免 O(玩家²) 全表扫描）。
     ready: Mutex<HashMap<Uuid, Vec<(String, (i32, i32), Vec<u8>)>>>,
     broadcasts: Mutex<HashMap<Uuid, VecDeque<ReplyFrames>>>,
@@ -354,6 +359,8 @@ pub struct PlayWorld {
     fluid_queue: Mutex<HashSet<(String, i32, i32, i32)>>,
     /// 流体最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_fluid_tick: AtomicU64,
+    /// 等待异步批持久化的区块键：`(dimension, (cx, cz))`。
+    dirty_chunks: Mutex<HashSet<(String, (i32, i32))>>,
     /// 玩家活跃状态效果（药水效果）。
     player_effects: Mutex<HashMap<Uuid, EffectSet>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
@@ -451,6 +458,13 @@ fn level_name_from_properties(root: &Path) -> Option<String> {
     Some(raw.to_string())
 }
 
+impl Drop for PlayWorld {
+    fn drop(&mut self) {
+        // 最后一个 Arc 释放时确保标脏区块全部落盘（兼容原同步持久化语义）。
+        self.flush_dirty_chunks();
+    }
+}
+
 impl PlayWorld {
     pub fn new(core: CoreSdk) -> Arc<Self> {
         let raw = std::env::var("QEXED_PLAY_VIEW_RADIUS")
@@ -529,6 +543,10 @@ impl PlayWorld {
             admin_dir.as_deref(),
             initial_difficulty(admin_dir.as_deref()).as_deref(),
         );
+        let work = Arc::new(WorkQueueShared {
+            inner: Mutex::new(WorkQueue::new()),
+            cond: Condvar::new(),
+        });
         let world = Arc::new(Self {
             core,
             registry,
@@ -538,8 +556,7 @@ impl PlayWorld {
             chunks: Mutex::new(HashMap::new()),
             loading: Mutex::new(HashSet::new()),
             loading_cond: Condvar::new(),
-            work: Mutex::new(WorkQueue::new()),
-            work_cond: Condvar::new(),
+            work: work.clone(),
             ready: Mutex::new(HashMap::new()),
             broadcasts: Mutex::new(HashMap::new()),
             world_time: AtomicI64::new(0),
@@ -567,6 +584,7 @@ impl PlayWorld {
             last_random_tick: AtomicU64::new(u64::MAX),
             fluid_queue: Mutex::new(HashSet::new()),
             last_fluid_tick: AtomicU64::new(u64::MAX),
+            dirty_chunks: Mutex::new(HashSet::new()),
             player_effects: Mutex::new(HashMap::new()),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
@@ -574,18 +592,15 @@ impl PlayWorld {
         let weak = Arc::downgrade(&world);
         std::thread::Builder::new()
             .name("qexed-play-chunks".into())
-            .spawn(move || Self::background_worker(weak))
+            .spawn(move || Self::background_worker(weak, work))
             .expect("spawn chunk worker");
         world
     }
 
-    fn background_worker(weak: Weak<Self>) {
+    fn background_worker(weak: Weak<Self>, shared: Arc<WorkQueueShared>) {
         loop {
-            let Some(world) = weak.upgrade() else {
-                return;
-            };
             let ((dimension, coord), waiters) = {
-                let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
+                let mut queue = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if let Some(key) = queue.queue.pop_front() {
                         if let Some(waiters) = queue.queued.remove(&key) {
@@ -594,16 +609,20 @@ impl PlayWorld {
                         }
                         continue;
                     }
-                    queue = world
-                        .work_cond
+                    queue = shared
+                        .cond
                         .wait(queue)
                         .unwrap_or_else(|e| e.into_inner());
                 }
             };
+            // 等待期间只持 `shared`，不持 `PlayWorld` 强引用；取到票据后才升级。
+            let Some(world) = weak.upgrade() else {
+                return;
+            };
             let built = world.build_chunk_payload(&dimension, coord, &waiters);
             let mut notify = false;
             {
-                let mut queue = world.work.lock().unwrap_or_else(|e| e.into_inner());
+                let mut queue = world.work.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let key = (dimension.clone(), coord);
                 let final_waiters = queue.inflight.remove(&key).unwrap_or_default();
                 match built {
@@ -652,7 +671,7 @@ impl PlayWorld {
                 }
             }
             if notify {
-                world.work_cond.notify_all();
+                shared.cond.notify_all();
             }
         }
     }
@@ -863,7 +882,7 @@ impl PlayWorld {
     }
 
     pub fn pending_count(&self) -> usize {
-        let queue = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let queue = self.work.inner.lock().unwrap_or_else(|e| e.into_inner());
         queue.queued.len() + queue.inflight.len()
     }
 
@@ -1035,12 +1054,27 @@ impl PlayWorld {
             .any(|r| !r.allow_plugin_write)
     }
 
+    /// 标记区块为待持久化（异步后台线程批量落盘，不阻塞玩家编辑热路径）。
     fn persist_chunk_in(&self, dimension: &str, cx: i32, cz: i32) {
-        let Some(save) = &self.save_dir else {
+        if self.save_dir.is_none() {
             return;
-        };
+        }
         let Some(dimension) = dimension::normalize(dimension) else {
             return;
+        };
+        self.dirty_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((dimension.to_string(), (cx, cz)));
+    }
+
+    /// 将一个标脏区块同步写回该维度 `.mca`（仅在 `flush_dirty_chunks` 中调用）。
+    fn persist_chunk_now(&self, dimension: &str, cx: i32, cz: i32) -> bool {
+        let Some(save) = &self.save_dir else {
+            return false;
+        };
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return false;
         };
         let bytes = {
             let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1048,14 +1082,14 @@ impl PlayWorld {
                 .get_mut(&dimension)
                 .and_then(|chunks| chunks.get_mut(&(cx, cz)))
             else {
-                return;
+                return false;
             };
             let chunk = Arc::make_mut(chunk);
             if !chunk.dirty {
-                return;
+                return false;
             }
             let Ok(bytes) = chunk.to_nbt_bytes(self.registry) else {
-                return;
+                return false;
             };
             chunk.dirty = false;
             bytes
@@ -1067,7 +1101,30 @@ impl PlayWorld {
         );
         let local_x = cx.rem_euclid(32);
         let local_z = cz.rem_euclid(32);
-        let _ = qexed_world::region::write_chunk(&region, local_x, local_z, &bytes);
+        qexed_world::region::write_chunk(&region, local_x, local_z, &bytes).is_ok()
+    }
+
+    /// 刷出全部待持久化区块，返回实际写盘数量；`on_exit` 与后台线程均调用。
+    pub fn flush_dirty_chunks(&self) -> usize {
+        let batch: Vec<(String, (i32, i32))> = {
+            let mut dirty = self.dirty_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            dirty.drain().collect()
+        };
+        let mut written = 0;
+        for (dimension, (cx, cz)) in batch {
+            if self.persist_chunk_now(&dimension, cx, cz) {
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// 当前待持久化区块数量（测试/观测使用）。
+    pub fn dirty_chunk_count(&self) -> usize {
+        self.dirty_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// 将尚未发送且未排队的区块交给后台工作线程生成。
@@ -1075,7 +1132,7 @@ impl PlayWorld {
     /// 票据按 `(dimension, coord)` 全局去重：多个玩家需要同一区块时只生成/编码一次，
     /// 完成后向所有等待者扇出。
     fn enqueue_for(&self, uuid: &Uuid, dimension: &str, coords: &[(i32, i32)]) {
-        let mut queue = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.work.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut added = false;
         for &coord in coords {
             let key = (dimension.to_string(), coord);
@@ -1091,7 +1148,7 @@ impl PlayWorld {
         }
         drop(queue);
         if added {
-            self.work_cond.notify_all();
+            self.work.cond.notify_all();
         }
     }
 
@@ -1905,7 +1962,7 @@ impl PlayWorld {
         delivered
     }
 
-    /// 已加载区块的确定性随机刻：每 tick 最多采样 16 个区块 × `speed` 个水平位置 × 5 个高度，
+    /// 已加载区块的确定性随机刻：每 tick 最多采样 32 个区块 × `speed` 个水平位置 × 5 个高度，
     /// 命中的未成熟作物按 1/4 概率推进 1 个 age，返回 `block_update` 帧。
     pub fn tick_random_ticks_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
         if self.last_random_tick.swap(tick, Ordering::Relaxed) == tick {
@@ -1934,7 +1991,7 @@ impl PlayWorld {
             .into_iter()
             .cycle()
             .skip(offset)
-            .take(16.min(chunks_len))
+            .take(32.min(chunks_len))
             .collect();
         let mut out: HashMap<String, ReplyFrames> = HashMap::new();
         for (dimension, cx, cz) in chunks {
@@ -3083,6 +3140,9 @@ impl PlayWorld {
         frames.extend(self.tick_random_ticks_for(uuid, tick));
         frames.extend(self.tick_fluids_for(uuid, tick));
         frames.extend(self.tick_effects_for(uuid, tick));
+        if tick.is_multiple_of(20) {
+            self.flush_dirty_chunks();
+        }
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -3203,21 +3263,8 @@ impl PlayWorld {
         if let (Some(save), Some(session)) = (&self.save_dir, &session) {
             let _ = save_player_data(save, uuid, self.registry, session);
         }
-        let dirty: Vec<(String, (i32, i32))> = {
-            let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .iter()
-                .flat_map(|(dimension, chunks)| {
-                    chunks
-                        .iter()
-                        .filter(|(_, chunk)| chunk.dirty)
-                        .map(|(coord, _)| (dimension.clone(), *coord))
-                })
-                .collect()
-        };
-        for (dimension, (cx, cz)) in dirty {
-            self.persist_chunk_in(&dimension, cx, cz);
-        }
+        // 退出前强制刷出全部标脏区块（含尚未被后台线程处理的编辑）。
+        self.flush_dirty_chunks();
         {
             let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
             ready.remove(uuid);
@@ -7062,6 +7109,33 @@ mod host_tests {
         world
     }
 
+    fn test_world_with_save(save: std::path::PathBuf) -> Arc<PlayWorld> {
+        let world = PlayWorld::with_menus_admin(
+            CoreSdk::default(),
+            0,
+            Some(save.clone()),
+            Menus::default(),
+            Some(save),
+            false,
+        );
+        for dim in [OVERWORLD, "qexed:xiangqi_lobby"] {
+            for cx in -1..=1 {
+                for cz in -1..=1 {
+                    let data =
+                        ChunkData::from_nbt(&air_chunk_nbt(cx, cz), world.registry()).unwrap();
+                    world
+                        .chunks
+                        .lock()
+                        .unwrap()
+                        .entry(dim.to_string())
+                        .or_default()
+                        .insert((cx, cz), Arc::new(data));
+                }
+            }
+        }
+        world
+    }
+
     fn inbound(id: i32, body: &[u8]) -> BytesMut {
         let mut out = Vec::new();
         write_varint(&mut out, id);
@@ -7858,6 +7932,42 @@ message = "正在跳转"
         world.on_tick_for(&alice, 4);
         assert_eq!(props_at(11, 64, 8).get("power").map(String::as_str), Some("15"));
         assert_eq!(props_at(12, 64, 8).get("lit").map(String::as_str), Some("true"));
+    }
+
+    #[test]
+    fn async_persist_flushes_dirty_chunks_and_survives_reload() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let save = std::env::temp_dir().join(format!(
+            "qexed-async-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&save);
+        let world = test_world_with_save(save.clone());
+        let alice = Uuid::from_u128(630);
+        world.spawn_frames_for(&alice, "Alice");
+        let stone = world.registry().block_state_id("minecraft:stone").unwrap();
+        world.set_block(8, 64, 8, stone);
+
+        let flushed = world.flush_dirty_chunks();
+        assert!(
+            save.join("region").join("r.0.0.mca").exists(),
+            "flushed={flushed} dirty={} region_dir={:?}",
+            world.dirty_chunk_count(),
+            save.join("region")
+        );
+        assert_eq!(world.flush_dirty_chunks(), 0, "no duplicate writes after flush");
+        world.on_exit(&alice);
+        assert_eq!(world.dirty_chunk_count(), 0);
+
+        let reloaded = test_world_with_save(save.clone());
+        reloaded.chunks.lock().unwrap().clear();
+        reloaded.spawn_frames_for(&alice, "Alice");
+        assert_eq!(reloaded.get_block(8, 64, 8), Some(stone));
+        let _ = std::fs::remove_dir_all(&save);
     }
 
     #[test]

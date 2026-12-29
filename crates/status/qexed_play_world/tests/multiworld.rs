@@ -189,6 +189,7 @@ fn dimension_chunks_persist_in_vanilla_dir_layout_and_broadcast_isolated() {
     world1
         .set_block_in(THE_NETHER, 40, 79, -20, gold)
         .expect("place gold in nether");
+    world1.flush_dirty_chunks();
     assert_eq!(
         world1.get_block_in(THE_NETHER, 40, 79, -20),
         Some(gold)
@@ -296,6 +297,7 @@ fn custom_dimension_void_chunks_bypass_engine_and_persist_edits() {
     );
     // 插件 world_set_blocks 编辑写入独立存档目录并可读。
     assert_eq!(world1.set_block_in(dim, 8, -52, 8, stone), Some(air));
+    world1.flush_dirty_chunks();
     assert_eq!(world1.get_block_in(dim, 8, -52, 8), Some(stone));
     assert_ne!(world1.get_block_in(OVERWORLD, 8, -52, 8), Some(stone));
     let region = save.join("dimensions").join("qexed").join("tictactoe_game").join("region");
