@@ -26,6 +26,7 @@ pub mod external_bridge;
 pub mod food;
 pub mod fluid;
 pub mod furnace;
+pub mod grindstone;
 pub mod hooks;
 pub mod menus;
 pub mod nbt_chunk;

@@ -77,6 +77,7 @@ use crate::enchantment;
 use crate::food;
 use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
+use crate::grindstone::{self, GRINDSTONE_WINDOW_ID, GrindstoneSession};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
@@ -342,6 +343,8 @@ pub struct PlayWorld {
     anvils: Mutex<HashMap<Uuid, AnvilSession>>,
     /// 当前打开的附魔台会话（物品/青金石与三档选项）。
     enchanting_sessions: Mutex<HashMap<Uuid, EnchantingSession>>,
+    /// 当前打开的砂轮会话（左右输入）。
+    grindstones: Mutex<HashMap<Uuid, GrindstoneSession>>,
     /// 当前打开的酿造台坐标：`uuid -> (dimension, x, y, z)`。
     active_brewing: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
@@ -592,6 +595,7 @@ impl PlayWorld {
             active_furnace: Mutex::new(HashMap::new()),
             anvils: Mutex::new(HashMap::new()),
             enchanting_sessions: Mutex::new(HashMap::new()),
+            grindstones: Mutex::new(HashMap::new()),
             active_brewing: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
@@ -2756,6 +2760,40 @@ impl PlayWorld {
         out
     }
 
+    /// 打开砂轮窗口（窗口 27 / 菜单类型 16）。
+    pub fn open_grindstone_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let session = GrindstoneSession {
+            dimension,
+            x,
+            y,
+            z,
+            ..GrindstoneSession::default()
+        };
+        self.grindstones
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, session.clone());
+        let mut out = grindstone::grindstone_open_frames();
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = players.get(uuid) {
+            out.push(grindstone::grindstone_content_frame(
+                &session,
+                &player.inventory,
+            ));
+        }
+        out
+    }
+
     /// 打开铁砧窗口并建立玩家级会话（左右输入与重命名文本）。
     pub fn open_anvil_for(
         &self,
@@ -4823,6 +4861,8 @@ impl PlayWorld {
             Some(self.open_anvil_for(uuid, &dimension, x, y, z))
         } else if base_block == "minecraft:enchanting_table" {
             Some(self.open_enchanting_table_for(uuid, &dimension, x, y, z))
+        } else if base_block == "minecraft:grindstone" {
+            Some(self.open_grindstone_for(uuid, &dimension, x, y, z))
         } else if matches!(
             base_block.as_str(),
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
@@ -4988,6 +5028,7 @@ impl PlayWorld {
             || container_id == FURNACE_WINDOW_ID
             || container_id == ANVIL_WINDOW_ID
             || container_id == ENCHANTING_WINDOW_ID
+            || container_id == GRINDSTONE_WINDOW_ID
             || container_id == BREWING_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
@@ -5019,6 +5060,9 @@ impl PlayWorld {
         }
         if container_id == ENCHANTING_WINDOW_ID {
             return self.handle_enchanting_click_for(uuid, slot, button);
+        }
+        if container_id == GRINDSTONE_WINDOW_ID {
+            return self.handle_grindstone_click_for(uuid, slot, button);
         }
         if container_id == BREWING_WINDOW_ID {
             return self.handle_brewing_click_for(uuid, slot, button);
@@ -5383,6 +5427,93 @@ impl PlayWorld {
         let frames = self.set_block_entity(&dimension, entity);
         let mut out = ReplyFrames::new();
         self.deliver_frames_in_dimension(uuid, &dimension, &frames, &mut out);
+        out
+    }
+
+    /// 砂轮窗口点击（0/1 输入、2 产物、3..38 玩家背包）。
+    fn handle_grindstone_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(player) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut sessions = self.grindstones.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = sessions.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut xp_frames = ReplyFrames::new();
+        match slot {
+            0 | 1 => {
+                let target = if slot == 0 {
+                    &mut session.left
+                } else {
+                    &mut session.right
+                };
+                apply_furnace_slot_click(target, &mut player.inventory.cursor, button == 1);
+            }
+            2 => {
+                if let Some(result) = grindstone::grind(&session.left, &session.right) {
+                    let cursor = &mut player.inventory.cursor;
+                    let cursor_fits = cursor.is_empty()
+                        || (cursor.item == result.stack.item
+                            && cursor.name == result.stack.name
+                            && cursor.lore == result.stack.lore
+                            && cursor.enchantments == result.stack.enchantments
+                            && cursor.custom_model_data == result.stack.custom_model_data
+                            && cursor.damage == result.stack.damage
+                            && cursor.potion == result.stack.potion
+                            && cursor.count + result.stack.count
+                                <= crate::player::MAX_STACK);
+                    if cursor_fits {
+                        if cursor.is_empty() {
+                            *cursor = result.stack.clone();
+                        } else {
+                            cursor.count += result.stack.count;
+                        }
+                        session.left.count -= 1;
+                        if session.left.count <= 0 {
+                            session.left = ItemStack::empty();
+                        }
+                        if !session.right.is_empty() {
+                            session.right.count -= 1;
+                            if session.right.count <= 0 {
+                                session.right = ItemStack::empty();
+                            }
+                        }
+                        if player.game_mode.is_survival_like() && result.xp > 0 {
+                            let total = player.xp_total.saturating_add(result.xp);
+                            let (progress, level, total) = xp_state_for_total(total);
+                            player.xp_progress = progress;
+                            player.xp_level = level;
+                            player.xp_total = total;
+                            player.last_xp_sent = (progress, level, total);
+                            xp_frames.push((
+                                PACKET_SET_EXPERIENCE,
+                                set_experience_payload(progress, level, total),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                let inv_index = match slot {
+                    3..=29 => Some((slot - 3) as usize + 9),
+                    30..=38 => Some((slot - 30) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let creative = player.game_mode.is_creative();
+                    let menu_slot = inventory_to_menu_slot(index);
+                    let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+                }
+            }
+        }
+        let content_frame = grindstone::grindstone_content_frame(session, &player.inventory);
+        let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
+        drop(sessions);
+        drop(players);
+        let mut out = vec![content_frame];
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out.extend(xp_frames);
         out
     }
 
@@ -5774,6 +5905,23 @@ impl PlayWorld {
                 let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.item, session.lapis] {
+                        if !stack.is_empty() {
+                            let _ = player.inventory.add_stack(stack);
+                        }
+                    }
+                }
+            }
+        }
+        if window_id == GRINDSTONE_WINDOW_ID {
+            let session = self
+                .grindstones
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+            if let Some(session) = session {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(player) = players.get_mut(uuid) {
+                    for stack in [session.left, session.right] {
                         if !stack.is_empty() {
                             let _ = player.inventory.add_stack(stack);
                         }
@@ -8747,6 +8895,55 @@ message = "正在跳转"
         world.handle_inbound_for(&alice, &move_player(120.0, 64.0, -50.0, true));
         world.on_tick_for(&alice, 10);
         assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
+    }
+
+    #[test]
+    fn grindstone_removes_enchants_and_grants_survival_xp() {
+        use qexed_plugin_api::ItemEnchantment;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(625);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let grindstone_item = registry.item_id("minecraft:grindstone").unwrap();
+        let grindstone_state =
+            u32::try_from(registry.item(grindstone_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, grindstone_state);
+
+        let mut enchanted = ItemStack::new(sword, 1);
+        enchanted.enchantments = vec![
+            ItemEnchantment {
+                id: "sharpness".to_string(),
+                level: 3,
+            },
+            ItemEnchantment {
+                id: "unbreaking".to_string(),
+                level: 2,
+            },
+        ];
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = enchanted;
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        world.handle_inbound_for(&alice, &container_click(GRINDSTONE_WINDOW_ID, 0, 0));
+        let taken = world.handle_inbound_for(&alice, &container_click(GRINDSTONE_WINDOW_ID, 2, 0));
+        assert!(taken.iter().any(|(name, _)| *name == PACKET_SET_EXPERIENCE));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.cursor.item, sword);
+        assert!(snapshot.inventory.cursor.enchantments.is_empty());
+        assert_eq!(snapshot.xp_total, 5);
+
+        let mut close = Vec::new();
+        write_varint(&mut close, GRINDSTONE_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
     }
 
     #[test]
