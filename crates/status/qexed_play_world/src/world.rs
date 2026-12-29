@@ -77,6 +77,7 @@ use crate::crafting::{
 };
 use crate::dimension::{self, OVERWORLD};
 use crate::drops::{self, DropStore};
+use crate::explosions;
 use crate::durability;
 use crate::effects::{self, EffectSet};
 use crate::enchanting::{self, ENCHANTING_WINDOW_ID, EnchantingSession};
@@ -449,6 +450,10 @@ pub struct PlayWorld {
     xp_orbs: OrbStore,
     /// 经验球最近推进的世界 tick。
     last_orb_tick: AtomicU64,
+    /// 已点燃 TNT 引信：`(dimension, x, y, z) -> 剩余 tick`。
+    tnt_fuses: Mutex<HashMap<(String, i32, i32, i32), u64>>,
+    /// TNT 引信最近推进的世界 tick。
+    last_tnt_tick: AtomicU64,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -736,6 +741,8 @@ impl PlayWorld {
         last_projectile_tick: AtomicU64::new(u64::MAX),
         xp_orbs: OrbStore::new(),
         last_orb_tick: AtomicU64::new(u64::MAX),
+        tnt_fuses: Mutex::new(HashMap::new()),
+        last_tnt_tick: AtomicU64::new(u64::MAX),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -1550,6 +1557,153 @@ impl PlayWorld {
         self.xp_orbs.insert(orb);
         out.extend(spawn.iter().cloned());
         self.broadcast_except_in(actor, Some(dimension), &spawn);
+    }
+
+    /// 推进 TNT 引信并在到期时按球形半径破坏方块、伤害生物与玩家。
+    pub fn tick_tnt_fuses_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_tnt_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let pending: Vec<((String, i32, i32, i32), bool)> = {
+            let mut fuses = self
+                .tnt_fuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = fuses.keys().cloned().collect();
+            keys.into_iter()
+                .filter_map(|key| {
+                    let left = fuses.get_mut(&key)?;
+                    *left = left.saturating_sub(1);
+                    let detonate = *left == 0;
+                    if detonate {
+                        fuses.remove(&key);
+                    }
+                    Some((key, detonate))
+                })
+                .collect()
+        };
+        if pending.is_empty() {
+            return Vec::new();
+        }
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        let mut player_damage: Vec<(Uuid, f32)> = Vec::new();
+        for ((dim, x, y, z), detonate) in pending {
+            if !detonate {
+                continue;
+            }
+            let air = u32::from(AIR_STATE_ID);
+            if self.set_block_in(&dim, x, y, z, air).is_some() {
+                let f = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), air));
+                frames.push(f.clone());
+                broadcast.push(f);
+            }
+            for (dx, dy, dz) in explosions::blast_offsets(explosions::EXPLOSION_RADIUS) {
+                if dx == 0 && dy == 0 && dz == 0 {
+                    continue;
+                }
+                let (bx, by, bz) = (x + dx, y + dy, z + dz);
+                if !self.player_can_break(&dim, bx, by, bz) {
+                    continue;
+                }
+                let Some(state) = self.get_block_in(&dim, bx, by, bz) else {
+                    continue;
+                };
+                if explosions::is_blast_resistant(self.registry, state) {
+                    continue;
+                }
+                let dist = (dx * dx + dy * dy + dz * dz) as f64;
+                // 距中心太近或抗性方块保留一定概率（简单确定性遮蔽）。
+                if explosions::explosion_damage(
+                    dist.sqrt(),
+                    explosions::EXPLOSION_RADIUS,
+                ) <= 0.0
+                {
+                    continue;
+                }
+                if self.set_block_in(&dim, bx, by, bz, air).is_some() {
+                    let f = (PACKET_BLOCK_UPDATE, block_update_payload((bx, by, bz), air));
+                    frames.push(f.clone());
+                    broadcast.push(f);
+                }
+            }
+            for mut mob in self.natural_mobs.snapshot_all() {
+                if mob.dimension != dim {
+                    continue;
+                }
+                let dist = ((mob.x - x as f64).powi(2)
+                    + (mob.y - y as f64).powi(2)
+                    + (mob.z - z as f64).powi(2))
+                .sqrt();
+                let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
+                if dmg <= 0.0 {
+                    continue;
+                }
+                mob.health -= dmg;
+                if mob.health <= 0.0 {
+                    self.natural_mobs.remove(&mob.dimension, mob.entity_id);
+                    let rem = vec![(
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[mob.entity_id]),
+                    )];
+                    frames.extend(rem.iter().cloned());
+                    broadcast.extend(rem);
+                    if let Some((drop, xp)) =
+                        spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
+                    {
+                        self.spawn_xp_orb_for(actor, &dim, mob.x, mob.y, mob.z, xp, &mut frames);
+                        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(session) = players.get_mut(actor) {
+                            session.inventory.add_item(drop.item, drop.count);
+                        }
+                    }
+                } else {
+                    self.natural_mobs.insert(mob.clone());
+                    let hp = (
+                        PACKET_SET_ENTITY_DATA,
+                        entity_health_payload(mob.entity_id, mob.health),
+                    );
+                    frames.push(hp.clone());
+                    broadcast.push(hp);
+                }
+            }
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, session) in players.iter() {
+                if session.dimension != dim || session.survival.dead {
+                    continue;
+                }
+                let dist = ((session.position.0 - x as f64).powi(2)
+                    + (session.position.1 - y as f64).powi(2)
+                    + (session.position.2 - z as f64).powi(2))
+                .sqrt();
+                let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
+                if dmg > 0.0 {
+                    player_damage.push((*id, dmg));
+                }
+            }
+        }
+        for (uuid, damage) in player_damage {
+            let (sync, death) = {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = players.get_mut(&uuid) else {
+                    continue;
+                };
+                if session.survival.dead {
+                    continue;
+                }
+                session.survival.damage(damage);
+                self.prepare_survival_sync(&uuid, session)
+            };
+            let mut others = sync.clone();
+            others.retain(|(name, _)| {
+                *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
+            });
+            self.broadcast_except(&uuid, &others);
+            self.deliver_to_player(actor, &uuid, &sync, &mut frames);
+            self.apply_death_event(&uuid, death, &mut frames);
+        }
+        self.broadcast_except(actor, &broadcast);
+        frames
     }
 
     /// 推进经验球重力、玩家吸附与拾取结算。
@@ -5453,6 +5607,7 @@ impl PlayWorld {
         frames.extend(self.tick_dropped_items_for(uuid, tick));
         frames.extend(self.tick_projectiles_for(uuid, tick));
         frames.extend(self.tick_xp_orbs_for(uuid, tick));
+        frames.extend(self.tick_tnt_fuses_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -6842,6 +6997,7 @@ impl PlayWorld {
             .and_then(|id| self.registry.block_state_name(id))
             .unwrap_or("minecraft:air")
             .to_string();
+        let clicked_base = clicked_name.split('[').next().unwrap_or(&clicked_name);
         let target_name = self
             .get_block_in(dimension, target.0, target.1, target.2)
             .and_then(|id| self.registry.block_state_name(id))
@@ -6878,6 +7034,15 @@ impl PlayWorld {
                 };
                 Action::Collect(u32::from(AIR_STATE_ID), survival.then_some(bucket_name))
             } else if item_name == "minecraft:flint_and_steel"
+                && clicked_base == "minecraft:tnt"
+                && self.player_can_place(dimension, clicked.0, clicked.1, clicked.2)
+            {
+                Action::Ignite(
+                    self.registry
+                        .block_state_id(explosions::TNT_UNSTABLE_STATE)?,
+                    survival,
+                )
+            } else if item_name == "minecraft:flint_and_steel"
                 && target_name == "minecraft:air"
                 && tools::is_ignitable_support(&clicked_name)
                 && self.player_can_place(dimension, target.0, target.1, target.2)
@@ -6888,11 +7053,28 @@ impl PlayWorld {
             };
             (action, slot_index)
         };
-        let (pos, state_id) = match &action {
-            Action::Place(state, _) | Action::Ignite(state, _) => (target, *state),
-            Action::Collect(state, _) => (clicked, *state),
+        let (pos, state_id, ignited_tnt) = match &action {
+            Action::Place(state, _) | Action::Ignite(state, _) => (
+                if matches!(action, Action::Ignite(_, _) if clicked_base == "minecraft:tnt") {
+                    clicked
+                } else {
+                    target
+                },
+                *state,
+                matches!(action, Action::Ignite(_, _) if clicked_base == "minecraft:tnt"),
+            ),
+            Action::Collect(state, _) => (clicked, *state, false),
         };
         self.set_block_in(dimension, pos.0, pos.1, pos.2, state_id)?;
+        if ignited_tnt {
+            self.tnt_fuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (dimension.to_string(), pos.0, pos.1, pos.2),
+                    explosions::FUSE_TICKS,
+                );
+        }
         let updated_stack = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let session = players.get_mut(uuid)?;
@@ -15234,6 +15416,64 @@ message = "正在跳转"
         assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
         let snapshot = world.session_snapshot(&alice).unwrap();
         assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn flint_and_steel_ignites_tnt_fuse_and_explodes_surrounding_blocks() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(800);
+        world.spawn_frames_for(&alice, "Alice");
+        let tnt = world
+            .registry
+            .block_state_id("minecraft:tnt[unstable=false]")
+            .unwrap();
+        let unstable = world
+            .registry
+            .block_state_id(explosions::TNT_UNSTABLE_STATE)
+            .unwrap();
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let flint = world
+            .registry
+            .item_id("minecraft:flint_and_steel")
+            .unwrap();
+        for x in 4..=12 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        world.set_block_in(OVERWORLD, 8, 64, 8, tnt);
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory.set(0, ItemStack::new(flint, 1));
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 13.5);
+        }
+        let resp = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 9));
+        assert!(resp.iter().any(|(n, _)| *n == PACKET_BLOCK_UPDATE));
+        let names: Vec<&str> = resp.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            world.get_block_in(OVERWORLD, 8, 64, 8),
+            Some(unstable),
+            "frames={names:?} fuses={}",
+            world.tnt_fuses.lock().unwrap().len()
+        );
+        assert_eq!(world.tnt_fuses.lock().unwrap().len(), 1);
+        let mut detonated = false;
+        for tick in 1..=explosions::FUSE_TICKS {
+            let frames = world.tick_tnt_fuses_for(&alice, tick);
+            if !frames.is_empty() {
+                detonated = true;
+                break;
+            }
+        }
+        assert!(detonated);
+        assert!(world.tnt_fuses.lock().unwrap().is_empty());
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(AIR_STATE_ID as u32));
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 63, 8), Some(AIR_STATE_ID as u32));
+        assert_eq!(world.get_block_in(OVERWORLD, 5, 63, 5), Some(stone));
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod drops;
 pub mod effects;
 pub mod enchantment;
 pub mod enchanting;
+pub mod explosions;
 pub mod external_bridge;
 pub mod food;
 pub mod fire;
