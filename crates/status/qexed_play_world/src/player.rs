@@ -710,6 +710,8 @@ pub struct PlayerSession {
     pub pending_dig: Option<PendingDig>,
     /// 个人重生点（床）：`(dimension, x, y, z)`；未设置时使用世界出生点。
     pub spawn_point: Option<(String, i32, i32, i32)>,
+    /// 末影箱 27 格个人存储。
+    pub ender_chest: Vec<ItemStack>,
     pub spawned: bool,
     pub death_notified: bool,
     pub last_health_sent: (f32, i32, f32),
@@ -737,6 +739,7 @@ impl PlayerSession {
             pitch: 0.0,
             pending_dig: None,
             spawn_point: None,
+            ender_chest: vec![ItemStack::empty(); 27],
             spawned: false,
             death_notified: false,
             last_health_sent: survival.snapshot(),
@@ -1033,6 +1036,19 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
         entries.push(("SpawnY", Tag::Int(*y)));
         entries.push(("SpawnZ", Tag::Int(*z)));
     }
+    let ender_items: Vec<Tag> = session
+        .ender_chest
+        .iter()
+        .enumerate()
+        .filter(|(_, stack)| !stack.is_empty())
+        .map(|(slot, stack)| crate::block_entities::item_to_nbt(stack, slot as i32, registry))
+        .collect();
+    if !ender_items.is_empty() {
+        entries.push((
+            "EnderItems",
+            list(10, ender_items),
+        ));
+    }
     compound(entries)
 }
 
@@ -1125,6 +1141,18 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
     }
     if let Some(Tag::Int(v)) = root.get("XpTotal") {
         session.xp_total = (*v).max(0);
+    }
+    if let Some(Tag::List(_, items)) = root.get("EnderItems") {
+        let mut chest = vec![ItemStack::empty(); 27];
+        for tag in items.iter() {
+            if let Some((slot, stack)) = crate::block_entities::item_from_nbt(tag, registry)
+                && slot >= 0
+                && (slot as usize) < chest.len()
+            {
+                chest[slot as usize] = stack;
+            }
+        }
+        session.ender_chest = chest;
     }
     if let Some(Tag::List(_, items)) = root.get("Inventory") {
         let mut inventory = Inventory::empty();

@@ -13,6 +13,12 @@ use crate::player::{Inventory, ItemStack};
 /// 方块容器窗口 id（避开菜单 2、工作台 21、熔炉 22）。
 pub const CONTAINER_WINDOW_ID: i32 = 23;
 
+/// 末影箱窗口 id（避开菜单 2、工作台 21、熔炉 22、容器 23、铁砧 24、附魔台 25、酿造台 26、砂轮 27、锻造台 28）。
+pub const ENDER_CHEST_WINDOW_ID: i32 = 29;
+/// `generic_9x3` 菜单类型（末影箱使用 3 行通用容器）。
+pub const GENERIC_9X3_MENU_TYPE: i32 = 2;
+pub const ENDER_CHEST_SLOTS: usize = 27;
+
 /// 方块容器是否支持交互式 GUI（箱子/陷阱箱/木桶/潜影盒）。
 pub fn is_container_block_entity(entity: &BlockEntity) -> bool {
     matches!(
@@ -66,6 +72,30 @@ pub fn container_content_payload(items: &[ItemStack], inventory: &Inventory) -> 
         slots[items.len() + 27 + i] = inventory.get(i);
     }
     container_set_content_window_payload(CONTAINER_WINDOW_ID, 0, &slots, &empty)
+}
+
+/// 打开末影箱窗口帧（窗口 29 / `generic_9x3`）。
+pub fn ender_chest_open_frames() -> Vec<(&'static str, Vec<u8>)> {
+    vec![(
+        PACKET_OPEN_SCREEN,
+        open_screen_payload(ENDER_CHEST_WINDOW_ID, GENERIC_9X3_MENU_TYPE, "Ender Chest"),
+    )]
+}
+
+/// 末影箱 27 + 36 槽内容帧：0..26 末影箱、27..53 主背包、54..62 快捷栏。
+pub fn ender_chest_content_payload(items: &[ItemStack], inventory: &Inventory) -> Vec<u8> {
+    let empty = ItemStack::empty();
+    let mut slots = vec![empty.clone(); ENDER_CHEST_SLOTS + 36];
+    for (index, item) in items.iter().take(ENDER_CHEST_SLOTS).enumerate() {
+        slots[index] = item.clone();
+    }
+    for i in 0..27 {
+        slots[ENDER_CHEST_SLOTS + i] = inventory.get(9 + i);
+    }
+    for i in 0..9 {
+        slots[ENDER_CHEST_SLOTS + 27 + i] = inventory.get(i);
+    }
+    container_set_content_window_payload(ENDER_CHEST_WINDOW_ID, 0, &slots, &empty)
 }
 
 /// 容器菜单槽位 → 玩家背包索引（0..8 快捷栏、9..35 主背包）；非玩家背包槽返回 `None`。

@@ -67,7 +67,7 @@ use crate::codec::{
     unpack_block_pos, update_mob_effect_payload, MenuItemStack,
 };
 use crate::commands::{self, Command, WorldBorderAction};
-use crate::containers::{self, CONTAINER_WINDOW_ID};
+use crate::containers::{self, CONTAINER_WINDOW_ID, ENDER_CHEST_WINDOW_ID};
 use crate::crafting::{
     self, CRAFTING_TABLE_WINDOW_ID, CraftingGrid, table_crafting_content_payload,
     table_slot_to_inventory,
@@ -358,6 +358,8 @@ pub struct PlayWorld {
     smithing_sessions: Mutex<HashMap<Uuid, SmithingSession>>,
     /// 当前打开的酿造台坐标：`uuid -> (dimension, x, y, z)`。
     active_brewing: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 当前打开末影箱的玩家。
+    active_ender_chest: Mutex<HashSet<Uuid>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
@@ -609,6 +611,7 @@ impl PlayWorld {
             grindstones: Mutex::new(HashMap::new()),
             smithing_sessions: Mutex::new(HashMap::new()),
             active_brewing: Mutex::new(HashMap::new()),
+            active_ender_chest: Mutex::new(HashSet::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_hopper_tick: AtomicU64::new(u64::MAX),
@@ -2908,6 +2911,60 @@ impl PlayWorld {
         out
     }
 
+    /// 打开末影箱窗口（窗口 29 / `generic_9x3`，读取玩家个人末影箱 27 格）。
+    pub fn open_ender_chest_for(&self, uuid: &Uuid) -> ReplyFrames {
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get(uuid) else {
+            return Vec::new();
+        };
+        self.active_ender_chest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid);
+        let mut out = containers::ender_chest_open_frames();
+        out.push((
+            PACKET_CONTAINER_SET_CONTENT,
+            containers::ender_chest_content_payload(&session.ender_chest, &session.inventory),
+        ));
+        out
+    }
+
+    /// 末影箱窗口点击（0..26 末影箱、27..62 玩家背包）。
+    fn handle_ender_chest_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        if !self
+            .active_ender_chest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(uuid)
+        {
+            return Vec::new();
+        }
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let size = containers::ENDER_CHEST_SLOTS;
+        if slot >= 0 && (slot as usize) < size {
+            apply_furnace_slot_click(
+                &mut session.ender_chest[slot as usize],
+                &mut session.inventory.cursor,
+                button == 1,
+            );
+        } else if let Some(index) = containers::container_slot_to_inventory(slot, size) {
+            let creative = session.game_mode.is_creative();
+            let menu_slot = inventory_to_menu_slot(index);
+            let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+        } else {
+            return Vec::new();
+        }
+        let content = containers::ender_chest_content_payload(&session.ender_chest, &session.inventory);
+        let cursor = set_cursor_item_payload(&session.inventory.cursor);
+        vec![
+            (PACKET_CONTAINER_SET_CONTENT, content),
+            (PACKET_SET_CURSOR_ITEM, cursor),
+        ]
+    }
+
     /// 打开锻造台窗口（窗口 28 / 菜单类型 22）。
     pub fn open_smithing_for(
         &self,
@@ -5121,6 +5178,8 @@ impl PlayWorld {
             Some(self.open_grindstone_for(uuid, &dimension, x, y, z))
         } else if base_block == "minecraft:smithing_table" {
             Some(self.open_smithing_for(uuid, &dimension, x, y, z))
+        } else if base_block == "minecraft:ender_chest" {
+            Some(self.open_ender_chest_for(uuid))
         } else if matches!(
             base_block.as_str(),
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
@@ -5305,6 +5364,7 @@ impl PlayWorld {
             || container_id == GRINDSTONE_WINDOW_ID
             || container_id == SMITHING_WINDOW_ID
             || container_id == BREWING_WINDOW_ID
+            || container_id == ENDER_CHEST_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
             return Vec::new();
@@ -5344,6 +5404,9 @@ impl PlayWorld {
         }
         if container_id == BREWING_WINDOW_ID {
             return self.handle_brewing_click_for(uuid, slot, button);
+        }
+        if container_id == ENDER_CHEST_WINDOW_ID {
+            return self.handle_ender_chest_click_for(uuid, slot, button);
         }
         if container_id == CONTAINER_WINDOW_ID {
             return self.handle_block_container_click_for(uuid, slot, button);
@@ -6304,6 +6367,12 @@ impl PlayWorld {
         }
         if window_id == BREWING_WINDOW_ID {
             self.active_brewing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+        }
+        if window_id == ENDER_CHEST_WINDOW_ID {
+            self.active_ender_chest
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
@@ -9460,6 +9529,53 @@ message = "正在跳转"
         write_varint(&mut close, GRINDSTONE_WINDOW_ID);
         world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
         assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn ender_chest_stores_items_per_player_and_persists() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(632);
+        let bob = Uuid::from_u128(633);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let registry = Registry::get();
+        let ender_item = registry.item_id("minecraft:ender_chest").unwrap();
+        let ender_state = u32::try_from(registry.item(ender_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, ender_state);
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(diamond, 5);
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&opened, PACKET_CONTAINER_SET_CONTENT), 1);
+        let placed = world.handle_inbound_for(&alice, &container_click(ENDER_CHEST_WINDOW_ID, 0, 0));
+        assert_eq!(frame_count(&placed, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().ender_chest[0].item,
+            diamond
+        );
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().ender_chest[0].count,
+            5
+        );
+        assert!(world.session_snapshot(&bob).unwrap().ender_chest.iter().all(ItemStack::is_empty));
+
+        let mut close = Vec::new();
+        write_varint(&mut close, ENDER_CHEST_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(!world.active_ender_chest.lock().unwrap().contains(&alice));
+
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        let tag = crate::player::player_data_to_nbt(&snapshot, registry);
+        let mut restored = PlayerSession::new("Alice", registry);
+        assert!(crate::player::apply_player_data(&tag, registry, &mut restored));
+        assert_eq!(restored.ender_chest[0].item, diamond);
+        assert_eq!(restored.ender_chest[0].count, 5);
     }
 
     #[test]
