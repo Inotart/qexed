@@ -1,0 +1,799 @@
+//! Play 世界状态：按玩家 UUID 保存会话（背包/游戏模式/生存/位置/挖掘），
+//! 共享区块缓存与后台流式加载队列，并持久化玩家数据与脏区块。
+//!
+//! 出生区块与已缓存区块同步下发以避免入服等待；其余区块由后台工作线程异步生成
+//! 并经 [`PlayWorld::poll_ready_for`] 按玩家批量下发，移动/交互不阻塞在地形生成上。
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+use qexed_sdk_core::{
+    BehaviorCtx, CommandBuffer, CoreCommand, CoreSdk, EntityState, RawId,
+};
+use uuid::Uuid;
+
+use crate::admin::ServerAdmin;
+use crate::anvil::{self, ANVIL_WINDOW_ID, AnvilSession};
+use crate::beacon::{self, BEACON_WINDOW_ID};
+use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
+use crate::border::WorldBorder;
+use crate::brewing::{self, BREWING_WINDOW_ID, BrewingState};
+use crate::codec::{
+    BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
+    PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
+    PACKET_COMMAND_SUGGESTIONS, PACKET_COMMANDS, PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT,
+    PACKET_CONTAINER_SET_SLOT,
+    PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_LEVEL_EVENT, PACKET_OPEN_SIGN_EDITOR,
+    PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
+    PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
+    PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
+    PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM, PACKET_SET_DEFAULT_SPAWN_POSITION,
+    PACKET_SET_ENTITY_DATA, PACKET_SET_EXPERIENCE, PACKET_SET_HEALTH, PACKET_SET_HELD_SLOT,
+    PACKET_SET_SUBTITLE_TEXT, PACKET_SET_TITLE_TEXT, PACKET_SET_TITLES_ANIMATION,
+    PACKET_CLEAR_TITLES, PACKET_SET_TIME, PACKET_SYSTEM_CHAT, PACKET_TELEPORT_ENTITY, PACKET_TRANSFER,
+    PACKET_UPDATE_MOB_EFFECT, PACKET_REMOVE_MOB_EFFECT,
+    SERVERBOUND_ATTACK, SERVERBOUND_CHANGE_GAME_MODE, SERVERBOUND_CHAT_COMMAND,
+    SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT, SERVERBOUND_CLIENT_COMMAND,
+    SERVERBOUND_COMMAND_SUGGESTION, SERVERBOUND_CONTAINER_BUTTON_CLICK,
+    SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE,
+    SERVERBOUND_CUSTOM_PAYLOAD,
+    SERVERBOUND_INTERACT,
+    SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
+    SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_RENAME_ITEM,
+    SERVERBOUND_SET_BEACON, SERVERBOUND_SET_CARRIED_ITEM, SERVERBOUND_SIGN_UPDATE,
+    SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM, SERVERBOUND_USE_ITEM_ON,
+    add_entity_payload,
+    block_changed_ack_payload, block_update_payload, boss_event_add_payload,
+    boss_event_remove_payload, bungeecord_connect_payload, chunk_batch_finished_payload,
+    chunk_batch_start_payload, command_suggestions_payload, container_close_payload,
+    container_set_content_payload,
+    container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
+    disconnect_payload,
+    entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
+    level_event_payload,
+    inventory_to_menu_slot, menu_slot_to_inventory, open_sign_editor_payload, parse_custom_payload,
+    player_abilities_payload_for, player_combat_kill_payload,
+    player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
+    read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, remove_entities_payload,
+    remove_mob_effect_payload,
+    respawn_payload_in, set_action_bar_text_payload, set_chunk_cache_center_payload,
+    set_chunk_cache_radius_payload, set_cursor_item_payload, set_default_spawn_position_payload, set_experience_payload,
+    set_health_payload_values, set_held_slot_payload, set_subtitle_text_payload,
+    set_time_payload, set_title_text_payload, set_titles_animation_payload,
+    clear_titles_payload, split_inbound,
+    stable_uuid_bytes, system_chat_payload, teleport_entity_payload, transfer_payload,
+    unpack_block_pos, update_mob_effect_payload, MenuItemStack,
+};
+use crate::commands::{self, Command, WorldBorderAction};
+use crate::containers::{self, CONTAINER_WINDOW_ID, ENDER_CHEST_WINDOW_ID};
+use crate::crafting::{
+    self, CRAFTING_TABLE_WINDOW_ID, CraftingGrid, table_crafting_content_payload,
+    table_slot_to_inventory,
+};
+use crate::dimension::{self, OVERWORLD};
+use crate::drops::{self, DropStore};
+use crate::explosions;
+use crate::durability;
+use crate::effects::{self, EffectSet};
+use crate::enchanting::{self, ENCHANTING_WINDOW_ID, EnchantingSession};
+use crate::enchantment;
+use crate::food;
+use crate::fire;
+use crate::fluid;
+use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
+use crate::grindstone::{self, GRINDSTONE_WINDOW_ID, GrindstoneSession};
+use crate::smithing::{self, SMITHING_WINDOW_ID, SmithingSession};
+use crate::spawning;
+use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
+use crate::nbt_chunk::ChunkData;
+use crate::orbs::{self, OrbStore};
+use crate::projectiles::{self, Projectile, ProjectileKind, ProjectileStore};
+use crate::player::{
+    GameMode, Inventory, ItemStack, MAX_HEALTH, MIN_BREAK_DURATION, PendingDig, PlayerSession,
+    block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
+    xp_needed_for_level, xp_state_for_total, xp_total_for_level_progress,
+};
+use crate::random_ticks;
+use crate::redstone::{self, RedstoneQueue};
+use crate::region;
+use crate::registry::{AIR_STATE_ID, Registry};
+use crate::rules::{self, ServerRules};
+use crate::tools;
+use crate::weather::{self, WeatherState};
+use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
+
+pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
+/// 单个区块缓存分片：按 `(规范化维度, cx, cz)` 索引，不同分片可并发读/写。
+type ChunkShard = HashMap<(String, i32, i32), Arc<ChunkData>>;
+/// Folia 式区域 tick 桶数：每个连接按 UUID 拥有固定桶，同桶区域仅在一个连接上推进。
+pub(crate) const TICK_BUCKETS: usize = 16;
+/// 玩家实体追踪半径（区块，4×16=64 方块，对齐原版 64 格 tracking range）。
+pub const PLAYER_TRACKING_CHUNKS: i32 = 4;
+
+fn uuid_tick_bucket(uuid: &Uuid) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in uuid.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) % TICK_BUCKETS
+}
+
+fn region_tick_bucket(dimension: &str, cx: i32, cz: i32) -> usize {
+    let coord = region::RegionCoord::of(dimension, cx, cz);
+    (region::hash_coord(&coord.dimension, coord.rx, coord.rz) as usize) % TICK_BUCKETS
+}
+
+/// 稳定槽位分配：为在线玩家分配 `0..TICK_BUCKETS` 槽位，
+/// 使任意在线规模下全部区域桶都被覆盖且尽量互不重叠。
+fn claim_player_slot(slots: &mut HashMap<Uuid, usize>, uuid: &Uuid) -> usize {
+    if let Some(&slot) = slots.get(uuid) {
+        return slot;
+    }
+    let Some(slot) = (0..TICK_BUCKETS)
+        .find(|candidate| !slots.values().any(|used| used == candidate))
+    else {
+        // 已满 16 槽：玩家直接映射到对应区域桶，复用已有槽位的去重守卫。
+        return uuid_tick_bucket(uuid);
+    };
+    slots.insert(*uuid, slot);
+    slot
+}
+
+fn owned_tick_buckets(slots: &HashMap<Uuid, usize>, uuid: &Uuid) -> Vec<usize> {
+    let Some(&slot) = slots.get(uuid) else {
+        return vec![uuid_tick_bucket(uuid)];
+    };
+    let stride = slots.len().clamp(1, TICK_BUCKETS);
+    (slot..TICK_BUCKETS).step_by(stride).collect()
+}
+
+/// 宿主玩法事件回调上下文（字段对齐 `qexed_plugin_api::payload` 的查询/动作类型）。
+/// 后续接入 `ExternalEvent::CraftingRecipe/CraftItem/FurnaceTick` 时只需把这里转成对应 payload。
+#[derive(Debug, Clone)]
+pub struct CraftingRecipeContext {
+    pub player: Uuid,
+    pub width: usize,
+    pub height: usize,
+    pub ingredients: Vec<ItemStack>,
+    pub vanilla_result: Option<ItemStack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CraftItemContext {
+    pub player: Uuid,
+    pub recipe_id: String,
+    pub result: ItemStack,
+    pub ingredients: Vec<ItemStack>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FurnaceTickContext {
+    pub player: Option<Uuid>,
+    pub dimension: String,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub input: Option<ItemStack>,
+    pub fuel: Option<ItemStack>,
+    pub output: Option<ItemStack>,
+    pub burn_time: i32,
+    pub cook_time: i32,
+    pub cook_time_total: i32,
+}
+
+/// 玩法钩子：未安装时为空，默认原版行为零变化。
+#[derive(Clone, Default)]
+pub struct GameplayHooks {
+    /// `CraftingRecipeQuery` 对应：返回 `Some(stack)` 替换/禁用结果，`None` 使用原版配方表。
+    pub crafting_recipe:
+        Option<Arc<dyn Fn(CraftingRecipeContext) -> Option<ItemStack> + Send + Sync>>,
+    /// `CraftItemQuery` 对应：返回 `false` 取消本次合成。
+    pub craft_item: Option<Arc<dyn Fn(CraftItemContext) -> bool + Send + Sync>>,
+    /// `FurnaceRecipeQuery` 对应：返回 `Some((产物, cook_time))` 替换原版熔炼配方。
+    pub furnace_recipe:
+        Option<Arc<dyn Fn(ItemStack) -> Option<(ItemStack, i32)> + Send + Sync>>,
+    /// `FurnaceTickPayload` 对应：熔炉每 tick 状态通知。
+    pub furnace_tick: Option<Arc<dyn Fn(FurnaceTickContext) + Send + Sync>>,
+}
+
+/// 内存中保留的区块缓存上限，避免走遍大地图时无限增长。
+const MAX_DIRTY_CHUNKS: usize = 512;
+
+struct WorkQueue {
+    /// 待处理区块票据队列：每个 `(dimension, coord)` 至多一条。
+    queue: VecDeque<(String, (i32, i32))>,
+    /// 已排队的区块票据：等待该区块载荷的玩家集合。
+    queued: HashMap<(String, (i32, i32)), HashSet<Uuid>>,
+    /// 在途票据（worker 已取出、正在生成/编码）：新等待者直接并入，
+    /// 同一区块只生成并编码一次，完成后向所有等待者扇出。
+    inflight: HashMap<(String, (i32, i32)), HashSet<Uuid>>,
+}
+
+/// 区块单飞加载令牌：离开作用域时从 `loading` 集合移除并唤醒等待线程。
+struct LoadingGuard<'a> {
+    world: &'a PlayWorld,
+    key: (String, (i32, i32)),
+}
+
+impl Drop for LoadingGuard<'_> {
+    fn drop(&mut self) {
+        let mut loading = self
+            .world
+            .loading
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        loading.remove(&self.key);
+        drop(loading);
+        self.world.loading_cond.notify_all();
+    }
+}
+
+impl WorkQueue {
+    fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            queued: HashMap::new(),
+            inflight: HashMap::new(),
+        }
+    }
+}
+
+/// 区块工作队列与条件变量：独立 `Arc` 使后台 worker 在等待时无需持有 `PlayWorld` 强引用。
+struct WorkQueueShared {
+    inner: Mutex<WorkQueue>,
+    cond: Condvar,
+}
+
+struct SpawnSnapshot {
+    dimension: String,
+    cx: i32,
+    cz: i32,
+    position: (f64, f64, f64),
+    yaw: f32,
+    pitch: f32,
+    selected: u8,
+    mode: GameMode,
+    health: (f32, i32, f32),
+    xp: (f32, i32, i32),
+    inventory: Vec<ItemStack>,
+}
+
+/// 受管实体（NPC/小游戏棋子）的宿主记录；`key` 与桥接侧一致，稳定映射到实体 ID。
+#[derive(Debug, Clone)]
+struct EntityRecord {
+    entity_id: i32,
+    uuid: [u8; 16],
+    key: String,
+    dimension: String,
+    entity_type: String,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    display_name: String,
+    main_hand_event: String,
+    off_hand_event: String,
+    attack_event: String,
+    /// 受管实体当前生命值；`EntityUpsert` 创建时默认 20.0，由攻击结果动作扣减。
+    health: f32,
+    /// 最大生命/攻击/护甲属性（对齐规格 §6.2 `EntityAttributes`）。
+    max_health: f32,
+    attack_damage: f32,
+    armor: f32,
+    /// 命名空间 KV（PDC 等价）：`"namespace:key" -> KvValue JSON`。
+    meta: BTreeMap<String, serde_json::Value>,
+}
+
+/// 方块编辑/容器传输可交互的通用容器类型（含漏斗自身）。
+fn is_item_container(entity: &BlockEntity) -> bool {
+    containers::is_container_block_entity(entity)
+        || entity.entity_type == block_entities::TYPE_HOPPER
+}
+
+/// 熔炉/高炉/烟熏炉（槽位 `[输入, 燃料, 产物]`，不计入通用容器输出）。
+fn is_furnace_entity(entity: &BlockEntity) -> bool {
+    matches!(
+        entity.entity_type,
+        block_entities::TYPE_FURNACE
+            | block_entities::TYPE_BLAST_FURNACE
+            | block_entities::TYPE_SMOKER
+    )
+}
+
+/// 酿造台（槽位 `[瓶0, 瓶1, 瓶2, 原料, 燃料]`）。
+fn is_brewing_stand_entity(entity: &BlockEntity) -> bool {
+    entity.entity_type == block_entities::TYPE_BREWING_STAND
+}
+
+/// 在槽位列表中查找可放入 `item` 的目标槽（空槽或同类未满堆叠）。
+fn stackable_slot(slots: &[ItemStack], item: u32) -> Option<usize> {
+    slots.iter().position(|slot| {
+        slot.is_empty() || (slot.item == item && slot.count < crate::player::MAX_STACK)
+    })
+}
+
+/// 从槽位取走 1 个物品（保留组件数据）。
+fn take_one(slot: &mut ItemStack) -> ItemStack {
+    let moving = slot.with_count(1);
+    slot.count -= 1;
+    if slot.count <= 0 {
+        *slot = ItemStack::empty();
+    }
+    moving
+}
+
+/// 向空槽放入物品或使同类堆叠 +1。
+fn put_one(slot: &mut ItemStack, moving: ItemStack) {
+    if slot.is_empty() {
+        *slot = moving;
+    } else {
+        slot.count += 1;
+    }
+}
+
+/// 将整组物品合并到给定槽位列表（先同类合并再空槽），返回未放下的剩余物品。
+fn quick_move_into(slots: &mut [ItemStack], stack: ItemStack) -> ItemStack {
+    if stack.is_empty() {
+        return ItemStack::empty();
+    }
+    let mut remaining = stack;
+    for slot in slots.iter_mut() {
+        if remaining.is_empty() {
+            break;
+        }
+        if slot.item == remaining.item
+            && slot.count > 0
+            && slot.count < crate::player::MAX_STACK
+            && slot.name == remaining.name
+            && slot.lore == remaining.lore
+            && slot.enchantments == remaining.enchantments
+            && slot.custom_model_data == remaining.custom_model_data
+            && slot.damage == remaining.damage
+            && slot.potion == remaining.potion
+        {
+            let add = (crate::player::MAX_STACK - slot.count).min(remaining.count);
+            slot.count += add;
+            remaining.count -= add;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if remaining.is_empty() {
+            break;
+        }
+        if slot.is_empty() {
+            let add = crate::player::MAX_STACK.min(remaining.count);
+            *slot = remaining.with_count(add);
+            remaining.count -= add;
+        }
+    }
+    remaining.normalized()
+}
+
+/// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
+fn entity_id_for_key(key: &str) -> i32 {
+    let bytes = stable_uuid_bytes(key);
+    let low = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    0x4000_0000_i32 | ((low & 0x3fff_ffff) as i32)
+}
+
+/// 一批同维度方块编辑在落盘前的暂存项。
+struct BlockEdit {
+    dimension: String,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+}
+
+/// 插件注册的运行时编辑区域（小游戏场馆保护，键 `(normalized_dimension, id)`）。
+#[derive(Debug, Clone)]
+struct EditRegion {
+    id: String,
+    dimension: String,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    min_z: i32,
+    max_z: i32,
+    allow_player_break: bool,
+    allow_player_place: bool,
+    allow_plugin_write: bool,
+    /// 仅运行时生效（不落盘），由 v4 协议提供；宿主区域本身为运行时状态。
+    #[allow(dead_code)]
+    runtime_only: bool,
+}
+
+/// 由 `CoreSdk` 当前区块引擎驱动的轻量 Play 世界。
+pub struct PlayWorld {
+    core: CoreSdk,
+    registry: &'static Registry,
+    view_radius: i32,
+    save_dir: Option<PathBuf>,
+    players: Mutex<HashMap<Uuid, PlayerSession>>,
+    /// Folia 式区域分片区块缓存：按 `(dimension, cx, cz)` 哈希分到独立锁分片。
+    chunks: Vec<Mutex<ChunkShard>>,
+    /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。
+    loading: Mutex<HashSet<(String, (i32, i32))>>,
+    loading_cond: Condvar,
+    work: Arc<WorkQueueShared>,
+    /// 后台就绪区块：按玩家 UUID 分桶，`poll_ready_for` 只取自己的队列（避免 O(玩家²) 全表扫描）。
+    ready: Mutex<HashMap<Uuid, Vec<(String, (i32, i32), Vec<u8>)>>>,
+    broadcasts: Mutex<HashMap<Uuid, VecDeque<ReplyFrames>>>,
+    world_time: AtomicI64,
+    seed: i64,
+    /// 配置驱动的箱子菜单（默认关闭，未配置时零行为变化）。
+    menus: Menus,
+    active_menu: Mutex<HashMap<Uuid, String>>,
+    hidden_players: Mutex<HashSet<Uuid>>,
+    entities: Mutex<HashMap<String, EntityRecord>>,
+    /// 在线玩家稳定实体 ID（与受管实体 0x4000_0000+ 段隔离）。
+    player_entity_ids: Mutex<HashMap<Uuid, i32>>,
+    /// Folia 式区域 tick 槽位：每玩家独占一个槽位，保证全部区域桶被覆盖。
+    player_tick_slots: Mutex<HashMap<Uuid, usize>>,
+    /// 主世界自然生成生物（按区域桶分摊生成与上限）。
+    natural_mobs: spawning::NaturalMobStore,
+    /// 玩家丢弃/击杀产生的物理掉落物实体（`minecraft:item`）。
+    dropped_items: DropStore,
+    /// 掉落物最近推进的世界 tick。
+    last_drop_tick: AtomicU64,
+    /// 投射物实体（弓箭/雪球/鸡蛋/末影珍珠）。
+    projectiles: ProjectileStore,
+    /// 投射物最近推进的世界 tick。
+    last_projectile_tick: AtomicU64,
+    /// 经验球实体（`minecraft:experience_orb`）。
+    xp_orbs: OrbStore,
+    /// 经验球最近推进的世界 tick。
+    last_orb_tick: AtomicU64,
+    /// 已点燃 TNT 引信：`(dimension, x, y, z) -> 剩余 tick`。
+    tnt_fuses: Mutex<HashMap<(String, i32, i32, i32), u64>>,
+    /// TNT 引信最近推进的世界 tick。
+    last_tnt_tick: AtomicU64,
+    /// 区块缓存淘汰最近执行的世界 tick（避免每次玩家移动扫描全部分片）。
+    last_prune_tick: AtomicU64,
+    next_player_entity_id: AtomicI32,
+    /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
+    edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
+    last_step: Mutex<HashMap<Uuid, Option<(String, i32, i32, i32)>>>,
+    on_ground: Mutex<HashMap<Uuid, bool>>,
+    /// 玩家合成网格：`uuid -> (2×2 背包网格, 3×3 工作台网格)`。
+    crafting_grids: Mutex<HashMap<Uuid, (CraftingGrid, CraftingGrid)>>,
+    /// 当前打开的熔炉方块实体坐标：`uuid -> (dimension, x, y, z)`。
+    active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 当前打开的铁砧会话（含左右输入与重命名文本）。
+    anvils: Mutex<HashMap<Uuid, AnvilSession>>,
+    /// 当前打开的附魔台会话（物品/青金石与三档选项）。
+    enchanting_sessions: Mutex<HashMap<Uuid, EnchantingSession>>,
+    /// 当前打开的砂轮会话（左右输入）。
+    grindstones: Mutex<HashMap<Uuid, GrindstoneSession>>,
+    /// 当前打开的锻造台会话（模板/基础/附加）。
+    smithing_sessions: Mutex<HashMap<Uuid, SmithingSession>>,
+    /// 当前打开的酿造台坐标：`uuid -> (dimension, x, y, z)`。
+    active_brewing: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 当前打开末影箱的玩家。
+    active_ender_chest: Mutex<HashSet<Uuid>>,
+    /// 当前打开的信标坐标：`uuid -> (dimension, x, y, z)`。
+    active_beacon: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
+    active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 熔炉最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_furnace_tick: Vec<AtomicU64>,
+    /// 漏斗最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_hopper_tick: Vec<AtomicU64>,
+    /// 酿造台最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_brewing_tick: Vec<AtomicU64>,
+    /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_entity_tick: AtomicU64,
+    /// 账号级管理数据（OP / 白名单 / 封禁）。
+    admin: Mutex<ServerAdmin>,
+    /// 管理/规则持久化目录（`QEXED_ROOT` 或存档目录；`None` 为纯内存）。
+    admin_dir: Option<PathBuf>,
+    /// 游戏规则（难度/PvP/自然回血/摔落伤害/昼夜循环/死亡保留物品）。
+    rules: Mutex<ServerRules>,
+    /// 世界边界（`/worldborder` 与边界外伤害）。
+    border: Mutex<WorldBorder>,
+    /// 世界边界最近推进的世界 tick。
+    last_border_tick: AtomicU64,
+    /// 当前天气与剩余时间（`/weather` 与自然周期）。
+    weather: Mutex<WeatherState>,
+    /// 天气最近推进的世界 tick。
+    last_weather_tick: AtomicU64,
+    /// 当前活跃火焰位置（按维度），供火焰推进/蔓延/熄灭扫描。
+    fires: Mutex<HashSet<(String, i32, i32, i32)>>,
+    /// 火焰最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_fire_tick: Vec<AtomicU64>,
+    /// Folia 式区域所有权锁（同一区域串行写，不同区域可并发）。
+    region_locks: region::RegionLocks,
+    /// 区域任务调度器（按区域并行编码/持久化预处理）。
+    region_scheduler: region::RegionScheduler,
+    /// 当前世界 tick（供按钮自动复位等延时计划使用）。
+    world_tick: AtomicU64,
+    /// 红石待传播方块队列（按坐标去重）。
+    redstone_queue: Mutex<RedstoneQueue>,
+    /// 按钮自动复位计划：`(到期 tick, dimension, x, y, z)`。
+    button_releases: Mutex<Vec<(u64, String, i32, i32, i32)>>,
+    /// 中继器延时输出计划：`(到期 tick, dimension, x, y, z, powered)`。
+    repeater_schedule: Mutex<Vec<(u64, String, i32, i32, i32, bool)>>,
+    /// 随机刻最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_random_tick: Vec<AtomicU64>,
+    /// 流体待检查位置（按维度去重）。
+    fluid_queue: Mutex<HashSet<(String, i32, i32, i32)>>,
+    /// 流体最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_fluid_tick: AtomicU64,
+    /// 等待异步批持久化的区块键：`(dimension, (cx, cz))`。
+    dirty_chunks: Mutex<HashSet<(String, (i32, i32))>>,
+    /// 玩家活跃状态效果（药水效果）。
+    player_effects: Mutex<HashMap<Uuid, EffectSet>>,
+    /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
+    gameplay_hooks: Mutex<GameplayHooks>,
+}
+
+/// 管理目录：`QEXED_ROOT` 优先（Paper 兼容，op/whitelist/ban JSON 位于服务端根目录），
+/// 否则回退到存档目录（便于独立实例/测试）。
+fn admin_dir_from_env(save_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(root) = std::env::var("QEXED_ROOT") {
+        let root = root.trim();
+        if !root.is_empty() {
+            return Some(PathBuf::from(root));
+        }
+    }
+    save_dir.map(Path::to_path_buf)
+}
+
+/// 初始白名单开关：`QEXED_WHITELIST` 优先，其次服务端根目录 `server.properties`
+/// 的 `white-list` / `enforce-whitelist`。
+fn initial_whitelist_enabled(admin_dir: Option<&Path>) -> bool {
+    if let Ok(raw) = std::env::var("QEXED_WHITELIST") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    }
+    let Some(dir) = admin_dir else {
+        return false;
+    };
+    let Ok(Some(props)) =
+        qexed_properties::Properties::load_if_exists(&dir.join("server.properties"))
+    else {
+        return false;
+    };
+    let is_true =
+        |key: &str| props.get(key).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+    is_true("white-list") || is_true("enforce-whitelist")
+}
+
+/// 初始难度：`QEXED_DIFFICULTY` 优先，其次服务端根目录 `server.properties` 的 `difficulty`。
+fn initial_difficulty(admin_dir: Option<&Path>) -> Option<String> {
+    if let Ok(raw) = std::env::var("QEXED_DIFFICULTY")
+        && rules::normalize_difficulty(&raw).is_ok()
+    {
+        return Some(raw);
+    }
+    let dir = admin_dir?;
+    let Ok(Some(props)) =
+        qexed_properties::Properties::load_if_exists(&dir.join("server.properties"))
+    else {
+        return None;
+    };
+    props
+        .get("difficulty")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn env_save_dir() -> Option<PathBuf> {
+    for key in ["QEXED_PLAY_SAVE_DIR", "QEXED_SAVE_DIR"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(root) = std::env::var("QEXED_ROOT") {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            let root = PathBuf::from(trimmed);
+            // Paper `server.properties` 的 `level-name`（默认 `world`）。
+            let level = level_name_from_properties(&root).unwrap_or_else(|| "world".to_string());
+            return Some(root.join(level));
+        }
+    }
+    None
+}
+
+/// 读取 `<root>/server.properties` 的 `level-name`；非法路径名或文件缺失返回 `None`。
+fn level_name_from_properties(root: &Path) -> Option<String> {
+    let props = qexed_properties::Properties::load_if_exists(&root.join("server.properties"))
+        .ok()??;
+    let raw = props.get_non_empty("level-name")?.trim();
+    if raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.contains("..")
+        || raw.contains(['/', '\\'])
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+impl Drop for PlayWorld {
+    fn drop(&mut self) {
+        // 最后一个 Arc 释放时确保标脏区块全部落盘（兼容原同步持久化语义）。
+        self.flush_dirty_chunks();
+    }
+}
+
+
+mod core;
+mod tick_living;
+mod admin;
+mod chunks;
+mod blocks;
+mod status_effects;
+mod tick_environment;
+mod crafting_flow;
+mod menus_open;
+mod streaming;
+mod session;
+mod breaking;
+mod movement;
+mod interact;
+mod menu_clicks_a;
+mod menu_clicks_b;
+mod combat;
+mod external_actions;
+mod external_meta;
+mod external_commands;
+
+#[cfg(test)]
+mod tests_host;
+#[cfg(test)]
+mod tests_save_dir;
+/// 破坏方块的锁内结果：事件收集与掉落查询留待释放 `players` 锁后派发/结算。
+struct BreakOutcome {
+    block_break_event: Option<ExternalEvent>,
+    drops_event: Option<ExternalEvent>,
+    default_drop_item: Option<u32>,
+}
+
+/// 插件挖掘速度（有限正数）作用于 r1 的“硬度即秒数”模型；无插件结果时保持原公式。
+fn required_dig_duration(hardness: f32, speed: Option<f32>) -> Duration {
+    let base = Duration::from_secs_f64(hardness.max(0.0) as f64);
+    let Some(speed) = speed.filter(|value| value.is_finite() && *value > 0.0) else {
+        return base.max(MIN_BREAK_DURATION);
+    };
+    Duration::from_secs_f64((hardness.max(0.0) as f64) / speed as f64).max(MIN_BREAK_DURATION)
+}
+
+/// 把插件返回的单件掉落解析为宿主物品 ID；未知项返回 `None` 由调用方告警并忽略。
+fn resolve_external_drop_item(registry: &Registry, name: &str, item_id: i32) -> Option<u32> {
+    if item_id > 0 {
+        let id = item_id as u32;
+        if registry.item(id).is_some() {
+            return Some(id);
+        }
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let full = if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("minecraft:{trimmed}")
+    };
+    registry.item_id(&full)
+}
+
+/// 合成网格单格与光标交互（左键整堆放置/交换，右键单件放置/取 1）。
+fn apply_grid_cursor_click(
+    grid: &mut CraftingGrid,
+    index: usize,
+    cursor: &mut ItemStack,
+    right: bool,
+) {
+    let cell = grid.slot(index);
+    if right {
+        if cursor.is_empty() && !cell.is_empty() {
+            *cursor = cell.with_count(1);
+            grid.set_slot(index, if cell.count > 1 { cell.with_count(cell.count - 1) } else { ItemStack::empty() });
+        } else if !cursor.is_empty()
+            && (cell.is_empty() || (cell.item == cursor.item && cell.count < crate::player::MAX_STACK))
+        {
+            let next = if cell.is_empty() {
+                cursor.with_count(1)
+            } else {
+                cell.with_count(cell.count + 1)
+            };
+            cursor.count -= 1;
+            if cursor.count <= 0 {
+                *cursor = ItemStack::empty();
+            }
+            grid.set_slot(index, next);
+        }
+        return;
+    }
+    if cursor.is_empty() && !cell.is_empty() {
+        *cursor = cell;
+        grid.set_slot(index, ItemStack::empty());
+    } else if !cursor.is_empty() && cell.is_empty() {
+        grid.set_slot(index, cursor.clone());
+        *cursor = ItemStack::empty();
+    } else if !cursor.is_empty() && cell.item == cursor.item && cell.count < crate::player::MAX_STACK {
+        let add = (crate::player::MAX_STACK - cell.count).min(cursor.count);
+        grid.set_slot(index, cell.with_count(cell.count + add));
+        cursor.count -= add;
+        if cursor.count <= 0 {
+            *cursor = ItemStack::empty();
+        }
+    } else if !cursor.is_empty() && !cell.is_empty() {
+        grid.set_slot(index, cursor.clone());
+        *cursor = cell;
+    }
+}
+
+/// 熔炉输入/燃料槽与光标交互。
+fn apply_furnace_slot_click(slot: &mut ItemStack, cursor: &mut ItemStack, right: bool) {
+    if right {
+        if cursor.is_empty() && !slot.is_empty() {
+            *cursor = slot.with_count(1);
+            slot.count -= 1;
+            if slot.count <= 0 {
+                *slot = ItemStack::empty();
+            }
+        } else if !cursor.is_empty()
+            && (slot.is_empty() || (slot.item == cursor.item && slot.count < crate::player::MAX_STACK))
+        {
+            if slot.is_empty() {
+                *slot = cursor.with_count(1);
+            } else {
+                slot.count += 1;
+            }
+            cursor.count -= 1;
+            if cursor.count <= 0 {
+                *cursor = ItemStack::empty();
+            }
+        }
+        return;
+    }
+    if cursor.is_empty() && !slot.is_empty() {
+        *cursor = slot.clone();
+        *slot = ItemStack::empty();
+    } else if !cursor.is_empty() && slot.is_empty() {
+        *slot = cursor.clone();
+        *cursor = ItemStack::empty();
+    } else if !cursor.is_empty() && slot.item == cursor.item && slot.count < crate::player::MAX_STACK {
+        let add = (crate::player::MAX_STACK - slot.count).min(cursor.count);
+        slot.count += add;
+        cursor.count -= add;
+        if cursor.count <= 0 {
+            *cursor = ItemStack::empty();
+        }
+    } else if !cursor.is_empty() && !slot.is_empty() {
+        std::mem::swap(slot, cursor);
+    }
+}
+
+/// 26.4.1 `Direction` 枚举顺序：`DOWN, UP, NORTH, SOUTH, WEST, EAST`。
+fn direction_offset(direction: u8) -> Option<(i32, i32, i32)> {
+    match direction {
+        0 => Some((0, -1, 0)),
+        1 => Some((0, 1, 0)),
+        2 => Some((0, 0, -1)),
+        3 => Some((0, 0, 1)),
+        4 => Some((-1, 0, 0)),
+        5 => Some((1, 0, 0)),
+        _ => None,
+    }
+}
+

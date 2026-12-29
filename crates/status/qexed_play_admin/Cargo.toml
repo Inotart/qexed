@@ -1,0 +1,18 @@
+[package]
+name = "qexed_play_admin"
+version.workspace = true
+authors.workspace = true
+description = "Server operator/whitelist/ban persistence for qexed play world"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

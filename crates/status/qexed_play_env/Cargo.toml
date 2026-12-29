@@ -1,0 +1,14 @@
+[package]
+name = "qexed_play_env"
+version.workspace = true
+authors.workspace = true
+description = "Vanilla dimension, weather, status effect and food definitions for qexed play world"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

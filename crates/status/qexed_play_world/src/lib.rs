@@ -8,7 +8,6 @@
 //! M29 起：经 `qexed_translate` 投影到 779 权威层的 `764..=779` 客户端（含 26.3/777）
 //! 同样启用原生 Play 世界（[`hooks::supports_native_world`]）。
 
-pub mod admin;
 pub mod anvil;
 pub mod beacon;
 pub mod block_entities;
@@ -18,15 +17,12 @@ pub mod codec;
 pub mod commands;
 pub mod containers;
 pub mod crafting;
-pub mod dimension;
 pub mod durability;
 pub mod drops;
-pub mod effects;
 pub mod enchantment;
 pub mod enchanting;
 pub mod explosions;
 pub mod external_bridge;
-pub mod food;
 pub mod fire;
 pub mod fluid;
 pub mod furnace;
@@ -39,15 +35,17 @@ pub mod player;
 pub mod projectiles;
 pub mod random_ticks;
 pub mod redstone;
-pub mod region;
-pub mod registry;
 pub mod registry_docs;
 pub mod rules;
 pub mod smithing;
 pub mod spawning;
 pub mod tools;
-pub mod weather;
 pub mod world;
+
+pub use qexed_play_admin as admin;
+pub use qexed_play_env::{dimension, effects, food, weather};
+pub use qexed_play_region as region;
+pub use qexed_play_registry as registry;
 
 pub use admin::{BanEntry, OperatorEntry, ServerAdmin, WhitelistEntry};
 pub use block_entities::BlockEntity;

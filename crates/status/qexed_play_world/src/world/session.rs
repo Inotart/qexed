@@ -1,0 +1,667 @@
+//! 维度切换、区块流送轮询、入站分发、tick 与退出（`PlayWorld` 分片实现，零行为变更）。
+
+use super::*;
+
+impl PlayWorld {
+    /// 取出后台已生成（nil UUID 玩家）的区块并批量下发。
+    pub fn poll_ready(&self) -> ReplyFrames {
+        self.poll_ready_for(&Uuid::nil())
+    }
+
+    /// 取出指定玩家后台已生成的区块并批量下发；过滤已离开视距/已切换维度的区块。
+    pub fn poll_ready_for(&self, uuid: &Uuid) -> ReplyFrames {
+        let (center, dimension) = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            match players.get(uuid) {
+                Some(session) => (session.center, session.dimension.clone()),
+                None => return Vec::new(),
+            }
+        };
+        let target: HashSet<(i32, i32)> =
+            Self::surrounding(center.0, center.1, self.view_radius)
+                .into_iter()
+                .collect();
+        let mut mine = {
+            let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            ready.remove(uuid).unwrap_or_default()
+        };
+        mine.retain(|(ready_dimension, _, _)| ready_dimension == &dimension);
+
+        let mut chunk_frames = ReplyFrames::new();
+        let mut mine_payload_coords = Vec::new();
+        let mut missing = Vec::new();
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            for (_, coord, payload) in mine {
+                if target.contains(&coord) && session.sent.insert(coord) {
+                    chunk_frames.push((PACKET_LEVEL_CHUNK_WITH_LIGHT, payload));
+                    mine_payload_coords.push(coord);
+                }
+            }
+            // 并行区块 worker 下 ready 到达时刻可能早于玩家中心更新；
+            // 未下发且未排队的视距区块重新入队，由后台 worker 编码（不阻塞 tick 线程）。
+            for &coord in &target {
+                if !session.sent.contains(&coord) {
+                    missing.push(coord);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.enqueue_for(uuid, &dimension, &missing);
+        }
+        if chunk_frames.is_empty() {
+            return Vec::new();
+        }
+        let count = chunk_frames.len() as i32;
+        let mut out = ReplyFrames::with_capacity(chunk_frames.len() + 2);
+        out.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
+        out.extend(chunk_frames);
+        let mut entity_frames = ReplyFrames::new();
+        for coord in &mine_payload_coords {
+            entity_frames.extend(self.block_entity_frames_for(&dimension, *coord));
+        }
+        out.push((PACKET_CHUNK_BATCH_FINISHED, chunk_batch_finished_payload(count)));
+        out.extend(entity_frames);
+        out
+    }
+
+    /// 玩家中心区块变化时增量卸载离开视距的区块、立即下发已缓存的新区块，
+    /// 其余新区块交给后台线程异步生成（nil UUID 玩家）。
+    pub fn update_center(&self, cx: i32, cz: i32) -> ReplyFrames {
+        self.update_center_for(&Uuid::nil(), cx, cz)
+    }
+
+    pub fn update_center_for(&self, uuid: &Uuid, cx: i32, cz: i32) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let async_stream = players.len() > 32;
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if session.center == (cx, cz) {
+            return Vec::new();
+        }
+        let dimension = session.dimension.clone();
+        let target_vec = Self::surrounding(cx, cz, self.view_radius);
+        let target_set: HashSet<(i32, i32)> = target_vec.iter().copied().collect();
+        let mut unload: Vec<(i32, i32)> = session.sent.difference(&target_set).copied().collect();
+        // 先卸载离新中心最远的区块。
+        unload.sort_by_key(|&(x, z)| std::cmp::Reverse((x - cx).abs().max((z - cz).abs())));
+
+        let mut out = ReplyFrames::new();
+        for (x, z) in unload {
+            out.push((PACKET_FORGET_LEVEL_CHUNK, forget_level_chunk_payload(x, z)));
+            session.sent.remove(&(x, z));
+            self.remove_unsent_chunk(&dimension, x, z);
+        }
+
+        // 防止区块缓存无限增长：超限时淘汰该维度离当前中心最远的非已发送区块。
+        self.prune_dimension_chunks(&dimension, (cx, cz), &session.sent, MAX_DIRTY_CHUNKS);
+
+        out.push((
+            PACKET_SET_CHUNK_CACHE_CENTER,
+            set_chunk_cache_center_payload(cx, cz),
+        ));
+        let load: Vec<(i32, i32)> = target_vec
+            .into_iter()
+            .filter(|coord| !session.sent.contains(coord))
+            .collect();
+        // 小服同步下发已缓存区块以最小化延迟；大服（>32 在线）统一走后台多区域 worker，
+        // 避免 tick 线程同步编码 50KB 区块帧造成单 tick 峰值。
+        if !async_stream {
+            let (chunk_frames, loaded) = self.cached_chunk_frames(&dimension, &load);
+            if !chunk_frames.is_empty() {
+                out.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
+                out.extend(chunk_frames);
+                out.push((
+                    PACKET_CHUNK_BATCH_FINISHED,
+                    chunk_batch_finished_payload(loaded.len() as i32),
+                ));
+                session.sent.extend(loaded);
+            }
+        }
+        session.center = (cx, cz);
+        let still_needed: Vec<(i32, i32)> = if async_stream {
+            load
+        } else {
+            load.into_iter()
+                .filter(|coord| !session.sent.contains(coord))
+                .collect()
+        };
+        drop(players);
+        self.enqueue_for(uuid, &dimension, &still_needed);
+        out
+    }
+
+    /// 处理 779 入站帧（nil UUID 玩家）；返回需要立即发出的 779 权威出站帧。
+    pub fn handle_inbound(&self, frame: &BytesMut) -> ReplyFrames {
+        self.handle_inbound_for(&Uuid::nil(), frame)
+    }
+
+    /// 处理指定玩家的 779 入站帧。
+    pub fn handle_inbound_for(&self, uuid: &Uuid, frame: &BytesMut) -> ReplyFrames {
+        let Some((id, payload)) = split_inbound(frame) else {
+            return Vec::new();
+        };
+        match id {
+            SERVERBOUND_MOVE_PLAYER_POS | SERVERBOUND_MOVE_PLAYER_POS_ROT => {
+                self.handle_move_player_for(uuid, id, payload)
+            }
+            SERVERBOUND_MOVE_PLAYER_ROT => self.handle_move_rot_for(uuid, payload),
+            SERVERBOUND_MOVE_PLAYER_STATUS_ONLY => self.handle_move_status_for(uuid, payload),
+            SERVERBOUND_PLAYER_ACTION => self.handle_player_action_for(uuid, payload),
+            SERVERBOUND_USE_ITEM_ON => self.handle_use_item_on_for(uuid, payload),
+            SERVERBOUND_USE_ITEM => self.handle_use_item_for(uuid, payload),
+            SERVERBOUND_SET_CARRIED_ITEM => self.handle_set_carried_item_for(uuid, payload),
+            SERVERBOUND_CONTAINER_CLICK => self.handle_container_click_for(uuid, payload),
+            SERVERBOUND_CONTAINER_CLOSE => self.handle_container_close_for(uuid, payload),
+            SERVERBOUND_CONTAINER_BUTTON_CLICK => {
+                self.handle_container_button_click_for(uuid, payload)
+            }
+            SERVERBOUND_RENAME_ITEM => self.handle_rename_item_for(uuid, payload),
+            SERVERBOUND_SIGN_UPDATE => self.handle_sign_update_for(uuid, payload),
+            SERVERBOUND_SET_BEACON => self.handle_set_beacon_for(uuid, payload),
+            SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
+            SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
+            SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
+                self.handle_set_creative_mode_slot_for(uuid, payload)
+            }
+            SERVERBOUND_CHAT => self.handle_chat_for(uuid, payload),
+            SERVERBOUND_CHAT_COMMAND => {
+                let mut idx = 0;
+                let Some(command) = read_string(payload, &mut idx) else {
+                    return Vec::new();
+                };
+                self.execute_command_for(uuid, &command)
+            }
+            SERVERBOUND_CHAT_COMMAND_SIGNED => {
+                let mut idx = 0;
+                let Some(command) = read_string(payload, &mut idx) else {
+                    return Vec::new();
+                };
+                self.execute_command_for(uuid, &command)
+            }
+            SERVERBOUND_COMMAND_SUGGESTION => self.handle_command_suggestion_for(uuid, payload),
+            SERVERBOUND_CLIENT_COMMAND => self.handle_client_command_for(uuid, payload),
+            SERVERBOUND_CHANGE_GAME_MODE => self.handle_change_game_mode_for(uuid, payload),
+            SERVERBOUND_CUSTOM_PAYLOAD => self.handle_custom_payload_for(uuid, payload),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `ServerboundCommandSuggestionPacket`：transactionId VarInt + text String。
+    pub(super) fn handle_command_suggestion_for(&self, _uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(transaction_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(text) = read_string(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let players: Vec<String> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .values()
+                .map(|session| {
+                    if session.username.is_empty() {
+                        "Player".to_string()
+                    } else {
+                        session.username.clone()
+                    }
+                })
+                .collect()
+        };
+        let (start, length, matches) = commands::suggestions_for(&text, &players);
+        vec![(
+            PACKET_COMMAND_SUGGESTIONS,
+            command_suggestions_payload(
+                transaction_id,
+                start as i32,
+                length as i32,
+                &matches,
+            ),
+        )]
+    }
+
+    /// 入站 779 `custom_payload`：解析 `(channel, data)` 后在锁外派发 `PluginMessage` 事件。
+    pub(super) fn handle_custom_payload_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let Some((channel, data)) = parse_custom_payload(payload) else {
+            return Vec::new();
+        };
+        if !external_bridge::has_sink() {
+            return Vec::new();
+        }
+        // 先取玩家快照并释放 players 锁，再执行跨进程派发。
+        let Some(player) = self.external_player(uuid) else {
+            return Vec::new();
+        };
+        let actions = external_bridge::dispatch(ExternalEvent::PluginMessage {
+            player,
+            channel,
+            data: data.to_vec(),
+        });
+        self.apply_external_actions(uuid, actions)
+    }
+
+    /// 玩家每 tick 更新：下发区块/广播/时间/生存状态，并处理挖掘完成与周期存档。
+    pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        let buckets = {
+            let slots = self
+                .player_tick_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            owned_tick_buckets(&slots, uuid)
+        };
+        let mut frames = self.poll_ready_for(uuid);
+        frames.extend(self.tick_furnaces_for_bucket(tick, Some(buckets.clone())));
+        frames.extend(self.tick_hoppers_for_bucket(tick, Some(buckets.clone())));
+        frames.extend(self.tick_brewing_for_bucket(tick, Some(buckets.clone())));
+        frames.extend(self.tick_world_border_for(tick));
+        frames.extend(self.tick_weather_for(uuid, tick));
+        frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets.clone())));
+        frames.extend(self.tick_natural_spawns_for(uuid, tick));
+        frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets.clone())));
+        frames.extend(self.tick_dropped_items_for(uuid, tick));
+        frames.extend(self.tick_projectiles_for(uuid, tick));
+        frames.extend(self.tick_xp_orbs_for(uuid, tick));
+        frames.extend(self.tick_tnt_fuses_for(uuid, tick));
+        frames.extend(self.tick_entity_behaviors_for(uuid, tick));
+        // 全局队列型系统按 tick 轮换连接线程归属，避免所有玩家 tick 集中在单一连接上。
+        if buckets.contains(&((tick as usize) % TICK_BUCKETS)) {
+            frames.extend(self.tick_redstone_for(uuid, tick));
+            frames.extend(self.tick_fluids_for(uuid, tick));
+        }
+        frames.extend(self.tick_random_ticks_for_bucket(uuid, tick, Some(buckets)));
+        frames.extend(self.tick_effects_for(uuid, tick));
+        if tick.is_multiple_of(20) {
+            self.flush_dirty_chunks();
+        }
+        if let Ok(mut map) = self.broadcasts.lock()
+            && let Some(queue) = map.get_mut(uuid) {
+                while let Some(batch) = queue.pop_front() {
+                    frames.extend(batch);
+                }
+            }
+        let mut broadcast_batch: ReplyFrames = Vec::new();
+        let mut break_outcomes: Vec<BreakOutcome> = Vec::new();
+        let mut death_event: Option<ExternalEvent> = None;
+        let block_dimension: Option<String>;
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get_mut(uuid) else {
+                return frames;
+            };
+            let dimension = session.dimension.clone();
+            block_dimension = Some(dimension.clone());
+            if session.game_mode.is_survival_like() {
+                if !session.survival.dead {
+                    let (natural_regeneration, peaceful, damage_multiplier) = {
+                        let rules = self.rules_snapshot();
+                        (
+                            rules.natural_regeneration,
+                            rules.is_peaceful(),
+                            rules.damage_multiplier(),
+                        )
+                    };
+                    session.survival.tick_with_difficulty(
+                        session.position.1,
+                        natural_regeneration,
+                        peaceful,
+                        damage_multiplier,
+                    );
+                    if !session.survival.dead && tick > 0 && tick.is_multiple_of(10) {
+                        let damage = self.world_border_snapshot().damage_at(
+                            session.position.0,
+                            session.position.2,
+                            damage_multiplier,
+                        );
+                        if damage > 0.0 {
+                            session.survival.damage(damage);
+                        }
+                    }
+                }
+                let (sync, death) = self.prepare_survival_sync(uuid, session);
+                frames.extend(sync);
+                death_event = death;
+                if !session.survival.dead
+                    && let Some(dig) = session.pending_dig
+                        && dig.can_finish(Instant::now()) {
+                            session.pending_dig = None;
+                            if self.player_can_break(
+                                &dimension,
+                                dig.position.0,
+                                dig.position.1,
+                                dig.position.2,
+                            )
+                                && let Some(current) = self.get_block_in(
+                                    &dimension,
+                                    dig.position.0,
+                                    dig.position.1,
+                                    dig.position.2,
+                                )
+                                    && current != AIR_STATE_ID as u32 && current == dig.state_id {
+                                        let before = frames.len();
+                                        break_outcomes.push(self.apply_break(
+                                            uuid,
+                                            session,
+                                            dig.position.0,
+                                            dig.position.1,
+                                            dig.position.2,
+                                            current,
+                                            &mut frames,
+                                        ));
+                                        broadcast_batch.extend(frames[before..].iter().cloned());
+                                    }
+                        }
+            }
+            if let Some(save) = &self.save_dir
+                && tick.is_multiple_of(100) {
+                    let _ = save_player_data(save, uuid, self.registry, session);
+                }
+        }
+        // 在释放 players 锁后再派发外部事件，避免跨进程阻塞与锁顺序风险。
+        for outcome in break_outcomes {
+            self.finish_break(uuid, outcome, &mut frames);
+        }
+        self.apply_death_event(uuid, death_event, &mut frames);
+        // 仅把方块更新广播给同维度其他玩家（背包/血量帧与 actor 绑定）。
+        let block_only: ReplyFrames = broadcast_batch
+            .into_iter()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .collect();
+        self.broadcast_except_in(uuid, block_dimension.as_deref(), &block_only);
+
+        // 时间同步：每 25 tick（约 1s）发送一次包含 overworld clock 的 set_time（20 tick/s）。
+        if tick > 0 && tick.is_multiple_of(25) {
+            let daylight = self
+                .rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .do_daylight_cycle;
+            let time = if daylight {
+                self.world_time.fetch_add(20, Ordering::Relaxed) + 20
+            } else {
+                self.world_time.load(Ordering::Relaxed)
+            };
+            frames.push((
+                PACKET_SET_TIME,
+                set_time_payload(time, Some((0, time, 0.0, 1.0))),
+            ));
+        }
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid) {
+                let actions = external_bridge::dispatch(ExternalEvent::PlayerTick { tick, player });
+                frames.extend(self.apply_external_actions(uuid, actions));
+            }
+        frames
+    }
+
+    /// 玩家退出：保存玩家数据与脏区块，并清理会话与广播队列。
+    pub fn on_exit(&self, uuid: &Uuid) {
+        let v4_leave = self.external_player(uuid);
+        let session = {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players.remove(uuid)
+        };
+        if let (Some(save), Some(session)) = (&self.save_dir, &session) {
+            let _ = save_player_data(save, uuid, self.registry, session);
+        }
+        // 退出前强制刷出全部标脏区块（含尚未被后台线程处理的编辑）。
+        self.flush_dirty_chunks();
+        {
+            let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+            ready.remove(uuid);
+        }
+        if let Ok(mut map) = self.broadcasts.lock() {
+            map.remove(uuid);
+        }
+        if let Ok(mut active) = self.active_menu.lock() {
+            active.remove(uuid);
+        }
+        if let Ok(mut active) = self.active_container.lock() {
+            active.remove(uuid);
+        }
+        if let Ok(mut effects) = self.player_effects.lock() {
+            effects.remove(uuid);
+        }
+        if let Ok(mut hidden) = self.hidden_players.lock() {
+            hidden.remove(uuid);
+        }
+        if let Ok(mut last) = self.last_step.lock() {
+            last.remove(uuid);
+        }
+        if let Ok(mut ground) = self.on_ground.lock() {
+            ground.remove(uuid);
+        }
+        let entity_id = self.player_entity_id(uuid);
+        if let Ok(mut ids) = self.player_entity_ids.lock() {
+            ids.remove(uuid);
+        }
+        if let Ok(mut slots) = self.player_tick_slots.lock() {
+            slots.remove(uuid);
+        }
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(uuid.as_bytes());
+        let leave_frames = vec![
+            (
+                PACKET_PLAYER_INFO_REMOVE,
+                player_info_remove_payload(&[bytes]),
+            ),
+            (
+                PACKET_REMOVE_ENTITIES,
+                remove_entities_payload(&[entity_id]),
+            ),
+        ];
+        self.broadcast_except(uuid, &leave_frames);
+        if let Some(player) = v4_leave {
+            let _ = external_bridge::dispatch(ExternalEvent::PlayerLeave { player });
+        }
+    }
+
+    pub(super) fn broadcast_except(&self, actor: &Uuid, frames: &[(&'static str, Vec<u8>)]) {
+        self.broadcast_except_in(actor, None, frames);
+    }
+
+    /// 广播给其他玩家；`dimension = Some(d)` 时只发给同维度玩家（方块更新），
+    /// `None` 时发给所有在线玩家（聊天）。
+    pub(super) fn broadcast_except_in(
+        &self,
+        actor: &Uuid,
+        dimension: Option<&str>,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let targets: Vec<Uuid> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .iter()
+                .filter(|(u, session)| {
+                    *u != actor
+                        && dimension.is_none_or(|dim| session.dimension == dim)
+                })
+                .map(|(u, _)| *u)
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in targets {
+            let queue = map.entry(target).or_default();
+            queue.push_back(frames.to_vec());
+        }
+    }
+
+    /// 把帧投递给同维度玩家：actor 若在该维度则直接追加到 `out`，其余玩家入广播队列。
+    pub(super) fn deliver_frames_in_dimension(
+        &self,
+        actor: &Uuid,
+        dimension: &str,
+        frames: &ReplyFrames,
+        out: &mut ReplyFrames,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let (actor_in_dim, targets) = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let actor_in_dim = players
+                .get(actor)
+                .is_some_and(|session| session.dimension == dimension);
+            let targets: Vec<Uuid> = players
+                .iter()
+                .filter(|(u, session)| **u != *actor && session.dimension == dimension)
+                .map(|(u, _)| *u)
+                .collect();
+            (actor_in_dim, targets)
+        };
+        if actor_in_dim {
+            out.extend(frames.iter().cloned());
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in targets {
+            map.entry(target)
+                .or_default()
+                .push_back(frames.to_vec());
+        }
+    }
+
+    /// 把帧定向投递给单个在线玩家；目标为 `actor` 时直接追加到 `out`。
+    pub(super) fn deliver_to_player(
+        &self,
+        actor: &Uuid,
+        target: &Uuid,
+        frames: &ReplyFrames,
+        out: &mut ReplyFrames,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        if target == actor {
+            out.extend(frames.iter().cloned());
+            return;
+        }
+        let online = self
+            .players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(target);
+        if online
+            && let Ok(mut map) = self.broadcasts.lock() {
+                map.entry(*target)
+                    .or_default()
+                    .push_back(frames.to_vec());
+            }
+    }
+
+    /// 把 `custom_payload` 帧投递给指定 `viewer`（UUID 字符串）；未解析成功时退化为广播。
+    pub(super) fn deliver_plugin_message(
+        &self,
+        actor: &Uuid,
+        channel: &str,
+        data: &[u8],
+        viewer: Option<&str>,
+        out: &mut ReplyFrames,
+    ) {
+        let frames = vec![(
+            PACKET_CUSTOM_PAYLOAD,
+            custom_payload_payload(channel, data),
+        )];
+        if let Some(target) = viewer.and_then(|v| Uuid::parse_str(v.trim()).ok()) {
+            self.deliver_to_player(actor, &target, &frames, out);
+            return;
+        }
+        let targets: Vec<Uuid> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players.keys().copied().collect()
+        };
+        if targets.contains(actor) {
+            out.extend(frames.iter().cloned());
+        }
+        let others: Vec<Uuid> = targets.into_iter().filter(|u| u != actor).collect();
+        if others.is_empty() {
+            return;
+        }
+        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in others {
+            map.entry(target)
+                .or_default()
+                .push_back(frames.to_vec());
+        }
+    }
+
+    pub(super) fn prepare_survival_sync(
+        &self,
+        uuid: &Uuid,
+        session: &mut PlayerSession,
+    ) -> (ReplyFrames, Option<ExternalEvent>) {
+        let mut out = Vec::new();
+        let mut death_event = None;
+        if session.survival.dead && !session.death_notified {
+            session.death_notified = true;
+            let keep_inventory = self
+                .rules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keep_inventory;
+            if !keep_inventory
+                && (session.inventory.slots.iter().any(|stack| !stack.is_empty())
+                    || !session.inventory.cursor.is_empty())
+            {
+                session.inventory.clear();
+                out.extend(Self::inventory_frames(&session.inventory));
+            }
+            let name = if session.username.is_empty() {
+                "Player"
+            } else {
+                session.username.as_str()
+            };
+            let message = format!("{name} died");
+            out.push((
+                PACKET_PLAYER_COMBAT_KILL,
+                player_combat_kill_payload(1, &message),
+            ));
+            Self::system_msg(&mut out, &format!("{name} died"));
+            out.push((
+                PACKET_GAME_EVENT,
+                game_event_payload(3, session.game_mode.as_u8() as f32),
+            ));
+            if external_bridge::has_sink() {
+                death_event = Some(ExternalEvent::PlayerDeath {
+                    player: self.external_player_snapshot(uuid, session),
+                    cause: "unknown".to_string(),
+                });
+            }
+        }
+        if session.health_changed() {
+            let (health, food, saturation) = session.survival.snapshot();
+            out.push((
+                PACKET_SET_HEALTH,
+                set_health_payload_values(health, food, saturation),
+            ));
+            session.last_health_sent = (health, food, saturation);
+        }
+        (out, death_event)
+    }
+
+    pub(super) fn inventory_frames(inventory: &Inventory) -> ReplyFrames {
+        vec![
+            (
+                PACKET_CONTAINER_SET_CONTENT,
+                container_set_content_payload(&inventory.slots),
+            ),
+            (
+                PACKET_SET_CURSOR_ITEM,
+                set_cursor_item_payload(&inventory.cursor),
+            ),
+        ]
+    }
+
+}

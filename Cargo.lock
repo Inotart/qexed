@@ -1301,6 +1301,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_play_admin"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "qexed_play_env"
+version = "0.0.1"
+
+[[package]]
 name = "qexed_play_plugin"
 version = "0.0.1"
 dependencies = [
@@ -1319,6 +1333,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_play_region"
+version = "0.0.1"
+
+[[package]]
+name = "qexed_play_registry"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
 name = "qexed_play_world"
 version = "0.0.1"
 dependencies = [
@@ -1331,6 +1356,10 @@ dependencies = [
  "qexed_packet",
  "qexed_packet_id_table",
  "qexed_play",
+ "qexed_play_admin",
+ "qexed_play_env",
+ "qexed_play_region",
+ "qexed_play_registry",
  "qexed_plugin",
  "qexed_plugin_api",
  "qexed_properties",

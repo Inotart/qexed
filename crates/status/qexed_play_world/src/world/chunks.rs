@@ -1,0 +1,543 @@
+//! 区块分片缓存、加载/淘汰/持久化与方块读写（`PlayWorld` 分片实现，零行为变更）。
+
+use super::*;
+
+impl PlayWorld {
+    pub fn center(&self) -> (i32, i32) {
+        self.center_for(&Uuid::nil())
+    }
+
+    pub fn center_for(&self, uuid: &Uuid) -> (i32, i32) {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|session| session.center)
+            .unwrap_or((0, 0))
+    }
+
+    pub fn sent_chunks(&self) -> HashSet<(i32, i32)> {
+        self.sent_chunks_for(&Uuid::nil())
+    }
+
+    pub fn sent_chunks_for(&self, uuid: &Uuid) -> HashSet<(i32, i32)> {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(|session| session.sent.clone())
+            .unwrap_or_default()
+    }
+
+    /// 玩家会话快照（只读副本；未进入世界返回 `None`）。
+    pub fn session_snapshot(&self, uuid: &Uuid) -> Option<PlayerSession> {
+        self.players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        let queue = self.work.inner.lock().unwrap_or_else(|e| e.into_inner());
+        queue.queued.len() + queue.inflight.len()
+    }
+
+    pub fn ready_len(&self) -> usize {
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(Vec::len)
+            .sum()
+    }
+
+    /// 读取或惰性生成主世界区块：启用存档时优先读 `.mca`，否则经 `CoreSdk::generate_chunk_in`。
+    pub fn chunk(&self, cx: i32, cz: i32) -> Result<(), String> {
+        self.chunk_in(OVERWORLD, cx, cz)
+    }
+
+    /// 区块所属缓存分片（不同区域互不争用同一把锁）。
+    pub(super) fn chunk_shard(&self, dimension: &str, cx: i32, cz: i32) -> &Mutex<ChunkShard> {
+        &self.chunks[region::chunk_shard_index(dimension, cx, cz, region::CHUNK_SHARDS)]
+    }
+
+    /// 锁外读取区块 `Arc`（无需持有整个维度/全局缓存锁）。
+    pub(super) fn chunk_arc(&self, dimension: &str, cx: i32, cz: i32) -> Option<Arc<ChunkData>> {
+        let guard = self
+            .chunk_shard(dimension, cx, cz)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(&(dimension.to_string(), cx, cz)).cloned()
+    }
+
+    pub(super) fn insert_chunk(&self, dimension: &str, cx: i32, cz: i32, data: ChunkData) {
+        let mut guard = self
+            .chunk_shard(dimension, cx, cz)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry((dimension.to_string(), cx, cz))
+            .or_insert_with(|| Arc::new(data));
+    }
+
+    /// 在单分片锁内按写时复制修改区块，返回 `f` 的结果。
+    pub(super) fn with_chunk_mut<R>(
+        &self,
+        dimension: &str,
+        cx: i32,
+        cz: i32,
+        f: impl FnOnce(&mut ChunkData) -> Option<R>,
+    ) -> Option<R> {
+        let key = (dimension.to_string(), cx, cz);
+        let mut guard = self
+            .chunk_shard(dimension, cx, cz)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let chunk = guard.get_mut(&key)?;
+        f(Arc::make_mut(chunk))
+    }
+
+    /// 仅移除未标脏的区块（玩家移出视距后的缓存回收）。
+    pub(super) fn remove_unsent_chunk(&self, dimension: &str, cx: i32, cz: i32) {
+        let key = (dimension.to_string(), cx, cz);
+        let mut guard = self
+            .chunk_shard(dimension, cx, cz)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(&key).is_some_and(|data| !data.dirty) {
+            guard.remove(&key);
+        }
+    }
+
+    /// 维度缓存超限时淘汰离中心最远、且未发送给玩家的干净区块。
+    pub(super) fn prune_dimension_chunks(
+        &self,
+        dimension: &str,
+        center: (i32, i32),
+        sent: &HashSet<(i32, i32)>,
+        max_chunks: usize,
+    ) {
+        // 每 20 tick 最多扫描一次全部分片：玩家移动热路径无需逐次遍历 64 把分片锁。
+        let now = self.world_tick.load(Ordering::Relaxed);
+        if now.saturating_sub(self.last_prune_tick.swap(now, Ordering::Relaxed)) < 20 {
+            return;
+        }
+        let mut coords = Vec::new();
+        for shard in &self.chunks {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (dim, cx, cz) in guard.keys() {
+                if dim == dimension {
+                    coords.push((*cx, *cz));
+                }
+            }
+        }
+        if coords.len() <= max_chunks {
+            return;
+        }
+        coords.sort_by_key(|&(x, z)| {
+            std::cmp::Reverse((x - center.0).abs().max((z - center.1).abs()))
+        });
+        let excess = coords.len() - max_chunks;
+        for (cx, cz) in coords.into_iter().take(excess) {
+            if !sent.contains(&(cx, cz)) {
+                self.remove_unsent_chunk(dimension, cx, cz);
+            }
+        }
+    }
+
+    /// 收集所有分片中的区块快照（逐个分片短暂持锁，不跨分片同时持锁）。
+    pub(super) fn all_chunk_entries(&self) -> Vec<(String, i32, i32, Arc<ChunkData>)> {
+        let mut out = Vec::new();
+        for shard in &self.chunks {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for ((dimension, cx, cz), data) in guard.iter() {
+                out.push((dimension.clone(), *cx, *cz, data.clone()));
+            }
+        }
+        out
+    }
+
+    /// 读取或惰性生成指定维度区块：启用存档时优先读该维度 `.mca`；
+    /// 原版三维度经 `CoreSdk::generate_chunk_in` 交给当前区块引擎/自定义世界，
+    /// 自定义维度直接使用纯空气 void 区块（插件自建场馆，不触发地形生成）。
+    pub fn chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
+        let dimension = dimension::normalize(dimension)
+            .ok_or_else(|| format!("invalid dimension `{dimension}`"))?;
+        let key = (dimension.clone(), (cx, cz));
+        loop {
+            if self.chunk_arc(&dimension, cx, cz).is_some() {
+                return Ok(());
+            }
+            {
+                let mut loading = self.loading.lock().unwrap_or_else(|e| e.into_inner());
+                if loading.contains(&key) {
+                    // 其他线程正在生成/读取同一区块：等待其完成后重新检查缓存。
+                    let guard = self
+                        .loading_cond
+                        .wait(loading)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(guard);
+                    continue;
+                }
+                loading.insert(key.clone());
+            }
+            // 单飞令牌在 drop（含 panic）时释放并唤醒等待者。
+            let _guard = LoadingGuard { world: self, key };
+            return self.load_chunk_in(&dimension, cx, cz);
+        }
+    }
+
+    /// 单飞保护内的实际加载路径：存档优先，其次自定义维度 void / 区块引擎生成。
+    pub(super) fn load_chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
+        let dimension = dimension.to_string();
+        if let Some(save) = &self.save_dir {
+            let region = qexed_world::region::region_path(
+                &dimension::region_dir(save, &dimension),
+                cx,
+                cz,
+            );
+            let local_x = cx.rem_euclid(32);
+            let local_z = cz.rem_euclid(32);
+            if let Ok(Some(bytes)) = qexed_world::region::read_chunk(&region, local_x, local_z)
+                && let Ok(data) = ChunkData::from_nbt(&bytes, self.registry) {
+                    self.insert_chunk(&dimension, cx, cz, data);
+                    return Ok(());
+                }
+        }
+        // 自定义维度为插件通过 `world_set_blocks` 自建的纯 void 场馆：不调用区块引擎，
+        // 避免回退 Overworld 地形生成（地下深板岩洞/临时生成区块超时）。
+        // 存档优先、按维度分隔的缓存与脏区块持久化路径保持原样。
+        if !dimension::is_vanilla(&dimension) {
+            self.insert_chunk(&dimension, cx, cz, ChunkData::void(cx, cz, self.registry));
+            return Ok(());
+        }
+        let nbt = self.core.generate_chunk_in(&dimension, cx, cz)?;
+        let data = ChunkData::from_nbt(&nbt, self.registry)?;
+        self.insert_chunk(&dimension, cx, cz, data);
+        Ok(())
+    }
+
+    /// 注册/替换插件编辑区域（同维度同 id 覆盖，对齐 v4 `register_region`）。
+    pub(super) fn register_edit_region(&self, region: EditRegion) {
+        let Some(dimension) = dimension::normalize(&region.dimension) else {
+            return;
+        };
+        let mut region = region;
+        region.dimension = dimension.clone();
+        self.edit_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((dimension, region.id.clone()), region);
+    }
+
+    pub(super) fn regions_at(&self, dimension: &str, x: i32, y: i32, z: i32) -> Vec<EditRegion> {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        self.edit_regions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|region| {
+                region.dimension == normalized
+                    && x >= region.min_x
+                    && x <= region.max_x
+                    && y >= region.min_y
+                    && y <= region.max_y
+                    && z >= region.min_z
+                    && z <= region.max_z
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 玩家是否可破坏该坐标方块：自定义维度默认只读，仅允许显式 `allow_player_break=true` 区域；
+    /// 任一包含区域 `allow_player_break=false` 时一律拒绝（最保守）。
+    pub(super) fn player_can_break(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let regions = self.regions_at(&normalized, x, y, z);
+        if regions.iter().any(|r| !r.allow_player_break) {
+            return false;
+        }
+        if !dimension::is_vanilla(&normalized) {
+            return regions.iter().any(|r| r.allow_player_break);
+        }
+        true
+    }
+
+    /// 玩家是否可在该坐标放置方块：与 `player_can_break` 对称，使用 `allow_player_place`。
+    pub(super) fn player_can_place(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let regions = self.regions_at(&normalized, x, y, z);
+        if regions.iter().any(|r| !r.allow_player_place) {
+            return false;
+        }
+        if !dimension::is_vanilla(&normalized) {
+            return regions.iter().any(|r| r.allow_player_place);
+        }
+        true
+    }
+
+    /// 插件是否可写入该坐标方块：默认允许，仅当包含区域显式 `allow_plugin_write=false` 时拒绝。
+    pub(super) fn plugin_can_write(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        !self
+            .regions_at(dimension, x, y, z)
+            .iter()
+            .any(|r| !r.allow_plugin_write)
+    }
+
+    /// 标记区块为待持久化（异步后台线程批量落盘，不阻塞玩家编辑热路径）。
+    pub(super) fn persist_chunk_in(&self, dimension: &str, cx: i32, cz: i32) {
+        if self.save_dir.is_none() {
+            return;
+        }
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return;
+        };
+        self.dirty_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((dimension.to_string(), (cx, cz)));
+    }
+
+    /// 将一个标脏区块同步写回该维度 `.mca`（仅在 `flush_dirty_chunks` 中调用）。
+    pub(super) fn persist_chunk_now(&self, dimension: &str, cx: i32, cz: i32) -> bool {
+        if self.save_dir.is_none() {
+            return false;
+        }
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let Some(bytes) = self.with_chunk_mut(&dimension, cx, cz, |chunk| {
+            if !chunk.dirty {
+                return None;
+            }
+            let Ok(bytes) = chunk.to_nbt_bytes(self.registry) else {
+                return None;
+            };
+            chunk.dirty = false;
+            Some(bytes)
+        }) else {
+            return false;
+        };
+        self.write_chunk_nbt(&dimension, cx, cz, &bytes)
+    }
+
+    /// 把已编码的 26.4.1 命名 NBT 写入该维度 `.mca`（磁盘写保持串行，避免同文件竞态）。
+    pub(super) fn write_chunk_nbt(&self, dimension: &str, cx: i32, cz: i32, bytes: &[u8]) -> bool {
+        let Some(save) = &self.save_dir else {
+            return false;
+        };
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let region = qexed_world::region::region_path(
+            &dimension::region_dir(save, &dimension),
+            cx,
+            cz,
+        );
+        let local_x = cx.rem_euclid(32);
+        let local_z = cz.rem_euclid(32);
+        qexed_world::region::write_chunk(&region, local_x, local_z, bytes).is_ok()
+    }
+
+    /// 刷出全部待持久化区块，返回实际写盘数量；`on_exit` 与后台线程均调用。
+    pub fn flush_dirty_chunks(&self) -> usize {
+        let batch: Vec<(String, (i32, i32))> = {
+            let mut dirty = self.dirty_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            dirty.drain().collect()
+        };
+        if batch.len() <= 1 || self.save_dir.is_none() {
+            let mut written = 0;
+            for (dimension, (cx, cz)) in batch {
+                if self.persist_chunk_now(&dimension, cx, cz) {
+                    written += 1;
+                }
+            }
+            return written;
+        }
+        // Folia 式按区域并行编码 NBT；编码完成后按区域顺序串行落盘（避免同 .mca 文件并发写）。
+        let registry = self.registry;
+        let tasks = batch
+            .into_iter()
+            .filter_map(|(dimension, (cx, cz))| {
+                let arc = self.chunk_arc(&dimension, cx, cz)?;
+                if !arc.dirty {
+                    return None;
+                }
+                Some((
+                    region::RegionCoord::of(&dimension, cx, cz),
+                    move || (dimension, cx, cz, arc.to_nbt_bytes(registry)),
+                ))
+            })
+            .collect();
+        let encoded = self.region_scheduler.run_regions(tasks);
+        let mut written = 0;
+        for (_region, (dimension, cx, cz, encoded)) in encoded {
+            let Ok(bytes) = encoded else {
+                continue;
+            };
+            let cleared = self
+                .with_chunk_mut(&dimension, cx, cz, |chunk| {
+                    if chunk.dirty {
+                        chunk.dirty = false;
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .is_some();
+            if cleared && self.write_chunk_nbt(&dimension, cx, cz, &bytes) {
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// 当前待持久化区块数量（测试/观测使用）。
+    pub fn dirty_chunk_count(&self) -> usize {
+        self.dirty_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// 将尚未发送且未排队的区块交给后台工作线程生成。
+    ///
+    /// 票据按 `(dimension, coord)` 全局去重：多个玩家需要同一区块时只生成/编码一次，
+    /// 完成后向所有等待者扇出。
+    pub(super) fn enqueue_for(&self, uuid: &Uuid, dimension: &str, coords: &[(i32, i32)]) {
+        let mut queue = self.work.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut added = false;
+        for &coord in coords {
+            let key = (dimension.to_string(), coord);
+            if let Some(waiters) = queue.queued.get_mut(&key) {
+                waiters.insert(*uuid);
+            } else if let Some(waiters) = queue.inflight.get_mut(&key) {
+                waiters.insert(*uuid);
+            } else {
+                queue.queued.insert(key.clone(), HashSet::from([*uuid]));
+                queue.queue.push_back(key);
+                added = true;
+            }
+        }
+        drop(queue);
+        if added {
+            self.work.cond.notify_all();
+        }
+    }
+
+    /// 读取主世界方块状态。
+    pub fn get_block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+        self.get_block_in(OVERWORLD, x, y, z)
+    }
+
+    /// 读取指定维度方块状态。
+    pub fn get_block_in(&self, dimension: &str, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dimension = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        self.chunk_in(&dimension, cx, cz).ok()?;
+        self.chunk_arc(&dimension, cx, cz)?
+            .block(x.rem_euclid(16), y, z.rem_euclid(16))
+    }
+
+    /// 只读已缓存区块的方块，不触发同步区块加载/生成（移动热路径避免阻塞）。
+    pub fn get_block_cached(&self, dimension: &str, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dimension = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        self.chunk_arc(&dimension, cx, cz)?
+            .block(x.rem_euclid(16), y, z.rem_euclid(16))
+    }
+
+    /// 修改主世界方块并返回修改前的值（启用存档时立即写回 `.mca`）。
+    pub fn set_block(&self, x: i32, y: i32, z: i32, state_id: u32) -> Option<u32> {
+        self.set_block_in(OVERWORLD, x, y, z, state_id)
+    }
+
+    /// 修改指定维度方块并返回修改前的值（启用存档时立即写回该维度 `.mca`）。
+    pub fn set_block_in(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) -> Option<u32> {
+        let dimension = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        self.chunk_in(&dimension, cx, cz).ok()?;
+        let region = region::RegionCoord::of(&dimension, cx, cz);
+        let prev = Some(self.region_locks.with_regions(&[region], || {
+            self.with_chunk_mut(&dimension, cx, cz, |chunk| {
+                let lx = x.rem_euclid(16);
+                let lz = z.rem_euclid(16);
+                let prev = chunk.block(lx, y, lz)?;
+                if chunk.set_block(lx, y, lz, state_id) {
+                    if state_id == AIR_STATE_ID as u32 {
+                        chunk.remove_block_entity(x, y, z);
+                    } else if chunk.block_entity_at(x, y, z).is_none()
+                        && let Some(name) = self.registry.block_state_name(state_id)
+                        && let Some(entity) = BlockEntity::for_block_state(x, y, z, name)
+                    {
+                        chunk.set_block_entity(entity);
+                    }
+                    Some(prev)
+                } else {
+                    None
+                }
+            })
+        })?);
+        if prev.is_some() {
+            self.persist_chunk_in(&dimension, cx, cz);
+            if let Some(name) = self.registry.block_state_name(state_id) {
+                let (base, props) = redstone::parse_state_name(name);
+                if redstone::is_wire_or_source(base, &props) || redstone::is_powered_consumer(base) {
+                    self.enqueue_redstone(&dimension, x, y, z);
+                }
+            }
+            if fluid::fluid_at(
+                self.registry
+                    .block_state_name(state_id)
+                    .unwrap_or("minecraft:air"),
+            )
+            .is_some()
+            {
+                self.enqueue_fluid(&dimension, x, y, z);
+            } else if let Some(prev_name) = prev.and_then(|id| self.registry.block_state_name(id))
+                && fluid::fluid_at(prev_name).is_some()
+            {
+                // 流体被移除：让相邻流动方块在下一 tick 重新评估是否消散。
+                self.enqueue_fluid_neighbors(&dimension, x, y, z);
+            }
+            let fire_key = (dimension.to_string(), x, y, z);
+            let is_fire = self
+                .registry
+                .block_state_name(state_id)
+                .is_some_and(|name| fire::fire_age(name).is_some());
+            let was_fire = prev
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| fire::fire_age(name).is_some());
+            if is_fire {
+                self.fires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(fire_key);
+            } else if was_fire {
+                self.fires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&fire_key);
+            }
+        }
+        prev
+    }
+
+}

@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::sync::OnceLock;
 
-const REGISTRY_GZ: &[u8] = include_bytes!("../data/779/registry_779.gz");
+const REGISTRY_GZ: &[u8] = include_bytes!("../../qexed_play_world/data/779/registry_779.gz");
 /// 26.4.1 `BuiltInRegistries.ENTITY_TYPE` 导出表：`id\tminecraft:name`。
-const ENTITY_TYPES_TSV: &[u8] = include_bytes!("../data/779/entity_types.tsv");
+const ENTITY_TYPES_TSV: &[u8] = include_bytes!("../../qexed_play_world/data/779/entity_types.tsv");
 
 #[derive(Debug, Clone, Copy)]
 pub struct ItemInfo {
