@@ -282,6 +282,44 @@ fn put_one(slot: &mut ItemStack, moving: ItemStack) {
     }
 }
 
+/// 将整组物品合并到给定槽位列表（先同类合并再空槽），返回未放下的剩余物品。
+fn quick_move_into(slots: &mut [ItemStack], stack: ItemStack) -> ItemStack {
+    if stack.is_empty() {
+        return ItemStack::empty();
+    }
+    let mut remaining = stack;
+    for slot in slots.iter_mut() {
+        if remaining.is_empty() {
+            break;
+        }
+        if slot.item == remaining.item
+            && slot.count > 0
+            && slot.count < crate::player::MAX_STACK
+            && slot.name == remaining.name
+            && slot.lore == remaining.lore
+            && slot.enchantments == remaining.enchantments
+            && slot.custom_model_data == remaining.custom_model_data
+            && slot.damage == remaining.damage
+            && slot.potion == remaining.potion
+        {
+            let add = (crate::player::MAX_STACK - slot.count).min(remaining.count);
+            slot.count += add;
+            remaining.count -= add;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if remaining.is_empty() {
+            break;
+        }
+        if slot.is_empty() {
+            let add = crate::player::MAX_STACK.min(remaining.count);
+            *slot = remaining.with_count(add);
+            remaining.count -= add;
+        }
+    }
+    remaining.normalized()
+}
+
 /// 把实体键稳定映射到 `0x4000_0000..=0x7fff_ffff`，避免与玩家实体 ID 冲突。
 fn entity_id_for_key(key: &str) -> i32 {
     let bytes = stable_uuid_bytes(key);
@@ -2930,7 +2968,13 @@ impl PlayWorld {
     }
 
     /// 末影箱窗口点击（0..26 末影箱、27..62 玩家背包）。
-    fn handle_ender_chest_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_ender_chest_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         if !self
             .active_ender_chest
             .lock()
@@ -2944,7 +2988,25 @@ impl PlayWorld {
             return Vec::new();
         };
         let size = containers::ENDER_CHEST_SLOTS;
-        if slot >= 0 && (slot as usize) < size {
+        if input == 1 {
+            if slot >= 0 && (slot as usize) < size {
+                let stack = std::mem::replace(
+                    &mut session.ender_chest[slot as usize],
+                    ItemStack::empty(),
+                );
+                session.ender_chest[slot as usize] =
+                    quick_move_into(&mut session.inventory.slots, stack);
+            } else if let Some(index) = containers::container_slot_to_inventory(slot, size) {
+                let stack = std::mem::replace(
+                    &mut session.inventory.slots[index],
+                    ItemStack::empty(),
+                );
+                session.inventory.slots[index] =
+                    quick_move_into(&mut session.ender_chest, stack);
+            } else {
+                return Vec::new();
+            }
+        } else if slot >= 0 && (slot as usize) < size {
             apply_furnace_slot_click(
                 &mut session.ender_chest[slot as usize],
                 &mut session.inventory.cursor,
@@ -5388,7 +5450,7 @@ impl PlayWorld {
             return self.handle_crafting_table_click_for(uuid, slot, button, input);
         }
         if container_id == FURNACE_WINDOW_ID {
-            return self.handle_furnace_click_for(uuid, slot, button);
+            return self.handle_furnace_click_for(uuid, slot, button, input);
         }
         if container_id == ANVIL_WINDOW_ID {
             return self.handle_anvil_click_for(uuid, slot, button);
@@ -5403,13 +5465,13 @@ impl PlayWorld {
             return self.handle_smithing_click_for(uuid, slot, button);
         }
         if container_id == BREWING_WINDOW_ID {
-            return self.handle_brewing_click_for(uuid, slot, button);
+            return self.handle_brewing_click_for(uuid, slot, button, input);
         }
         if container_id == ENDER_CHEST_WINDOW_ID {
-            return self.handle_ender_chest_click_for(uuid, slot, button);
+            return self.handle_ender_chest_click_for(uuid, slot, button, input);
         }
         if container_id == CONTAINER_WINDOW_ID {
-            return self.handle_block_container_click_for(uuid, slot, button);
+            return self.handle_block_container_click_for(uuid, slot, button, input);
         }
         if (0..=4).contains(&slot) {
             return self.handle_inventory_crafting_click_for(uuid, slot, button, input);
@@ -5562,6 +5624,7 @@ impl PlayWorld {
         uuid: &Uuid,
         slot: i16,
         button: u8,
+        input: i32,
     ) -> ReplyFrames {
         let Some((dimension, x, y, z)) = self
             .active_container
@@ -5584,7 +5647,23 @@ impl PlayWorld {
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
-        if slot >= 0 && (slot as usize) < size {
+        if input == 1 {
+            // Shift 点击：容器 ↔ 玩家背包整组转移。
+            if slot >= 0 && (slot as usize) < size {
+                let stack = std::mem::replace(&mut items[slot as usize], ItemStack::empty());
+                let leftover = quick_move_into(&mut session.inventory.slots, stack);
+                items[slot as usize] = leftover;
+            } else if let Some(index) = containers::container_slot_to_inventory(slot, size) {
+                let stack = std::mem::replace(
+                    &mut session.inventory.slots[index],
+                    ItemStack::empty(),
+                );
+                let leftover = quick_move_into(&mut items, stack);
+                session.inventory.slots[index] = leftover;
+            } else {
+                return Vec::new();
+            }
+        } else if slot >= 0 && (slot as usize) < size {
             apply_furnace_slot_click(
                 &mut items[slot as usize],
                 &mut session.inventory.cursor,
@@ -5609,7 +5688,13 @@ impl PlayWorld {
     }
 
     /// 熔炉窗口点击（0 输入、1 燃料、2 产物、3..38 玩家背包）。
-    fn handle_furnace_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_furnace_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         let active = self
             .active_furnace
             .lock()
@@ -5629,6 +5714,51 @@ impl PlayWorld {
         };
         let cursor = &mut session.inventory.cursor;
         let mut xp_frames = ReplyFrames::new();
+        if input == 1 {
+            // Shift 点击：槽位 ↔ 玩家背包。
+            match slot {
+                0..=2 => {
+                    let target = match slot {
+                        0 => &mut state.input,
+                        1 => &mut state.fuel,
+                        _ => &mut state.output,
+                    };
+                    let stack = std::mem::replace(target, ItemStack::empty());
+                    *target = quick_move_into(&mut session.inventory.slots, stack);
+                }
+                _ => {
+                    let inv_index = match slot {
+                        3..=29 => Some((slot - 3) as usize + 9),
+                        30..=38 => Some((slot - 30) as usize),
+                        _ => None,
+                    };
+                    if let Some(index) = inv_index {
+                        let stack = std::mem::replace(
+                            &mut session.inventory.slots[index],
+                            ItemStack::empty(),
+                        );
+                        let kind = furnace::FurnaceKind::from_entity_type(entity.entity_type);
+                        let smeltable = furnace::recipe_for_input(stack.item)
+                            .is_some_and(|recipe| kind.allows(recipe.input));
+                        let fuel = furnace::fuel_ticks(&stack) > 0;
+                        let input_fits = state.input.is_empty()
+                            || (state.input.item == stack.item
+                                && state.input.count < crate::player::MAX_STACK);
+                        let fuel_fits = state.fuel.is_empty()
+                            || (state.fuel.item == stack.item
+                                && state.fuel.count < crate::player::MAX_STACK);
+                        let leftover = if smeltable && input_fits {
+                            quick_move_into(std::slice::from_mut(&mut state.input), stack)
+                        } else if fuel && fuel_fits {
+                            quick_move_into(std::slice::from_mut(&mut state.fuel), stack)
+                        } else {
+                            stack
+                        };
+                        session.inventory.slots[index] = leftover;
+                    }
+                }
+            }
+        } else {
         match slot {
             0 | 1 => {
                 let target = if slot == 0 {
@@ -5686,6 +5816,7 @@ impl PlayWorld {
                     let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
                 }
             }
+        }
         }
         let content_frame = furnace_content_frame(&state, &session.inventory);
         let cursor_frame = set_cursor_item_payload(&session.inventory.cursor);
@@ -6167,7 +6298,13 @@ impl PlayWorld {
     }
 
     /// 酿造台窗口点击（0..2 药水瓶、3 原料、4 燃料、5..40 玩家背包）。
-    fn handle_brewing_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_brewing_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         let active = self
             .active_brewing
             .lock()
@@ -6187,6 +6324,75 @@ impl PlayWorld {
         };
         let right = button == 1;
         let cursor = &mut session.inventory.cursor;
+        if input == 1 {
+            // Shift 点击：酿造台 ↔ 玩家背包。
+            match slot {
+                0..=2 => {
+                    let index = slot as usize;
+                    let stack =
+                        std::mem::replace(&mut state.bottles[index], ItemStack::empty());
+                    state.bottles[index] =
+                        quick_move_into(&mut session.inventory.slots, stack);
+                }
+                3 | 4 => {
+                    let target = if slot == 3 {
+                        &mut state.ingredient
+                    } else {
+                        &mut state.fuel
+                    };
+                    let stack = std::mem::replace(target, ItemStack::empty());
+                    *target = quick_move_into(&mut session.inventory.slots, stack);
+                }
+                _ => {
+                    let inv_index = match slot {
+                        5..=31 => Some((slot - 5) as usize + 9),
+                        32..=40 => Some((slot - 32) as usize),
+                        _ => None,
+                    };
+                    if let Some(index) = inv_index {
+                        let stack = std::mem::replace(
+                            &mut session.inventory.slots[index],
+                            ItemStack::empty(),
+                        );
+                        let item_name = self
+                            .registry
+                            .item(stack.item)
+                            .map(|info| info.name)
+                            .unwrap_or("");
+                        let mut leftover = stack;
+                        if brewing::is_potion_item_name(item_name) {
+                            if let Some(bottle) = state.bottles.iter_mut().find(|bottle| {
+                                bottle.is_empty()
+                                    || (bottle.item == leftover.item
+                                        && bottle.potion == leftover.potion
+                                        && bottle.count < crate::player::MAX_STACK)
+                            }) {
+                                leftover = quick_move_into(std::slice::from_mut(bottle), leftover);
+                            }
+                        } else if brewing::is_blaze_powder(&leftover)
+                            && (state.fuel.is_empty()
+                                || (state.fuel.item == leftover.item
+                                    && state.fuel.count < crate::player::MAX_STACK))
+                        {
+                            leftover = quick_move_into(
+                                std::slice::from_mut(&mut state.fuel),
+                                leftover,
+                            );
+                        } else if brewing::is_brewing_ingredient(item_name)
+                            && (state.ingredient.is_empty()
+                                || (state.ingredient.item == leftover.item
+                                    && state.ingredient.count < crate::player::MAX_STACK))
+                        {
+                            leftover = quick_move_into(
+                                std::slice::from_mut(&mut state.ingredient),
+                                leftover,
+                            );
+                        }
+                        session.inventory.slots[index] = leftover;
+                    }
+                }
+            }
+        } else {
         match slot {
             0..=2 => {
                 let index = slot as usize;
@@ -6219,6 +6425,7 @@ impl PlayWorld {
                     let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
                 }
             }
+        }
         }
         let content_frame = brewing::brewing_content_frame(&state, &session.inventory);
         let data_frames = brewing::brewing_data_frames(&state);
@@ -8659,12 +8866,21 @@ mod host_tests {
     }
 
     fn container_click(container_id: i32, slot: i16, button: u8) -> BytesMut {
+        container_click_with_input(container_id, slot, button, 0)
+    }
+
+    fn container_click_with_input(
+        container_id: i32,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> BytesMut {
         let mut body = Vec::new();
         write_varint(&mut body, container_id);
         write_varint(&mut body, 0);
         body.extend_from_slice(&slot.to_be_bytes());
         body.push(button);
-        write_varint(&mut body, 0);
+        write_varint(&mut body, input);
         inbound(SERVERBOUND_CONTAINER_CLICK, &body)
     }
 
@@ -9529,6 +9745,71 @@ message = "正在跳转"
         write_varint(&mut close, GRINDSTONE_WINDOW_ID);
         world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
         assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn shift_click_moves_between_container_and_inventory() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(634);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let coal = registry.item_id("minecraft:coal").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory = Inventory::empty();
+            session.inventory.slots[9] = ItemStack::new(diamond, 5);
+            session.inventory.slots[10] = ItemStack::new(raw_iron, 3);
+            session.inventory.slots[11] = ItemStack::new(coal, 4);
+        }
+        let _ = world.open_ender_chest_for(&alice);
+        // 末影箱 size=27：菜单槽 27 = 玩家背包索引 9。
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(ENDER_CHEST_WINDOW_ID, 27, 0, 1),
+        );
+        {
+            let snapshot = world.session_snapshot(&alice).unwrap();
+            assert_eq!(snapshot.ender_chest[0].item, diamond);
+            assert_eq!(snapshot.ender_chest[0].count, 5);
+            assert!(snapshot.inventory.slots[9].is_empty());
+        }
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(ENDER_CHEST_WINDOW_ID, 0, 0, 1),
+        );
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.ender_chest.iter().all(ItemStack::is_empty));
+        assert!(
+            snapshot
+                .inventory
+                .slots
+                .iter()
+                .any(|stack| stack.item == diamond && stack.count == 5)
+        );
+
+        let _ = world.set_block_entity(OVERWORLD, BlockEntity::furnace(8, 63, 8, None));
+        let _ = world.open_furnace_for(&alice, OVERWORLD, 8, 63, 8);
+        // 熔炉 size=3：菜单槽 3 = 玩家背包索引 9；4 = 10；5 = 11。
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(FURNACE_WINDOW_ID, 4, 0, 1),
+        );
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(FURNACE_WINDOW_ID, 5, 0, 1),
+        );
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.input.item, raw_iron);
+        assert_eq!(state.input.count, 3);
+        assert_eq!(state.fuel.item, coal);
+        assert_eq!(state.fuel.count, 4);
     }
 
     #[test]
