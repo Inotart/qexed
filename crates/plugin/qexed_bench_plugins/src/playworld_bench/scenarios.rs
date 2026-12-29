@@ -424,6 +424,12 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
         let mut sink = super::harness::MockPacketSink::default();
         for (i, uuid) in uuids.iter().enumerate() {
             sink.record(&world.spawn_frames_for(uuid, &player_name(i)));
+            if opt.spread {
+                // 分散到 12×12 区块网格（间隔 6 区块），验证 64 格追踪距离的兴趣裁剪效果。
+                let cx = (i as i32 % 12) * 6;
+                let cz = (i as i32 / 12) * 6;
+                sink.record(&world.update_center_for(uuid, cx, cz));
+            }
         }
         let drain = drain_background(&world, &uuids);
         if drain.timed_out {
@@ -431,12 +437,15 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
         }
         sink.record(&drain.frames);
         let mut player_samples = Samples::default();
+        let mut input_samples = Samples::default();
+        let mut sink_samples = Samples::default();
         let mut tick_samples = Samples::default();
         let mut edits = 0_u64;
         let mut moves = 0_u64;
         for tick in 0..ticks {
             let tick_start = Instant::now();
             for (i, uuid) in uuids.iter().enumerate() {
+                let t_in = Instant::now();
                 if tick % 10 == 0 {
                     let step = (tick / 10) as i32;
                     let cx = step + (i as i32 % 3);
@@ -457,10 +466,13 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
                         edits += 1;
                     }
                 }
+                input_samples.record(t_in.elapsed());
                 let t = Instant::now();
                 let frames = world.on_tick_for(uuid, tick);
                 player_samples.record(t.elapsed());
+                let t_sink = Instant::now();
                 sink.record(&frames);
+                sink_samples.record(t_sink.elapsed());
             }
             tick_samples.record(tick_start.elapsed());
         }
@@ -492,6 +504,12 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
             "mspt_p99": mspt,
             "tps_estimate": tps,
             "sent_chunks_ok": sent_ok,
+            "tick_p50_ms": stats.p50_ms,
+            "tick_avg_ms": stats.avg_ms,
+            "tick_max_ms": stats.max_ms,
+            "input_p99_ms": input_samples.summary().p99_ms,
+            "sink_p99_ms": sink_samples.summary().p99_ms,
+            "top_frames": sink.top_frames(6),
         });
         reports.push(sample_report(
             "play-tick",

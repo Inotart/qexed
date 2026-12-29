@@ -26,6 +26,7 @@ fn opts() -> Options {
         latency_ms: 0,
         error_every: 0,
         vanilla: false,
+        spread: false,
         json: true,
         strict: true,
         out: None,

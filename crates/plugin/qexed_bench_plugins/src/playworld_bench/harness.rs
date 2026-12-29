@@ -131,6 +131,22 @@ impl MockPacketSink {
         }
     }
 
+    /// 按数量降序返回前 N 个帧类型及其计数（性能热点诊断）。
+    pub fn top_frames(&self, limit: usize) -> serde_json::Value {
+        let mut entries: Vec<(&'static str, u64)> = self
+            .by_name
+            .iter()
+            .map(|(name, count)| (*name, *count))
+            .collect();
+        entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let map: serde_json::Map<String, serde_json::Value> = entries
+            .into_iter()
+            .take(limit)
+            .map(|(name, count)| (name.to_string(), serde_json::json!(count)))
+            .collect();
+        serde_json::Value::Object(map)
+    }
+
     pub fn count(&self, name: &'static str) -> u64 {
         self.by_name.get(name).copied().unwrap_or(0)
     }

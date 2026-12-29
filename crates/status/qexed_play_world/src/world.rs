@@ -112,6 +112,8 @@ pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
 type ChunkShard = HashMap<(String, i32, i32), Arc<ChunkData>>;
 /// Folia 式区域 tick 桶数：每个连接按 UUID 拥有固定桶，同桶区域仅在一个连接上推进。
 pub(crate) const TICK_BUCKETS: usize = 16;
+/// 玩家实体追踪半径（区块，4×16=64 方块，对齐原版 64 格 tracking range）。
+pub const PLAYER_TRACKING_CHUNKS: i32 = 4;
 
 fn uuid_tick_bucket(uuid: &Uuid) -> usize {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -5128,15 +5130,51 @@ impl PlayWorld {
         // 客户端 respawn 会清空实体表，因此入服/切维度/重生均补发当前维度已有实体。
         frames.extend(self.entity_spawn_frames_in(&snap.dimension));
         if emit_join {
-            let other_ids: Vec<Uuid> = {
+            // 兴趣管理：仅交换同维度 64 格追踪范围内的玩家实体（多玩家时避免 O(N²) 全网广播）。
+            let (other_ids, targets) = {
                 let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                players.keys().copied().filter(|id| id != uuid).collect()
+                if !players.contains_key(uuid) {
+                    (Vec::new(), Vec::new())
+                } else {
+                let self_session = &players[uuid];
+                let dim = self_session.dimension.clone();
+                let (cx, cz) = self_session.center;
+                let hidden = self
+                    .hidden_players
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let in_range = |session: &PlayerSession| {
+                    session.dimension == dim
+                        && (session.center.0 - cx).abs() <= PLAYER_TRACKING_CHUNKS
+                        && (session.center.1 - cz).abs() <= PLAYER_TRACKING_CHUNKS
+                };
+                let others = players
+                    .iter()
+                    .filter(|(id, s)| {
+                        *id != uuid && in_range(s) && !hidden.contains(id)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                let targets = players
+                    .iter()
+                    .filter(|(id, s)| *id != uuid && in_range(s))
+                    .map(|(id, _)| *id)
+                    .collect();
+                (others, targets)
+                }
             };
             for other in other_ids {
                 frames.extend(self.player_spawn_entity_frames(&other));
             }
             let self_frames = self.player_spawn_entity_frames(uuid);
-            self.broadcast_except(uuid, &self_frames);
+            if !self_frames.is_empty() {
+                let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+                for target in targets {
+                    map.entry(target)
+                        .or_default()
+                        .push_back(self_frames.clone());
+                }
+            }
         }
         if emit_join
             && external_bridge::has_sink()
@@ -15745,6 +15783,25 @@ message = "正在跳转"
         assert!(picked, "dropped item should be picked up");
         assert!(world.dropped_items.snapshot().is_empty());
         assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 3);
+    }
+
+    #[test]
+    fn player_join_only_sends_entities_within_tracking_range() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        for i in 0..20_u128 {
+            let uuid = Uuid::from_u128(900 + i);
+            world.spawn_frames_for(&uuid, &format!("P{i}"));
+        }
+        // 把前 18 名玩家移到 32 区块之外（超出 4 区块追踪范围）。
+        for i in 0..18_u128 {
+            let uuid = Uuid::from_u128(900 + i);
+            world.update_center_for(&uuid, 20 + i as i32, 0);
+        }
+        let newcomer = Uuid::from_u128(999);
+        let frames = world.spawn_frames_for(&newcomer, "New");
+        let add_count = frame_count(&frames, PACKET_ADD_ENTITY);
+        assert_eq!(add_count, 2, "only 2 nearby players should be sent");
     }
 
     #[test]

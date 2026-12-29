@@ -23,6 +23,8 @@ pub struct Options {
     pub latency_ms: u64,
     pub error_every: u64,
     pub vanilla: bool,
+    /// 入服时将玩家分散到不同区块（验证兴趣管理/追踪距离裁剪）。
+    pub spread: bool,
     pub json: bool,
     pub strict: bool,
     pub out: Option<String>,
@@ -63,6 +65,7 @@ impl Options {
             latency_ms: 0,
             error_every: 0,
             vanilla: false,
+            spread: false,
             json: false,
             strict: false,
             out: None,
@@ -115,6 +118,7 @@ impl Options {
                 "--latency-ms" => options.latency_ms = value(&args, &mut i, arg, parse_u64),
                 "--error-every" => options.error_every = value(&args, &mut i, arg, parse_u64),
                 "--vanilla" => options.vanilla = true,
+                "--spread" => options.spread = true,
                 "--out" => {
                     i += 1;
                     options.out = Some(args.get(i).cloned().unwrap_or_else(|| {
