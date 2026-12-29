@@ -136,6 +136,38 @@ cargo run -p qexed_doc --bin qexed_doc_protocol -- --input - --format json
 `--input` 也可省略（首个非选项参数即输入路径）或使用 `-` 读 stdin；`--out` 省略时写 stdout。
 `--out-dir` 仅支持 Markdown，且会写入 `index.md` 与全部 `packets/*.md` 页面。
 
+## Minecraft 数据注册表文档
+
+`qexed_doc::minecraft` 提供物品、方块、方块状态、实体、群系、状态效果、药水、附魔、
+菜单类型、数据组件等 26.4.1 注册表目录的模型与渲染器，不依赖 `qexed_play_world`：
+
+- `MinecraftCatalog` / `MinecraftCategory` / `MinecraftColumn`：JSON 模型，
+  `from_json_str`、`to_json_pretty`、`validate()`、`stats()`、`category(id)`；
+- `render_markdown()`（单文件）、`render_index_markdown()`、`render_category_markdown()`、
+  `render_markdown_pages()`（`index.md` + 每个分类 `<id>.md`）。
+
+数据由 `qexed_play_world` 的 `tools/gen_minecraft_docs.py` 从官方 26.4.1 报告与
+`data/779/*.tsv` 生成 `minecraft_docs.json`（`--check` 做漂移校验），并通过
+`qexed_play_world::registry_docs::MINECRAFT_DOCS_JSON` 暴露；`qexed_doc` 的测试
+与 `cargo test -p qexed_play_world` 校验行宽、分类唯一与各表计数/内容一致。
+
+### CLI：`qexed_doc_minecraft`
+
+```bash
+# 生成多页面站点（index.md + 101 个分类页）
+cargo run -p qexed_doc --bin qexed_doc_minecraft -- \
+  --input crates/status/qexed_play_world/data/779/minecraft_docs.json \
+  --out-dir docs/minecraft
+
+# 单文件 Markdown
+cargo run -p qexed_doc --bin qexed_doc_minecraft -- \
+  --input crates/status/qexed_play_world/data/779/minecraft_docs.json \
+  --out docs/minecraft.md
+
+# JSON 重新格式化（stdin 用 -）
+cargo run -p qexed_doc --bin qexed_doc_minecraft -- --input - --format json
+```
+
 ## MSRV
 
 Rust 1.85+（edition 2024）。

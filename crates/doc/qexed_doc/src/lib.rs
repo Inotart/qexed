@@ -21,6 +21,8 @@ pub use inventory;
 
 /// 基于 `inventory` 的配置文档自注册与导出 API。
 pub mod export;
+/// Minecraft 数据注册表文档模型与 Markdown/JSON 渲染。
+pub mod minecraft;
 /// 协议数据包文档模型与 Markdown/JSON 渲染。
 pub mod protocol;
 pub use export::{DocExport, ExportError, ExportItem, export_items, registrations};
