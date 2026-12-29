@@ -81,6 +81,7 @@ use crate::effects::{self, EffectSet};
 use crate::enchanting::{self, ENCHANTING_WINDOW_ID, EnchantingSession};
 use crate::enchantment;
 use crate::food;
+use crate::fire;
 use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::grindstone::{self, GRINDSTONE_WINDOW_ID, GrindstoneSession};
@@ -432,6 +433,10 @@ pub struct PlayWorld {
     weather: Mutex<WeatherState>,
     /// 天气最近推进的世界 tick。
     last_weather_tick: AtomicU64,
+    /// 当前活跃火焰位置（按维度），供火焰推进/蔓延/熄灭扫描。
+    fires: Mutex<HashSet<(String, i32, i32, i32)>>,
+    /// 火焰最近推进的世界 tick。
+    last_fire_tick: AtomicU64,
     /// 当前世界 tick（供按钮自动复位等延时计划使用）。
     world_tick: AtomicU64,
     /// 红石待传播方块队列（按坐标去重）。
@@ -679,6 +684,8 @@ impl PlayWorld {
             last_border_tick: AtomicU64::new(u64::MAX),
             weather: Mutex::new(WeatherState::default()),
             last_weather_tick: AtomicU64::new(u64::MAX),
+            fires: Mutex::new(HashSet::new()),
+            last_fire_tick: AtomicU64::new(u64::MAX),
             world_tick: AtomicU64::new(0),
             redstone_queue: Mutex::new(RedstoneQueue::default()),
             button_releases: Mutex::new(Vec::new()),
@@ -910,6 +917,134 @@ impl PlayWorld {
             state.tick(tick, do_cycle, self.seed)
         };
         self.emit_weather_events(actor, &events)
+    }
+
+    /// 推进活跃火焰（age 递增、支撑/雨天熄灭、向邻近可燃方块蔓延）。
+    pub fn tick_fires_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_fire_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let (random_tick_speed, raining, seed) = {
+            let rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
+            let weather = self.weather.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                rules.random_tick_speed,
+                weather.kind != weather::Weather::Clear,
+                self.seed,
+            )
+        };
+        let interval = fire::interval_for(random_tick_speed);
+        if !tick.is_multiple_of(interval) {
+            return Vec::new();
+        }
+        let positions: Vec<(String, i32, i32, i32)> = {
+            let fires = self.fires.lock().unwrap_or_else(|e| e.into_inner());
+            fires.iter().cloned().collect()
+        };
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        for (dim, x, y, z) in positions {
+            let Some(state) = self.get_block_in(&dim, x, y, z) else {
+                self.fires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(dim.clone(), x, y, z));
+                continue;
+            };
+            let Some(name) = self.registry.block_state_name(state) else {
+                continue;
+            };
+            let Some(age) = fire::fire_age(name) else {
+                self.fires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(dim.clone(), x, y, z));
+                continue;
+            };
+            let support = self
+                .get_block_in(&dim, x, y - 1, z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(fire::is_flammable);
+            let covered = self
+                .get_block_in(&dim, x, y + 1, z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|above| !fire::is_air(above));
+            if !support || age >= fire::FIRE_AGE_MAX || (raining && !covered) {
+                if self
+                    .set_block_in(&dim, x, y, z, u32::from(AIR_STATE_ID))
+                    .is_some()
+                {
+                    let frame = (
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((x, y, z), u32::from(AIR_STATE_ID)),
+                    );
+                    frames.push(frame.clone());
+                    broadcast.push(frame);
+                }
+                continue;
+            }
+            let roll = fire::roll(tick, seed, x, y, z);
+            let next_age = if roll < 334 { age + 1 } else { age };
+            let neighbors: Vec<bool> = fire::SPREAD_OFFSETS
+                .iter()
+                .map(|(dx, dy, dz, _)| {
+                    self.get_block_in(&dim, x + dx, y + dy, z + dz)
+                        .and_then(|id| self.registry.block_state_name(id))
+                        .is_some_and(fire::is_flammable)
+                })
+                .collect();
+            let next_state = fire::fire_state_id(
+                self.registry,
+                next_age,
+                neighbors[0],
+                neighbors[2],
+                neighbors[3],
+                neighbors[4],
+                neighbors[1],
+            );
+            if let Some(next_state) = next_state
+                && next_state != state
+                && self.set_block_in(&dim, x, y, z, next_state).is_some()
+            {
+                let frame = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next_state));
+                frames.push(frame.clone());
+                broadcast.push(frame);
+            }
+            if roll >= 250 {
+                continue;
+            }
+            for (dx, dy, dz, _) in fire::SPREAD_OFFSETS {
+                let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                let flammable = self
+                    .get_block_in(&dim, nx, ny, nz)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(fire::is_flammable);
+                if !flammable || !self.player_can_place(&dim, nx, ny + 1, nz) {
+                    continue;
+                }
+                let (sx, sy, sz) = (nx, ny + 1, nz);
+                let air = self
+                    .get_block_in(&dim, sx, sy, sz)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(fire::is_air);
+                if air
+                    && fire::roll(tick, seed, sx, sy, sz) < 334
+                    && let Some(fire_state) =
+                        fire::fire_state_id(self.registry, 0, false, false, false, false, false)
+                    && self.set_block_in(&dim, sx, sy, sz, fire_state).is_some()
+                {
+                    let frame = (
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((sx, sy, sz), fire_state),
+                    );
+                    frames.push(frame.clone());
+                    broadcast.push(frame);
+                    break;
+                }
+            }
+        }
+        self.broadcast_except(actor, &broadcast);
+        frames
     }
 
     fn broadcast_global_frames(
@@ -1511,6 +1646,25 @@ impl PlayWorld {
             {
                 // 流体被移除：让相邻流动方块在下一 tick 重新评估是否消散。
                 self.enqueue_fluid_neighbors(&dimension, x, y, z);
+            }
+            let fire_key = (dimension.to_string(), x, y, z);
+            let is_fire = self
+                .registry
+                .block_state_name(state_id)
+                .is_some_and(|name| fire::fire_age(name).is_some());
+            let was_fire = prev
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| fire::fire_age(name).is_some());
+            if is_fire {
+                self.fires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(fire_key);
+            } else if was_fire {
+                self.fires
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&fire_key);
             }
         }
         prev
@@ -4312,6 +4466,7 @@ impl PlayWorld {
         frames.extend(self.tick_brewing_for(tick));
         frames.extend(self.tick_world_border_for(tick));
         frames.extend(self.tick_weather_for(uuid, tick));
+        frames.extend(self.tick_fires_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -13881,6 +14036,48 @@ message = "正在跳转"
             world.session_snapshot(&alice).unwrap().inventory.slots[0].damage,
             Some(1)
         );
+    }
+
+    #[test]
+    fn fire_ages_spreads_and_extinguishes_in_rain() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(720);
+        let op = Uuid::from_u128(721);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&op, "Op");
+        assert!(world.set_operator_for(Some(op), "Op", true));
+        let planks = world.registry.block_state_id("minecraft:oak_planks").unwrap();
+        let fire0 = world
+            .registry
+            .block_state_id(crate::tools::FIRE_STATE)
+            .unwrap();
+        for x in 8..=10 {
+            world.set_block_in(OVERWORLD, x, 63, 8, planks);
+        }
+        world.set_block_in(OVERWORLD, 8, 64, 8, fire0);
+        assert!(world
+            .fires
+            .lock()
+            .unwrap()
+            .contains(&(OVERWORLD.to_string(), 8, 64, 8)));
+
+        let mut advanced = false;
+        for tick in 20..=400 {
+            let frames = world.tick_fires_for(&alice, tick);
+            if !frames.is_empty() {
+                advanced = true;
+                break;
+            }
+        }
+        assert!(advanced, "fire should age or spread over ticks");
+
+        // 下雨时露天火焰熄灭并从活跃集合移除。
+        world.set_weather_for(&op, crate::weather::Weather::Rain, Some(10_000));
+        for tick in 401..=460 {
+            world.tick_fires_for(&alice, tick);
+        }
+        assert!(world.fires.lock().unwrap().is_empty());
     }
 }
 

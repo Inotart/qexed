@@ -25,6 +25,7 @@ pub mod enchantment;
 pub mod enchanting;
 pub mod external_bridge;
 pub mod food;
+pub mod fire;
 pub mod fluid;
 pub mod furnace;
 pub mod grindstone;
