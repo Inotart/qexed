@@ -65,6 +65,7 @@ use crate::crafting::{
 use crate::dimension::{self, OVERWORLD};
 use crate::durability;
 use crate::food;
+use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
@@ -346,6 +347,10 @@ pub struct PlayWorld {
     repeater_schedule: Mutex<Vec<(u64, String, i32, i32, i32, bool)>>,
     /// 随机刻最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_random_tick: AtomicU64,
+    /// 流体待检查位置（按维度去重）。
+    fluid_queue: Mutex<HashSet<(String, i32, i32, i32)>>,
+    /// 流体最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_fluid_tick: AtomicU64,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -555,6 +560,8 @@ impl PlayWorld {
             button_releases: Mutex::new(Vec::new()),
             repeater_schedule: Mutex::new(Vec::new()),
             last_random_tick: AtomicU64::new(u64::MAX),
+            fluid_queue: Mutex::new(HashSet::new()),
+            last_fluid_tick: AtomicU64::new(u64::MAX),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -1147,6 +1154,20 @@ impl PlayWorld {
                     self.enqueue_redstone(&dimension, x, y, z);
                 }
             }
+            if fluid::fluid_at(
+                self.registry
+                    .block_state_name(state_id)
+                    .unwrap_or("minecraft:air"),
+            )
+            .is_some()
+            {
+                self.enqueue_fluid(&dimension, x, y, z);
+            } else if let Some(prev_name) = prev.and_then(|id| self.registry.block_state_name(id))
+                && fluid::fluid_at(prev_name).is_some()
+            {
+                // 流体被移除：让相邻流动方块在下一 tick 重新评估是否消散。
+                self.enqueue_fluid_neighbors(&dimension, x, y, z);
+            }
         }
         prev
     }
@@ -1606,6 +1627,110 @@ impl PlayWorld {
             return false;
         };
         self.set_block_in(&dimension, x, y, z, next).is_some()
+    }
+
+    fn enqueue_fluid(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        let mut queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.insert((dimension.to_string(), x, y, z));
+        for (dx, dy, dz) in fluid::NEIGHBORS {
+            queue.insert((dimension.to_string(), x + dx, y + dy, z + dz));
+        }
+    }
+
+    fn enqueue_fluid_neighbors(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        let mut queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
+        for (dx, dy, dz) in fluid::NEIGHBORS {
+            queue.insert((dimension.to_string(), x + dx, y + dy, z + dz));
+        }
+    }
+
+    /// 世界流体推进：每 5 tick 至多处理 64 个排队位置；
+    /// 源/流动方块按重力优先、水平 level 衰减扩散，无上游支撑的流动方块消散为空气。
+    pub fn tick_fluids_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        let last = self.last_fluid_tick.swap(tick, Ordering::Relaxed);
+        if last != u64::MAX && tick.saturating_sub(last) < 5 {
+            return Vec::new();
+        }
+        let batch: Vec<(String, i32, i32, i32)> = {
+            let mut queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let taken: Vec<_> = queue.iter().take(64).cloned().collect();
+            for item in &taken {
+                queue.remove(item);
+            }
+            taken
+        };
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        let air = AIR_STATE_ID as u32;
+        let mut out: HashMap<String, ReplyFrames> = HashMap::new();
+        for (dimension, x, y, z) in batch {
+            let Some(state) = self.get_block_in(&dimension, x, y, z) else {
+                continue;
+            };
+            let Some(name) = self.registry.block_state_name(state) else {
+                continue;
+            };
+            let Some((kind, level)) = fluid::fluid_at(name) else {
+                continue;
+            };
+            let neighbor_states: Vec<(u8, &str)> = fluid::NEIGHBORS
+                .into_iter()
+                .filter_map(|(dx, dy, dz)| {
+                    self.get_block_in(&dimension, x + dx, y + dy, z + dz)
+                        .and_then(|id| self.registry.block_state_name(id))
+                        .map(|n| (1_u8, n))
+                })
+                .collect();
+            if level > 0 && !fluid::has_flow_support(kind, level, &neighbor_states) {
+                if self.set_block_in(&dimension, x, y, z, air).is_some() {
+                    out.entry(dimension.clone())
+                        .or_default()
+                        .push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), air)));
+                    self.enqueue_fluid(&dimension, x, y, z);
+                }
+                continue;
+            }
+            if !tick.is_multiple_of(kind.tick_interval()) {
+                continue;
+            }
+            let below_replaceable = self
+                .get_block_in(&dimension, x, y - 1, z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|n| fluid::is_replaceable(n, kind));
+            for ((dx, dy, dz), new_level) in fluid::flow_targets(kind, level, below_replaceable) {
+                let (tx, ty, tz) = (x + dx, y + dy, z + dz);
+                let Some(target_state) = self.get_block_in(&dimension, tx, ty, tz) else {
+                    continue;
+                };
+                let Some(target_name) = self.registry.block_state_name(target_state) else {
+                    continue;
+                };
+                if !fluid::is_replaceable(target_name, kind) {
+                    continue;
+                }
+                let Some(new_state) = fluid::fluid_state_id(self.registry, kind, new_level) else {
+                    continue;
+                };
+                if new_state != target_state
+                    && self.set_block_in(&dimension, tx, ty, tz, new_state).is_some()
+                {
+                    out.entry(dimension.clone()).or_default().push((
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((tx, ty, tz), new_state),
+                    ));
+                    self.enqueue_fluid(&dimension, tx, ty, tz);
+                }
+            }
+        }
+        if out.is_empty() {
+            return Vec::new();
+        }
+        let mut delivered = ReplyFrames::new();
+        for (dimension, frames) in out {
+            self.deliver_frames_in_dimension(actor, &dimension, &frames, &mut delivered);
+        }
+        delivered
     }
 
     /// 已加载区块的确定性随机刻：每 tick 每区块采样 3 个水平位置 × 5 个高度，
@@ -2770,6 +2895,7 @@ impl PlayWorld {
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
+        frames.extend(self.tick_fluids_for(uuid, tick));
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -2789,14 +2915,20 @@ impl PlayWorld {
             block_dimension = Some(dimension.clone());
             if session.game_mode.is_survival_like() {
                 if !session.survival.dead {
-                    let natural_regeneration = self
-                        .rules
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .natural_regeneration;
-                    session
-                        .survival
-                        .tick_with(session.position.1, natural_regeneration);
+                    let (natural_regeneration, peaceful, damage_multiplier) = {
+                        let rules = self.rules_snapshot();
+                        (
+                            rules.natural_regeneration,
+                            rules.is_peaceful(),
+                            rules.damage_multiplier(),
+                        )
+                    };
+                    session.survival.tick_with_difficulty(
+                        session.position.1,
+                        natural_regeneration,
+                        peaceful,
+                        damage_multiplier,
+                    );
                 }
                 let (sync, death) = self.prepare_survival_sync(uuid, session);
                 frames.extend(sync);
@@ -3488,15 +3620,15 @@ impl PlayWorld {
                     session.pitch = pitch;
                 }
             if session.game_mode.is_survival_like() && !session.survival.dead {
-                let fall_damage = self
-                    .rules
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .fall_damage;
+                let (fall_damage, multiplier) = {
+                    let rules = self.rules_snapshot();
+                    (rules.fall_damage, rules.damage_multiplier())
+                };
                 if let Some(damage) = session.survival.on_move(y, on_ground)
                     && fall_damage
+                    && multiplier > 0.0
                 {
-                    session.survival.damage(damage);
+                    session.survival.damage(damage * multiplier);
                 }
                 let (sync, death) = self.prepare_survival_sync(uuid, session);
                 out.extend(sync);
@@ -7484,6 +7616,35 @@ message = "正在跳转"
     }
 
     #[test]
+    fn water_spreads_horizontally_and_drains_without_source() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(621);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let stone = r.block_state_id("minecraft:stone").unwrap();
+        let water0 = r.block_state_id("minecraft:water[level=0]").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        world.set_block(8, 63, 8, stone);
+        world.set_block(8, 64, 8, water0);
+        let frames = world.on_tick_for(&alice, 5);
+        assert!(
+            frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+        );
+        assert_eq!(world.get_block(8, 64, 8), Some(water0));
+        assert_eq!(world.get_block(9, 64, 8), r.block_state_id("minecraft:water[level=1]"));
+        assert_eq!(world.get_block(8, 63, 8), Some(stone));
+
+        // 移除源方块后，流动方块在无上游支撑时消散为空气。
+        world.set_block(8, 64, 8, air);
+        world.on_tick_for(&alice, 10);
+        assert_eq!(world.get_block(9, 64, 8), Some(air));
+    }
+
+    #[test]
     fn random_tick_grows_sampled_crops_once_per_tick() {
         let _guard = TEST_LOCK.lock().unwrap();
         let world = test_world(Menus::default());
@@ -7683,6 +7844,56 @@ message = "正在跳转"
                 .iter()
                 .any(|stack| stack.item == apple && stack.count == 2)
         );
+    }
+
+    #[test]
+    fn difficulty_scales_fall_damage_and_disables_starvation_in_peaceful() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(622);
+        let op = Uuid::from_u128(623);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 20.0;
+            session.survival.food = 20;
+            session.survival.fall_start_y = None;
+        }
+
+        // 和平模式：摔落与饥饿不造成伤害。
+        world.execute_command_for(&op, "difficulty peaceful");
+        world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
+        world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.food = 0;
+            session.survival.saturation = 0.0;
+        }
+        for tick in 1..=90 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+
+        // 简单模式：摔落伤害按 0.5 倍缩放（16 格落差 → 13 点 × 0.5 = 6.5）。
+        world.execute_command_for(&op, "difficulty easy");
+        world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
+        world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 13.5);
+
+        // 困难模式：摔落伤害按 1.5 倍缩放（至少 1 点）。
+        world.execute_command_for(&op, "difficulty hard");
+        {
+            let mut players = world.players.lock().unwrap();
+            players.get_mut(&alice).unwrap().survival.health = 20.0;
+        }
+        world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
+        world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 0.5);
     }
 
     #[test]

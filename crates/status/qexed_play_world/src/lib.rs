@@ -18,6 +18,7 @@ pub mod dimension;
 pub mod durability;
 pub mod external_bridge;
 pub mod food;
+pub mod fluid;
 pub mod furnace;
 pub mod hooks;
 pub mod menus;

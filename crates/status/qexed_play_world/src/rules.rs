@@ -114,6 +114,20 @@ impl ServerRules {
         normalize_difficulty(&self.difficulty).unwrap_or("normal")
     }
 
+    pub fn is_peaceful(&self) -> bool {
+        self.difficulty_name() == "peaceful"
+    }
+
+    /// 环境/摔落伤害倍率（peaceful=0、easy=0.5、normal=1、hard=1.5）。
+    pub fn damage_multiplier(&self) -> f32 {
+        match self.difficulty_name() {
+            "peaceful" => 0.0,
+            "easy" => 0.5,
+            "hard" => 1.5,
+            _ => 1.0,
+        }
+    }
+
     pub fn get_gamerule(&self, name: &str) -> Option<bool> {
         match name.trim().to_ascii_lowercase().as_str() {
             "keepinventory" => Some(self.keep_inventory),

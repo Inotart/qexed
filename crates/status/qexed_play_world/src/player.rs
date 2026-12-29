@@ -546,6 +546,17 @@ impl SurvivalState {
 
     /// 带规则开关的单 tick 更新；`natural_regeneration=false` 时禁用自然回血。
     pub fn tick_with(&mut self, pos_y: f64, natural_regeneration: bool) -> bool {
+        self.tick_with_difficulty(pos_y, natural_regeneration, false, 1.0)
+    }
+
+    /// 带难度与规则的单 tick 更新：和平模式不饥饿/饿死，伤害按难度倍率缩放。
+    pub fn tick_with_difficulty(
+        &mut self,
+        pos_y: f64,
+        natural_regeneration: bool,
+        peaceful: bool,
+        damage_multiplier: f32,
+    ) -> bool {
         if self.dead {
             return false;
         }
@@ -555,7 +566,9 @@ impl SurvivalState {
             self.void_ticks += 1;
             if self.void_ticks >= 10 {
                 self.void_ticks = 0;
-                self.damage(4.0);
+                if !peaceful {
+                    self.damage((4.0 * damage_multiplier).max(1.0));
+                }
             }
         } else {
             self.void_ticks = 0;
@@ -563,8 +576,9 @@ impl SurvivalState {
         if self.dead {
             return true;
         }
+        let regen_threshold = if peaceful { 1 } else { NATURAL_REGEN_FOOD_THRESHOLD };
         if natural_regeneration
-            && self.food >= NATURAL_REGEN_FOOD_THRESHOLD
+            && self.food >= regen_threshold
             && self.health < self.max_health
         {
             self.regen_ticks += 1;
@@ -576,16 +590,16 @@ impl SurvivalState {
         } else {
             self.regen_ticks = 0;
         }
-        if self.food <= 0 {
+        if !peaceful && self.food <= 0 {
             self.starve_ticks += 1;
             if self.starve_ticks >= STARVATION_TICKS {
                 self.starve_ticks = 0;
-                self.damage(1.0);
+                self.damage((1.0 * damage_multiplier).max(1.0));
             }
         } else {
             self.starve_ticks = 0;
         }
-        if self.exhaustion >= EXHAUSTION_FOOD_COST {
+        if !peaceful && self.exhaustion >= EXHAUSTION_FOOD_COST {
             self.exhaustion -= EXHAUSTION_FOOD_COST;
             if self.saturation > 0.0 {
                 self.saturation = (self.saturation - 1.0).max(0.0);
