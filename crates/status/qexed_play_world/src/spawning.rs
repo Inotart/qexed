@@ -162,6 +162,7 @@ pub struct NaturalMobStore {
     mobs: Mutex<HashMap<(String, i32), NaturalMob>>,
     next_id: AtomicI32,
     last_spawn_tick: AtomicU64,
+    last_ai_tick: Vec<AtomicU64>,
 }
 
 impl NaturalMobStore {
@@ -170,7 +171,14 @@ impl NaturalMobStore {
             mobs: Mutex::new(HashMap::new()),
             next_id: AtomicI32::new(0x5000_0000),
             last_spawn_tick: AtomicU64::new(u64::MAX),
+            last_ai_tick: (0..crate::world::TICK_BUCKETS)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
         }
+    }
+
+    pub fn claim_ai_tick(&self, bucket: usize, tick: u64) -> bool {
+        self.last_ai_tick[bucket].swap(tick, Ordering::Relaxed) != tick
     }
 
     pub fn last_spawn_tick(&self) -> u64 {
@@ -310,6 +318,67 @@ pub fn is_natural_mob(entity_type: i32) -> bool {
 
 pub fn is_raining(weather: Weather) -> bool {
     weather != Weather::Clear
+}
+
+/// 白天阳光下会灼烧的生物类型（僵尸/骷髅/溺尸/尸壳/流浪者）。
+pub fn burns_in_daylight(entity_type: i32) -> bool {
+    matches!(
+        entity_type,
+        ENTITY_ZOMBIE | ENTITY_SKELETON | ENTITY_DROWNED | ENTITY_HUSK | ENTITY_STRAY
+    )
+}
+
+pub fn is_daytime(tick: u64) -> bool {
+    !(13_000..23_000).contains(&(tick % 24_000))
+}
+
+/// 敌对生物近距离攻击伤害（按类型）。
+pub fn mob_attack_damage(entity_type: i32) -> f32 {
+    match entity_type {
+        ENTITY_ZOMBIE | ENTITY_HUSK | ENTITY_DROWNED => 3.0,
+        ENTITY_SKELETON | ENTITY_STRAY => 3.0,
+        ENTITY_SPIDER => 2.0,
+        ENTITY_CREEPER => 0.0,
+        ENTITY_ENDERMAN => 7.0,
+        ENTITY_SLIME => 2.0,
+        _ => 2.0,
+    }
+}
+
+/// 生物 AI 单步位移：敌对朝目标推进，被动按确定性随机游荡。
+pub fn ai_step(
+    mob: &NaturalMob,
+    tick: u64,
+    seed: i64,
+    target: Option<(f64, f64, f64)>,
+) -> (f64, f64, f32, bool) {
+    let roll = roll(tick, seed, mob.bucket, mob.entity_id as u32);
+    if mob.hostile {
+        if let Some((tx, ty, tz)) = target {
+            let dx = tx - mob.x;
+            let dz = tz - mob.z;
+            let dist = dx.hypot(dz);
+            let yaw = dx.atan2(-dz).to_degrees() as f32;
+            if dist <= 1.8 && (ty - mob.y).abs() < 2.0 {
+                return (mob.x, mob.z, yaw, true);
+            }
+            if dist > 0.001 {
+                let step = 0.6_f64.min(dist - 0.8_f64.max(0.0));
+                if step > 0.0 {
+                    return (mob.x + dx / dist * step, mob.z + dz / dist * step, yaw, false);
+                }
+            }
+        }
+        return (mob.x, mob.z, mob.yaw, false);
+    }
+    if roll < 300 {
+        let angle = (roll as f64 / 1000.0) * std::f64::consts::TAU;
+        let yaw = angle.to_degrees() as f32;
+        let nx = mob.x + angle.sin() * 0.5;
+        let nz = mob.z - angle.cos() * 0.5;
+        return (nx, nz, yaw, false);
+    }
+    (mob.x, mob.z, mob.yaw, false)
 }
 
 #[cfg(test)]

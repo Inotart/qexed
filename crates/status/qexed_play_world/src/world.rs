@@ -107,7 +107,7 @@ pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
 /// 单个区块缓存分片：按 `(规范化维度, cx, cz)` 索引，不同分片可并发读/写。
 type ChunkShard = HashMap<(String, i32, i32), Arc<ChunkData>>;
 /// Folia 式区域 tick 桶数：每个连接按 UUID 拥有固定桶，同桶区域仅在一个连接上推进。
-const TICK_BUCKETS: usize = 16;
+pub(crate) const TICK_BUCKETS: usize = 16;
 
 fn uuid_tick_bucket(uuid: &Uuid) -> usize {
     let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -1234,6 +1234,163 @@ impl PlayWorld {
             self.natural_mobs.insert(mob);
             self.broadcast_global_frames(actor, &spawn_frames, &mut frames);
         }
+        frames
+    }
+
+    /// 按 Folia 区域桶推进自然生物 AI：敌对追击/攻击玩家、被动游荡、白天灼烧。
+    pub fn tick_natural_mob_ai_for(
+        &self,
+        actor: &Uuid,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        if !tick.is_multiple_of(20) {
+            return Vec::new();
+        }
+        let bucket_list = buckets.unwrap_or_else(|| (0..TICK_BUCKETS).collect());
+        let (daytime, do_daylight_cycle, raining) = {
+            let rules = self.rules_snapshot();
+            let weather = self.weather.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                spawning::is_daytime(tick),
+                rules.do_daylight_cycle,
+                spawning::is_raining(weather.kind),
+            )
+        };
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        let mut player_damage: Vec<(Uuid, f32)> = Vec::new();
+        for bucket in bucket_list {
+            if !self.natural_mobs.claim_ai_tick(bucket, tick) {
+                continue;
+            }
+            for mut mob in self.natural_mobs.snapshot(bucket) {
+                let mut remove = false;
+                // 白天露天灼烧（下雨与关闭昼夜循环时豁免）。
+                if mob.hostile
+                    && spawning::burns_in_daylight(mob.entity_type)
+                    && daytime
+                    && do_daylight_cycle
+                    && !raining
+                    && mob.y as i32 >= self.spawn_y_in(&mob.dimension, mob.x.floor() as i32, mob.z.floor() as i32) - 1
+                {
+                    mob.health -= 1.0;
+                    if mob.health <= 0.0 {
+                        remove = true;
+                    }
+                }
+                let target = if mob.hostile {
+                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    players
+                        .iter()
+                        .filter(|(_, session)| {
+                            session.dimension == mob.dimension && !session.survival.dead
+                        })
+                        .map(|(_, session)| {
+                            let dx = session.position.0 - mob.x;
+                            let dz = session.position.2 - mob.z;
+                            (dx * dx + dz * dz, session.position)
+                        })
+                        .filter(|(d2, _)| *d2 <= 24.0 * 24.0)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, pos)| pos)
+                } else {
+                    None
+                };
+                let (nx, nz, yaw, attack) = spawning::ai_step(&mob, tick, self.seed, target);
+                if attack
+                    && let Some((uuid, ..)) = {
+                        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        players
+                            .iter()
+                            .filter(|(_, s)| s.dimension == mob.dimension && !s.survival.dead)
+                            .map(|(id, s)| {
+                                let dx = s.position.0 - mob.x;
+                                let dz = s.position.2 - mob.z;
+                                (dx * dx + dz * dz, *id)
+                            })
+                            .filter(|(d2, _)| *d2 <= 2.0 * 2.0)
+                            .min_by(|a, b| a.0.total_cmp(&b.0))
+                            .map(|(_, id)| (id, (), ()))
+                    } {
+                        player_damage.push((uuid, spawning::mob_attack_damage(mob.entity_type)));
+                    }
+                let bx = nx.floor() as i32;
+                let bz = nz.floor() as i32;
+                let by = mob.y.floor() as i32;
+                let moved = (nx - mob.x).abs() > 0.001 || (nz - mob.z).abs() > 0.001;
+                if moved
+                    && self.player_can_place(&mob.dimension, bx, by, bz)
+                    && self
+                        .get_block_in(&mob.dimension, bx, by, bz)
+                        .and_then(|id| self.registry.block_state_name(id))
+                        .is_some_and(|name| crate::fluid::fluid_at(name).is_none())
+                    && self.get_block_in(&mob.dimension, bx, by - 1, bz).is_some_and(|id| {
+                        self.registry
+                            .block_state_name(id)
+                            .is_some_and(|name| !crate::fluid::fluid_at(name).is_some())
+                    })
+                {
+                    mob.x = nx;
+                    mob.z = nz;
+                    mob.yaw = yaw;
+                    let tp = (
+                        PACKET_TELEPORT_ENTITY,
+                        teleport_entity_payload(
+                            mob.entity_id,
+                            mob.x,
+                            mob.y,
+                            mob.z,
+                            mob.yaw,
+                            mob.pitch,
+                            true,
+                        ),
+                    );
+                    frames.push(tp.clone());
+                    broadcast.push(tp);
+                }
+                if remove {
+                    self.natural_mobs.remove(&mob.dimension, mob.entity_id);
+                    let rem = vec![(
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[mob.entity_id]),
+                    )];
+                    frames.extend(rem.iter().cloned());
+                    broadcast.extend(rem);
+                } else {
+                    self.natural_mobs.insert(mob.clone());
+                    if mob.health < mob.max_health {
+                        let hp = (
+                            PACKET_SET_ENTITY_DATA,
+                            entity_health_payload(mob.entity_id, mob.health),
+                        );
+                        frames.push(hp.clone());
+                        broadcast.push(hp);
+                    }
+                }
+            }
+        }
+        for (uuid, damage) in player_damage {
+            let (sync, death) = {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = players.get_mut(&uuid) else {
+                    continue;
+                };
+                if session.survival.dead {
+                    continue;
+                }
+                session.survival.damage(damage);
+                self.prepare_survival_sync(&uuid, session)
+            };
+            let mut others = sync.clone();
+            others.retain(|(name, _)| {
+                *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
+            });
+            self.broadcast_except(&uuid, &others);
+            self.deliver_to_player(actor, &uuid, &sync, &mut frames);
+            self.apply_death_event(&uuid, death, &mut frames);
+        }
+        self.broadcast_except(actor, &broadcast);
         frames
     }
 
@@ -4832,8 +4989,9 @@ impl PlayWorld {
         frames.extend(self.tick_brewing_for_bucket(tick, Some(buckets.clone())));
         frames.extend(self.tick_world_border_for(tick));
         frames.extend(self.tick_weather_for(uuid, tick));
-        frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets)));
+        frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets.clone())));
         frames.extend(self.tick_natural_spawns_for(uuid, tick));
+        frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets)));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -14503,6 +14661,68 @@ message = "正在跳转"
         assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
         let snapshot = world.session_snapshot(&alice).unwrap();
         assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn natural_mob_ai_chases_players_and_burns_in_daylight() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(750);
+        world.spawn_frames_for(&alice, "Alice");
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 8..=11 {
+            for z in 7..=9 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        let id = world.natural_mobs.allocate_id();
+        let zombie = spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_ZOMBIE,
+            hostile: true,
+            x: 10.5,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 20.0,
+            max_health: 20.0,
+            bucket: region_tick_bucket(OVERWORLD, 0, 0),
+        };
+        world.natural_mobs.insert(zombie);
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (8.5, 64.0, 8.5);
+            session.survival.health = 20.0;
+        }
+        let frames = world.tick_natural_mob_ai_for(&alice, 20, None);
+        let frame_names: Vec<&str> = frames.iter().map(|(name, _)| *name).collect();
+        assert!(
+            frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_TELEPORT_ENTITY),
+            "frames={frame_names:?} mob={:?}",
+            world.natural_mobs.get(OVERWORLD, id)
+        );
+        let moved = world.natural_mobs.get(OVERWORLD, id).unwrap();
+        assert!(moved.x < 10.5, "zombie should move toward player");
+        // 紧贴玩家时造成近战伤害。
+        let mut close = world.natural_mobs.remove(OVERWORLD, id).unwrap();
+        close.x = 9.0;
+        world.natural_mobs.insert(close);
+        let hit = world.tick_natural_mob_ai_for(&alice, 40, None);
+        assert!(hit.iter().any(|(name, _)| *name == PACKET_SET_HEALTH));
+        assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
+        // 白天露天灼烧：20 次 AI tick（400 tick）后僵尸被 sunlight 烧死。
+        world.rules_snapshot();
+        for i in 1..=22 {
+            world.tick_natural_mob_ai_for(&alice, 40 + i * 20, None);
+        }
+        assert!(world.natural_mobs.get(OVERWORLD, id).is_none());
     }
 
     #[test]
