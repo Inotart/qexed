@@ -36,6 +36,7 @@ pub mod redstone;
 pub mod registry;
 pub mod registry_docs;
 pub mod rules;
+pub mod smithing;
 pub mod world;
 
 pub use admin::{BanEntry, OperatorEntry, ServerAdmin, WhitelistEntry};

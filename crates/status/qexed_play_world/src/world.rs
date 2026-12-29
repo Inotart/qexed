@@ -78,6 +78,7 @@ use crate::food;
 use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::grindstone::{self, GRINDSTONE_WINDOW_ID, GrindstoneSession};
+use crate::smithing::{self, SMITHING_WINDOW_ID, SmithingSession};
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
@@ -345,6 +346,8 @@ pub struct PlayWorld {
     enchanting_sessions: Mutex<HashMap<Uuid, EnchantingSession>>,
     /// 当前打开的砂轮会话（左右输入）。
     grindstones: Mutex<HashMap<Uuid, GrindstoneSession>>,
+    /// 当前打开的锻造台会话（模板/基础/附加）。
+    smithing_sessions: Mutex<HashMap<Uuid, SmithingSession>>,
     /// 当前打开的酿造台坐标：`uuid -> (dimension, x, y, z)`。
     active_brewing: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
@@ -596,6 +599,7 @@ impl PlayWorld {
             anvils: Mutex::new(HashMap::new()),
             enchanting_sessions: Mutex::new(HashMap::new()),
             grindstones: Mutex::new(HashMap::new()),
+            smithing_sessions: Mutex::new(HashMap::new()),
             active_brewing: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
@@ -2760,6 +2764,40 @@ impl PlayWorld {
         out
     }
 
+    /// 打开锻造台窗口（窗口 28 / 菜单类型 22）。
+    pub fn open_smithing_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let session = SmithingSession {
+            dimension,
+            x,
+            y,
+            z,
+            ..SmithingSession::default()
+        };
+        self.smithing_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, session.clone());
+        let mut out = smithing::smithing_open_frames();
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = players.get(uuid) {
+            out.push(smithing::smithing_content_frame(
+                &session,
+                &player.inventory,
+            ));
+        }
+        out
+    }
+
     /// 打开砂轮窗口（窗口 27 / 菜单类型 16）。
     pub fn open_grindstone_for(
         &self,
@@ -4863,6 +4901,8 @@ impl PlayWorld {
             Some(self.open_enchanting_table_for(uuid, &dimension, x, y, z))
         } else if base_block == "minecraft:grindstone" {
             Some(self.open_grindstone_for(uuid, &dimension, x, y, z))
+        } else if base_block == "minecraft:smithing_table" {
+            Some(self.open_smithing_for(uuid, &dimension, x, y, z))
         } else if matches!(
             base_block.as_str(),
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
@@ -5029,6 +5069,7 @@ impl PlayWorld {
             || container_id == ANVIL_WINDOW_ID
             || container_id == ENCHANTING_WINDOW_ID
             || container_id == GRINDSTONE_WINDOW_ID
+            || container_id == SMITHING_WINDOW_ID
             || container_id == BREWING_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
@@ -5063,6 +5104,9 @@ impl PlayWorld {
         }
         if container_id == GRINDSTONE_WINDOW_ID {
             return self.handle_grindstone_click_for(uuid, slot, button);
+        }
+        if container_id == SMITHING_WINDOW_ID {
+            return self.handle_smithing_click_for(uuid, slot, button);
         }
         if container_id == BREWING_WINDOW_ID {
             return self.handle_brewing_click_for(uuid, slot, button);
@@ -5428,6 +5472,84 @@ impl PlayWorld {
         let mut out = ReplyFrames::new();
         self.deliver_frames_in_dimension(uuid, &dimension, &frames, &mut out);
         out
+    }
+
+    /// 锻造台窗口点击（0 模板、1 基础、2 附加、3 产物、4..39 玩家背包）。
+    fn handle_smithing_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(player) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut sessions = self
+            .smithing_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(session) = sessions.get_mut(uuid) else {
+            return Vec::new();
+        };
+        match slot {
+            0..=2 => {
+                let target = match slot {
+                    0 => &mut session.template,
+                    1 => &mut session.base,
+                    _ => &mut session.addition,
+                };
+                apply_furnace_slot_click(target, &mut player.inventory.cursor, button == 1);
+            }
+            3 => {
+                if let Some(result) =
+                    smithing::smith(&session.template, &session.base, &session.addition)
+                {
+                    let cursor = &mut player.inventory.cursor;
+                    let cursor_fits = cursor.is_empty()
+                        || (cursor.item == result.item
+                            && cursor.name == result.name
+                            && cursor.lore == result.lore
+                            && cursor.enchantments == result.enchantments
+                            && cursor.custom_model_data == result.custom_model_data
+                            && cursor.damage == result.damage
+                            && cursor.potion == result.potion
+                            && cursor.count < crate::player::MAX_STACK);
+                    if cursor_fits {
+                        if cursor.is_empty() {
+                            *cursor = result;
+                        } else {
+                            cursor.count += 1;
+                        }
+                        for input in [
+                            &mut session.template,
+                            &mut session.base,
+                            &mut session.addition,
+                        ] {
+                            input.count -= 1;
+                            if input.count <= 0 {
+                                *input = ItemStack::empty();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let inv_index = match slot {
+                    4..=30 => Some((slot - 4) as usize + 9),
+                    31..=39 => Some((slot - 31) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let creative = player.game_mode.is_creative();
+                    let menu_slot = inventory_to_menu_slot(index);
+                    let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+                }
+            }
+        }
+        let content_frame = smithing::smithing_content_frame(session, &player.inventory);
+        let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
+        drop(sessions);
+        drop(players);
+        vec![
+            content_frame,
+            (PACKET_SET_CURSOR_ITEM, cursor_frame),
+        ]
     }
 
     /// 砂轮窗口点击（0/1 输入、2 产物、3..38 玩家背包）。
@@ -5905,6 +6027,23 @@ impl PlayWorld {
                 let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.item, session.lapis] {
+                        if !stack.is_empty() {
+                            let _ = player.inventory.add_stack(stack);
+                        }
+                    }
+                }
+            }
+        }
+        if window_id == SMITHING_WINDOW_ID {
+            let session = self
+                .smithing_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+            if let Some(session) = session {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(player) = players.get_mut(uuid) {
+                    for stack in [session.template, session.base, session.addition] {
                         if !stack.is_empty() {
                             let _ = player.inventory.add_stack(stack);
                         }
@@ -8895,6 +9034,78 @@ message = "正在跳转"
         world.handle_inbound_for(&alice, &move_player(120.0, 64.0, -50.0, true));
         world.on_tick_for(&alice, 10);
         assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
+    }
+
+    #[test]
+    fn smithing_table_upgrades_diamond_gear_to_netherite() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(626);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let table_item = registry.item_id("minecraft:smithing_table").unwrap();
+        let table_state =
+            u32::try_from(registry.item(table_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, table_state);
+        let template = registry
+            .item_id("minecraft:netherite_upgrade_smithing_template")
+            .unwrap();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let ingot = registry.item_id("minecraft:netherite_ingot").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(template, 1);
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 0, 0));
+
+        let mut base = ItemStack::new(sword, 1);
+        base.damage = Some(17);
+        base.enchantments.push(qexed_plugin_api::ItemEnchantment {
+            id: "sharpness".to_string(),
+            level: 3,
+        });
+        {
+            world
+                .players
+                .lock()
+                .unwrap()
+                .get_mut(&alice)
+                .unwrap()
+                .inventory
+                .cursor = base.clone();
+        }
+        world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 1, 0));
+        {
+            world
+                .players
+                .lock()
+                .unwrap()
+                .get_mut(&alice)
+                .unwrap()
+                .inventory
+                .cursor = ItemStack::new(ingot, 1);
+        }
+        world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 2, 0));
+        let taken = world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 3, 0));
+        assert!(!taken.is_empty());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot.inventory.cursor.item,
+            registry.item_id("minecraft:netherite_sword").unwrap()
+        );
+        assert_eq!(snapshot.inventory.cursor.damage, Some(17));
+        assert_eq!(
+            snapshot.inventory.cursor.enchantments,
+            base.enchantments
+        );
+        let mut close = Vec::new();
+        write_varint(&mut close, SMITHING_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.smithing_sessions.lock().unwrap().get(&alice).is_none());
     }
 
     #[test]
