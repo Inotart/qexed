@@ -1,0 +1,1090 @@
+//! PlayWorld 宿主行为单元测试分片 a（从原 `tests_host` 原样迁移）。
+
+use super::*;
+use crate::codec::{PACKET_OPEN_SCREEN, write_varint};
+use crate::menus::MenuActionKind;
+use crate::registry::AIR_STATE_ID;
+use std::sync::Mutex as StdMutex;
+use super::tests_common::*;
+
+    #[test]
+    fn menu_open_click_actions_and_close() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            match event {
+                ExternalEvent::Command { command, .. } => {
+                    vec![ExternalAction::SystemMessage(format!("cmd:{command}"))]
+                }
+                _ => Vec::new(),
+            }
+        });
+        let world = test_world(menu_config());
+        let alice = Uuid::from_u128(301);
+        world.spawn_frames_for(&alice, "Alice");
+
+        // OpenMenu 命中配置：open_screen + container_set_content，无占位文本。
+        let open = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())],
+        );
+        assert_eq!(frame_count(&open, PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&open, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert!(system_texts(&open).is_empty());
+        assert_eq!(
+            world.active_menu.lock().unwrap().get(&alice).map(String::as_str),
+            Some("xiangqi_select")
+        );
+
+        // 点击槽位 10：清光标 + 重同步内容 + 执行命令 + 关闭窗口。
+        let click = world.handle_inbound_for(&alice, &container_click(2, 10, 0));
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_SLOT), 1);
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_CLOSE), 1);
+        assert!(system_texts(&click).contains(&"cmd:xiangqi bot".to_string()));
+        assert!(world.active_menu.lock().unwrap().get(&alice).is_none());
+
+        // OpenMenu kind 打开子菜单并保留 active_menu；Transfer 发 transfer 帧与消息。
+        let _ = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())],
+        );
+        let sub = world.handle_inbound_for(&alice, &container_click(2, 14, 0));
+        assert_eq!(frame_count(&sub, PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&sub, PACKET_CONTAINER_CLOSE), 0);
+        assert_eq!(
+            world.active_menu.lock().unwrap().get(&alice).map(String::as_str),
+            Some("sub_menu")
+        );
+        let transfer = world.handle_inbound_for(&alice, &container_click(2, 10, 0));
+        assert_eq!(frame_count(&transfer, PACKET_TRANSFER), 1);
+        assert!(system_texts(&transfer).contains(&"正在跳转".to_string()));
+
+        // 入站 ContainerClose 清 active_menu 并派发事件，不返回帧。
+        let _ = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::OpenMenu("xiangqi_select".into())],
+        );
+        let mut close_body = Vec::new();
+        write_varint(&mut close_body, 2);
+        let close = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close_body));
+        assert!(close.is_empty());
+        assert!(world.active_menu.lock().unwrap().get(&alice).is_none());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            ExternalEvent::ContainerClose { window_id: 2, .. }
+        )));
+        assert_eq!(menu_config().chests[0].items[0].action.kind, MenuActionKind::Command);
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn teleport_with_custom_dimension_switches_without_player_join() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let events = Arc::new(StdMutex::new(Vec::<ExternalEvent>::new()));
+        let recorded = events.clone();
+        external_bridge::install_test_handler(move |event| {
+            recorded.lock().unwrap().push(event.clone());
+            Vec::new()
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(302);
+        world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(events.lock().unwrap().len(), 1); // 仅 PlayerJoin
+
+        let frames = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::Teleport {
+                dimension: "qexed:xiangqi_lobby".into(),
+                x: 12.0,
+                y: 70.0,
+                z: 13.0,
+                yaw: Some(90.0),
+                pitch: Some(10.0),
+            }],
+        );
+        assert_eq!(frame_count(&frames, PACKET_RESPAWN), 1);
+        assert_eq!(world.dimension_of(&alice).as_deref(), Some("qexed:xiangqi_lobby"));
+        let snap = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snap.position, (12.0, 70.0, 13.0));
+        assert_eq!(snap.yaw, 90.0);
+        assert_eq!(snap.pitch, 10.0);
+        // 切维度不得重复触发 PlayerJoin。
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ExternalEvent::PlayerJoin { .. }))
+                .count(),
+            1
+        );
+        assert!(world.switch_dimension_for(&alice, "qexed:xiangqi_lobby").is_empty());
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn entity_upsert_move_remove_emit_dimension_frames() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::install_test_handler(|_| Vec::new());
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(303);
+        let bob = Uuid::from_u128(304);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+
+        let upsert = ExternalAction::EntityUpsert {
+            key: "npc_chess".into(),
+            dimension: OVERWORLD.into(),
+            entity_type: "minecraft:villager".into(),
+            x: 10.5,
+            y: 64.0,
+            z: 11.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            display_name: "棋手".into(),
+            main_hand_event: "main_click".into(),
+            off_hand_event: "off_click".into(),
+            attack_event: "attack_hit".into(),
+        };
+        let frames = world.apply_external_actions(&alice, vec![upsert.clone()]);
+        assert_eq!(frame_count(&frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&frames, PACKET_SET_ENTITY_DATA), 1);
+        let entity_id = frames
+            .iter()
+            .find(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .map(|(_, payload)| first_varint(payload))
+            .unwrap();
+        assert!((0x4000_0000..=0x7fff_ffff).contains(&entity_id));
+        let bob_tick = world.on_tick_for(&bob, 1);
+        assert_eq!(frame_count(&bob_tick, PACKET_ADD_ENTITY), 1);
+
+        // 幂等 upsert 不发帧。
+        assert!(world.apply_external_actions(&alice, vec![upsert.clone()]).is_empty());
+        // 重生/切维度补发当前维度实体。
+        let respawn_frames = world.spawn_frames_with(&alice, "Alice", false, false);
+        assert_eq!(frame_count(&respawn_frames, PACKET_ADD_ENTITY), 1);
+
+        let moved = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityMove {
+                key: "npc_chess".into(),
+                dimension: OVERWORLD.into(),
+                x: 20.5,
+                y: 65.0,
+                z: 21.5,
+                yaw: 90.0,
+                pitch: 0.0,
+            }],
+        );
+        assert_eq!(frame_count(&moved, PACKET_TELEPORT_ENTITY), 1);
+        assert_eq!(world.entities.lock().unwrap()["npc_chess"].x, 20.5);
+
+        let removed = world.apply_external_actions(
+            &alice,
+            vec![ExternalAction::EntityRemove {
+                key: "npc_chess".into(),
+            }],
+        );
+        assert_eq!(frame_count(&removed, PACKET_REMOVE_ENTITIES), 1);
+        assert!(world.entities.lock().unwrap().is_empty());
+        // 未知实体 remove 忽略。
+        assert!(world
+            .apply_external_actions(
+                &alice,
+                vec![ExternalAction::EntityRemove {
+                    key: "missing".into()
+                }]
+            )
+            .is_empty());
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn chest_container_window_moves_items_and_persists_to_block_entity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(605);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        let chest_item = registry.item_id("minecraft:chest").expect("chest item");
+        let chest_state = u32::try_from(registry.item(chest_item).unwrap().block_state_id)
+            .expect("chest block state");
+        world.set_block_in(OVERWORLD, 8, 64, 8, chest_state);
+        assert!(
+            world.block_entity(OVERWORLD, 8, 64, 8).is_some(),
+            "placing a chest block must create its block entity"
+        );
+        let mut chest = BlockEntity::chest(8, 64, 8, 27, None);
+        chest.set_items(&[ItemStack::new(diamond, 5)], registry);
+        let _ = world.set_block_entity(OVERWORLD, chest);
+
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, crate::codec::PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&opened, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&opened, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert!(world.active_container.lock().unwrap().contains_key(&alice));
+
+        // 容器格 0 -> 光标。
+        let click = world.handle_inbound_for(&alice, &container_click(CONTAINER_WINDOW_ID, 0, 0));
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(frame_count(&click, PACKET_SET_CURSOR_ITEM), 1);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.cursor.item, diamond);
+        assert_eq!(snapshot.inventory.cursor.count, 5);
+        assert!(
+            world
+                .block_entity(OVERWORLD, 8, 64, 8)
+                .unwrap()
+                .items(registry)[0]
+                .is_empty()
+        );
+
+        // 光标 -> 容器格 1。
+        let click = world.handle_inbound_for(&alice, &container_click(CONTAINER_WINDOW_ID, 1, 0));
+        assert_eq!(frame_count(&click, PACKET_CONTAINER_SET_CONTENT), 1);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.inventory.cursor.is_empty());
+        let stored = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        let items = stored.items(registry);
+        assert!(items[0].is_empty());
+        assert_eq!(items[1].item, diamond);
+        assert_eq!(items[1].count, 5);
+
+        // 关闭窗口解除绑定。
+        let mut close_body = Vec::new();
+        write_varint(&mut close_body, CONTAINER_WINDOW_ID);
+        let closed =
+            world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close_body));
+        assert!(closed.is_empty());
+        assert!(!world.active_container.lock().unwrap().contains_key(&alice));
+
+        // 破坏箱子方块同时移除方块实体。
+        let air = u32::from(AIR_STATE_ID);
+        assert!(world.set_block_in(OVERWORLD, 8, 64, 8, air).is_some());
+        assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_none());
+    }
+
+    #[test]
+    fn hopper_feeds_brewing_stand_and_pulls_finished_potion() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(628);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let potion = registry.item_id("minecraft:potion").unwrap();
+        let wart = registry.item_id("minecraft:nether_wart").unwrap();
+        let blaze = registry.item_id("minecraft:blaze_powder").unwrap();
+        let mut water = ItemStack::new(potion, 1);
+        water.potion = Some("water".to_string());
+
+        let mut upper = BlockEntity::for_block_state(
+            8,
+            64,
+            8,
+            "minecraft:hopper[facing=down,enabled=true]",
+        )
+        .expect("hopper");
+        upper.set_items(
+            &[
+                water,
+                ItemStack::new(wart, 1),
+                ItemStack::new(blaze, 1),
+            ],
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, upper);
+        let mut brewing = BlockEntity::brewing(8, 63, 8);
+        brewing.set_brewing_state(&BrewingState::default(), registry);
+        let _ = world.set_block_entity(OVERWORLD, brewing);
+
+        for tick in 1..=18 {
+            world.on_tick_for(&alice, tick);
+        }
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .brewing_state(registry);
+        assert_eq!(state.bottles[0].potion.as_deref(), Some("water"));
+        assert_eq!(state.ingredient.item, wart);
+        // tick 18 开始时酿造已消耗烈焰粉启动，燃料转换为 20 次使用额度。
+        assert_eq!(state.fuel_power, brewing::FUEL_PER_POWDER);
+
+        let mut brewing = world.block_entity(OVERWORLD, 8, 63, 8).unwrap();
+        let mut state = brewing.brewing_state(registry);
+        state.brew_time = brewing::BREW_TIME_TICKS - 1;
+        brewing.set_brewing_state(&state, registry);
+        let _ = world.set_block_entity(OVERWORLD, brewing);
+        world.on_tick_for(&alice, 19);
+        let lower = BlockEntity::for_block_state(
+            8,
+            62,
+            8,
+            "minecraft:hopper[facing=down,enabled=true]",
+        )
+        .expect("hopper below");
+        let _ = world.set_block_entity(OVERWORLD, lower);
+        world.on_tick_for(&alice, 20);
+        let lower_items = world
+            .block_entity(OVERWORLD, 8, 62, 8)
+            .unwrap()
+            .items(registry);
+        assert!(
+            lower_items
+                .iter()
+                .any(|stack| stack.item == potion && stack.potion.as_deref() == Some("awkward"))
+        );
+    }
+
+    #[test]
+    fn hopper_feeds_furnace_and_pulls_output() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(610);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let coal = registry.item_id("minecraft:coal").unwrap();
+        let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+
+        let mut hopper = BlockEntity::for_block_state(
+            8,
+            64,
+            8,
+            "minecraft:hopper[facing=down,enabled=true]",
+        )
+        .expect("hopper");
+        hopper.set_items(
+            &[ItemStack::new(raw_iron, 1), ItemStack::new(coal, 1)],
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, hopper);
+        let _ = world.set_block_entity(OVERWORLD, BlockEntity::furnace(8, 63, 8, None));
+
+        // tick 1：漏斗把粗铁推入熔炉输入槽；tick 9：把煤炭推入燃料槽。
+        world.on_tick_for(&alice, 1);
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.input.item, raw_iron);
+        assert_eq!(state.input.count, 1);
+        for tick in 2..=9 {
+            world.on_tick_for(&alice, tick);
+        }
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.fuel.item, coal);
+        assert_eq!(state.fuel.count, 1);
+        let hopper_items = world
+            .block_entity(OVERWORLD, 8, 64, 8)
+            .unwrap()
+            .items(registry);
+        assert!(hopper_items.iter().all(ItemStack::is_empty));
+
+        // 熔炼完成后产物在熔炉输出槽；下方再放一个漏斗抽取产物。
+        for tick in 10..=230 {
+            world.on_tick_for(&alice, tick);
+        }
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.output.item, iron_ingot);
+        assert_eq!(state.output.count, 1);
+
+        let _ = world.set_block_entity(
+            OVERWORLD,
+            BlockEntity::for_block_state(8, 62, 8, "minecraft:hopper[facing=down,enabled=true]")
+                .expect("hopper below furnace"),
+        );
+        world.on_tick_for(&alice, 231);
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert!(state.output.is_empty());
+        let lower_hopper = world
+            .block_entity(OVERWORLD, 8, 62, 8)
+            .unwrap()
+            .items(registry);
+        assert!(
+            lower_hopper
+                .iter()
+                .any(|stack| stack.item == iron_ingot && stack.count == 1)
+        );
+    }
+
+    #[test]
+    fn enchanting_table_menu_enchants_and_charges_levels_and_lapis() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(617);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let lapis = registry.item_id("minecraft:lapis_lazuli").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.xp_level = 10;
+            session.xp_total = 0;
+            session.xp_progress = 0.0;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(sword, 1);
+        }
+
+        let opened = world.open_enchanting_table_for(&alice, OVERWORLD, 8, 63, 8);
+        assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(lapis, 3);
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 1, 0));
+
+        let mut body = Vec::new();
+        write_varint(&mut body, ENCHANTING_WINDOW_ID);
+        write_varint(&mut body, 0);
+        let reply = world.handle_inbound_for(
+            &alice,
+            &inbound(SERVERBOUND_CONTAINER_BUTTON_CLICK, &body),
+        );
+        assert!(reply.iter().any(|(name, _)| *name == PACKET_SET_EXPERIENCE));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.xp_level, 5);
+        {
+            let sessions = world.enchanting_sessions.lock().unwrap();
+            let session = sessions.get(&alice).unwrap();
+            assert!(!session.item.enchantments.is_empty());
+            assert_eq!(session.lapis.count, 2);
+        }
+
+        let mut expensive = Vec::new();
+        write_varint(&mut expensive, ENCHANTING_WINDOW_ID);
+        write_varint(&mut expensive, 2);
+        let refused = world.handle_inbound_for(
+            &alice,
+            &inbound(SERVERBOUND_CONTAINER_BUTTON_CLICK, &expensive),
+        );
+        assert!(refused.is_empty());
+
+        let mut close = Vec::new();
+        write_varint(&mut close, ENCHANTING_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.enchanting_sessions.lock().unwrap().get(&alice).is_none());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(
+            snapshot
+                .inventory
+                .slots
+                .iter()
+                .any(|s| s.item == sword && !s.enchantments.is_empty())
+        );
+        assert!(snapshot.inventory.slots.iter().any(|s| s.item == lapis && s.count == 2));
+    }
+
+    #[test]
+    fn brewing_menu_ticks_and_potion_consumption_applies_effect() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(618);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let potion_item = registry.item_id("minecraft:potion").unwrap();
+        let nether_wart = registry.item_id("minecraft:nether_wart").unwrap();
+        let blaze_powder = registry.item_id("minecraft:blaze_powder").unwrap();
+
+        let mut entity = BlockEntity::brewing(8, 63, 8);
+        entity.set_brewing_state(&BrewingState::default(), registry);
+        world.set_block_entity(OVERWORLD, entity);
+        let opened = world.open_brewing_for(&alice, OVERWORLD, 8, 63, 8);
+        assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
+
+        let mut water = ItemStack::new(potion_item, 1);
+        water.potion = Some("water".to_string());
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = water;
+        world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(nether_wart, 1);
+        world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 3, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(blaze_powder, 1);
+        world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 4, 0));
+
+        let mut state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .brewing_state(registry);
+        assert_eq!(state.bottles[0].potion.as_deref(), Some("water"));
+        state.brew_time = brewing::BREW_TIME_TICKS - 1;
+        let mut entity = BlockEntity::brewing(8, 63, 8);
+        entity.set_brewing_state(&state, registry);
+        world.set_block_entity(OVERWORLD, entity);
+        world.tick_brewing_for(1);
+        let after = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .brewing_state(registry);
+        assert_eq!(after.bottles[0].potion.as_deref(), Some("awkward"));
+        assert_eq!(after.fuel_power, brewing::FUEL_PER_POWDER - 1);
+        assert!(after.fuel.is_empty());
+        assert!(after.ingredient.is_empty());
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.food = crate::player::MAX_FOOD;
+            let mut swiftness = ItemStack::new(potion_item, 1);
+            swiftness.potion = Some("swiftness".to_string());
+            session.inventory.slots[0] = swiftness;
+            session.inventory.selected = 0;
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 0));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.inventory.slots[0].is_empty());
+        let speed_id = effects::effect_id("speed").unwrap();
+        assert!(
+            world
+                .effect_snapshot(&alice)
+                .iter()
+                .any(|effect| effect.effect_id == speed_id)
+        );
+    }
+
+    #[test]
+    fn worldborder_command_updates_state_broadcasts_and_damages_outside() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(620);
+        let bob = Uuid::from_u128(621);
+        let op = Uuid::from_u128(622);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+
+        let denied = world.execute_command_for(&alice, "worldborder set 10");
+        assert!(system_texts(&denied).join("\n").contains("权限"));
+
+        let updated = world.execute_command_for(&op, "worldborder set 10");
+        assert_eq!(
+            frame_count(&updated, crate::codec::PACKET_INITIALIZE_BORDER),
+            1
+        );
+        assert!(system_texts(&updated).join("\n").contains("边界大小已设为"));
+        assert_eq!(world.world_border_snapshot().size, 10.0);
+        let bobs = world.on_tick_for(&bob, 1);
+        assert_eq!(
+            frame_count(&bobs, crate::codec::PACKET_INITIALIZE_BORDER),
+            1
+        );
+
+        let centered = world.execute_command_for(&op, "worldborder center 100 -50");
+        assert_eq!(
+            frame_count(&centered, crate::codec::PACKET_INITIALIZE_BORDER),
+            1
+        );
+        assert_eq!(world.world_border_snapshot().center_x, 100.0);
+        assert_eq!(world.world_border_snapshot().center_z, -50.0);
+
+        let damage = world.execute_command_for(&op, "worldborder damage 0.2 5");
+        assert!(system_texts(&damage).join("\n").contains("世界边界伤害"));
+        let query = world.execute_command_for(&op, "worldborder get");
+        let text = system_texts(&query).join("\n");
+        assert!(text.contains("中心 (100.0, -50.0)"));
+        assert!(text.contains("大小 10.0"));
+        let warning = world.execute_command_for(&op, "worldborder warning 8 12");
+        assert!(system_texts(&warning).join("\n").contains("8 格 / 12 秒"));
+        assert_eq!(world.world_border_snapshot().warning_blocks, 8);
+        assert_eq!(world.world_border_snapshot().warning_time, 12);
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 20.0;
+            session.survival.food = 20;
+        }
+        world.handle_inbound_for(&alice, &move_player(120.0, 64.0, -50.0, true));
+        world.on_tick_for(&alice, 10);
+        assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
+    }
+
+    #[test]
+    fn smithing_table_upgrades_diamond_gear_to_netherite() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(626);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let table_item = registry.item_id("minecraft:smithing_table").unwrap();
+        let table_state =
+            u32::try_from(registry.item(table_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, table_state);
+        let template = registry
+            .item_id("minecraft:netherite_upgrade_smithing_template")
+            .unwrap();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let ingot = registry.item_id("minecraft:netherite_ingot").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(template, 1);
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 0, 0));
+
+        let mut base = ItemStack::new(sword, 1);
+        base.damage = Some(17);
+        base.enchantments.push(qexed_plugin_api::ItemEnchantment {
+            id: "sharpness".to_string(),
+            level: 3,
+        });
+        {
+            world
+                .players
+                .lock()
+                .unwrap()
+                .get_mut(&alice)
+                .unwrap()
+                .inventory
+                .cursor = base.clone();
+        }
+        world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 1, 0));
+        {
+            world
+                .players
+                .lock()
+                .unwrap()
+                .get_mut(&alice)
+                .unwrap()
+                .inventory
+                .cursor = ItemStack::new(ingot, 1);
+        }
+        world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 2, 0));
+        let taken = world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 3, 0));
+        assert!(!taken.is_empty());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot.inventory.cursor.item,
+            registry.item_id("minecraft:netherite_sword").unwrap()
+        );
+        assert_eq!(snapshot.inventory.cursor.damage, Some(17));
+        assert_eq!(
+            snapshot.inventory.cursor.enchantments,
+            base.enchantments
+        );
+        let mut close = Vec::new();
+        write_varint(&mut close, SMITHING_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.smithing_sessions.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn grindstone_removes_enchants_and_grants_survival_xp() {
+        use qexed_plugin_api::ItemEnchantment;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(625);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let grindstone_item = registry.item_id("minecraft:grindstone").unwrap();
+        let grindstone_state =
+            u32::try_from(registry.item(grindstone_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, grindstone_state);
+
+        let mut enchanted = ItemStack::new(sword, 1);
+        enchanted.enchantments = vec![
+            ItemEnchantment {
+                id: "sharpness".to_string(),
+                level: 3,
+            },
+            ItemEnchantment {
+                id: "unbreaking".to_string(),
+                level: 2,
+            },
+        ];
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = enchanted;
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        world.handle_inbound_for(&alice, &container_click(GRINDSTONE_WINDOW_ID, 0, 0));
+        let taken = world.handle_inbound_for(&alice, &container_click(GRINDSTONE_WINDOW_ID, 2, 0));
+        assert!(taken.iter().any(|(name, _)| *name == PACKET_SET_EXPERIENCE));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.cursor.item, sword);
+        assert!(snapshot.inventory.cursor.enchantments.is_empty());
+        assert_eq!(snapshot.xp_total, 5);
+
+        let mut close = Vec::new();
+        write_varint(&mut close, GRINDSTONE_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn player_visibility_and_pvp_respect_gamerule_and_weapon_damage() {
+        use qexed_plugin_api::ItemEnchantment;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(637);
+        let bob = Uuid::from_u128(638);
+        let op = Uuid::from_u128(639);
+        let alice_join = world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(frame_count(&alice_join, PACKET_ADD_ENTITY), 0);
+        let bob_join = world.spawn_frames_for(&bob, "Bob");
+        assert_eq!(frame_count(&bob_join, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&bob_join, PACKET_PLAYER_INFO_UPDATE), 1);
+        let alice_view = world.on_tick_for(&alice, 1);
+        assert_eq!(frame_count(&alice_view, PACKET_ADD_ENTITY), 1);
+
+        let bob_id = world.player_entity_id(&bob);
+        let sword = Registry::get().item_id("minecraft:diamond_sword").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            let mut stack = ItemStack::new(sword, 1);
+            stack.enchantments.push(ItemEnchantment {
+                id: "sharpness".to_string(),
+                level: 2,
+            });
+            session.inventory.slots[0] = stack;
+            session.inventory.selected = 0;
+            players.get_mut(&bob).unwrap().game_mode = GameMode::Survival;
+            let _ = world.set_operator_for(Some(op), "Operator", true);
+        }
+        let mut attack = Vec::new();
+        write_varint(&mut attack, bob_id);
+        let hit = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &attack));
+        assert_eq!(frame_count(&hit, PACKET_CONTAINER_SET_CONTENT), 1);
+        let bob_view = world.on_tick_for(&bob, 2);
+        assert_eq!(frame_count(&bob_view, PACKET_SET_HEALTH), 1);
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 9.5);
+        assert!(!world.session_snapshot(&bob).unwrap().survival.dead);
+
+        world.execute_command_for(&op, "gamerule pvp false");
+        let blocked = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &attack));
+        assert_eq!(frame_count(&blocked, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 9.5);
+        let bob_tick3 = world.on_tick_for(&bob, 3);
+        assert_eq!(
+            frame_count(&bob_tick3, PACKET_SET_HEALTH),
+            0,
+            "frames: {:?}",
+            bob_tick3.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+        );
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 9.5);
+
+        world.on_exit(&bob);
+        let alice_after = world.on_tick_for(&alice, 2);
+        assert_eq!(frame_count(&alice_after, PACKET_REMOVE_ENTITIES), 1);
+        assert_eq!(frame_count(&alice_after, PACKET_PLAYER_INFO_REMOVE), 1);
+    }
+
+    #[test]
+    fn death_broadcasts_death_screen_and_system_message() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(636);
+        world.spawn_frames_for(&alice, "Alice");
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+        }
+        let reply = world.execute_command_for(&alice, "kill");
+        assert_eq!(frame_count(&reply, PACKET_PLAYER_COMBAT_KILL), 1);
+        assert_eq!(frame_count(&reply, PACKET_GAME_EVENT), 1);
+        assert!(system_texts(&reply).join("\n").contains("died"));
+    }
+
+    #[test]
+    fn beacon_pyramid_applies_primary_effect_and_consumes_payment() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(635);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let iron_block = registry.item_id("minecraft:iron_block").unwrap();
+        let iron_block_state =
+            u32::try_from(registry.item(iron_block).unwrap().block_state_id).unwrap();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                world.set_block_in(OVERWORLD, 8 + dx, 63, 8 + dz, iron_block_state);
+            }
+        }
+        let beacon_item = registry.item_id("minecraft:beacon").unwrap();
+        let beacon_state = u32::try_from(registry.item(beacon_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, beacon_state);
+        assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_some());
+        let ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(ingot, 2);
+            session.position = (8.5, 64.0, 8.5);
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        world.handle_inbound_for(&alice, &container_click(BEACON_WINDOW_ID, 0, 0));
+        let entity = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        let state = entity.beacon_state();
+        assert_eq!(state.levels, 1);
+        assert_eq!(entity.items(registry)[0].count, 2);
+
+        let mut body = Vec::new();
+        body.push(1);
+        write_varint(&mut body, 4);
+        body.push(0);
+        let applied = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_SET_BEACON, &body));
+        assert!(
+            applied
+                .iter()
+                .any(|(name, _)| *name == PACKET_UPDATE_MOB_EFFECT)
+        );
+        let entity = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        let state = entity.beacon_state();
+        assert_eq!(state.primary, Some(4));
+        assert_eq!(state.secondary, None);
+        assert_eq!(entity.items(registry)[0].count, 1);
+        let strength = effects::effect_id("strength").unwrap();
+        assert!(
+            world
+                .effect_snapshot(&alice)
+                .iter()
+                .any(|effect| effect.effect_id == strength)
+        );
+        let mut close = Vec::new();
+        write_varint(&mut close, BEACON_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.active_beacon.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn shift_click_moves_between_container_and_inventory() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(634);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let coal = registry.item_id("minecraft:coal").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory = Inventory::empty();
+            session.inventory.slots[9] = ItemStack::new(diamond, 5);
+            session.inventory.slots[10] = ItemStack::new(raw_iron, 3);
+            session.inventory.slots[11] = ItemStack::new(coal, 4);
+        }
+        let _ = world.open_ender_chest_for(&alice);
+        // 末影箱 size=27：菜单槽 27 = 玩家背包索引 9。
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(ENDER_CHEST_WINDOW_ID, 27, 0, 1),
+        );
+        {
+            let snapshot = world.session_snapshot(&alice).unwrap();
+            assert_eq!(snapshot.ender_chest[0].item, diamond);
+            assert_eq!(snapshot.ender_chest[0].count, 5);
+            assert!(snapshot.inventory.slots[9].is_empty());
+        }
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(ENDER_CHEST_WINDOW_ID, 0, 0, 1),
+        );
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.ender_chest.iter().all(ItemStack::is_empty));
+        assert!(
+            snapshot
+                .inventory
+                .slots
+                .iter()
+                .any(|stack| stack.item == diamond && stack.count == 5)
+        );
+
+        let _ = world.set_block_entity(OVERWORLD, BlockEntity::furnace(8, 63, 8, None));
+        let _ = world.open_furnace_for(&alice, OVERWORLD, 8, 63, 8);
+        // 熔炉 size=3：菜单槽 3 = 玩家背包索引 9；4 = 10；5 = 11。
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(FURNACE_WINDOW_ID, 4, 0, 1),
+        );
+        world.handle_inbound_for(
+            &alice,
+            &container_click_with_input(FURNACE_WINDOW_ID, 5, 0, 1),
+        );
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert_eq!(state.input.item, raw_iron);
+        assert_eq!(state.input.count, 3);
+        assert_eq!(state.fuel.item, coal);
+        assert_eq!(state.fuel.count, 4);
+    }
+
+    #[test]
+    fn ender_chest_stores_items_per_player_and_persists() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(632);
+        let bob = Uuid::from_u128(633);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let registry = Registry::get();
+        let ender_item = registry.item_id("minecraft:ender_chest").unwrap();
+        let ender_state = u32::try_from(registry.item(ender_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, ender_state);
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(diamond, 5);
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        assert_eq!(frame_count(&opened, PACKET_CONTAINER_SET_CONTENT), 1);
+        let placed = world.handle_inbound_for(&alice, &container_click(ENDER_CHEST_WINDOW_ID, 0, 0));
+        assert_eq!(frame_count(&placed, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().ender_chest[0].item,
+            diamond
+        );
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().ender_chest[0].count,
+            5
+        );
+        assert!(world.session_snapshot(&bob).unwrap().ender_chest.iter().all(ItemStack::is_empty));
+
+        let mut close = Vec::new();
+        write_varint(&mut close, ENDER_CHEST_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(!world.active_ender_chest.lock().unwrap().contains(&alice));
+
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        let tag = crate::player::player_data_to_nbt(&snapshot, registry);
+        let mut restored = PlayerSession::new("Alice", registry);
+        assert!(crate::player::apply_player_data(&tag, registry, &mut restored));
+        assert_eq!(restored.ender_chest[0].item, diamond);
+        assert_eq!(restored.ender_chest[0].count, 5);
+    }
+
+    #[test]
+    fn bed_use_at_night_skips_to_next_day() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(631);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let bed_item = registry.item_id("minecraft:red_bed").unwrap();
+        let bed_state = u32::try_from(registry.item(bed_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, bed_state);
+        world.world_time.store(18_000, Ordering::Relaxed);
+        let used = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&used, PACKET_SET_TIME), 1);
+        assert_eq!(world.world_time.load(Ordering::Relaxed), 24_000);
+        assert!(system_texts(&used).join("\n").contains("已跳过夜晚"));
+
+        world.world_time.store(6_000, Ordering::Relaxed);
+        let day_used = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 2));
+        assert_eq!(frame_count(&day_used, PACKET_SET_TIME), 0);
+        assert_eq!(world.world_time.load(Ordering::Relaxed), 6_000);
+    }
+
+    #[test]
+    fn bed_use_sets_respawn_point_and_respawns_there() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(623);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let bed_item = registry.item_id("minecraft:red_bed").unwrap();
+        let bed_state = u32::try_from(registry.item(bed_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, bed_state);
+
+        let used = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&used, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert!(system_texts(&used).join("\n").contains("重生点"));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot.spawn_point,
+            Some((OVERWORLD.to_string(), 8, 64, 8))
+        );
+        let tag = crate::player::player_data_to_nbt(&snapshot, registry);
+        let mut restored = PlayerSession::new("Alice", registry);
+        assert!(crate::player::apply_player_data(&tag, registry, &mut restored));
+        assert_eq!(restored.spawn_point, snapshot.spawn_point);
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.health = 0.0;
+            session.survival.dead = true;
+        }
+        let respawn = world.respawn_for(&alice);
+        assert_eq!(frame_count(&respawn, PACKET_RESPAWN), 1);
+        let after = world.session_snapshot(&alice).unwrap();
+        assert_eq!(after.dimension, OVERWORLD);
+        assert_eq!((after.position.0, after.position.1, after.position.2), (8.5, 65.0, 8.5));
+
+        let op = Uuid::from_u128(624);
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+        let denied = world.execute_command_for(&alice, "spawnpoint 4 70 6");
+        assert!(system_texts(&denied).join("\n").contains("权限"));
+        let set = world.execute_command_for(&op, "spawnpoint 4 70 6");
+        assert!(system_texts(&set).join("\n").contains("(4, 70, 6)"));
+        assert_eq!(
+            world.session_snapshot(&op).unwrap().spawn_point,
+            Some((OVERWORLD.to_string(), 4, 70, 6))
+        );
+    }
+

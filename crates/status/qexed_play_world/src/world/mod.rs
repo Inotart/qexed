@@ -656,7 +656,15 @@ mod external_meta;
 mod external_commands;
 
 #[cfg(test)]
-mod tests_host;
+mod tests_common;
+#[cfg(test)]
+mod tests_host_a;
+#[cfg(test)]
+mod tests_host_b;
+#[cfg(test)]
+mod tests_host_c;
+#[cfg(test)]
+mod tests_host_d;
 #[cfg(test)]
 mod tests_save_dir;
 /// 破坏方块的锁内结果：事件收集与掉落查询留待释放 `players` 锁后派发/结算。
