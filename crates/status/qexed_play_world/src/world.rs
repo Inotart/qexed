@@ -86,6 +86,7 @@ use crate::fluid;
 use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
 use crate::grindstone::{self, GRINDSTONE_WINDOW_ID, GrindstoneSession};
 use crate::smithing::{self, SMITHING_WINDOW_ID, SmithingSession};
+use crate::spawning;
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
 use crate::player::{
@@ -431,6 +432,8 @@ pub struct PlayWorld {
     player_entity_ids: Mutex<HashMap<Uuid, i32>>,
     /// Folia 式区域 tick 槽位：每玩家独占一个槽位，保证全部区域桶被覆盖。
     player_tick_slots: Mutex<HashMap<Uuid, usize>>,
+    /// 主世界自然生成生物（按区域桶分摊生成与上限）。
+    natural_mobs: spawning::NaturalMobStore,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -711,6 +714,7 @@ impl PlayWorld {
             entities: Mutex::new(HashMap::new()),
             player_entity_ids: Mutex::new(HashMap::new()),
         player_tick_slots: Mutex::new(HashMap::new()),
+        natural_mobs: spawning::NaturalMobStore::new(),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -1131,6 +1135,105 @@ impl PlayWorld {
             }
         }
         self.broadcast_except(actor, &broadcast);
+        frames
+    }
+
+    /// 每 `SPAWN_INTERVAL_TICKS` 在主世界按区域桶尝试自然生成生物，向同维度玩家广播 `add_entity`。
+    pub fn tick_natural_spawns_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if !tick.is_multiple_of(spawning::SPAWN_INTERVAL_TICKS)
+            || tick == 0
+            || self.natural_mobs.last_spawn_tick() == tick
+        {
+            return Vec::new();
+        }
+        self.natural_mobs.set_last_spawn_tick(tick);
+        let (rules, raining) = {
+            let rules = self.rules_snapshot();
+            let weather = self
+                .weather
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (rules, spawning::is_raining(weather.kind))
+        };
+        let chunks = self.all_chunk_entries();
+        let mut frames = ReplyFrames::new();
+        for bucket in 0..TICK_BUCKETS {
+            if self.natural_mobs.count_in_bucket(bucket) >= spawning::MAX_MOBS_PER_BUCKET {
+                continue;
+            }
+            let bucket_chunks: Vec<(i32, i32, Arc<ChunkData>)> = chunks
+                .iter()
+                .filter(|(dim, cx, cz, _)| {
+                    dim == OVERWORLD && region_tick_bucket(dim, *cx, *cz) == bucket
+                })
+                .map(|(_, cx, cz, arc)| (*cx, *cz, arc.clone()))
+                .collect();
+            if bucket_chunks.is_empty() {
+                continue;
+            }
+            let hostile_roll = spawning::roll(tick, self.seed, bucket, 11) % 100;
+            let hostile = hostile_roll < 45;
+            if !spawning::spawn_allowed(hostile, tick, raining, &rules) {
+                continue;
+            }
+            let pick = spawning::roll(tick, self.seed, bucket, 23) % bucket_chunks.len() as u64;
+            let (cx, cz, _) = &bucket_chunks[pick as usize];
+            let x = (*cx * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 31) % 12) as i32) as f64 + 0.5;
+            let z = (*cz * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 47) % 12) as i32) as f64 + 0.5;
+            let bx = x.floor() as i32;
+            let bz = z.floor() as i32;
+            let start_y = self.spawn_y_in(OVERWORLD, bx, bz);
+            let mut placed = None;
+            for y in (start_y..(start_y + 12).min(crate::codec::MIN_Y + crate::codec::CHUNK_HEIGHT - 3))
+                .rev()
+            {
+                let support = self.get_block_in(OVERWORLD, bx, y - 1, bz);
+                let above = self.get_block_in(OVERWORLD, bx, y, bz);
+                let head = self.get_block_in(OVERWORLD, bx, y + 1, bz);
+                let name = |id: Option<u32>| id.and_then(|v| self.registry.block_state_name(v));
+                if spawning::is_spawn_position_valid(
+                    self.registry,
+                    name(support),
+                    name(above),
+                    name(head),
+                    hostile,
+                ) {
+                    placed = Some(y);
+                    break;
+                }
+            }
+            let Some(y) = placed else {
+                continue;
+            };
+            if !self.player_can_place(OVERWORLD, bx, y, bz) {
+                continue;
+            }
+            let Some((entity_type, hostile, max_health)) =
+                spawning::pick_mob_kind(tick, self.seed, bucket, hostile)
+            else {
+                continue;
+            };
+            let entity_id = self.natural_mobs.allocate_id();
+            let yaw = (spawning::roll(tick, self.seed, bucket, 59) % 360) as f32;
+            let mob = spawning::NaturalMob {
+                entity_id,
+                uuid: spawning::NaturalMobStore::stable_uuid(entity_id),
+                dimension: OVERWORLD.to_string(),
+                entity_type,
+                hostile,
+                x,
+                y: y as f64,
+                z,
+                yaw,
+                pitch: 0.0,
+                health: max_health,
+                max_health,
+                bucket,
+            };
+            let spawn_frames = mob.spawn_frames();
+            self.natural_mobs.insert(mob);
+            self.broadcast_global_frames(actor, &spawn_frames, &mut frames);
+        }
         frames
     }
 
@@ -4372,6 +4475,13 @@ impl PlayWorld {
                 entity_custom_name_payload(record.entity_id, &record.display_name),
             ));
         }
+        let natural = self.natural_mobs.snapshot_all();
+        for mob in natural
+            .into_iter()
+            .filter(|mob| mob.dimension == dimension)
+        {
+            frames.extend(mob.spawn_frames());
+        }
         frames
     }
 
@@ -4723,6 +4833,7 @@ impl PlayWorld {
         frames.extend(self.tick_world_border_for(tick));
         frames.extend(self.tick_weather_for(uuid, tick));
         frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets)));
+        frames.extend(self.tick_natural_spawns_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -8064,6 +8175,84 @@ impl PlayWorld {
                     frames.extend(self.apply_external_actions(uuid, actions));
                 }
             }
+        }
+        // 自然生成生物：计算武器伤害、同步血量或击杀并掉落战利品与经验。
+        let dimension = self.dimension_of(uuid);
+        let mob = dimension
+            .as_deref()
+            .and_then(|dim| self.natural_mobs.get(dim, entity_id));
+        if let Some(mob) = mob {
+            let attack = {
+                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                players
+                    .get(uuid)
+                    .map(|session| {
+                        durability::attack_damage(&session.inventory.selected_stack(), self.registry)
+                    })
+                    .unwrap_or(1.0)
+            };
+            let mut out = ReplyFrames::new();
+            if attack > 0.0 {
+                let remaining = (mob.health - attack).max(0.0);
+                if remaining <= 0.0 {
+                    self.natural_mobs.remove(&mob.dimension, entity_id);
+                    let remove = vec![(
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[entity_id]),
+                    )];
+                    self.broadcast_except_in(uuid, Some(&mob.dimension), &remove);
+                    out.extend(remove);
+                    if let Some((drop, xp)) = spawning::mob_drop(
+                        self.registry,
+                        mob.entity_type,
+                        self.world_tick.load(Ordering::Relaxed),
+                        self.seed,
+                    ) {
+                        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(session) = players.get_mut(uuid) {
+                            session.inventory.add_item(drop.item, drop.count);
+                            out.extend(Self::inventory_frames(&session.inventory));
+                            if xp > 0 {
+                                let total = xp_total_for_level_progress(
+                                    session.xp_level,
+                                    session.xp_progress,
+                                ) + xp;
+                                let (progress, level, total) = xp_state_for_total(total);
+                                session.xp_progress = progress;
+                                session.xp_level = level;
+                                session.xp_total = total;
+                                session.last_xp_sent = (progress, level, total);
+                                out.push((
+                                    PACKET_SET_EXPERIENCE,
+                                    set_experience_payload(progress, level, total),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    let mut updated = mob;
+                    updated.health = remaining;
+                    self.natural_mobs.insert(updated.clone());
+                    let health = vec![(
+                        PACKET_SET_ENTITY_DATA,
+                        entity_health_payload(entity_id, remaining),
+                    )];
+                    self.broadcast_except_in(uuid, Some(&updated.dimension), &health);
+                    out.extend(health);
+                }
+            }
+            {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(session) = players.get_mut(uuid)
+                    && durability::wear_selected_tool(self.registry, session)
+                {
+                    out.push((
+                        PACKET_CONTAINER_SET_CONTENT,
+                        container_set_content_payload(&session.inventory.slots),
+                    ));
+                }
+            }
+            return out;
         }
         frames.extend(self.handle_npc_interact_for(uuid, entity_id, "attack"));
         {
@@ -14253,6 +14442,67 @@ message = "正在跳转"
             }
         });
         assert_eq!(world.get_block_in(OVERWORLD, 8, 61, 8), Some(stone));
+    }
+
+    #[test]
+    fn natural_mobs_spawn_and_drop_loot_when_attacked() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(740);
+        world.spawn_frames_for(&alice, "Alice");
+        let grass = world
+            .registry
+            .block_state_id("minecraft:grass_block[snowy=false]")
+            .unwrap();
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                let sy = world.spawn_y_in(OVERWORLD, cx * 16 + 8, cz * 16 + 8);
+                for lx in 0..16 {
+                    for lz in 0..16 {
+                        world.set_block_in(
+                            OVERWORLD,
+                            cx * 16 + lx,
+                            sy - 1,
+                            cz * 16 + lz,
+                            grass,
+                        );
+                    }
+                }
+            }
+        }
+        let frames = world.tick_natural_spawns_for(&alice, spawning::SPAWN_INTERVAL_TICKS);
+        let add_frames: ReplyFrames = frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_ADD_ENTITY)
+            .cloned()
+            .collect();
+        assert!(!add_frames.is_empty(), "expected natural mob add_entity frames");
+        let mobs = world.natural_mobs.snapshot_all();
+        assert!(!mobs.is_empty());
+        let target = mobs[0].clone();
+        assert!(spawning::is_natural_mob(target.entity_type));
+        assert!(target.health > 0.0);
+
+        // 高伤害武器（钻石剑）一击击杀，掉落物入背包。
+        let sword = world.registry.item_id("minecraft:diamond_sword").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            let mut stack = ItemStack::new(sword, 1);
+            stack.damage = Some(0);
+            session.inventory.set(0, stack);
+            session.inventory.selected = 0;
+        }
+        let mut attack_body = Vec::new();
+        write_varint(&mut attack_body, target.entity_id);
+        let attack = inbound(SERVERBOUND_ATTACK, &attack_body);
+        let attack_frames = world.handle_inbound_for(&alice, &attack);
+        assert!(attack_frames
+            .iter()
+            .any(|(name, _)| *name == PACKET_REMOVE_ENTITIES));
+        assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
     }
 
     #[test]

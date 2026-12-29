@@ -40,6 +40,7 @@ pub mod registry;
 pub mod registry_docs;
 pub mod rules;
 pub mod smithing;
+pub mod spawning;
 pub mod tools;
 pub mod weather;
 pub mod world;
