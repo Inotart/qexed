@@ -152,6 +152,7 @@ impl ServerRules {
             "falldamage" => Self::set_bool_rule(value, &mut self.fall_damage),
             "dodaylightcycle" => Self::set_bool_rule(value, &mut self.do_daylight_cycle),
             "domobspawning" => Self::set_bool_rule(value, &mut self.do_mob_spawning),
+            "pvp" => Self::set_bool_rule(value, &mut self.pvp),
             "randomtickspeed" => match value {
                 crate::commands::RuleValue::Int(speed) => {
                     self.random_tick_speed = speed.clamp(0, 4096);
@@ -174,12 +175,13 @@ impl ServerRules {
     }
 
     /// 所有支持的布尔规则名（规范大小写，按字典序）。
-    pub const GAMERULES: [&'static str; 5] = [
+    pub const GAMERULES: [&'static str; 6] = [
         "doDaylightCycle",
         "doMobSpawning",
         "fallDamage",
         "keepInventory",
         "naturalRegeneration",
+        "pvp",
     ];
 }
 

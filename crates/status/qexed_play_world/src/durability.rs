@@ -199,6 +199,40 @@ fn material_speed(
     matches.then_some(base)
 }
 
+/// 玩家手持武器/工具的攻击伤害（原版剑基础伤害 + 锋利附魔加成）。
+pub fn attack_damage(stack: &ItemStack, registry: &Registry) -> f32 {
+    let Some(info) = registry.item(stack.item) else {
+        return 1.0;
+    };
+    let name = info.name.strip_prefix("minecraft:").unwrap_or(info.name);
+    let sword_bonus = if name.ends_with("_sword") {
+        if name.starts_with("wooden_") || name.starts_with("golden_") {
+            4.0
+        } else if name.starts_with("stone_") {
+            5.0
+        } else if name.starts_with("iron_") {
+            6.0
+        } else if name.starts_with("diamond_") {
+            7.0
+        } else if name.starts_with("netherite_") {
+            8.0
+        } else {
+            0.0
+        }
+    } else if name == "mace" {
+        5.0
+    } else {
+        0.0
+    };
+    let sharpness = stack
+        .enchantments
+        .iter()
+        .find(|enchantment| enchantment.id == "sharpness")
+        .map(|enchantment| 1.25 * enchantment.level.max(1) as f32)
+        .unwrap_or(0.0);
+    1.0 + sword_bonus + sharpness
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +272,14 @@ mod tests {
         });
         assert_eq!(dig_speed(r, &eff, "minecraft:stone"), Some(18.0));
         assert_eq!(dig_speed(r, &ItemStack::empty(), "minecraft:stone"), None);
+        assert_eq!(attack_damage(&ItemStack::empty(), r), 1.0);
+        let sword = ItemStack::new(r.item_id("minecraft:diamond_sword").unwrap(), 1);
+        assert_eq!(attack_damage(&sword, r), 8.0);
+        let mut sharp = sword.clone();
+        sharp.enchantments.push(qexed_plugin_api::ItemEnchantment {
+            id: "sharpness".to_string(),
+            level: 2,
+        });
+        assert_eq!(attack_damage(&sharp, r), 10.5);
     }
 }

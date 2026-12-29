@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -379,6 +379,9 @@ pub struct PlayWorld {
     active_menu: Mutex<HashMap<Uuid, String>>,
     hidden_players: Mutex<HashSet<Uuid>>,
     entities: Mutex<HashMap<String, EntityRecord>>,
+    /// 在线玩家稳定实体 ID（与受管实体 0x4000_0000+ 段隔离）。
+    player_entity_ids: Mutex<HashMap<Uuid, i32>>,
+    next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
     last_step: Mutex<HashMap<Uuid, Option<(String, i32, i32, i32)>>>,
@@ -642,6 +645,8 @@ impl PlayWorld {
             active_menu: Mutex::new(HashMap::new()),
             hidden_players: Mutex::new(HashSet::new()),
             entities: Mutex::new(HashMap::new()),
+            player_entity_ids: Mutex::new(HashMap::new()),
+            next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
             on_ground: Mutex::new(HashMap::new()),
@@ -3771,7 +3776,19 @@ impl PlayWorld {
         frames.extend(self.join_tail_frames(&snap, spawn_y));
         // 客户端 respawn 会清空实体表，因此入服/切维度/重生均补发当前维度已有实体。
         frames.extend(self.entity_spawn_frames_in(&snap.dimension));
-        if emit_join && external_bridge::has_sink()
+        if emit_join {
+            let other_ids: Vec<Uuid> = {
+                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                players.keys().copied().filter(|id| id != uuid).collect()
+            };
+            for other in other_ids {
+                frames.extend(self.player_spawn_entity_frames(&other));
+            }
+            let self_frames = self.player_spawn_entity_frames(uuid);
+            self.broadcast_except(uuid, &self_frames);
+        }
+        if emit_join
+            && external_bridge::has_sink()
             && let Some(player) = self.external_player(uuid) {
                 let actions = external_bridge::dispatch(ExternalEvent::PlayerJoin { player });
                 frames.extend(self.apply_external_actions(uuid, actions));
@@ -3779,7 +3796,68 @@ impl PlayWorld {
         frames
     }
 
-    /// 当前维度已有受管实体的 `add_entity` + `set_entity_data` 帧。
+    /// 受管实体 `add_entity` + `set_entity_data` 帧。
+    fn player_entity_id(&self, uuid: &Uuid) -> i32 {
+        let mut ids = self.player_entity_ids.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(id) = ids.get(uuid) {
+            return *id;
+        }
+        let id = self
+            .next_player_entity_id
+            .fetch_add(1, Ordering::Relaxed);
+        ids.insert(*uuid, id);
+        id
+    }
+
+    /// 单个玩家的 `add_entity` + 自定义名 + Tab 列表帧。
+    fn player_spawn_entity_frames(&self, uuid: &Uuid) -> ReplyFrames {
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get(uuid) else {
+            return Vec::new();
+        };
+        if self
+            .hidden_players
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(uuid)
+        {
+            return Vec::new();
+        }
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(uuid.as_bytes());
+        let name = if session.username.is_empty() {
+            "Player"
+        } else {
+            session.username.as_str()
+        };
+        let entity_id = self.player_entity_id(uuid);
+        vec![
+            (
+                PACKET_PLAYER_INFO_UPDATE,
+                player_info_latency_payload(&bytes, name, 0),
+            ),
+            (
+                PACKET_ADD_ENTITY,
+                add_entity_payload(
+                    entity_id,
+                    &bytes,
+                    161, // minecraft:player
+                    session.position.0,
+                    session.position.1,
+                    session.position.2,
+                    session.yaw,
+                    session.pitch,
+                    session.yaw,
+                ),
+            ),
+            (
+                PACKET_SET_ENTITY_DATA,
+                entity_custom_name_payload(entity_id, name),
+            ),
+        ]
+    }
+
+    /// 玩家当前维度已有受管实体的 `add_entity` + `set_entity_data` 帧。
     fn entity_spawn_frames_in(&self, dimension: &str) -> ReplyFrames {
         let entities = self
             .entities
@@ -4330,6 +4408,23 @@ impl PlayWorld {
         if let Ok(mut ground) = self.on_ground.lock() {
             ground.remove(uuid);
         }
+        let entity_id = self.player_entity_id(uuid);
+        if let Ok(mut ids) = self.player_entity_ids.lock() {
+            ids.remove(uuid);
+        }
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(uuid.as_bytes());
+        let leave_frames = vec![
+            (
+                PACKET_PLAYER_INFO_REMOVE,
+                player_info_remove_payload(&[bytes]),
+            ),
+            (
+                PACKET_REMOVE_ENTITIES,
+                remove_entities_payload(&[entity_id]),
+            ),
+        ];
+        self.broadcast_except(uuid, &leave_frames);
         if let Some(player) = v4_leave {
             let _ = external_bridge::dispatch(ExternalEvent::PlayerLeave { player });
         }
@@ -4558,7 +4653,7 @@ impl PlayWorld {
         ExternalPlayer {
             uuid: uuid.to_string(),
             username: session.username.clone(),
-            entity_id: (uuid.as_u128().wrapping_mul(0x9E37_79B9_7F4A_7C15) as i64) as i32,
+            entity_id: self.player_entity_id(uuid),
             dimension: session.dimension.clone(),
             language: "zh-CN".to_string(),
             game_mode: session.game_mode.as_u8() as i32,
@@ -7278,6 +7373,53 @@ impl PlayWorld {
             return Vec::new();
         };
         let mut frames = Vec::new();
+        // 玩家 vs 玩家：校验 /gamerule pvp、按武器计算伤害并同步目标血量/死亡。
+        let target_uuid = {
+            let ids = self.player_entity_ids.lock().unwrap_or_else(|e| e.into_inner());
+            ids.iter()
+                .find(|(id, entity)| **id != *uuid && **entity == entity_id)
+                .map(|(id, _)| *id)
+        };
+        if let Some(target_uuid) = target_uuid {
+            let (pvp, attack, attacker_dead) = {
+                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let pvp = self.rules_snapshot().pvp;
+                let attack = players
+                    .get(uuid)
+                    .map(|session| durability::attack_damage(&session.inventory.selected_stack(), self.registry))
+                    .unwrap_or(1.0);
+                (pvp, attack, players.get(uuid).is_some_and(|s| s.survival.dead))
+            };
+            if pvp && !attacker_dead {
+                let (target_frames, death_event) = {
+                    let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(session) = players.get_mut(&target_uuid) else {
+                        return Vec::new();
+                    };
+                    if !session.survival.dead {
+                        session.survival.damage(attack);
+                    }
+                    self.prepare_survival_sync(&target_uuid, session)
+                };
+                self.deliver_to_player(uuid, &target_uuid, &target_frames, &mut frames);
+                let mut others = target_frames.clone();
+                others.retain(|(name, _)| {
+                    *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
+                });
+                self.broadcast_except_in(uuid, None, &others);
+                self.apply_death_event(&target_uuid, death_event, &mut frames);
+            }
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get_mut(uuid)
+                && durability::wear_selected_tool(self.registry, session)
+            {
+                frames.push((
+                    PACKET_CONTAINER_SET_CONTENT,
+                    container_set_content_payload(&session.inventory.slots),
+                ));
+            }
+            return frames;
+        }
         if external_bridge::has_sink() {
             let record = {
                 let entities = self
@@ -10288,6 +10430,68 @@ message = "正在跳转"
     }
 
     #[test]
+    fn player_visibility_and_pvp_respect_gamerule_and_weapon_damage() {
+        use qexed_plugin_api::ItemEnchantment;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(637);
+        let bob = Uuid::from_u128(638);
+        let op = Uuid::from_u128(639);
+        let alice_join = world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(frame_count(&alice_join, PACKET_ADD_ENTITY), 0);
+        let bob_join = world.spawn_frames_for(&bob, "Bob");
+        assert_eq!(frame_count(&bob_join, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&bob_join, PACKET_PLAYER_INFO_UPDATE), 1);
+        let alice_view = world.on_tick_for(&alice, 1);
+        assert_eq!(frame_count(&alice_view, PACKET_ADD_ENTITY), 1);
+
+        let bob_id = world.player_entity_id(&bob);
+        let sword = Registry::get().item_id("minecraft:diamond_sword").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            let mut stack = ItemStack::new(sword, 1);
+            stack.enchantments.push(ItemEnchantment {
+                id: "sharpness".to_string(),
+                level: 2,
+            });
+            session.inventory.slots[0] = stack;
+            session.inventory.selected = 0;
+            players.get_mut(&bob).unwrap().game_mode = GameMode::Survival;
+            let _ = world.set_operator_for(Some(op), "Operator", true);
+        }
+        let mut attack = Vec::new();
+        write_varint(&mut attack, bob_id);
+        let hit = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &attack));
+        assert_eq!(frame_count(&hit, PACKET_CONTAINER_SET_CONTENT), 1);
+        let bob_view = world.on_tick_for(&bob, 2);
+        assert_eq!(frame_count(&bob_view, PACKET_SET_HEALTH), 1);
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 9.5);
+        assert!(!world.session_snapshot(&bob).unwrap().survival.dead);
+
+        world.execute_command_for(&op, "gamerule pvp false");
+        let blocked = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &attack));
+        assert_eq!(frame_count(&blocked, PACKET_CONTAINER_SET_CONTENT), 1);
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 9.5);
+        let bob_tick3 = world.on_tick_for(&bob, 3);
+        assert_eq!(
+            frame_count(&bob_tick3, PACKET_SET_HEALTH),
+            0,
+            "frames: {:?}",
+            bob_tick3.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+        );
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 9.5);
+
+        world.on_exit(&bob);
+        let alice_after = world.on_tick_for(&alice, 2);
+        assert_eq!(frame_count(&alice_after, PACKET_REMOVE_ENTITIES), 1);
+        assert_eq!(frame_count(&alice_after, PACKET_PLAYER_INFO_REMOVE), 1);
+    }
+
+    #[test]
     fn death_broadcasts_death_screen_and_system_message() {
         let _guard = TEST_LOCK.lock().unwrap();
         let world = test_world(Menus::default());
@@ -12685,7 +12889,13 @@ message = "正在跳转"
             .unwrap();
         assert_eq!(finished, &[0]);
         assert_eq!(frame_count(&frames, PACKET_PLAYER_POSITION), 1);
-        assert_eq!(events.lock().unwrap().len(), 1);
+        let event_names: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| format!("{event:?}"))
+            .collect();
+        assert_eq!(event_names.len(), 1, "events: {event_names:?}");
         assert!(matches!(
             events.lock().unwrap().first(),
             Some(ExternalEvent::PlayerJoin { .. })
@@ -12696,7 +12906,13 @@ message = "正在跳转"
         let switch = world.switch_dimension_for(&alice, "qexed:chess_lobby");
         assert_eq!(frame_count(&switch, PACKET_RESPAWN), 1);
         assert_eq!(frame_count(&switch, PACKET_LEVEL_CHUNK_WITH_LIGHT), 1);
-        assert_eq!(events.lock().unwrap().len(), 1);
+        let event_names: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| format!("{event:?}"))
+            .collect();
+        assert_eq!(event_names.len(), 1, "events: {event_names:?}");
         external_bridge::clear_test_handler();
     }
 
