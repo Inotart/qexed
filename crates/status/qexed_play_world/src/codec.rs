@@ -1038,12 +1038,15 @@ fn json_scalar_text(value: &serde_json::Value) -> String {
 }
 
 /// 26.4.1 `SynchedEntityData.DataValue` 序列化器 ID（`EntityDataSerializers` 注册顺序）。
+/// 26.4.1 `EntityDataSerializers.bootstrap()` 注册序号（BYTE=0 … BOOLEAN=8）。
 pub const ENTITY_DATA_BYTE: i32 = 0;
 pub const ENTITY_DATA_INT: i32 = 1;
-pub const ENTITY_DATA_FLOAT: i32 = 2;
+pub const ENTITY_DATA_LONG: i32 = 2;
+pub const ENTITY_DATA_FLOAT: i32 = 3;
 pub const ENTITY_DATA_STRING: i32 = 4;
 pub const ENTITY_DATA_COMPONENT: i32 = 5;
 pub const ENTITY_DATA_OPTIONAL_COMPONENT: i32 = 6;
+pub const ENTITY_DATA_ITEM_STACK: i32 = 7;
 pub const ENTITY_DATA_BOOLEAN: i32 = 8;
 
 /// `ClientboundSetEntityDataPacket`：entityId VarInt + 若干 `(index u8, serializer VarInt, value)` + 0xff。
@@ -1073,12 +1076,19 @@ pub fn entity_custom_name_payload(entity_id: i32, display_name: &str) -> Vec<u8>
     )
 }
 
-/// 生物生命值（LivingEntity index=20 FLOAT）+ 终止符，用于 `SetHealth`/`SetEntityAttributes` 同步。
+/// 生物生命值（LivingEntity `DATA_HEALTH_ID` index=9，FLOAT serializer）+ 终止符。
 pub fn entity_health_payload(entity_id: i32, health: f32) -> Vec<u8> {
     set_entity_data_payload(
         entity_id,
-        &[(20, ENTITY_DATA_FLOAT, health.to_bits().to_be_bytes().to_vec())],
+        &[(9, ENTITY_DATA_FLOAT, health.to_bits().to_be_bytes().to_vec())],
     )
+}
+
+/// 掉落物实体物品栈（ItemEntity `DATA_ITEM` index=8，ITEM_STACK serializer）。
+pub fn entity_item_payload(entity_id: i32, stack: &crate::player::ItemStack) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_item_stack_with_components(&mut buf, stack);
+    set_entity_data_payload(entity_id, &[(8, ENTITY_DATA_ITEM_STACK, buf)])
 }
 
 /// `Mth.packDegrees`：`(int)(deg * 256 / 360)` 取低 8 位。
@@ -1457,6 +1467,32 @@ pub fn container_set_slot_payload_for(
 mod tests {
     use super::*;
     use crate::player::ItemStack;
+
+    #[test]
+    fn entity_data_serializer_ids_and_indices_match_26_4_1() {
+        // 官方 EntityDataSerializers.bootstrap() 注册序号。
+        assert_eq!(
+            (
+                ENTITY_DATA_BYTE,
+                ENTITY_DATA_INT,
+                ENTITY_DATA_LONG,
+                ENTITY_DATA_FLOAT,
+                ENTITY_DATA_STRING,
+                ENTITY_DATA_COMPONENT,
+                ENTITY_DATA_OPTIONAL_COMPONENT,
+                ENTITY_DATA_ITEM_STACK,
+                ENTITY_DATA_BOOLEAN
+            ),
+            (0, 1, 2, 3, 4, 5, 6, 7, 8)
+        );
+        // LivingEntity.DATA_HEALTH_ID = 8 + 1 = 9，FLOAT serializer = 3。
+        assert_eq!(
+            hex(&entity_health_payload(42, 20.0)),
+            "2a090341a00000ff"
+        );
+        // ItemEntity.DATA_ITEM = 8（Entity 8 个字段 0..7），ITEM_STACK serializer = 7；空栈写 count=0。
+        assert_eq!(hex(&entity_item_payload(42, &ItemStack::empty())), "2a080700ff");
+    }
 
     #[test]
     fn block_pos_roundtrip_matches_vanilla_packing() {
