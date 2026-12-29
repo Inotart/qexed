@@ -73,6 +73,7 @@ use crate::player::{
     block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
     xp_needed_for_level, xp_state_for_total,
 };
+use crate::random_ticks;
 use crate::redstone::{self, RedstoneQueue};
 use crate::registry::{AIR_STATE_ID, Registry};
 use crate::rules::{self, ServerRules};
@@ -343,6 +344,8 @@ pub struct PlayWorld {
     button_releases: Mutex<Vec<(u64, String, i32, i32, i32)>>,
     /// 中继器延时输出计划：`(到期 tick, dimension, x, y, z, powered)`。
     repeater_schedule: Mutex<Vec<(u64, String, i32, i32, i32, bool)>>,
+    /// 随机刻最近推进的世界 tick（避免多玩家同 tick 重复推进）。
+    last_random_tick: AtomicU64,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -551,6 +554,7 @@ impl PlayWorld {
             redstone_queue: Mutex::new(RedstoneQueue::default()),
             button_releases: Mutex::new(Vec::new()),
             repeater_schedule: Mutex::new(Vec::new()),
+            last_random_tick: AtomicU64::new(u64::MAX),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -708,10 +712,10 @@ impl PlayWorld {
         Ok(name)
     }
 
-    /// 设置布尔游戏规则并持久化。
-    pub fn set_gamerule(&self, name: &str, value: bool) -> Result<(), String> {
+    /// 设置游戏规则值并持久化。
+    pub fn set_gamerule_value(&self, name: &str, value: commands::RuleValue) -> Result<(), String> {
         let mut rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
-        rules.set_gamerule(name, value)?;
+        rules.set_gamerule_value(name, value)?;
         rules.save(self.admin_dir.as_deref());
         Ok(())
     }
@@ -1585,6 +1589,80 @@ impl PlayWorld {
             !(entry.1 == dimension && entry.2 == x && entry.3 == y && entry.4 == z)
         });
         schedule.push((at_tick, dimension.to_string(), x, y, z, powered));
+    }
+
+    /// 直接推进一格作物生长（供插件/随机刻使用）；返回是否发生状态变化。
+    pub fn grow_crop_at(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return false;
+        };
+        let Some(state) = self.get_block_in(&dimension, x, y, z) else {
+            return false;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return false;
+        };
+        let Some(next) = random_ticks::next_crop_state(self.registry, name) else {
+            return false;
+        };
+        self.set_block_in(&dimension, x, y, z, next).is_some()
+    }
+
+    /// 已加载区块的确定性随机刻：每 tick 每区块采样 3 个水平位置 × 5 个高度，
+    /// 命中的未成熟作物按 1/4 概率推进 1 个 age，返回 `block_update` 帧。
+    pub fn tick_random_ticks_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_random_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let chunks: Vec<(String, i32, i32)> = {
+            let guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .flat_map(|(dimension, map)| {
+                    map.keys()
+                        .map(|&(cx, cz)| (dimension.clone(), cx, cz))
+                })
+                .collect()
+        };
+        let speed = self.rules_snapshot().random_tick_speed;
+        let mut out: HashMap<String, ReplyFrames> = HashMap::new();
+        for (dimension, cx, cz) in chunks {
+            for (index, (x, y, z)) in
+                random_ticks::sample_positions(tick, cx, cz, self.seed, speed)
+                    .into_iter()
+                    .enumerate()
+            {
+                let Some(state) = self.get_block_in(&dimension, x, y, z) else {
+                    continue;
+                };
+                let Some(name) = self.registry.block_state_name(state) else {
+                    continue;
+                };
+                if random_ticks::crop_max_age(redstone::parse_state_name(name).0).is_none() {
+                    continue;
+                }
+                let roll = random_ticks::pseudo_rand(
+                    tick ^ ((x as u64) << 32) ^ ((z as u64) << 16) ^ (index as u64) ^ (self.seed as u64),
+                );
+                if (roll & 3) != 0 {
+                    continue;
+                }
+                if self.grow_crop_at(&dimension, x, y, z) {
+                    out.entry(dimension.clone()).or_default().push((
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((x, y, z), self.get_block_in(&dimension, x, y, z).unwrap()),
+                    ));
+                }
+            }
+        }
+        if out.is_empty() {
+            return Vec::new();
+        }
+        let mut delivered = ReplyFrames::new();
+        for (dimension, frames) in out {
+            self.deliver_frames_in_dimension(actor, &dimension, &frames, &mut delivered);
+        }
+        delivered
     }
 
     /// 世界每 tick 推进基础红石信号传播：电源 → 红石粉衰减 → 受电方块，
@@ -2691,6 +2769,7 @@ impl PlayWorld {
         frames.extend(self.tick_hoppers_for(tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
+        frames.extend(self.tick_random_ticks_for(uuid, tick));
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -6360,19 +6439,34 @@ impl PlayWorld {
                         let value = rules.get_gamerule(rule).unwrap_or(false);
                         Self::system_msg(&mut out, &format!("{rule} = {value}"));
                     }
+                    Self::system_msg(
+                        &mut out,
+                        &format!("randomTickSpeed = {}", rules.random_tick_speed),
+                    );
                 }
                 (Some(name), None) => {
                     let rules = self.rules_snapshot();
-                    match rules.get_gamerule(&name) {
-                        Some(value) => {
-                            Self::system_msg(&mut out, &format!("{name} = {value}"));
+                    if name.trim().eq_ignore_ascii_case("randomTickSpeed") {
+                        Self::system_msg(
+                            &mut out,
+                            &format!("randomTickSpeed = {}", rules.random_tick_speed),
+                        );
+                    } else {
+                        match rules.get_gamerule(&name) {
+                            Some(value) => {
+                                Self::system_msg(&mut out, &format!("{name} = {value}"));
+                            }
+                            None => Self::system_msg(&mut out, &format!("未知游戏规则：{name}")),
                         }
-                        None => Self::system_msg(&mut out, &format!("未知游戏规则：{name}")),
                     }
                 }
-                (Some(name), Some(value)) => match self.set_gamerule(&name, value) {
+                (Some(name), Some(value)) => match self.set_gamerule_value(&name, value) {
                     Ok(()) => {
-                        Self::system_msg(&mut out, &format!("{name} 已设置为 {value}"));
+                        let text = match value {
+                            commands::RuleValue::Bool(v) => v.to_string(),
+                            commands::RuleValue::Int(v) => v.to_string(),
+                        };
+                        Self::system_msg(&mut out, &format!("{name} 已设置为 {text}"));
                     }
                     Err(message) => Self::system_msg(&mut out, &message),
                 },
@@ -7390,6 +7484,59 @@ message = "正在跳转"
     }
 
     #[test]
+    fn random_tick_grows_sampled_crops_once_per_tick() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(620);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let wheat0 = r.block_state_id("minecraft:wheat[age=0]").unwrap();
+
+        // 找到首个有随机刻命中的 tick 与采样点。
+        let mut target = None;
+        for tick in 1..=32_u64 {
+            for (index, (x, y, z)) in
+                random_ticks::sample_positions(tick, 0, 0, world.seed, 3).into_iter().enumerate()
+            {
+                let roll = random_ticks::pseudo_rand(
+                    tick ^ ((x as u64) << 32) ^ ((z as u64) << 16) ^ (index as u64) ^ (world.seed as u64),
+                );
+                if (roll & 3) == 0 {
+                    target = Some((tick, x, y, z));
+                    break;
+                }
+            }
+            if target.is_some() {
+                break;
+            }
+        }
+        let (tick, x, y, z) = target.expect("a sampled crop growth within 32 ticks");
+        world.set_block(x, y, z, wheat0);
+        let frames = world.on_tick_for(&alice, tick);
+        assert!(
+            frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+        );
+        assert_eq!(
+            r.block_state_name(world.get_block(x, y, z).unwrap()),
+            Some("minecraft:wheat[age=1]")
+        );
+        // 同一 tick 不重复推进。
+        world.on_tick_for(&alice, tick);
+        assert_eq!(
+            r.block_state_name(world.get_block(x, y, z).unwrap()),
+            Some("minecraft:wheat[age=1]")
+        );
+
+        // 直接催熟到成熟后不再变化。
+        let ripe = r.block_state_id("minecraft:wheat[age=7]").unwrap();
+        world.set_block(x, y, z, ripe);
+        assert!(!world.grow_crop_at(OVERWORLD, x, y, z));
+        assert_eq!(world.get_block(x, y, z), Some(ripe));
+    }
+
+    #[test]
     fn rules_commands_and_gameplay_effects() {
         let _guard = TEST_LOCK.lock().unwrap();
         let world = test_world(Menus::default());
@@ -7428,6 +7575,14 @@ message = "正在跳转"
             list_text.contains("keepInventory"),
             "gamerule list output: {list_text:?}"
         );
+        assert!(list_text.contains("randomTickSpeed = 3"));
+        let speed = world.execute_command_for(&op, "gamerule randomTickSpeed 6");
+        assert!(system_texts(&speed).join("\n").contains("6"));
+        assert_eq!(world.rules_snapshot().random_tick_speed, 6);
+        let bad_speed = world.execute_command_for(&op, "gamerule randomTickSpeed true");
+        assert!(system_texts(&bad_speed).join("\n").contains("需要整数值"));
+        let query_speed = world.execute_command_for(&op, "gamerule randomTickSpeed");
+        assert!(system_texts(&query_speed).join("\n").contains("6"));
         let unknown = world.execute_command_for(&op, "gamerule bogus true");
         assert!(system_texts(&unknown).join("\n").contains("未知游戏规则"));
 

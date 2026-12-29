@@ -41,9 +41,16 @@ pub enum Command {
     Pardon { name: Option<String> },
     /// `/difficulty [peaceful|easy|normal|hard]`：查询/设置难度。
     Difficulty { value: Option<String> },
-    /// `/gamerule [name] [true|false]`：列出/查询/设置游戏规则。
-    GameRule { name: Option<String>, value: Option<bool> },
+    /// `/gamerule [name] [true|false|int]`：列出/查询/设置游戏规则。
+    GameRule { name: Option<String>, value: Option<RuleValue> },
     Unknown(String),
+}
+
+/// `/gamerule` 值（布尔或整数，如 `randomTickSpeed`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleValue {
+    Bool(bool),
+    Int(i32),
 }
 
 /// `/whitelist` 子命令。
@@ -240,13 +247,16 @@ pub fn parse(input: &str) -> Command {
             Some(name) => {
                 let value = match args.get(1).map(|raw| raw.to_ascii_lowercase()).as_deref() {
                     None => None,
-                    Some("true") => Some(true),
-                    Some("false") => Some(false),
-                    Some(_) => {
-                        return Command::Unknown(
-                            "用法：/gamerule <name> <true|false>".to_string(),
-                        );
-                    }
+                    Some("true") => Some(RuleValue::Bool(true)),
+                    Some("false") => Some(RuleValue::Bool(false)),
+                    Some(raw) => match raw.parse::<i32>() {
+                        Ok(number) => Some(RuleValue::Int(number)),
+                        Err(_) => {
+                            return Command::Unknown(
+                                "用法：/gamerule <name> <true|false|int>".to_string(),
+                            );
+                        }
+                    },
                 };
                 Command::GameRule {
                     name: Some((*name).to_string()),
@@ -388,7 +398,14 @@ mod tests {
             parse("/gamerule keepInventory true"),
             Command::GameRule {
                 name: Some("keepInventory".to_string()),
-                value: Some(true)
+                value: Some(RuleValue::Bool(true))
+            }
+        );
+        assert_eq!(
+            parse("/gamerule randomTickSpeed 6"),
+            Command::GameRule {
+                name: Some("randomTickSpeed".to_string()),
+                value: Some(RuleValue::Int(6))
             }
         );
         assert_eq!(

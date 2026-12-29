@@ -17,6 +17,10 @@ fn default_difficulty() -> String {
     "normal".to_string()
 }
 
+fn default_random_tick_speed() -> i32 {
+    3
+}
+
 /// 游戏规则状态。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServerRules {
@@ -34,6 +38,8 @@ pub struct ServerRules {
     pub do_daylight_cycle: bool,
     #[serde(default = "default_true")]
     pub do_mob_spawning: bool,
+    #[serde(default = "default_random_tick_speed")]
+    pub random_tick_speed: i32,
 }
 
 impl Default for ServerRules {
@@ -46,6 +52,7 @@ impl Default for ServerRules {
             fall_damage: true,
             do_daylight_cycle: true,
             do_mob_spawning: true,
+            random_tick_speed: default_random_tick_speed(),
         }
     }
 }
@@ -120,15 +127,36 @@ impl ServerRules {
 
     /// 设置布尔游戏规则；未知规则名返回错误说明。
     pub fn set_gamerule(&mut self, name: &str, value: bool) -> Result<(), String> {
+        self.set_gamerule_value(name, crate::commands::RuleValue::Bool(value))
+    }
+
+    /// 设置游戏规则（布尔或整数）。
+    pub fn set_gamerule_value(&mut self, name: &str, value: crate::commands::RuleValue) -> Result<(), String> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "keepinventory" => self.keep_inventory = value,
-            "naturalregeneration" => self.natural_regeneration = value,
-            "falldamage" => self.fall_damage = value,
-            "dodaylightcycle" => self.do_daylight_cycle = value,
-            "domobspawning" => self.do_mob_spawning = value,
-            _ => return Err(format!("未知游戏规则：{name}")),
+            "keepinventory" => Self::set_bool_rule(value, &mut self.keep_inventory),
+            "naturalregeneration" => Self::set_bool_rule(value, &mut self.natural_regeneration),
+            "falldamage" => Self::set_bool_rule(value, &mut self.fall_damage),
+            "dodaylightcycle" => Self::set_bool_rule(value, &mut self.do_daylight_cycle),
+            "domobspawning" => Self::set_bool_rule(value, &mut self.do_mob_spawning),
+            "randomtickspeed" => match value {
+                crate::commands::RuleValue::Int(speed) => {
+                    self.random_tick_speed = speed.clamp(0, 4096);
+                    Ok(())
+                }
+                crate::commands::RuleValue::Bool(_) => Err("randomTickSpeed 需要整数值".to_string()),
+            },
+            _ => Err(format!("未知游戏规则：{name}")),
         }
-        Ok(())
+    }
+
+    fn set_bool_rule(value: crate::commands::RuleValue, target: &mut bool) -> Result<(), String> {
+        match value {
+            crate::commands::RuleValue::Bool(v) => {
+                *target = v;
+                Ok(())
+            }
+            crate::commands::RuleValue::Int(_) => Err("该规则需要 true/false 值".to_string()),
+        }
     }
 
     /// 所有支持的布尔规则名（规范大小写，按字典序）。
@@ -195,6 +223,14 @@ mod tests {
         rules.set_gamerule("fallDamage", false).unwrap();
         rules.set_gamerule("doDaylightCycle", false).unwrap();
         rules.set_gamerule("doMobSpawning", false).unwrap();
+        rules
+            .set_gamerule_value("randomTickSpeed", crate::commands::RuleValue::Int(6))
+            .unwrap();
+        assert!(
+            rules
+                .set_gamerule_value("randomTickSpeed", crate::commands::RuleValue::Bool(true))
+                .is_err()
+        );
         assert!(rules.set_gamerule("bogusRule", true).is_err());
         rules.save(Some(&dir));
 
@@ -205,6 +241,7 @@ mod tests {
         assert!(!reloaded.fall_damage);
         assert!(!reloaded.do_daylight_cycle);
         assert!(!reloaded.do_mob_spawning);
+        assert_eq!(reloaded.random_tick_speed, 6);
         let _ = fs::remove_dir_all(&dir);
     }
 
