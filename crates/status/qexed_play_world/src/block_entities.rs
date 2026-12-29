@@ -17,6 +17,7 @@ use qexed_nbt::{ListHeader, Tag, tag_id};
 use qexed_packet::net_types::{OptionalNbt, Position, VarInt};
 use qexed_packet::{PacketCodec as _, PacketWriter};
 
+use crate::brewing::BrewingState;
 use crate::furnace::{COOK_TIME_TICKS, FurnaceState};
 use crate::player::{ItemStack, MAX_STACK};
 use crate::registry::Registry;
@@ -30,6 +31,7 @@ pub const TYPE_TRAPPED_CHEST: i32 = 2;
 pub const TYPE_ENDER_CHEST: i32 = 3;
 pub const TYPE_SIGN: i32 = 7;
 pub const TYPE_HANGING_SIGN: i32 = 8;
+pub const TYPE_BREWING_STAND: i32 = 12;
 pub const TYPE_SHULKER_BOX: i32 = 24;
 pub const TYPE_BARREL: i32 = 26;
 pub const TYPE_SMOKER: i32 = 27;
@@ -111,6 +113,18 @@ impl BlockEntity {
 
     pub fn barrel(x: i32, y: i32, z: i32, custom_name: Option<&str>) -> Self {
         Self::container(x, y, z, "minecraft:barrel", TYPE_BARREL, 27, custom_name)
+    }
+
+    pub fn brewing(x: i32, y: i32, z: i32) -> Self {
+        Self::container(
+            x,
+            y,
+            z,
+            "minecraft:brewing_stand",
+            TYPE_BREWING_STAND,
+            5,
+            None,
+        )
     }
 
     pub fn furnace(x: i32, y: i32, z: i32, custom_name: Option<&str>) -> Self {
@@ -221,6 +235,7 @@ impl BlockEntity {
                 5,
                 None,
             )),
+            "brewing_stand" => Some(Self::brewing(x, y, z)),
             "shulker_box" => Some(Self::container(
                 x,
                 y,
@@ -340,7 +355,7 @@ impl BlockEntity {
     pub fn container_size(&self) -> usize {
         match self.entity_type {
             TYPE_FURNACE | TYPE_BLAST_FURNACE | TYPE_SMOKER => 3,
-            TYPE_HOPPER => 5,
+            TYPE_HOPPER | TYPE_BREWING_STAND => 5,
             _ => {
                 if let Tag::Compound(map) = &self.nbt
                     && let Some(Tag::Int(size)) = map.get("container_size")
@@ -391,6 +406,41 @@ impl BlockEntity {
             "CookTimeTotal".into(),
             Tag::Short(state.cook_time_total.clamp(0, i16::MAX as i32) as i16),
         );
+        self.nbt = Tag::Compound(Arc::new(map));
+    }
+
+    /// 读取酿造台槽位与酿造/燃料计时（槽位 0..2 药水瓶、3 原料、4 燃料）。
+    pub fn brewing_state(&self, registry: &Registry) -> BrewingState {
+        let items = self.items(registry);
+        let mut state = BrewingState {
+            bottles: [
+                items.first().cloned().unwrap_or_else(ItemStack::empty),
+                items.get(1).cloned().unwrap_or_else(ItemStack::empty),
+                items.get(2).cloned().unwrap_or_else(ItemStack::empty),
+            ],
+            ingredient: items.get(3).cloned().unwrap_or_else(ItemStack::empty),
+            fuel: items.get(4).cloned().unwrap_or_else(ItemStack::empty),
+            ..BrewingState::default()
+        };
+        if let Tag::Compound(map) = &self.nbt {
+            state.brew_time = short_or_int(map, "BrewTime").unwrap_or(0).max(0);
+            state.fuel_power = short_or_int(map, "Fuel").unwrap_or(0).max(0);
+        }
+        state
+    }
+
+    /// 写回酿造台槽位与计时（`BrewTime`/`Fuel`）。
+    pub fn set_brewing_state(&mut self, state: &BrewingState, registry: &Registry) {
+        self.set_items(&state.content_slots(), registry);
+        let Tag::Compound(map) = &self.nbt else {
+            return;
+        };
+        let mut map = map.as_ref().clone();
+        map.insert(
+            "BrewTime".into(),
+            Tag::Int(state.brew_time.clamp(0, i16::MAX as i32)),
+        );
+        map.insert("Fuel".into(), Tag::Int(state.fuel_power.max(0)));
         self.nbt = Tag::Compound(Arc::new(map));
     }
 
@@ -483,6 +533,7 @@ pub fn block_entity_type_for_id(id: &str) -> Option<(&'static str, i32)> {
         "smoker" => Some(("minecraft:smoker", TYPE_SMOKER)),
         "blast_furnace" => Some(("minecraft:blast_furnace", TYPE_BLAST_FURNACE)),
         "hopper" => Some(("minecraft:hopper", TYPE_HOPPER)),
+        "brewing_stand" => Some(("minecraft:brewing_stand", TYPE_BREWING_STAND)),
         _ => None,
     }
 }
@@ -612,6 +663,12 @@ pub fn item_to_nbt(stack: &ItemStack, slot: i32, registry: &Registry) -> Tag {
     if let Some(damage) = stack.damage {
         entries.push(("Damage", Tag::Int(damage)));
     }
+    if let Some(potion) = &stack.potion {
+        entries.push((
+            "Potion",
+            Tag::String(Arc::from(format!("minecraft:{potion}"))),
+        ));
+    }
     compound(entries)
 }
 
@@ -658,6 +715,14 @@ pub fn item_from_nbt(tag: &Tag, registry: &Registry) -> Option<(i32, ItemStack)>
     }
     if let Some(Tag::Int(v)) = map.get("Damage").or_else(|| map.get("damage")) {
         stack.damage = Some(*v);
+    }
+    if let Some(Tag::String(potion)) = map.get("Potion") {
+        stack.potion = Some(
+            potion
+                .strip_prefix("minecraft:")
+                .unwrap_or(potion.as_ref())
+                .to_string(),
+        );
     }
     Some((slot, stack))
 }

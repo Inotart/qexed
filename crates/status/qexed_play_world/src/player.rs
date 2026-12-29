@@ -89,7 +89,7 @@ impl GameMode {
     }
 }
 
-/// 26.4.1 物品栈：基础 `item`/`count` 之外携带名称、Lore、附魔、CustomModelData 与耐久。
+/// 26.4.1 物品栈：基础 `item`/`count` 之外携带名称、Lore、附魔、CustomModelData、耐久与药水类型。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ItemStack {
     pub item: u32,
@@ -99,6 +99,8 @@ pub struct ItemStack {
     pub enchantments: Vec<ItemEnchantment>,
     pub custom_model_data: Option<i32>,
     pub damage: Option<i32>,
+    /// 药水类型（短名，如 `swiftness`；`None` 表示非药水或普通水瓶）。
+    pub potion: Option<String>,
 }
 
 impl ItemStack {
@@ -111,6 +113,7 @@ impl ItemStack {
             enchantments: Vec::new(),
             custom_model_data: None,
             damage: None,
+            potion: None,
         }
     }
 
@@ -123,6 +126,7 @@ impl ItemStack {
             enchantments: Vec::new(),
             custom_model_data: None,
             damage: None,
+            potion: None,
         }
     }
 
@@ -240,6 +244,7 @@ impl Inventory {
                 && slot.enchantments == stack.enchantments
                 && slot.custom_model_data == stack.custom_model_data
                 && slot.damage == stack.damage
+                && slot.potion == stack.potion
             {
                 let add = (MAX_STACK - slot.count).min(count);
                 slot.count += add;
@@ -342,6 +347,7 @@ impl Inventory {
                         && slot.enchantments == cursor.enchantments
                         && slot.custom_model_data == cursor.custom_model_data
                         && slot.damage == cursor.damage
+                        && slot.potion == cursor.potion
                     {
                         let add = (MAX_STACK - slot.count).min(remaining);
                         slot.count += add;
@@ -399,6 +405,7 @@ impl Inventory {
             && slot.enchantments == cursor.enchantments
             && slot.custom_model_data == cursor.custom_model_data
             && slot.damage == cursor.damage
+            && slot.potion == cursor.potion
         {
             let add = if right {
                 1.min(MAX_STACK - slot.count).min(cursor.count)
@@ -446,6 +453,7 @@ impl Inventory {
                 && target.enchantments == stack.enchantments
                 && target.custom_model_data == stack.custom_model_data
                 && target.damage == stack.damage
+                && target.potion == stack.potion
             {
                 let add = (MAX_STACK - target.count).min(remaining);
                 self.slots[i].count += add;
@@ -974,6 +982,12 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
             if let Some(damage) = stack.damage {
                 entries.push(("Damage", Tag::Int(damage)));
             }
+            if let Some(potion) = &stack.potion {
+                entries.push((
+                    "Potion",
+                    Tag::String(Arc::from(format!("minecraft:{potion}"))),
+                ));
+            }
             compound(entries)
         })
         .collect();
@@ -1150,6 +1164,14 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
                 }
                 if let Some(Tag::Int(v)) = map.get("Damage") {
                     stack.damage = Some(*v);
+                }
+                if let Some(Tag::String(potion)) = map.get("Potion") {
+                    stack.potion = Some(
+                        potion
+                            .strip_prefix("minecraft:")
+                            .unwrap_or(potion.as_ref())
+                            .to_string(),
+                    );
                 }
                 inventory.set(slot, stack);
             }

@@ -561,6 +561,8 @@ pub const COMPONENT_ITEM_NAME: i32 = 9;
 pub const COMPONENT_LORE: i32 = 11;
 pub const COMPONENT_ENCHANTMENTS: i32 = 13;
 pub const COMPONENT_CUSTOM_MODEL_DATA: i32 = 17;
+/// 26.4.1 `DataComponentType`：`potion_contents` = 54。
+pub const COMPONENT_POTION_CONTENTS: i32 = 54;
 
 /// 经典附魔名 → 26.4.1 内置附魔注册表 ID（数据驱动附魔由服务端动态注册，此处仅映射常见内置项）。
 pub fn enchantment_registry_id(id: &str) -> i32 {
@@ -640,6 +642,18 @@ pub fn write_item_components(out: &mut Vec<u8>, stack: &crate::player::ItemStack
         write_varint(&mut buf, 1);
         buf.extend_from_slice(&(custom_model_data as f32).to_bits().to_be_bytes());
         entries.push((COMPONENT_CUSTOM_MODEL_DATA, buf));
+    }
+    if let Some(potion) = &stack.potion
+        && let Some(id) = crate::brewing::potion_registry_id(potion)
+    {
+        // PotionContents.STREAM_CODEC：optional potion、optional color、effects 列表、optional name。
+        let mut buf = Vec::new();
+        buf.push(1);
+        write_varint(&mut buf, id);
+        buf.push(0);
+        write_varint(&mut buf, 0);
+        buf.push(0);
+        entries.push((COMPONENT_POTION_CONTENTS, buf));
     }
     entries.sort_by_key(|(id, _)| *id);
     write_varint(out, entries.len() as i32);

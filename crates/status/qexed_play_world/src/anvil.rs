@@ -246,7 +246,7 @@ pub fn combine(
         });
     }
 
-    if left.item != right.item {
+    if left.item != right.item || left.potion != right.potion {
         return Err(AnvilError::NoChange);
     }
 

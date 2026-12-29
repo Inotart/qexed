@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::admin::ServerAdmin;
 use crate::anvil::{self, ANVIL_WINDOW_ID, AnvilSession};
 use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
+use crate::brewing::{self, BREWING_WINDOW_ID, BrewingState};
 use crate::codec::{
     BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
     PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
@@ -340,12 +341,16 @@ pub struct PlayWorld {
     anvils: Mutex<HashMap<Uuid, AnvilSession>>,
     /// 当前打开的附魔台会话（物品/青金石与三档选项）。
     enchanting_sessions: Mutex<HashMap<Uuid, EnchantingSession>>,
+    /// 当前打开的酿造台坐标：`uuid -> (dimension, x, y, z)`。
+    active_brewing: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_furnace_tick: AtomicU64,
     /// 漏斗最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_hopper_tick: AtomicU64,
+    /// 酿造台最近推进的世界 tick。
+    last_brewing_tick: AtomicU64,
     /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_entity_tick: AtomicU64,
     /// 账号级管理数据（OP / 白名单 / 封禁）。
@@ -581,9 +586,11 @@ impl PlayWorld {
             active_furnace: Mutex::new(HashMap::new()),
             anvils: Mutex::new(HashMap::new()),
             enchanting_sessions: Mutex::new(HashMap::new()),
+            active_brewing: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_hopper_tick: AtomicU64::new(u64::MAX),
+            last_brewing_tick: AtomicU64::new(u64::MAX),
             last_entity_tick: AtomicU64::new(u64::MAX),
             admin: Mutex::new(ServerAdmin::load(admin_dir.clone(), whitelist_enabled)),
             admin_dir,
@@ -1475,6 +1482,82 @@ impl PlayWorld {
                 dim == &dimension && *x == entity.x && *y == entity.y && *z == entity.z
             }) {
                 frames.extend(furnace_data_frames(&entity.furnace_state(self.registry)));
+            }
+        }
+        frames
+    }
+
+    /// 世界每 tick 推进已加载区块中的酿造台（400 tick 完成、消耗烈焰粉燃料与原料）。
+    pub fn tick_brewing_for(&self, tick: u64) -> ReplyFrames {
+        if self.last_brewing_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let viewer = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .iter()
+                .next()
+                .map(|(uuid, session)| (*uuid, session.dimension.clone(), session.sent.clone()))
+        };
+        let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
+        let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
+        {
+            let mut guard = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            for (dimension, chunks) in guard.iter_mut() {
+                for (&coord, chunk_arc) in chunks.iter_mut() {
+                    let mut pending: Vec<(usize, BrewingState)> = Vec::new();
+                    for (index, entity) in chunk_arc.block_entities.iter().enumerate() {
+                        if entity.entity_type != block_entities::TYPE_BREWING_STAND {
+                            continue;
+                        }
+                        let mut state = entity.brewing_state(self.registry);
+                        if state.tick() {
+                            pending.push((index, state));
+                        }
+                    }
+                    if pending.is_empty() {
+                        continue;
+                    }
+                    let chunk = Arc::make_mut(chunk_arc);
+                    for (index, state) in pending {
+                        if let Some(entity) = chunk.block_entities.get_mut(index) {
+                            entity.set_brewing_state(&state, self.registry);
+                            changed_entities.push((
+                                dimension.clone(),
+                                coord,
+                                entity.clone(),
+                            ));
+                        }
+                    }
+                    chunk.dirty = true;
+                    dirty_chunks.push((dimension.clone(), coord.0, coord.1));
+                }
+            }
+        }
+        for (dimension, cx, cz) in dirty_chunks {
+            self.persist_chunk_in(&dimension, cx, cz);
+        }
+        let mut frames = ReplyFrames::new();
+        let Some((viewer_uuid, viewer_dim, viewer_sent)) = viewer else {
+            return frames;
+        };
+        for (dimension, coord, entity) in changed_entities {
+            if dimension != viewer_dim || !viewer_sent.contains(&coord) {
+                continue;
+            }
+            frames.push(block_entity_data_frame(&entity));
+            let active = self
+                .active_brewing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&viewer_uuid)
+                .cloned();
+            if active.as_ref().is_some_and(|(dim, x, y, z)| {
+                dim == &dimension && *x == entity.x && *y == entity.y && *z == entity.z
+            }) {
+                frames.extend(brewing::brewing_data_frames(
+                    &entity.brewing_state(self.registry),
+                ));
             }
         }
         frames
@@ -2584,6 +2667,34 @@ impl PlayWorld {
         out
     }
 
+    /// 打开酿造台窗口并绑定方块实体坐标。
+    pub fn open_brewing_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        self.active_brewing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, (dimension.clone(), x, y, z));
+        let mut out = brewing::brewing_open_frames();
+        if let Some(entity) = self.block_entity(&dimension, x, y, z) {
+            let state = entity.brewing_state(self.registry);
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(player) = players.get(uuid) {
+                out.push(brewing::brewing_content_frame(&state, &player.inventory));
+            }
+            out.extend(brewing::brewing_data_frames(&state));
+        }
+        out
+    }
+
     /// 打开方块容器（箱子/木桶/潜影盒）窗口并绑定方块实体坐标。
     pub fn open_container_for(
         &self,
@@ -3228,6 +3339,7 @@ impl PlayWorld {
         let mut frames = self.poll_ready_for(uuid);
         frames.extend(self.tick_furnaces_for(tick));
         frames.extend(self.tick_hoppers_for(tick));
+        frames.extend(self.tick_brewing_for(tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -4379,15 +4491,13 @@ impl PlayWorld {
             return Vec::new();
         }
         let mut out = ReplyFrames::new();
+        let mut potion_effects: Vec<(u32, i32, i32)> = Vec::new();
         {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
             if !session.game_mode.is_survival_like() || session.survival.dead {
-                return Vec::new();
-            }
-            if session.survival.food >= crate::player::MAX_FOOD {
                 return Vec::new();
             }
             let slot_index = session.inventory.selected_index();
@@ -4398,26 +4508,62 @@ impl PlayWorld {
             let Some(item) = self.registry.item(stack.item) else {
                 return Vec::new();
             };
-            let Some((nutrition, saturation)) = food::food_properties(item.name) else {
-                return Vec::new();
-            };
-            let mut updated = stack;
-            updated.count -= 1;
-            if updated.count <= 0 {
-                updated = ItemStack::empty();
+            if brewing::is_potion_item_name(item.name) {
+                let Some(potion) = stack.potion.as_deref() else {
+                    return Vec::new();
+                };
+                let effects = brewing::potion_effects(potion);
+                if effects.is_empty() {
+                    return Vec::new();
+                }
+                let mut updated = stack;
+                updated.count -= 1;
+                if updated.count <= 0 {
+                    updated = ItemStack::empty();
+                }
+                session.inventory.set(slot_index, updated);
+                out.push((
+                    PACKET_BLOCK_CHANGED_ACK,
+                    block_changed_ack_payload(sequence),
+                ));
+                out.extend(Self::inventory_frames(&session.inventory));
+                for effect in effects {
+                    if let Some(effect_id) = effects::effect_id(effect.effect) {
+                        potion_effects.push((
+                            effect_id,
+                            effect.amplifier,
+                            effect.duration_ticks,
+                        ));
+                    }
+                }
+            } else {
+                if session.survival.food >= crate::player::MAX_FOOD {
+                    return Vec::new();
+                }
+                let Some((nutrition, saturation)) = food::food_properties(item.name) else {
+                    return Vec::new();
+                };
+                let mut updated = stack;
+                updated.count -= 1;
+                if updated.count <= 0 {
+                    updated = ItemStack::empty();
+                }
+                session.inventory.set(slot_index, updated);
+                session.survival.food =
+                    (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
+                session.survival.saturation = (session.survival.saturation + saturation)
+                    .clamp(0.0, session.survival.food as f32);
+                out.push((
+                    PACKET_BLOCK_CHANGED_ACK,
+                    block_changed_ack_payload(sequence),
+                ));
+                out.extend(Self::inventory_frames(&session.inventory));
+                let (sync, _) = self.prepare_survival_sync(uuid, session);
+                out.extend(sync);
             }
-            session.inventory.set(slot_index, updated);
-            session.survival.food =
-                (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
-            session.survival.saturation =
-                (session.survival.saturation + saturation).clamp(0.0, session.survival.food as f32);
-            out.push((
-                PACKET_BLOCK_CHANGED_ACK,
-                block_changed_ack_payload(sequence),
-            ));
-            out.extend(Self::inventory_frames(&session.inventory));
-            let (sync, _) = self.prepare_survival_sync(uuid, session);
-            out.extend(sync);
+        }
+        for (effect_id, amplifier, duration) in potion_effects {
+            out.extend(self.apply_effect(uuid, effect_id, amplifier, duration));
         }
         out
     }
@@ -4512,6 +4658,8 @@ impl PlayWorld {
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
         ) {
             Some(self.open_furnace_for(uuid, &dimension, x, y, z))
+        } else if base_block == "minecraft:brewing_stand" {
+            Some(self.open_brewing_for(uuid, &dimension, x, y, z))
         } else if let Some(entity) = self.block_entity(&dimension, x, y, z)
             && containers::is_container_block_entity(&entity)
         {
@@ -4661,6 +4809,7 @@ impl PlayWorld {
             || container_id == FURNACE_WINDOW_ID
             || container_id == ANVIL_WINDOW_ID
             || container_id == ENCHANTING_WINDOW_ID
+            || container_id == BREWING_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
             return Vec::new();
@@ -4691,6 +4840,9 @@ impl PlayWorld {
         }
         if container_id == ENCHANTING_WINDOW_ID {
             return self.handle_enchanting_click_for(uuid, slot, button);
+        }
+        if container_id == BREWING_WINDOW_ID {
+            return self.handle_brewing_click_for(uuid, slot, button);
         }
         if container_id == CONTAINER_WINDOW_ID {
             return self.handle_block_container_click_for(uuid, slot, button);
@@ -4933,6 +5085,7 @@ impl PlayWorld {
                     cursor.enchantments = state.output.enchantments.clone();
                     cursor.custom_model_data = state.output.custom_model_data;
                     cursor.damage = state.output.damage;
+                    cursor.potion = state.output.potion.clone();
                     cursor.item = state.output.item;
                     state.output = if remaining > 0 {
                         state.output.with_count(remaining)
@@ -5043,6 +5196,7 @@ impl PlayWorld {
                             && cursor.enchantments == result.stack.enchantments
                             && cursor.custom_model_data == result.stack.custom_model_data
                             && cursor.damage == result.stack.damage
+                            && cursor.potion == result.stack.potion
                             && cursor.count + result.stack.count
                                 <= crate::player::MAX_STACK);
                     if can_afford && cursor_fits {
@@ -5236,6 +5390,73 @@ impl PlayWorld {
         out
     }
 
+    /// 酿造台窗口点击（0..2 药水瓶、3 原料、4 燃料、5..40 玩家背包）。
+    fn handle_brewing_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let active = self
+            .active_brewing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned();
+        let Some((dimension, x, y, z)) = active else {
+            return Vec::new();
+        };
+        let Some(entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        let mut state = entity.brewing_state(self.registry);
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let right = button == 1;
+        let cursor = &mut session.inventory.cursor;
+        match slot {
+            0..=2 => {
+                let index = slot as usize;
+                let cursor_ok = cursor.is_empty()
+                    || self
+                        .registry
+                        .item(cursor.item)
+                        .is_some_and(|info| brewing::is_potion_item_name(info.name));
+                if cursor_ok {
+                    apply_furnace_slot_click(&mut state.bottles[index], cursor, right);
+                }
+            }
+            3 => {
+                apply_furnace_slot_click(&mut state.ingredient, cursor, right);
+            }
+            4 => {
+                if cursor.is_empty() || brewing::is_blaze_powder(cursor) {
+                    apply_furnace_slot_click(&mut state.fuel, cursor, right);
+                }
+            }
+            _ => {
+                let inv_index = match slot {
+                    5..=31 => Some((slot - 5) as usize + 9),
+                    32..=40 => Some((slot - 32) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let creative = session.game_mode.is_creative();
+                    let menu_slot = inventory_to_menu_slot(index);
+                    let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+                }
+            }
+        }
+        let content_frame = brewing::brewing_content_frame(&state, &session.inventory);
+        let data_frames = brewing::brewing_data_frames(&state);
+        let cursor_frame = set_cursor_item_payload(&session.inventory.cursor);
+        drop(players);
+        let mut entity = entity;
+        entity.set_brewing_state(&state, self.registry);
+        let mut out = self.set_block_entity(&dimension, entity);
+        out.push(content_frame);
+        out.extend(data_frames);
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out
+    }
+
     /// 配置箱子菜单点击：清光标、重同步内容、执行槽位动作。
     fn handle_menu_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
         let active = self
@@ -5333,6 +5554,12 @@ impl PlayWorld {
                     }
                 }
             }
+        }
+        if window_id == BREWING_WINDOW_ID {
+            self.active_brewing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
         }
         if external_bridge::has_sink()
             && let Some(player) = self.external_player(uuid) {
@@ -8109,6 +8336,94 @@ message = "正在跳转"
                 .any(|s| s.item == sword && !s.enchantments.is_empty())
         );
         assert!(snapshot.inventory.slots.iter().any(|s| s.item == lapis && s.count == 2));
+    }
+
+    #[test]
+    fn brewing_menu_ticks_and_potion_consumption_applies_effect() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(618);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let potion_item = registry.item_id("minecraft:potion").unwrap();
+        let nether_wart = registry.item_id("minecraft:nether_wart").unwrap();
+        let blaze_powder = registry.item_id("minecraft:blaze_powder").unwrap();
+
+        let mut entity = BlockEntity::brewing(8, 63, 8);
+        entity.set_brewing_state(&BrewingState::default(), registry);
+        world.set_block_entity(OVERWORLD, entity);
+        let opened = world.open_brewing_for(&alice, OVERWORLD, 8, 63, 8);
+        assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
+
+        let mut water = ItemStack::new(potion_item, 1);
+        water.potion = Some("water".to_string());
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = water;
+        world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(nether_wart, 1);
+        world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 3, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(blaze_powder, 1);
+        world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 4, 0));
+
+        let mut state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .brewing_state(registry);
+        assert_eq!(state.bottles[0].potion.as_deref(), Some("water"));
+        state.brew_time = brewing::BREW_TIME_TICKS - 1;
+        let mut entity = BlockEntity::brewing(8, 63, 8);
+        entity.set_brewing_state(&state, registry);
+        world.set_block_entity(OVERWORLD, entity);
+        world.tick_brewing_for(1);
+        let after = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .brewing_state(registry);
+        assert_eq!(after.bottles[0].potion.as_deref(), Some("awkward"));
+        assert_eq!(after.fuel_power, brewing::FUEL_PER_POWDER - 1);
+        assert!(after.fuel.is_empty());
+        assert!(after.ingredient.is_empty());
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.food = crate::player::MAX_FOOD;
+            let mut swiftness = ItemStack::new(potion_item, 1);
+            swiftness.potion = Some("swiftness".to_string());
+            session.inventory.slots[0] = swiftness;
+            session.inventory.selected = 0;
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 0));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.inventory.slots[0].is_empty());
+        let speed_id = effects::effect_id("speed").unwrap();
+        assert!(
+            world
+                .effect_snapshot(&alice)
+                .iter()
+                .any(|effect| effect.effect_id == speed_id)
+        );
     }
 
     #[test]
