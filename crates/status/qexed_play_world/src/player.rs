@@ -618,6 +618,22 @@ impl SurvivalState {
         before != (self.health, self.food, self.saturation)
     }
 
+    /// 水平移动按原版体力消耗推进饥饿/饱和度（步行 0.01、冲刺 0.1 / 格）。
+    pub fn exhaust_for_move(&mut self, horizontal_distance: f64, sprinting: bool) {
+        if self.dead || horizontal_distance <= 0.0 {
+            return;
+        }
+        self.exhaustion += (horizontal_distance * if sprinting { 0.1 } else { 0.01 }) as f32;
+        if self.exhaustion >= EXHAUSTION_FOOD_COST {
+            self.exhaustion -= EXHAUSTION_FOOD_COST;
+            if self.saturation > 0.0 {
+                self.saturation = (self.saturation - 1.0).max(0.0);
+            } else if self.food > 0 {
+                self.food -= 1;
+            }
+        }
+    }
+
     /// 位置更新时累计摔落距离；落地时返回摔落伤害（未超过安全距离返回 `None`）。
     pub fn on_move(&mut self, y: f64, on_ground: bool) -> Option<f32> {
         if self.dead {

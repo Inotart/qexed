@@ -6464,6 +6464,7 @@ impl PlayWorld {
                 pitch: session.pitch,
                 on_ground,
             };
+            let moved_horizontal = (x - session.position.0).hypot(z - session.position.2);
             session.position = (x, y, z);
             if let Some(yaw) = yaw
                 && yaw.is_finite() {
@@ -6478,6 +6479,7 @@ impl PlayWorld {
                     let rules = self.rules_snapshot();
                     (rules.fall_damage, rules.damage_multiplier())
                 };
+                session.survival.exhaust_for_move(moved_horizontal, false);
                 if let Some(damage) = session.survival.on_move(y, on_ground)
                     && fall_damage
                     && multiplier > 0.0
