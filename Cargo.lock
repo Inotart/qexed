@@ -1069,6 +1069,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_bukkit_bridge"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_kernel",
+ "qexed_plugin",
+ "qexed_plugin_api",
+ "serde_json",
+]
+
+[[package]]
 name = "qexed_bukkit_host"
 version = "0.0.1"
 dependencies = [

@@ -1,0 +1,10 @@
+# Opt-in T3 Bukkit/Paper JVM 进程插件清单
+# 将二进制 `qexed-bukkit-bridge-host` 与此文件放入 <QEXED_ROOT>/plugins/qexed-bukkit-bridge/
+id = "qexed.bukkit.bridge"
+version = "0.1.0"
+api = "0.1"
+runtime = "process"
+entry = "qexed-bukkit-bridge-host"
+
+[provides]
+services = ["qexed.play.events"]

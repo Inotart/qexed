@@ -1,0 +1,25 @@
+[package]
+name = "qexed_bukkit_bridge"
+version.workspace = true
+authors.workspace = true
+description = "Opt-in host bridge to the isolated T3 Bukkit/Paper JVM subprocess"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_plugin_api.workspace = true
+qexed_plugin.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+qexed_kernel.workspace = true
+
+[[bin]]
+name = "qexed-bukkit-bridge-host"
+path = "src/bin/qexed_bukkit_bridge_host.rs"
+
+[lints]
+workspace = true
