@@ -5737,16 +5737,16 @@ impl PlayWorld {
             return self.handle_furnace_click_for(uuid, slot, button, input);
         }
         if container_id == ANVIL_WINDOW_ID {
-            return self.handle_anvil_click_for(uuid, slot, button);
+            return self.handle_anvil_click_for(uuid, slot, button, input);
         }
         if container_id == ENCHANTING_WINDOW_ID {
-            return self.handle_enchanting_click_for(uuid, slot, button);
+            return self.handle_enchanting_click_for(uuid, slot, button, input);
         }
         if container_id == GRINDSTONE_WINDOW_ID {
-            return self.handle_grindstone_click_for(uuid, slot, button);
+            return self.handle_grindstone_click_for(uuid, slot, button, input);
         }
         if container_id == SMITHING_WINDOW_ID {
-            return self.handle_smithing_click_for(uuid, slot, button);
+            return self.handle_smithing_click_for(uuid, slot, button, input);
         }
         if container_id == BREWING_WINDOW_ID {
             return self.handle_brewing_click_for(uuid, slot, button, input);
@@ -6190,7 +6190,13 @@ impl PlayWorld {
     }
 
     /// 锻造台窗口点击（0 模板、1 基础、2 附加、3 产物、4..39 玩家背包）。
-    fn handle_smithing_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_smithing_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
@@ -6202,6 +6208,65 @@ impl PlayWorld {
         let Some(session) = sessions.get_mut(uuid) else {
             return Vec::new();
         };
+        let inv_index = match slot {
+            4..=30 => Some((slot - 4) as usize + 9),
+            31..=39 => Some((slot - 31) as usize),
+            _ => None,
+        };
+        if input == 1 {
+            if (0..=2).contains(&slot) {
+                let target = match slot {
+                    0 => &mut session.template,
+                    1 => &mut session.base,
+                    _ => &mut session.addition,
+                };
+                let stack = std::mem::replace(target, ItemStack::empty());
+                *target = quick_move_into(&mut player.inventory.slots, stack);
+            } else if slot == 3 {
+                if let Some(result) =
+                    smithing::smith(&session.template, &session.base, &session.addition)
+                {
+                    let leftover = quick_move_into(&mut player.inventory.slots, result);
+                    if leftover.is_empty() {
+                        for input in [
+                            &mut session.template,
+                            &mut session.base,
+                            &mut session.addition,
+                        ] {
+                            input.count -= 1;
+                            if input.count <= 0 {
+                                *input = ItemStack::empty();
+                            }
+                        }
+                    }
+                }
+            } else if let Some(index) = inv_index {
+                let stack = std::mem::replace(
+                    &mut player.inventory.slots[index],
+                    ItemStack::empty(),
+                );
+                let leftover = if session.template.is_empty()
+                    && self
+                        .registry
+                        .item(stack.item)
+                        .is_some_and(|info| info.name == "minecraft:netherite_upgrade_smithing_template")
+                {
+                    quick_move_into(std::slice::from_mut(&mut session.template), stack)
+                } else if session.base.is_empty() {
+                    quick_move_into(std::slice::from_mut(&mut session.base), stack)
+                } else if session.addition.is_empty()
+                    && self
+                        .registry
+                        .item(stack.item)
+                        .is_some_and(|info| info.name == "minecraft:netherite_ingot")
+                {
+                    quick_move_into(std::slice::from_mut(&mut session.addition), stack)
+                } else {
+                    stack
+                };
+                player.inventory.slots[index] = leftover;
+            }
+        } else {
         match slot {
             0..=2 => {
                 let target = match slot {
@@ -6245,17 +6310,13 @@ impl PlayWorld {
                 }
             }
             _ => {
-                let inv_index = match slot {
-                    4..=30 => Some((slot - 4) as usize + 9),
-                    31..=39 => Some((slot - 31) as usize),
-                    _ => None,
-                };
                 if let Some(index) = inv_index {
                     let creative = player.game_mode.is_creative();
                     let menu_slot = inventory_to_menu_slot(index);
                     let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
                 }
             }
+        }
         }
         let content_frame = smithing::smithing_content_frame(session, &player.inventory);
         let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
@@ -6268,7 +6329,13 @@ impl PlayWorld {
     }
 
     /// 砂轮窗口点击（0/1 输入、2 产物、3..38 玩家背包）。
-    fn handle_grindstone_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_grindstone_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
@@ -6278,6 +6345,66 @@ impl PlayWorld {
             return Vec::new();
         };
         let mut xp_frames = ReplyFrames::new();
+        let inv_index = match slot {
+            3..=29 => Some((slot - 3) as usize + 9),
+            30..=38 => Some((slot - 30) as usize),
+            _ => None,
+        };
+        if input == 1 {
+            if slot == 0 || slot == 1 {
+                let target = if slot == 0 {
+                    &mut session.left
+                } else {
+                    &mut session.right
+                };
+                let stack = std::mem::replace(target, ItemStack::empty());
+                *target = quick_move_into(&mut player.inventory.slots, stack);
+            } else if slot == 2 {
+                if let Some(result) = grindstone::grind(&session.left, &session.right) {
+                    let leftover = quick_move_into(&mut player.inventory.slots, result.stack);
+                    if leftover.is_empty() {
+                        session.left.count -= 1;
+                        if session.left.count <= 0 {
+                            session.left = ItemStack::empty();
+                        }
+                        if !session.right.is_empty() {
+                            session.right.count -= 1;
+                            if session.right.count <= 0 {
+                                session.right = ItemStack::empty();
+                            }
+                        }
+                        if player.game_mode.is_survival_like() && result.xp > 0 {
+                            let total = player.xp_total.saturating_add(result.xp);
+                            let (progress, level, total) = xp_state_for_total(total);
+                            player.xp_progress = progress;
+                            player.xp_level = level;
+                            player.xp_total = total;
+                            player.last_xp_sent = (progress, level, total);
+                            xp_frames.push((
+                                PACKET_SET_EXPERIENCE,
+                                set_experience_payload(progress, level, total),
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(index) = inv_index {
+                let stack = std::mem::replace(
+                    &mut player.inventory.slots[index],
+                    ItemStack::empty(),
+                );
+                let leftover = if session.left.is_empty() {
+                    quick_move_into(std::slice::from_mut(&mut session.left), stack)
+                } else if session.right.is_empty()
+                    && session.left.item == stack.item
+                    && session.left.potion == stack.potion
+                {
+                    quick_move_into(std::slice::from_mut(&mut session.right), stack)
+                } else {
+                    stack
+                };
+                player.inventory.slots[index] = leftover;
+            }
+        } else {
         match slot {
             0 | 1 => {
                 let target = if slot == 0 {
@@ -6332,17 +6459,13 @@ impl PlayWorld {
                 }
             }
             _ => {
-                let inv_index = match slot {
-                    3..=29 => Some((slot - 3) as usize + 9),
-                    30..=38 => Some((slot - 30) as usize),
-                    _ => None,
-                };
                 if let Some(index) = inv_index {
                     let creative = player.game_mode.is_creative();
                     let menu_slot = inventory_to_menu_slot(index);
                     let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
                 }
             }
+        }
         }
         let content_frame = grindstone::grindstone_content_frame(session, &player.inventory);
         let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
@@ -6355,7 +6478,13 @@ impl PlayWorld {
     }
 
     /// 铁砧窗口点击（0 左输入、1 右输入、2 产物、3..38 玩家背包）。
-    fn handle_anvil_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_anvil_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
@@ -6364,7 +6493,71 @@ impl PlayWorld {
         let Some(session) = anvils.get_mut(uuid) else {
             return Vec::new();
         };
+        let inv_index = match slot {
+            3..=29 => Some((slot - 3) as usize + 9),
+            30..=38 => Some((slot - 30) as usize),
+            _ => None,
+        };
         let mut xp_frames = ReplyFrames::new();
+        if input == 1 {
+            if slot == 0 || slot == 1 {
+                let target = if slot == 0 {
+                    &mut session.left
+                } else {
+                    &mut session.right
+                };
+                let stack = std::mem::replace(target, ItemStack::empty());
+                *target = quick_move_into(&mut player.inventory.slots, stack);
+            } else if slot == 2 {
+                if let Ok(result) = anvil::combine(
+                    &session.left,
+                    &session.right,
+                    session.rename.as_deref(),
+                ) {
+                    let can_afford = !player.game_mode.is_survival_like()
+                        || player.xp_level >= result.cost;
+                    let leftover = quick_move_into(&mut player.inventory.slots, result.stack);
+                    if can_afford && leftover.is_empty() {
+                        session.left = ItemStack::empty();
+                        if result.consume_right {
+                            session.right.count -= 1;
+                            if session.right.count <= 0 {
+                                session.right = ItemStack::empty();
+                            }
+                        }
+                        if player.game_mode.is_survival_like() && result.cost > 0 {
+                            let new_level = (player.xp_level - result.cost).max(0);
+                            let total = xp_total_for_level_progress(
+                                new_level,
+                                player.xp_progress,
+                            );
+                            let (progress, level, total) = xp_state_for_total(total);
+                            player.xp_progress = progress;
+                            player.xp_level = level;
+                            player.xp_total = total;
+                            player.last_xp_sent = (progress, level, total);
+                            xp_frames.push((
+                                PACKET_SET_EXPERIENCE,
+                                set_experience_payload(progress, level, total),
+                            ));
+                        }
+                    }
+                }
+            } else if let Some(index) = inv_index {
+                let stack = std::mem::replace(
+                    &mut player.inventory.slots[index],
+                    ItemStack::empty(),
+                );
+                let leftover = if session.left.is_empty() {
+                    quick_move_into(std::slice::from_mut(&mut session.left), stack)
+                } else if session.right.is_empty() {
+                    quick_move_into(std::slice::from_mut(&mut session.right), stack)
+                } else {
+                    stack
+                };
+                player.inventory.slots[index] = leftover;
+            }
+        } else {
         match slot {
             0 | 1 => {
                 let target = if slot == 0 {
@@ -6426,17 +6619,13 @@ impl PlayWorld {
                 }
             }
             _ => {
-                let inv_index = match slot {
-                    3..=29 => Some((slot - 3) as usize + 9),
-                    30..=38 => Some((slot - 30) as usize),
-                    _ => None,
-                };
                 if let Some(index) = inv_index {
                     let creative = player.game_mode.is_creative();
                     let menu_slot = inventory_to_menu_slot(index);
                     let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
                 }
             }
+        }
         }
         let content_frame = anvil::anvil_content_frame(session, &player.inventory);
         let cost_frame = anvil::anvil_cost_frame(session);
@@ -6465,7 +6654,13 @@ impl PlayWorld {
     }
 
     /// 附魔台窗口点击（0 物品、1 青金石、2..37 玩家背包）。
-    fn handle_enchanting_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+    fn handle_enchanting_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
@@ -6477,6 +6672,42 @@ impl PlayWorld {
         let Some(session) = sessions.get_mut(uuid) else {
             return Vec::new();
         };
+        let inv_index = match slot {
+            2..=28 => Some((slot - 2) as usize + 9),
+            29..=37 => Some((slot - 29) as usize),
+            _ => None,
+        };
+        if input == 1 {
+            if slot == 0 || slot == 1 {
+                let target = if slot == 0 {
+                    &mut session.item
+                } else {
+                    &mut session.lapis
+                };
+                let stack = std::mem::replace(target, ItemStack::empty());
+                *target = quick_move_into(&mut player.inventory.slots, stack);
+                session.recompute();
+            } else if let Some(index) = inv_index {
+                let stack = std::mem::replace(
+                    &mut player.inventory.slots[index],
+                    ItemStack::empty(),
+                );
+                let leftover = if session.item.is_empty() {
+                    quick_move_into(std::slice::from_mut(&mut session.item), stack)
+                } else if session.lapis.is_empty()
+                    && self
+                        .registry
+                        .item(stack.item)
+                        .is_some_and(|info| info.name == "minecraft:lapis_lazuli")
+                {
+                    quick_move_into(std::slice::from_mut(&mut session.lapis), stack)
+                } else {
+                    stack
+                };
+                player.inventory.slots[index] = leftover;
+                session.recompute();
+            }
+        } else {
         match slot {
             0 => {
                 apply_furnace_slot_click(
@@ -6498,17 +6729,13 @@ impl PlayWorld {
                 }
             }
             _ => {
-                let inv_index = match slot {
-                    2..=28 => Some((slot - 2) as usize + 9),
-                    29..=37 => Some((slot - 29) as usize),
-                    _ => None,
-                };
                 if let Some(index) = inv_index {
                     let creative = player.game_mode.is_creative();
                     let menu_slot = inventory_to_menu_slot(index);
                     let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
                 }
             }
+        }
         }
         let content_frame = enchanting::enchanting_content_frame(session, &player.inventory);
         let data_frames = enchanting::enchanting_data_frames(session);
