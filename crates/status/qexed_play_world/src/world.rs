@@ -2894,6 +2894,17 @@ impl PlayWorld {
         session.spawn_point = Some((dimension, x, y, z));
         let mut out = ReplyFrames::new();
         Self::system_msg(&mut out, &format!("已将重生点设置为 ({x}, {y}, {z})"));
+        let time = self.world_time.load(Ordering::Relaxed);
+        let day_time = time.rem_euclid(24_000);
+        if (12_542..23_460).contains(&day_time) {
+            let next_day = (time.div_euclid(24_000) + 1) * 24_000;
+            self.world_time.store(next_day, Ordering::Relaxed);
+            out.push((
+                PACKET_SET_TIME,
+                set_time_payload(next_day, Some((0, next_day, 0.0, 1.0))),
+            ));
+            Self::system_msg(&mut out, "已跳过夜晚");
+        }
         out
     }
 
@@ -9449,6 +9460,28 @@ message = "正在跳转"
         write_varint(&mut close, GRINDSTONE_WINDOW_ID);
         world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
         assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn bed_use_at_night_skips_to_next_day() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(631);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let bed_item = registry.item_id("minecraft:red_bed").unwrap();
+        let bed_state = u32::try_from(registry.item(bed_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, bed_state);
+        world.world_time.store(18_000, Ordering::Relaxed);
+        let used = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&used, PACKET_SET_TIME), 1);
+        assert_eq!(world.world_time.load(Ordering::Relaxed), 24_000);
+        assert!(system_texts(&used).join("\n").contains("已跳过夜晚"));
+
+        world.world_time.store(6_000, Ordering::Relaxed);
+        let day_used = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 2));
+        assert_eq!(frame_count(&day_used, PACKET_SET_TIME), 0);
+        assert_eq!(world.world_time.load(Ordering::Relaxed), 6_000);
     }
 
     #[test]
