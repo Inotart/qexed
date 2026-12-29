@@ -4671,6 +4671,11 @@ impl PlayWorld {
                                             hardness,
                                         ));
                                     } else {
+                                        let speed = durability::dig_speed(
+                                            self.registry,
+                                            &session.inventory.selected_stack(),
+                                            name,
+                                        );
                                         self.apply_start_destroy(
                                             uuid,
                                             session,
@@ -4679,7 +4684,7 @@ impl PlayWorld {
                                             z,
                                             prev,
                                             now,
-                                            required_dig_duration(hardness, None),
+                                            required_dig_duration(hardness, speed),
                                             &mut out,
                                             &mut block_broadcast,
                                             &mut break_outcome,
