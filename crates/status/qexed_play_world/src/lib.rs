@@ -34,6 +34,7 @@ pub mod hooks;
 pub mod menus;
 pub mod nbt_chunk;
 pub mod player;
+pub mod projectiles;
 pub mod random_ticks;
 pub mod redstone;
 pub mod region;

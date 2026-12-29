@@ -90,6 +90,7 @@ use crate::smithing::{self, SMITHING_WINDOW_ID, SmithingSession};
 use crate::spawning;
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
+use crate::projectiles::{self, Projectile, ProjectileKind, ProjectileStore};
 use crate::player::{
     GameMode, Inventory, ItemStack, MAX_HEALTH, MIN_BREAK_DURATION, PendingDig, PlayerSession,
     block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
@@ -439,6 +440,10 @@ pub struct PlayWorld {
     dropped_items: DropStore,
     /// 掉落物最近推进的世界 tick。
     last_drop_tick: AtomicU64,
+    /// 投射物实体（弓箭/雪球/鸡蛋/末影珍珠）。
+    projectiles: ProjectileStore,
+    /// 投射物最近推进的世界 tick。
+    last_projectile_tick: AtomicU64,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -722,6 +727,8 @@ impl PlayWorld {
         natural_mobs: spawning::NaturalMobStore::new(),
         dropped_items: DropStore::new(),
         last_drop_tick: AtomicU64::new(u64::MAX),
+        projectiles: ProjectileStore::new(),
+        last_projectile_tick: AtomicU64::new(u64::MAX),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -1341,6 +1348,172 @@ impl PlayWorld {
             } else {
                 self.dropped_items.insert(drop);
             }
+        }
+        self.broadcast_except(actor, &broadcast);
+        frames
+    }
+
+    /// 推进投射物弹道：重力、地形碰撞、命中生物/玩家与末影珍珠传送。
+    pub fn tick_projectiles_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_projectile_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let snapshots = self.projectiles.snapshot();
+        if snapshots.is_empty() {
+            return Vec::new();
+        }
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        let mut player_hits: Vec<(Uuid, f32)> = Vec::new();
+        for mut p in snapshots {
+            let alive = p.step();
+            let bx = p.x.floor() as i32;
+            let by = p.y.floor() as i32;
+            let bz = p.z.floor() as i32;
+            let solid = self
+                .get_block_in(&p.dimension, bx, by, bz)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| {
+                    !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                });
+            let hit_mob = if solid || !alive {
+                None
+            } else {
+                self.natural_mobs.snapshot_all().into_iter().find(|mob| {
+                    mob.dimension == p.dimension
+                        && mob.entity_id != p.entity_id
+                        && (mob.x - p.x).powi(2) + (mob.y + 0.9 - p.y).powi(2)
+                            + (mob.z - p.z).powi(2)
+                            <= 1.44
+                })
+            };
+            let hit_player = if solid || !alive || hit_mob.is_some() {
+                None
+            } else {
+                let pvp = self.rules_snapshot().pvp;
+                if !pvp {
+                    None
+                } else {
+                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    players
+                        .iter()
+                        .filter(|(id, s)| {
+                            **id != p.owner
+                                && s.dimension == p.dimension
+                                && !s.survival.dead
+                                && (s.position.0 - p.x).powi(2)
+                                    + (s.position.1 + 1.0 - p.y).powi(2)
+                                    + (s.position.2 - p.z).powi(2)
+                                    <= 2.25
+                        })
+                        .map(|(id, _)| *id)
+                        .next()
+                }
+            };
+            let impact = !alive || solid || hit_mob.is_some() || hit_player.is_some();
+            if impact {
+                self.projectiles.remove(&p.dimension, p.entity_id);
+                let rem = vec![(
+                    PACKET_REMOVE_ENTITIES,
+                    remove_entities_payload(&[p.entity_id]),
+                )];
+                frames.extend(rem.iter().cloned());
+                broadcast.extend(rem);
+                if p.kind == ProjectileKind::EnderPearl {
+                    let (tx, ty, tz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
+                    let ground_y = self.spawn_y_in(&p.dimension, tx, tz);
+                    let safe_y = if ty <= ground_y { ground_y } else { ty + 1 };
+                    self.teleport_for(&p.owner, tx as f64 + 0.5, safe_y as f64, tz as f64 + 0.5);
+                    let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(session) = players.get_mut(&p.owner) {
+                        session.survival.damage(5.0);
+                    }
+                }
+                if let Some(mut mob) = hit_mob {
+                    let damage = p.kind.damage();
+                    if damage > 0.0 {
+                        mob.health -= damage;
+                        if mob.health <= 0.0 {
+                            self.natural_mobs.remove(&mob.dimension, mob.entity_id);
+                            let rem_mob = vec![(
+                                PACKET_REMOVE_ENTITIES,
+                                remove_entities_payload(&[mob.entity_id]),
+                            )];
+                            frames.extend(rem_mob.iter().cloned());
+                            broadcast.extend(rem_mob);
+                            if let Some((drop, xp)) = spawning::mob_drop(
+                                self.registry,
+                                mob.entity_type,
+                                tick,
+                                self.seed,
+                            ) {
+                                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(session) = players.get_mut(&p.owner) {
+                                    session.inventory.add_item(drop.item, drop.count);
+                                    let inv = Self::inventory_frames(&session.inventory);
+                                    self.deliver_to_player(actor, &p.owner, &inv, &mut frames);
+                                    if xp > 0 {
+                                        let total = xp_total_for_level_progress(
+                                            session.xp_level,
+                                            session.xp_progress,
+                                        ) + xp;
+                                        let (prog, lvl, total) = xp_state_for_total(total);
+                                        session.xp_progress = prog;
+                                        session.xp_level = lvl;
+                                        session.xp_total = total;
+                                        session.last_xp_sent = (prog, lvl, total);
+                                        let xp_frame = (
+                                            PACKET_SET_EXPERIENCE,
+                                            set_experience_payload(prog, lvl, total),
+                                        );
+                                        frames.push(xp_frame.clone());
+                                        broadcast.push(xp_frame);
+                                    }
+                                }
+                            }
+                        } else {
+                            self.natural_mobs.insert(mob.clone());
+                            let hp = (
+                                PACKET_SET_ENTITY_DATA,
+                                entity_health_payload(mob.entity_id, mob.health),
+                            );
+                            frames.push(hp.clone());
+                            broadcast.push(hp);
+                        }
+                    }
+                }
+                if let Some(target_uuid) = hit_player {
+                    player_hits.push((target_uuid, p.kind.damage()));
+                }
+            } else {
+                self.projectiles.insert(p.clone());
+                let tp = (
+                    PACKET_TELEPORT_ENTITY,
+                    teleport_entity_payload(p.entity_id, p.x, p.y, p.z, 0.0, 0.0, false),
+                );
+                frames.push(tp.clone());
+                broadcast.push(tp);
+            }
+        }
+        for (uuid, damage) in player_hits {
+            let (sync, death) = {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = players.get_mut(&uuid) else {
+                    continue;
+                };
+                if session.survival.dead {
+                    continue;
+                }
+                session.survival.damage(damage);
+                self.prepare_survival_sync(&uuid, session)
+            };
+            let mut others = sync.clone();
+            others.retain(|(name, _)| {
+                *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
+            });
+            self.broadcast_except(&uuid, &others);
+            self.deliver_to_player(actor, &uuid, &sync, &mut frames);
+            self.apply_death_event(&uuid, death, &mut frames);
         }
         self.broadcast_except(actor, &broadcast);
         frames
@@ -4756,6 +4929,14 @@ impl PlayWorld {
         {
             frames.extend(drop.spawn_frames());
         }
+        for proj in self
+            .projectiles
+            .snapshot()
+            .into_iter()
+            .filter(|p| p.dimension == dimension)
+        {
+            frames.extend(proj.spawn_frames());
+        }
         frames
     }
 
@@ -5110,6 +5291,7 @@ impl PlayWorld {
         frames.extend(self.tick_natural_spawns_for(uuid, tick));
         frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets)));
         frames.extend(self.tick_dropped_items_for(uuid, tick));
+        frames.extend(self.tick_projectiles_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -6313,9 +6495,12 @@ impl PlayWorld {
         let Some(sequence) = read_varint(payload, &mut idx) else {
             return Vec::new();
         };
-        if read_f32_be(payload, &mut idx).is_none() || read_f32_be(payload, &mut idx).is_none() {
+        let Some(yaw) = read_f32_be(payload, &mut idx) else {
             return Vec::new();
-        }
+        };
+        let Some(pitch) = read_f32_be(payload, &mut idx) else {
+            return Vec::new();
+        };
         if hand != 0 {
             return Vec::new();
         }
@@ -6385,40 +6570,93 @@ impl PlayWorld {
                     out.extend(Self::inventory_frames(&session.inventory));
                     clear_effects = true;
                 } else {
-                if session.survival.food >= crate::player::MAX_FOOD {
-                    return Vec::new();
-                }
-                let Some((nutrition, saturation)) = food::food_properties(item.name) else {
-                    return Vec::new();
-                };
-                let mut updated = stack;
-                updated.count -= 1;
-                if updated.count <= 0 {
-                    updated = ItemStack::empty();
-                }
-                session.inventory.set(slot_index, updated);
-                session.survival.food =
-                    (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
-                session.survival.saturation = (session.survival.saturation + saturation)
-                    .clamp(0.0, session.survival.food as f32);
-                out.push((
-                    PACKET_BLOCK_CHANGED_ACK,
-                    block_changed_ack_payload(sequence),
-                ));
-                out.extend(Self::inventory_frames(&session.inventory));
-                let (sync, _) = self.prepare_survival_sync(uuid, session);
-                out.extend(sync);
-                for effect in food::food_effects(item.name) {
-                    if let Some(effect_id) = effects::effect_id(effect.effect) {
-                        potion_effects.push((
-                            effect_id,
-                            effect.amplifier,
-                            effect.duration_ticks,
-                        ));
+                if session.survival.food < crate::player::MAX_FOOD
+                    && let Some((nutrition, saturation)) = food::food_properties(item.name)
+                {
+                    let mut updated = stack;
+                    updated.count -= 1;
+                    if updated.count <= 0 {
+                        updated = ItemStack::empty();
+                    }
+                    session.inventory.set(slot_index, updated);
+                    session.survival.food =
+                        (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
+                    session.survival.saturation = (session.survival.saturation + saturation)
+                        .clamp(0.0, session.survival.food as f32);
+                    out.push((
+                        PACKET_BLOCK_CHANGED_ACK,
+                        block_changed_ack_payload(sequence),
+                    ));
+                    out.extend(Self::inventory_frames(&session.inventory));
+                    let (sync, _) = self.prepare_survival_sync(uuid, session);
+                    out.extend(sync);
+                    for effect in food::food_effects(item.name) {
+                        if let Some(effect_id) = effects::effect_id(effect.effect) {
+                            potion_effects.push((
+                                effect_id,
+                                effect.amplifier,
+                                effect.duration_ticks,
+                            ));
+                        }
                     }
                 }
                 }
             }
+        }
+        // 弓/弩/雪球/鸡蛋/末影珍珠：按客户端 yaw/pitch 发射投射物。
+        let launched = (|| -> Option<ReplyFrames> {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let session = players.get_mut(uuid)?;
+            let slot_index = session.inventory.selected_index();
+            let stack = session.inventory.selected_stack();
+            let item_name = self
+                .registry
+                .item(stack.item)
+                .map(|info| info.name)
+                .unwrap_or("");
+            let kind = projectiles::ProjectileKind::from_item(item_name)?;
+            let yaw = if yaw.is_finite() { yaw } else { session.yaw };
+            let pitch = if pitch.is_finite() { pitch } else { session.pitch };
+            let entity_id = self.projectiles.allocate_id();
+            let yaw_rad = (yaw as f64).to_radians();
+            let p = Projectile::launch(
+                entity_id,
+                *uuid,
+                &session.dimension,
+                kind,
+                session.position.0 + yaw_rad.sin() * 0.6,
+                session.position.1 + 1.5,
+                session.position.2 - yaw_rad.cos() * 0.6,
+                yaw,
+                pitch,
+            );
+            let frames = p.spawn_frames();
+            self.projectiles.insert(p);
+            if session.game_mode == GameMode::Survival && kind != ProjectileKind::Arrow {
+                session.inventory.consume_selected(1);
+            }
+            out.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            out.push((
+                PACKET_CONTAINER_SET_SLOT,
+                container_set_slot_payload(
+                    inventory_to_menu_slot(slot_index),
+                    &session.inventory.selected_stack(),
+                ),
+            ));
+            Some(frames)
+        })();
+        if let Some(spawn) = launched {
+            let mut broadcast = spawn.clone();
+            broadcast.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            out.extend(spawn);
+            self.broadcast_except(uuid, &broadcast);
+            return out;
         }
         if clear_effects {
             out.extend(self.clear_effects(uuid));
@@ -14847,6 +15085,64 @@ message = "正在跳转"
         assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
         let snapshot = world.session_snapshot(&alice).unwrap();
         assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn bow_projectile_damages_natural_mob_on_impact() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(780);
+        world.spawn_frames_for(&alice, "Alice");
+        let bow = world.registry.item_id("minecraft:bow").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory.set(0, ItemStack::new(bow, 1));
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 12.5);
+            session.yaw = 0.0;
+            session.pitch = 0.0;
+        }
+        let id = world.natural_mobs.allocate_id();
+        world.natural_mobs.insert(spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_ZOMBIE,
+            hostile: true,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 20.0,
+            max_health: 20.0,
+            bucket: 0,
+        });
+        let fired = world.handle_inbound_for(&alice, &use_item(0, 7));
+        let names: Vec<&str> = fired.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            frame_count(&fired, PACKET_ADD_ENTITY),
+            1,
+            "frames={names:?} projectiles={}",
+            world.projectiles.snapshot().len()
+        );
+        assert_eq!(world.projectiles.snapshot().len(), 1);
+        let mut hit = false;
+        for tick in 1..=8 {
+            let frames = world.tick_projectiles_for(&alice, tick);
+            if frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_SET_ENTITY_DATA)
+            {
+                hit = true;
+                break;
+            }
+        }
+        assert!(hit, "arrow should hit the zombie");
+        assert_eq!(world.natural_mobs.get(OVERWORLD, id).unwrap().health, 14.0);
+        assert!(world.projectiles.snapshot().is_empty());
     }
 
     #[test]
