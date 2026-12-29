@@ -24,7 +24,9 @@ fn free_port() -> u16 {
 
 fn start_server(port: u16) -> ChildGuard {
     let child = Command::new(env!("CARGO_BIN_EXE_qexed_server"))
+        .current_dir(std::env::temp_dir())
         .env("QEXED_BIND", format!("127.0.0.1:{port}"))
+        .env("QEXED_CONFIG_ROOT", std::env::temp_dir())
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

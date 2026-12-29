@@ -29,10 +29,10 @@ fn require_wasm_dir() -> Option<PathBuf> {
         })
         .unwrap_or(0);
     if count < 29 {
-        eprintln!(
+        qexed_log::stderr_line(&format!(
             "skipping v4 wasm plugin tests: set QEXED_V4_WASM_DIR or build qexed-example-demo-plugins (found {count}/29 wasm in {})",
             dir.display()
-        );
+        ));
         return None;
     }
     Some(dir)

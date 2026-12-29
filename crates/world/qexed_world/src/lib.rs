@@ -1,4 +1,4 @@
-//! `qexed_world`: JSON-driven Minecraft 26.4.1 terrain generation.
+﻿//! `qexed_world`: JSON-driven Minecraft 26.4.1 terrain generation.
 //!
 //! `VanillaData::bundled()` loads the bundled official registries; set
 //! `QEXED_WORLD_DATA` to override the data root. `World::new` selects the
@@ -142,7 +142,7 @@ impl<'a> World<'a> {
         let mut all: HashMap<(i32, i32), Chunk> = HashMap::new();
         for &(cx, cz) in &need {
             if progress {
-                eprintln!("terrain ({cx},{cz})");
+                log::info!("terrain ({cx},{cz})");
             }
             let c = self.generate_terrain_chunk(cx, cz)?;
             all.insert((cx, cz), c);
@@ -163,7 +163,7 @@ impl<'a> World<'a> {
             let gen_height = self.generator.settings.noise_settings.height;
             for &(cx, cz) in &order {
                 if progress {
-                    eprintln!("decorate ({cx},{cz})");
+                    log::info!("decorate ({cx},{cz})");
                 }
                 let mut region = Region::new(
                     self.data,

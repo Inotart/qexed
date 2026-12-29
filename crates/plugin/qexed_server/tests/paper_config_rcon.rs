@@ -58,7 +58,9 @@ fn start_server(root: &Path, extra_env: &[(&str, &str)]) -> (ChildGuard, PathBuf
     let stderr = std::fs::File::create(&stderr_path).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_qexed_server"));
     command
+        .current_dir(root)
         .env("QEXED_ROOT", root)
+        .env("QEXED_CONFIG_ROOT", root)
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .env("QEXED_TICK_INTERVAL_MS", "20")
         .stdin(Stdio::null())

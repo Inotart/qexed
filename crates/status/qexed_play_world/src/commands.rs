@@ -1,5 +1,6 @@
 //! 聊天命令解析（基础单机命令集，对齐旧版 v4 的常用命令）。
 
+use crate::codec::{write_string, write_varint};
 use crate::player::GameMode;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +95,413 @@ pub enum WhitelistAction {
     On,
     Off,
     Usage,
+}
+
+/// 命令树节点（用于 `minecraft:commands` 包）。
+struct CommandNode {
+    flags: u8,
+    children: Vec<i32>,
+    name: Option<String>,
+    argument_type: Option<i32>,
+    suggestion_type: Option<i32>,
+}
+
+const NODE_ROOT: u8 = 0;
+const NODE_LITERAL: u8 = 1;
+const NODE_ARGUMENT: u8 = 2;
+const FLAG_EXECUTABLE: u8 = 4;
+const FLAG_CUSTOM_SUGGESTIONS: u8 = 16;
+/// 官方 `argumenttypes` 注册表：`greedy_string` = 20。
+const ARG_GREEDY_STRING: i32 = 20;
+/// 官方 `command_suggestion_type` 注册表：`ask_server` = 0。
+const SUGGESTION_ASK_SERVER: i32 = 0;
+
+struct CommandSpec {
+    name: &'static str,
+    args: bool,
+    subs: &'static [(&'static str, bool)],
+}
+
+const COMMAND_SPECS: &[CommandSpec] = &[
+    CommandSpec { name: "help", args: false, subs: &[] },
+    CommandSpec { name: "list", args: false, subs: &[] },
+    CommandSpec { name: "version", args: false, subs: &[] },
+    CommandSpec { name: "ver", args: false, subs: &[] },
+    CommandSpec { name: "plugins", args: false, subs: &[] },
+    CommandSpec { name: "pl", args: false, subs: &[] },
+    CommandSpec { name: "seed", args: false, subs: &[] },
+    CommandSpec { name: "spawn", args: false, subs: &[] },
+    CommandSpec {
+        name: "gamemode",
+        args: false,
+        subs: &[("survival", false), ("creative", false), ("adventure", false), ("spectator", false)],
+    },
+    CommandSpec {
+        name: "gm",
+        args: false,
+        subs: &[("survival", false), ("creative", false), ("adventure", false), ("spectator", false)],
+    },
+    CommandSpec { name: "tp", args: true, subs: &[] },
+    CommandSpec { name: "teleport", args: true, subs: &[] },
+    CommandSpec { name: "give", args: true, subs: &[] },
+    CommandSpec { name: "time", args: false, subs: &[("set", true), ("add", true), ("query", false)] },
+    CommandSpec { name: "kill", args: false, subs: &[] },
+    CommandSpec { name: "clear", args: false, subs: &[] },
+    CommandSpec {
+        name: "xp",
+        args: false,
+        subs: &[("add", true), ("set", true), ("query", false)],
+    },
+    CommandSpec {
+        name: "experience",
+        args: false,
+        subs: &[("add", true), ("set", true), ("query", false)],
+    },
+    CommandSpec {
+        name: "dimension",
+        args: false,
+        subs: &[("overworld", false), ("nether", false), ("end", false)],
+    },
+    CommandSpec { name: "server", args: true, subs: &[] },
+    CommandSpec { name: "op", args: true, subs: &[] },
+    CommandSpec { name: "deop", args: true, subs: &[] },
+    CommandSpec {
+        name: "whitelist",
+        args: false,
+        subs: &[("add", true), ("remove", true), ("list", false), ("on", false), ("off", false)],
+    },
+    CommandSpec { name: "ban", args: true, subs: &[] },
+    CommandSpec { name: "kick", args: true, subs: &[] },
+    CommandSpec { name: "pardon", args: true, subs: &[] },
+    CommandSpec {
+        name: "difficulty",
+        args: false,
+        subs: &[("peaceful", false), ("easy", false), ("normal", false), ("hard", false)],
+    },
+    CommandSpec { name: "gamerule", args: true, subs: &[] },
+    CommandSpec { name: "effect", args: false, subs: &[("give", true), ("clear", true)] },
+    CommandSpec { name: "enchant", args: true, subs: &[] },
+    CommandSpec {
+        name: "worldborder",
+        args: false,
+        subs: &[("get", false), ("set", true), ("center", true), ("damage", true), ("warning", true)],
+    },
+    CommandSpec {
+        name: "wb",
+        args: false,
+        subs: &[("get", false), ("set", true), ("center", true), ("damage", true), ("warning", true)],
+    },
+    CommandSpec { name: "spawnpoint", args: true, subs: &[] },
+];
+
+fn push_literal(nodes: &mut Vec<CommandNode>, name: &str, executable: bool) -> i32 {
+    let index = nodes.len() as i32;
+    nodes.push(CommandNode {
+        flags: NODE_LITERAL | if executable { FLAG_EXECUTABLE } else { 0 },
+        children: Vec::new(),
+        name: Some(name.to_string()),
+        argument_type: None,
+        suggestion_type: None,
+    });
+    index
+}
+
+fn push_args_node(nodes: &mut Vec<CommandNode>) -> i32 {
+    let index = nodes.len() as i32;
+    nodes.push(CommandNode {
+        flags: NODE_ARGUMENT | FLAG_EXECUTABLE | FLAG_CUSTOM_SUGGESTIONS,
+        children: Vec::new(),
+        name: Some("args".to_string()),
+        argument_type: Some(ARG_GREEDY_STRING),
+        suggestion_type: Some(SUGGESTION_ASK_SERVER),
+    });
+    index
+}
+
+/// 26.4.1 `minecraft:commands` 包（Play/Clientbound）负载：
+/// `VarInt 节点数 + 节点… + VarInt rootIndex`；节点为 flags/children/redirect/stub。
+pub fn command_tree_payload() -> Vec<u8> {
+    let mut nodes = vec![CommandNode {
+        flags: NODE_ROOT,
+        children: Vec::new(),
+        name: None,
+        argument_type: None,
+        suggestion_type: None,
+    }];
+    for spec in COMMAND_SPECS {
+        let command_index = push_literal(&mut nodes, spec.name, true);
+        nodes[0].children.push(command_index);
+        if spec.args {
+            let args_index = push_args_node(&mut nodes);
+            nodes[command_index as usize].children.push(args_index);
+        }
+        for &(sub_name, sub_args) in spec.subs {
+            let sub_index = push_literal(&mut nodes, sub_name, true);
+            nodes[command_index as usize].children.push(sub_index);
+            if sub_args {
+                let args_index = push_args_node(&mut nodes);
+                nodes[sub_index as usize].children.push(args_index);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(nodes.len() * 12);
+    write_varint(&mut out, nodes.len() as i32);
+    for node in &nodes {
+        out.push(node.flags);
+        write_varint(&mut out, node.children.len() as i32);
+        for child in &node.children {
+            write_varint(&mut out, *child);
+        }
+        if let Some(name) = &node.name {
+            write_string(&mut out, name);
+        }
+        if let Some(argument_type) = node.argument_type {
+            write_varint(&mut out, argument_type);
+        }
+        if let Some(suggestion_type) = node.suggestion_type {
+            write_varint(&mut out, suggestion_type);
+        }
+    }
+    write_varint(&mut out, 0);
+    out
+}
+
+fn matches_prefix(candidate: &str, token: &str) -> bool {
+    if token.is_empty() {
+        return true;
+    }
+    candidate
+        .to_ascii_lowercase()
+        .starts_with(&token.to_ascii_lowercase())
+}
+
+fn collect_matches(candidates: &[&str], token: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for candidate in candidates {
+        if matches_prefix(candidate, token) && !out.iter().any(|item| item == candidate) {
+            out.push((*candidate).to_string());
+        }
+    }
+    out
+}
+
+fn item_names() -> Vec<String> {
+    let registry = crate::registry::Registry::get();
+    (0..registry.item_count() as u32)
+        .filter_map(|id| {
+            registry
+                .item(id)
+                .map(|info| info.name.strip_prefix("minecraft:").unwrap_or(info.name).to_string())
+        })
+        .collect()
+}
+
+fn enchantment_names() -> Vec<&'static str> {
+    crate::enchantment::ENCHANTMENTS
+        .iter()
+        .map(|def| def.id)
+        .collect()
+}
+
+fn option_candidates(
+    completed: &[&str],
+    token: &str,
+    players: &[String],
+) -> Vec<String> {
+    let cmd = completed.first().copied().unwrap_or("").to_ascii_lowercase();
+    let args: Vec<&str> = completed.iter().skip(1).copied().collect();
+    let current_arg = args.len();
+    let player_refs: Vec<&str> = players.iter().map(String::as_str).collect();
+    let items = || item_names();
+    let candidates: Vec<String> = match cmd.as_str() {
+        "gamemode" | "gm" => {
+            if args.is_empty() {
+                collect_matches(
+                    &["survival", "creative", "adventure", "spectator"],
+                    token,
+                )
+            } else {
+                Vec::new()
+            }
+        }
+        "difficulty" => {
+            if args.is_empty() {
+                collect_matches(&["peaceful", "easy", "normal", "hard"], token)
+            } else {
+                Vec::new()
+            }
+        }
+        "dimension" => {
+            if args.is_empty() {
+                collect_matches(&["overworld", "nether", "end"], token)
+            } else {
+                Vec::new()
+            }
+        }
+        "time" => {
+            if current_arg == 0 {
+                collect_matches(&["set", "add", "query"], token)
+            } else if args.first() == Some(&"set") {
+                collect_matches(&["day", "noon", "night", "midnight"], token)
+            } else {
+                Vec::new()
+            }
+        }
+        "xp" | "experience" => {
+            if current_arg == 0 {
+                collect_matches(&["add", "set", "query"], token)
+            } else {
+                collect_matches(&["1", "10", "30", "100"], token)
+            }
+        }
+        "effect" => {
+            if current_arg == 0 {
+                collect_matches(&["give", "clear"], token)
+            } else if args.first() == Some(&"give") {
+                if current_arg == 1 {
+                    let names = crate::effects::EFFECT_NAMES.to_vec();
+                    collect_matches(&names, token)
+                } else {
+                    collect_matches(&["30", "60", "180", "300"], token)
+                }
+            } else if args.first() == Some(&"clear") && current_arg == 1 {
+                collect_matches(&player_refs, token)
+            } else {
+                Vec::new()
+            }
+        }
+        "worldborder" | "wb" => {
+            if current_arg == 0 {
+                collect_matches(&["get", "set", "center", "damage", "warning"], token)
+            } else if args.first() == Some(&"set") && current_arg == 1 {
+                collect_matches(&["10", "100", "1000"], token)
+            } else if args.first() == Some(&"center") && (current_arg == 1 || current_arg == 2) {
+                collect_matches(&["0", "100", "-100"], token)
+            } else if args.first() == Some(&"damage") && current_arg == 1 {
+                collect_matches(&["0.2", "0.5", "1.0"], token)
+            } else if args.first() == Some(&"warning") && current_arg == 1 {
+                collect_matches(&["5", "8", "10"], token)
+            } else {
+                Vec::new()
+            }
+        }
+        "whitelist" => {
+            if current_arg == 0 {
+                collect_matches(&["add", "remove", "list", "on", "off"], token)
+            } else if matches!(args.first(), Some(&"add") | Some(&"remove")) && current_arg == 1 {
+                collect_matches(&player_refs, token)
+            } else {
+                Vec::new()
+            }
+        }
+        "gamerule" => {
+            if current_arg == 0 {
+                collect_matches(
+                    &[
+                        "keepInventory",
+                        "naturalRegeneration",
+                        "fallDamage",
+                        "doDaylightCycle",
+                        "doMobSpawning",
+                        "randomTickSpeed",
+                        "pvp",
+                    ],
+                    token,
+                )
+            } else if current_arg == 1 {
+                let rule = args.first().copied().unwrap_or("");
+                if rule.eq_ignore_ascii_case("randomTickSpeed") {
+                    collect_matches(&["0", "3", "6", "10"], token)
+                } else {
+                    collect_matches(&["true", "false"], token)
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        "enchant" => {
+            if current_arg <= 1 {
+                let mut out = Vec::new();
+                for candidate in enchantment_names() {
+                    if matches_prefix(candidate, token) {
+                        out.push(candidate.to_string());
+                    }
+                }
+                for candidate in &player_refs {
+                    if matches_prefix(candidate, token) && !out.iter().any(|v| v == candidate) {
+                        out.push((*candidate).to_string());
+                    }
+                }
+                out
+            } else {
+                collect_matches(&["1", "2", "3", "5"], token)
+            }
+        }
+        "give" => {
+            let item_list = items();
+            let item_refs: Vec<&str> = item_list.iter().map(String::as_str).collect();
+            if current_arg == 0 {
+                let mut out = collect_matches(&player_refs, token);
+                for candidate in collect_matches(&item_refs, token) {
+                    if !out.iter().any(|v| v == &candidate) {
+                        out.push(candidate);
+                    }
+                }
+                out
+            } else if current_arg == 1 {
+                collect_matches(&item_refs, token)
+            } else {
+                collect_matches(&["1", "16", "32", "64"], token)
+            }
+        }
+        "op" | "deop" | "ban" | "kick" | "pardon" | "server" => {
+            if current_arg == 0 {
+                collect_matches(&player_refs, token)
+            } else {
+                Vec::new()
+            }
+        }
+        "spawnpoint" | "tp" | "teleport" => collect_matches(&["0", "64", "100"], token),
+        _ => Vec::new(),
+    };
+    candidates
+        .into_iter()
+        .filter(|candidate| matches_prefix(candidate, token))
+        .collect()
+}
+
+/// 生成命令补全：返回 `(start, length, matches)`，坐标为原始 `text` 中的字节索引/长度。
+pub fn suggestions_for(text: &str, players: &[String]) -> (usize, usize, Vec<String>) {
+    let text = text.trim_end();
+    if !text.starts_with('/') {
+        let token_start = text.rfind(' ').map_or(0, |index| index + 1);
+        let token = &text[token_start..];
+        let player_refs: Vec<&str> = players.iter().map(String::as_str).collect();
+        let matches = collect_matches(&player_refs, token);
+        let start = text[..token_start].encode_utf16().count();
+        let length = token.encode_utf16().count();
+        return (start, length, matches);
+    }
+    let slash_offset = 1;
+    let body = &text[slash_offset..];
+    let (token_start, token) = match body.rfind(' ') {
+        Some(index) => (slash_offset + index + 1, &body[index + 1..]),
+        None => (slash_offset, body),
+    };
+    let before = &text[..token_start];
+    let tokens: Vec<&str> = before
+        .trim_start_matches('/')
+        .split_whitespace()
+        .collect();
+    let matches = if tokens.is_empty() {
+        let names: Vec<&str> = COMMAND_SPECS.iter().map(|spec| spec.name).collect();
+        collect_matches(&names, token)
+    } else {
+        option_candidates(&tokens, token, players)
+    };
+    let start = text[..token_start].encode_utf16().count();
+    let length = token.encode_utf16().count();
+    (start, length, matches)
 }
 
 pub fn help_lines() -> Vec<String> {
@@ -452,6 +860,43 @@ pub fn normalize_item_name(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_tree_and_suggestions_cover_commands_and_arguments() {
+        let tree = command_tree_payload();
+        assert!(tree.len() > 100);
+        assert!(tree.windows(8).any(|window| window == b"gamemode"));
+        assert!(tree.windows(8).any(|window| window == b"survival"));
+
+        let players = vec!["Alice".to_string()];
+        let (start, length, matches) = suggestions_for("/hel", &players);
+        assert_eq!((start, length), (1, 3));
+        assert_eq!(matches, vec!["help"]);
+
+        let (_, _, matches) = suggestions_for("/gamemode s", &players);
+        assert!(matches.iter().any(|item| item == "survival"));
+        assert!(matches.iter().any(|item| item == "spectator"));
+
+        let (_, _, matches) = suggestions_for("/time set n", &players);
+        assert!(matches.iter().any(|item| item == "noon"));
+        assert!(matches.iter().any(|item| item == "night"));
+
+        let (_, _, matches) = suggestions_for("/gamerule keep", &players);
+        assert!(matches.iter().any(|item| item == "keepInventory"));
+
+        let (_, _, matches) = suggestions_for("/give Al", &players);
+        assert!(matches.iter().any(|item| item == "Alice"));
+
+        let (_, _, matches) = suggestions_for("/effect give str", &players);
+        assert!(matches.iter().any(|item| item == "strength"));
+
+        let (_, _, matches) = suggestions_for("/worldborder set 1", &players);
+        assert!(matches.iter().any(|item| item == "10"));
+
+        let (start, length, matches) = suggestions_for("hello Al", &players);
+        assert_eq!((start, length), (6, 2));
+        assert_eq!(matches, vec!["Alice"]);
+    }
 
     #[test]
     fn parses_core_commands() {

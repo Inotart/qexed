@@ -95,7 +95,16 @@ impl RconContext {
             return String::new();
         };
         let args: Vec<&str> = parts.collect();
+        let builtin = ["help", "list", "version", "plugins", "tps"];
         match name.to_ascii_lowercase().as_str() {
+            "help" => {
+                let mut out = format!("Available commands: {}", builtin.join(", "));
+                let suffix = self.plugin_command_suffix();
+                if !suffix.is_empty() {
+                    out.push_str(&suffix);
+                }
+                out
+            }
             "list" => self.list_text(),
             "version" => self.version_text(),
             "plugins" => self.plugins_text(),
@@ -198,6 +207,8 @@ mod tests {
         assert!(tps.starts_with("TPS from last 1m, 5m, 15m: "), "{tps}");
         assert!(tps.ends_with(", 0.0"), "{tps}");
         assert!(ctx.dispatch("").is_empty());
+        let help = ctx.dispatch("help");
+        assert!(help.contains("Available commands: help, list, version, plugins, tps"));
     }
 
     #[test]

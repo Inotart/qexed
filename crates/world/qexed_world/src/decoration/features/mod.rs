@@ -1,4 +1,4 @@
-//! Configured features, placed features and the feature registry.
+﻿//! Configured features, placed features and the feature registry.
 
 pub mod column;
 pub mod ore;
@@ -287,7 +287,7 @@ impl Feature {
             ParsedFeature::Tree(cfg) => tree::place_tree(cfg, level, reg, random, x, y, z),
             ParsedFeature::Unsupported => {
                 if std::env::var_os("QEXED_FEATURE_DEBUG").is_some() {
-                    eprintln!(
+                    log::info!(
                         "feature {} type {} unsupported",
                         self.type_name, self.type_name
                     );
@@ -296,7 +296,7 @@ impl Feature {
             }
             ParsedFeature::Invalid(msg) => {
                 if std::env::var_os("QEXED_FEATURE_DEBUG").is_some() {
-                    eprintln!("feature type {} invalid: {}", self.type_name, msg);
+                    log::info!("feature type {} invalid: {}", self.type_name, msg);
                 }
                 false
             }

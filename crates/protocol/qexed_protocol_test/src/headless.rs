@@ -383,12 +383,12 @@ fn run_java_report(
     let mut report = serde_json::from_str::<HeadlessClientReport>(line.trim())
         .map_err(|e| ProbeError::InvalidArgument(format!("invalid headless report: {e}: {line}")))?;
     if !report.ok {
-        eprintln!("[headless-vanilla] steps: {:?}", report.steps);
+        qexed_log::stderr_line(&format!("[headless-vanilla] steps: {:?}", report.steps));
         for line in stdout.lines().filter(|l| l.contains("[headless-")) {
-            eprintln!("{line}");
+            qexed_log::stderr_line(line);
         }
         if !stderr.trim().is_empty() {
-            eprintln!("[headless-vanilla] stderr:\n{stderr}");
+            qexed_log::stderr_line(&format!("[headless-vanilla] stderr:\n{stderr}"));
         }
     }
     if !report.ok && report.disconnect_reason.is_none() {

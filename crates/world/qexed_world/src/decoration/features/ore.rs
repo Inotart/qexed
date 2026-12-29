@@ -1,4 +1,4 @@
-//! `ore` and `scattered_ore` features.
+﻿//! `ore` and `scattered_ore` features.
 
 use serde_json::Value;
 
@@ -119,7 +119,7 @@ pub fn place_ore(
         i32::MAX,
     ) {
         if std::env::var_os("QEXED_ORE_DEBUG").is_some() {
-            eprintln!(
+            log::info!(
                 "ore skip origin=({origin_x},{origin_y},{origin_z}) y_start={y_start} h=({},{},{})",
                 level.get_height(HeightmapType::OceanFloorWg, origin_x, origin_z),
                 level.get_height(HeightmapType::MotionBlocking, origin_x, origin_z),
@@ -294,7 +294,7 @@ fn do_place_ore(
         }
     }
     if std::env::var_os("QEXED_ORE_DEBUG").is_some() {
-        eprintln!(
+        log::info!(
             "ore state={} origin=({x0:.1},{y0:.1},{z0:.1}) size={size} placed={placed} touched=({touched_min_x}..{touched_max_x},{touched_min_z}..{touched_max_z}) grid={size_xz}",
             level.data().blocks.name(targets[0].state)
         );

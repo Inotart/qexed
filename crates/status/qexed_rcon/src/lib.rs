@@ -204,7 +204,7 @@ impl RconServer {
                     });
                 }
                 Err(err) => {
-                    eprintln!("qexed_rcon accept error: {err}");
+                    log::error!("qexed_rcon accept error: {err}");
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }

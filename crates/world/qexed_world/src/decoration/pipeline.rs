@@ -1,4 +1,4 @@
-//! `ChunkGenerator.applyBiomeDecoration` for one center chunk on a
+﻿//! `ChunkGenerator.applyBiomeDecoration` for one center chunk on a
 //! multi-chunk `Region` (the `WorldGenRegion` equivalent with write radius 1).
 
 use std::collections::HashMap;
@@ -58,7 +58,7 @@ pub fn apply_biome_decoration(
 
     let debug = std::env::var_os("QEXED_PROGRESS").is_some();
     if debug {
-        eprintln!(
+        log::info!(
             "decoration center={:?} origin={:?} seed={} biomes={} steps={}",
             center,
             origin,
@@ -66,9 +66,9 @@ pub fn apply_biome_decoration(
             possible.len(),
             feature_step_count
         );
-        eprintln!("  biomes={:?}", possible);
+        log::info!("  biomes={:?}", possible);
         for b in &possible {
-            eprintln!(
+            log::info!(
                 "  biome {} step6={:?}",
                 b,
                 reg.biome_features().features_for_step(b, 6).len()
@@ -106,7 +106,7 @@ pub fn apply_biome_decoration(
             random.set_feature_seed(decoration_seed, global_index as i32, step_index as i32);
             let ok = place_with_biome_check(level, reg, pf, &mut random, origin);
             if debug {
-                eprintln!(
+                log::info!(
                     "  step {} idx {} {} -> {}",
                     step_index, global_index, pf_id, ok
                 );

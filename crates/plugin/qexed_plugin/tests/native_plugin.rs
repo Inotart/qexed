@@ -45,8 +45,8 @@ fn example_library() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    eprintln!(
-        "skip native_plugin tests: example cdylib not found (build with `cargo build -p qexed_native_example` or set QEXED_NATIVE_TEST_LIB)"
+    qexed_log::stderr_line(
+        "skip native_plugin tests: example cdylib not found (build with `cargo build -p qexed_native_example` or set QEXED_NATIVE_TEST_LIB)",
     );
     None
 }

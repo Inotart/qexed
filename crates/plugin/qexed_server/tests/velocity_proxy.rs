@@ -144,7 +144,9 @@ fn start_backend(backend_dir: &Path, port: u16) -> ChildGuard {
     let stdout = std::fs::File::create(backend_dir.join("server.out.log")).unwrap();
     let stderr = std::fs::File::create(backend_dir.join("server.err.log")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_qexed_server"))
+        .current_dir(backend_dir)
         .env("QEXED_ROOT", backend_dir)
+        .env("QEXED_CONFIG_ROOT", backend_dir)
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .env("QEXED_TICK_INTERVAL_MS", "20")
         .stdin(Stdio::null())
@@ -234,7 +236,7 @@ fn rcon_query(port: u16, command: &str) -> std::io::Result<String> {
 #[test]
 fn real_velocity_modern_forwarding_enters_qexed_play_world() {
     let Some(jar) = velocity_jar() else {
-        eprintln!("skipping real Velocity proxy e2e: velocity.jar not found (set QEXED_VELOCITY_JAR)");
+        qexed_log::stderr_line("skipping real Velocity proxy e2e: velocity.jar not found (set QEXED_VELOCITY_JAR)");
         return;
     };
     let java = find_java_25().expect("Java 25 for Velocity");

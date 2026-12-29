@@ -2899,6 +2899,7 @@ dependencies = [
  "mysql_async",
  "postcard",
  "qexed_language",
+ "qexed_log",
  "qexed_packet",
  "qexed_plugin",
  "qexed_plugin_api",

@@ -1355,6 +1355,7 @@ dependencies = [
  "qexed_configuration",
  "qexed_hand",
  "qexed_kernel",
+ "qexed_log",
  "qexed_login",
  "qexed_native_abi",
  "qexed_network",
@@ -1445,6 +1446,7 @@ dependencies = [
 name = "qexed_rcon"
 version = "0.0.1"
 dependencies = [
+ "log",
  "thiserror",
  "tokio",
 ]
@@ -1533,6 +1535,7 @@ name = "qexed_world"
 version = "0.0.1"
 dependencies = [
  "flate2",
+ "log",
  "md-5 0.10.6",
  "qexed_log",
  "qexed_nbt",

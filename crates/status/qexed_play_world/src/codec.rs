@@ -60,6 +60,8 @@ pub const PACKET_REMOVE_ENTITIES: &str = "minecraft:remove_entities";
 pub const PACKET_SET_ENTITY_DATA: &str = "minecraft:set_entity_data";
 pub const PACKET_UPDATE_MOB_EFFECT: &str = "minecraft:update_mob_effect";
 pub const PACKET_REMOVE_MOB_EFFECT: &str = "minecraft:remove_mob_effect";
+pub const PACKET_COMMANDS: &str = "minecraft:commands";
+pub const PACKET_COMMAND_SUGGESTIONS: &str = "minecraft:command_suggestions";
 pub const PACKET_INITIALIZE_BORDER: &str = "minecraft:initialize_border";
 pub const PACKET_OPEN_SIGN_EDITOR: &str = "minecraft:open_sign_editor";
 pub const PACKET_TELEPORT_ENTITY: &str = "minecraft:teleport_entity";
@@ -73,6 +75,8 @@ pub const SERVERBOUND_CHAT: i32 = 9;
 pub const SERVERBOUND_CHAT_ACK: i32 = 6;
 pub const SERVERBOUND_CHUNK_BATCH_RECEIVED: i32 = 11;
 pub const SERVERBOUND_CLIENT_COMMAND: i32 = 12;
+/// 779 Play Serverbound `minecraft:command_suggestion`（命令补全请求）。
+pub const SERVERBOUND_COMMAND_SUGGESTION: i32 = 15;
 /// 779 Play Serverbound `minecraft:container_button_click`（附魔台选项等）。
 pub const SERVERBOUND_CONTAINER_BUTTON_CLICK: i32 = 17;
 pub const SERVERBOUND_CONTAINER_CLICK: i32 = 18;
@@ -1107,6 +1111,27 @@ pub fn add_entity_payload(
     out.push(pack_degrees(yaw));
     out.push(pack_degrees(head_yaw));
     write_varint(&mut out, 0); // data
+    out
+}
+
+/// `ClientboundCommandSuggestionsPacket`（1.20.3+）：
+/// transactionId VarInt + start VarInt + length VarInt + matches `SuggestionMatchNbt` 列表
+/// （match_text String + tooltip Option<AnyNbt>，这里不附 tooltip）。
+pub fn command_suggestions_payload(
+    transaction_id: i32,
+    start: i32,
+    length: i32,
+    matches: &[String],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + matches.len() * 16);
+    write_varint(&mut out, transaction_id);
+    write_varint(&mut out, start);
+    write_varint(&mut out, length);
+    write_varint(&mut out, matches.len() as i32);
+    for entry in matches {
+        write_string(&mut out, entry);
+        out.push(0);
+    }
     out
 }
 

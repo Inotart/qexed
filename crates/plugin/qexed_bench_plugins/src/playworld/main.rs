@@ -39,13 +39,13 @@ fn main() {
     let reports = match scenarios::run_all(&opt) {
         Ok(reports) => reports,
         Err(err) => {
-            eprintln!("bench error: {err}");
+            qexed_log::stderr_line(&format!("bench error: {err}"));
             process::exit(1);
         }
     };
     let mut out_file = opt.out.as_ref().map(|path| {
         File::create(path).unwrap_or_else(|err| {
-            eprintln!("cannot create --out file `{path}`: {err}");
+            qexed_log::stderr_line(&format!("cannot create --out file `{path}`: {err}"));
             process::exit(2);
         })
     });
@@ -57,12 +57,12 @@ fn main() {
         if let Some(file) = out_file.as_mut()
             && let Err(err) = writeln!(file, "{}", report.json_line())
         {
-            eprintln!("cannot write --out file: {err}");
+            qexed_log::stderr_line(&format!("cannot write --out file: {err}"));
             process::exit(1);
         }
     }
     if opt.strict && failed > 0 {
-        eprintln!("strict failure: {failed}/{} scenarios failed", reports.len());
+        qexed_log::stderr_line(&format!("strict failure: {failed}/{} scenarios failed", reports.len()));
         process::exit(1);
     }
 }

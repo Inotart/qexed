@@ -74,7 +74,7 @@ impl Options {
                         .get(index)
                         .and_then(|raw| raw.parse::<usize>().ok())
                         .unwrap_or_else(|| {
-                            eprintln!("invalid value for {arg}");
+                            qexed_log::stderr_line(&format!("invalid value for {arg}"));
                             process::exit(2);
                         });
                     match arg {
@@ -89,7 +89,7 @@ impl Options {
                 }
                 _ if !arg.starts_with('-') => options.scenario = arg.to_string(),
                 _ => {
-                    eprintln!("unknown option: {arg}");
+                    qexed_log::stderr_line(&format!("unknown option: {arg}"));
                     process::exit(2);
                 }
             }
@@ -530,7 +530,7 @@ fn main() {
         results.extend(bench_plugin_call(&core, &options));
     }
     if results.is_empty() {
-        eprintln!("unknown scenario: {}", options.scenario);
+        qexed_log::stderr_line(&format!("unknown scenario: {}", options.scenario));
         process::exit(2);
     }
 
@@ -540,7 +540,7 @@ fn main() {
     }
     let shutdown_errors = manager.shutdown();
     if !shutdown_errors.is_empty() {
-        eprintln!("shutdown errors: {shutdown_errors:?}");
+        qexed_log::stderr_line(&format!("shutdown errors: {shutdown_errors:?}"));
         ok = false;
     }
     if !ok {

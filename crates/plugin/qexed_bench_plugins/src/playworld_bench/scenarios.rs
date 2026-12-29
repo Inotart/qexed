@@ -788,7 +788,7 @@ pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
             "entity-sync" => entity_sync(opt, &meta)?,
             "external-bridge" => external_bridge_bench(opt, &meta)?,
             other => {
-                eprintln!("unknown scenario: {other}");
+                qexed_log::stderr_line(&format!("unknown scenario: {other}"));
                 std::process::exit(2);
             }
         };

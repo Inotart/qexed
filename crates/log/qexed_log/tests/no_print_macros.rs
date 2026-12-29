@@ -1,4 +1,4 @@
-//! 项目级禁令守卫：禁止使用 `println!` / `print!`。
+//! 项目级禁令守卫：禁止使用 `println!` / `print!` / `eprintln!` / `eprint!`。
 //!
 //! - 运行日志走 `log::{trace,debug,info,warn,error}!`（由 `qexed_log::init` 注册）；
 //! - CLI 结构化 stdout 走 `qexed_log::stdout_line` / `qexed_log::stdout_write`；
@@ -72,7 +72,7 @@ fn no_println_or_print_macros_in_workspace() {
         };
         for (idx, line) in content.lines().enumerate() {
             let code = strip_line_comment(line);
-            for macro_name in ["println!", "print!"] {
+            for macro_name in ["println!", "print!", "eprintln!", "eprint!"] {
                 if let Some(pos) = code.find(macro_name) {
                     let before = code[..pos].chars().next_back();
                     let is_ident = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -94,7 +94,7 @@ fn no_println_or_print_macros_in_workspace() {
     }
     assert!(
         violations.is_empty(),
-        "禁止使用 println!/print!（请用 log::* 或 qexed_log::stdout_line / stdout_write）：\n{}",
+        "禁止使用 println!/print!/eprintln!/eprint!（请用 log::* 或 qexed_log::stdout_line/stdout_write/stderr_line/stderr_write）：\n{}",
         violations.join("\n")
     );
 }

@@ -1,4 +1,4 @@
-//! `PlacementModifier` (18 types), `PlacedFeature` and the `FeaturePlacer`
+﻿//! `PlacementModifier` (18 types), `PlacedFeature` and the `FeaturePlacer`
 //! explicit-stack DFS from vanilla 26.4.1.
 
 use std::sync::OnceLock;
@@ -504,7 +504,7 @@ fn place_inner(
         );
         let next = mi + 1;
         if std::env::var("QEXED_FDEBUG").ok().as_deref() == Some(pf.id.as_str()) {
-            eprintln!(
+            log::info!(
                 "  [{}] mi={} pos={:?} modified={:?} biome={} top={:?}",
                 pf.id,
                 mi,

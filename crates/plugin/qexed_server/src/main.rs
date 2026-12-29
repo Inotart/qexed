@@ -42,6 +42,7 @@
 //!   未设置时若 `QEXED_ROOT` 已显式设置则使用 `<root>/<level-name 或 world>`）
 //! - `QEXED_TICK_INTERVAL_MS`（默认 `50`，即 20 TPS；`<= 0` 关闭实时插件 tick 驱动）
 
+mod console;
 mod rcon_commands;
 mod server_config;
 
@@ -142,32 +143,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let local_addr = hand.local_addr()?;
     log::info!("qexed_server listening on {local_addr}");
 
+    // 命令上下文同时供 RCON 与交互控制台使用。
+    let plugins: Vec<rcon_commands::PluginEntry> = manager
+        .host()
+        .list()
+        .into_iter()
+        .filter_map(|id| {
+            let manifest = manager.host().manifest(&id)?;
+            let enabled = manager.host().plugin_state(&id)
+                == Some(qexed_kernel::PluginState::Enabled);
+            Some(rcon_commands::PluginEntry {
+                id: manifest.id.clone(),
+                version: manifest.version.clone(),
+                enabled,
+            })
+        })
+        .collect();
+    let command_handler = rcon_commands::handler(rcon_commands::RconContext {
+        core: manager.core(),
+        hooks: hook_registry.clone(),
+        shared: manager.shared(),
+        max_players: settings.max_players,
+        plugins,
+        started,
+    });
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let console_task = console::spawn(command_handler.clone(), shutdown_tx.clone());
+
     // ── Source RCON（Paper `enable-rcon` 语义） ──
     let rcon_task = if config.rcon.is_usable() {
-        let plugins: Vec<rcon_commands::PluginEntry> = manager
-            .host()
-            .list()
-            .into_iter()
-            .filter_map(|id| {
-                let manifest = manager.host().manifest(&id)?;
-                let enabled = manager.host().plugin_state(&id)
-                    == Some(qexed_kernel::PluginState::Enabled);
-                Some(rcon_commands::PluginEntry {
-                    id: manifest.id.clone(),
-                    version: manifest.version.clone(),
-                    enabled,
-                })
-            })
-            .collect();
-        let ctx = rcon_commands::RconContext {
-            core: manager.core(),
-            hooks: hook_registry.clone(),
-            shared: manager.shared(),
-            max_players: settings.max_players,
-            plugins,
-            started,
-        };
-        let server = RconServer::bind(&config.rcon, rcon_commands::handler(ctx)).await?;
+        let server = RconServer::bind(&config.rcon, command_handler).await?;
         log::info!("qexed_server rcon listening on {}", server.local_addr());
         Some(tokio::spawn(server.serve()))
     } else {
@@ -202,8 +207,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         started.elapsed().as_secs_f64()
     );
 
-    // 发送端保持存活：服务一直运行直到进程被终止。
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    // 发送端保持存活：服务一直运行直到进程被终止或控制台执行 stop。
     let result = hand.run(shutdown_rx).await;
     if let Some(task) = rcon_task {
         task.abort();
@@ -211,6 +215,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(task) = tick_task {
         task.abort();
     }
+    console_task.abort();
 
     // 退出清理：逆依赖顺序卸载插件并清理钩子。
     for (id, err) in manager.shutdown() {

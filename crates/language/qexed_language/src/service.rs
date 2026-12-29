@@ -139,7 +139,7 @@ pub async fn load_translations(
     match ensure_translations(cache, fetch_qexed(config, commit, language)).await {
         Ok(table) => table,
         Err(e) => {
-            eprintln!("[qexed_language] {language}: fallback to embedded: {e}");
+            log::warn!("[qexed_language] {language}: fallback to embedded: {e}");
             Translations::from_json(embedded).unwrap_or_default()
         }
     }

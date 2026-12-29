@@ -94,10 +94,9 @@ async fn verify_with_oracle(reports: &[ClientReport], json: bool) -> bool {
         lines.push(oracle_line_from(protocol, result));
     }
     if json {
-        eprintln!(
-            "{}",
-            serde_json::to_string_pretty(&lines).expect("serialize vanilla oracle results")
-        );
+        qexed_log::stderr_line(&serde_json::to_string_pretty(&lines).expect(
+            "serialize vanilla oracle results",
+        ));
     } else {
         for line in &lines {
             qexed_log::stdout_line(&oracle_line_display(line).to_string());
@@ -107,7 +106,7 @@ async fn verify_with_oracle(reports: &[ClientReport], json: bool) -> bool {
     qexed_log::stdout_line(&format!("vanilla-oracle: {}/{} protocols decoded by official vanilla clients", passed, lines.len()));
     if lines.is_empty() || passed != lines.len() {
         for line in lines.iter().filter(|l| !l.ok) {
-            eprintln!("[ORACLE FAIL] {}", oracle_line_display(line));
+            qexed_log::stderr_line(&format!("[ORACLE FAIL] {}", oracle_line_display(line)));
         }
         return false;
     }
@@ -338,7 +337,7 @@ async fn main() {
     let args = match parse_args() {
         Ok(args) => args,
         Err(err) => {
-            eprintln!("error: {err}\n\n{}", usage());
+            qexed_log::stderr_line(&format!("error: {err}\n\n{}", usage()));
             std::process::exit(2);
         }
     };
@@ -363,7 +362,7 @@ async fn main() {
             match spawn_local_server(settings, auth).await {
                 Ok(server) => Some(server),
                 Err(err) => {
-                    eprintln!("failed to start local server: {err}");
+                    qexed_log::stderr_line(&format!("failed to start local server: {err}"));
                     std::process::exit(1);
                 }
             }
@@ -375,7 +374,7 @@ async fn main() {
             None => match resolve_addr(&args.addr) {
                 Ok(addr) => addr,
                 Err(err) => {
-                    eprintln!("{err}");
+                    qexed_log::stderr_line(&err);
                     std::process::exit(2);
                 }
             },
@@ -402,11 +401,11 @@ async fn main() {
             .await {
                 Ok(Ok(report)) => report,
                 Ok(Err(err)) => {
-                    eprintln!("[FAIL] headless vanilla {mode:?}: {err}");
+                    qexed_log::stderr_line(&format!("[FAIL] headless vanilla {mode:?}: {err}"));
                     std::process::exit(1);
                 }
                 Err(err) => {
-                    eprintln!("[FAIL] headless vanilla join error: {err}");
+                    qexed_log::stderr_line(&format!("[FAIL] headless vanilla join error: {err}"));
                     std::process::exit(1);
                 }
             };
@@ -452,7 +451,7 @@ async fn main() {
         let report = match run_parallel_matrix(matrix).await {
             Ok(report) => report,
             Err(err) => {
-                eprintln!("[FAIL] parallel matrix: {err}");
+                qexed_log::stderr_line(&format!("[FAIL] parallel matrix: {err}"));
                 std::process::exit(1);
             }
         };
@@ -502,7 +501,7 @@ async fn main() {
         let server = match spawn_local_server(settings, auth).await {
             Ok(server) => server,
             Err(err) => {
-                eprintln!("failed to start local server: {err}");
+                qexed_log::stderr_line(&format!("failed to start local server: {err}"));
                 std::process::exit(1);
             }
         };
@@ -525,7 +524,7 @@ async fn main() {
             qexed_log::stdout_line(&serde_json::to_string_pretty(&report.reports).expect("serialize suite reports").to_string());
         } else if args.quiet {
             for (protocol, err) in &report.failed {
-                eprintln!("[FAIL] {}: {err}", protocol_label(*protocol));
+                qexed_log::stderr_line(&format!("[FAIL] {}: {err}", protocol_label(*protocol)));
             }
         }
         qexed_log::stdout_line(&format!("self-test: {}/{} passed (online={}, compression={})",
@@ -547,7 +546,7 @@ async fn main() {
     let addr = match resolve_addr(&args.addr) {
         Ok(addr) => addr,
         Err(err) => {
-            eprintln!("{err}");
+            qexed_log::stderr_line(&err);
             std::process::exit(2);
         }
     };
@@ -566,7 +565,7 @@ async fn main() {
             qexed_log::stdout_line(&serde_json::to_string_pretty(&report.reports).expect("serialize suite reports").to_string());
         } else if args.quiet {
             for (protocol, err) in &report.failed {
-                eprintln!("[FAIL] {}: {err}", protocol_label(*protocol));
+                qexed_log::stderr_line(&format!("[FAIL] {}: {err}", protocol_label(*protocol)));
             }
         }
         qexed_log::stdout_line(&format!("suite: {}/{} passed", report.passed, report.total));
@@ -585,7 +584,7 @@ async fn main() {
         match RealClient::probe(addr, protocol, options).await {
             Ok(report) => vec![report],
             Err(err) => {
-                eprintln!("[FAIL] {}: {err}", protocol_label(protocol));
+                qexed_log::stderr_line(&format!("[FAIL] {}: {err}", protocol_label(protocol)));
                 std::process::exit(1);
             }
         }
@@ -600,7 +599,7 @@ async fn main() {
         qexed_log::stdout_line(&serde_json::to_string_pretty(&reports).expect("serialize report").to_string());
     } else if args.quiet {
         for report in &reports {
-            eprintln!("{}", report.summary());
+            qexed_log::stderr_line(&report.summary());
         }
     }
     if !reports.iter().all(|r| r.is_success()) || !oracle_ok {

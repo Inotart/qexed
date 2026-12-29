@@ -296,7 +296,7 @@ async fn parallel_matrix_verifies_all_representative_protocols() {
         let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();
         assert!(row.client_ok && row.ok, "{}", row.display());
         // oracle（ASM 反射帧回放）为诊断信息，不作为硬门槛；见 README 覆盖边界。
-        eprintln!("diagnostic: {}", row.display());
+        qexed_log::stderr_line(&format!("diagnostic: {}", row.display()));
     }
     for protocol in [756, 758, 779] {
         let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();

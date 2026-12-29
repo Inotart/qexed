@@ -202,7 +202,7 @@ impl Hand {
                                 )
                                 .await
                                 {
-                                    eprintln!("qexed_hand connection error: {err}");
+                                    log::error!("qexed_hand connection error: {err}");
                                 }
                             }));
                         }
@@ -305,7 +305,7 @@ async fn handle_connection_inner(
     let intention: IntentionLayout1 = decode_payload(payload)?;
     let protocol = intention.protocol_version.0;
     let next_state = intention.next_state.0;
-    eprintln!("qexed_hand handshake protocol={protocol} next_state={next_state}");
+    log::debug!("qexed_hand handshake protocol={protocol} next_state={next_state}");
     hooks.on_handshake(peer, protocol, next_state);
     state.set_packet_hook(hooks.packet_hook());
 

@@ -683,7 +683,7 @@ pub fn run_real_client_agent(opts: &RealClientAgentOptions) -> Result<AgentRepor
     };
     if let Some(diag) = report.diagnose()
         && attempt == 1 && diag.contains("stalled before game load finished") {
-            eprintln!("real client agent bootstrap stalled, retrying once: {}", report.summary());
+            qexed_log::stderr_line(&format!("real client agent bootstrap stalled, retrying once: {}", report.summary()));
             continue;
         }
     return Ok(report);

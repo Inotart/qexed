@@ -31,7 +31,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("ERROR: {e}");
+            qexed_log::stderr_line(&format!("ERROR: {e}"));
             ExitCode::FAILURE
         }
     }
@@ -211,11 +211,11 @@ fn cmd_parity(opts: &HashMap<String, Vec<String>>) -> Result<String, String> {
         .generate_chunks(&targets)
         .map_err(|e| format!("generate chunks: {e}"))?;
     let elapsed = t0.elapsed();
-    eprintln!(
+    qexed_log::stderr_line(&format!(
         "generated {} chunks in {:.2}s",
         generated.len(),
         elapsed.as_secs_f64()
-    );
+    ));
     let mut generated_iter = generated.into_iter();
 
     for entry in entries {
@@ -258,7 +258,7 @@ fn cmd_parity(opts: &HashMap<String, Vec<String>>) -> Result<String, String> {
             }
             let mut v: Vec<_> = h.into_iter().collect();
             v.sort_by_key(|p| std::cmp::Reverse(p.1));
-            eprintln!("got hist: {:?}", &v[..v.len().min(15)]);
+            qexed_log::stderr_line(&format!("got hist: {:?}", &v[..v.len().min(15)]));
         }
         let actual_biomes = decode_chunk_biomes(&got, min_y, height).map_err(|e| e.to_string())?;
         let expected_heightmaps = decode_chunk_heightmaps(&nbt, height)

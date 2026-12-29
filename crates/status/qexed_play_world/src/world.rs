@@ -24,7 +24,8 @@ use crate::brewing::{self, BREWING_WINDOW_ID, BrewingState};
 use crate::codec::{
     BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
     PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
-    PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
+    PACKET_COMMAND_SUGGESTIONS, PACKET_COMMANDS, PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT,
+    PACKET_CONTAINER_SET_SLOT,
     PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
     PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_OPEN_SIGN_EDITOR, PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
@@ -36,7 +37,8 @@ use crate::codec::{
     PACKET_UPDATE_MOB_EFFECT, PACKET_REMOVE_MOB_EFFECT,
     SERVERBOUND_ATTACK, SERVERBOUND_CHANGE_GAME_MODE, SERVERBOUND_CHAT_COMMAND,
     SERVERBOUND_CHAT_COMMAND_SIGNED, SERVERBOUND_CHAT, SERVERBOUND_CLIENT_COMMAND,
-    SERVERBOUND_CONTAINER_BUTTON_CLICK, SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE,
+    SERVERBOUND_COMMAND_SUGGESTION, SERVERBOUND_CONTAINER_BUTTON_CLICK,
+    SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE,
     SERVERBOUND_CUSTOM_PAYLOAD,
     SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
@@ -46,7 +48,8 @@ use crate::codec::{
     add_entity_payload,
     block_changed_ack_payload, block_update_payload, boss_event_add_payload,
     boss_event_remove_payload, bungeecord_connect_payload, chunk_batch_finished_payload,
-    chunk_batch_start_payload, container_close_payload, container_set_content_payload,
+    chunk_batch_start_payload, command_suggestions_payload, container_close_payload,
+    container_set_content_payload,
     container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
     disconnect_payload,
     entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
@@ -3191,6 +3194,7 @@ impl PlayWorld {
     fn join_tail_frames(&self, snap: &SpawnSnapshot, spawn_y: i32) -> ReplyFrames {
         let time = self.world_time.load(Ordering::Relaxed);
         let border_frame = self.world_border_snapshot().initialize_frame();
+        let commands_payload = commands::command_tree_payload();
         vec![
             (
                 PACKET_PLAYER_POSITION,
@@ -3227,6 +3231,7 @@ impl PlayWorld {
                 PACKET_CONTAINER_SET_CONTENT,
                 container_set_content_payload(&snap.inventory),
             ),
+            (PACKET_COMMANDS, commands_payload),
             border_frame,
             (PACKET_SET_HELD_SLOT, set_held_slot_payload(snap.selected)),
         ]
@@ -3672,11 +3677,46 @@ impl PlayWorld {
                 };
                 self.execute_command_for(uuid, &command)
             }
+            SERVERBOUND_COMMAND_SUGGESTION => self.handle_command_suggestion_for(uuid, payload),
             SERVERBOUND_CLIENT_COMMAND => self.handle_client_command_for(uuid, payload),
             SERVERBOUND_CHANGE_GAME_MODE => self.handle_change_game_mode_for(uuid, payload),
             SERVERBOUND_CUSTOM_PAYLOAD => self.handle_custom_payload_for(uuid, payload),
             _ => Vec::new(),
         }
+    }
+
+    /// `ServerboundCommandSuggestionPacket`：transactionId VarInt + text String。
+    fn handle_command_suggestion_for(&self, _uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(transaction_id) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(text) = read_string(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let players: Vec<String> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .values()
+                .map(|session| {
+                    if session.username.is_empty() {
+                        "Player".to_string()
+                    } else {
+                        session.username.clone()
+                    }
+                })
+                .collect()
+        };
+        let (start, length, matches) = commands::suggestions_for(&text, &players);
+        vec![(
+            PACKET_COMMAND_SUGGESTIONS,
+            command_suggestions_payload(
+                transaction_id,
+                start as i32,
+                length as i32,
+                &matches,
+            ),
+        )]
     }
 
     /// 入站 779 `custom_payload`：解析 `(channel, data)` 后在锁外派发 `PluginMessage` 事件。
@@ -9457,6 +9497,35 @@ message = "正在跳转"
         assert_eq!(
             world.session_snapshot(&op).unwrap().spawn_point,
             Some((OVERWORLD.to_string(), 4, 70, 6))
+        );
+    }
+
+    #[test]
+    fn command_suggestion_request_returns_matches_packet() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(630);
+        world.spawn_frames_for(&alice, "Alice");
+        let join_frames = world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(frame_count(&join_frames, PACKET_COMMANDS), 1);
+
+        let mut body = Vec::new();
+        write_varint(&mut body, 7);
+        crate::codec::write_string(&mut body, "/gamemode s");
+        let reply = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_COMMAND_SUGGESTION, &body));
+        assert_eq!(frame_count(&reply, PACKET_COMMAND_SUGGESTIONS), 1);
+        let (_, payload) = reply
+            .iter()
+            .find(|(name, _)| *name == PACKET_COMMAND_SUGGESTIONS)
+            .unwrap();
+        let mut cursor = 0;
+        assert_eq!(read_varint(payload, &mut cursor), Some(7));
+        assert_eq!(read_varint(payload, &mut cursor), Some(10));
+        assert_eq!(read_varint(payload, &mut cursor), Some(1));
+        assert_eq!(read_varint(payload, &mut cursor), Some(2));
+        assert_eq!(
+            read_string(payload, &mut cursor).as_deref(),
+            Some("survival")
         );
     }
 

@@ -34,7 +34,7 @@ fn parse_list<T: std::str::FromStr>(raw: &str, arg: &str) -> Vec<T> {
     raw.split(',')
         .map(|item| {
             item.trim().parse::<T>().unwrap_or_else(|_| {
-                eprintln!("invalid list value `{item}` for {arg}");
+                qexed_log::stderr_line(&format!("invalid list value `{item}` for {arg}"));
                 process::exit(2);
             })
         })
@@ -93,7 +93,7 @@ impl Options {
                 "--ticks" => {
                     options.ticks = value(&args, &mut i, arg, |raw, _| {
                         raw.parse::<u64>().unwrap_or_else(|_| {
-                            eprintln!("invalid value for --ticks");
+                            qexed_log::stderr_line("invalid value for --ticks");
                             process::exit(2);
                         })
                     });
@@ -106,7 +106,7 @@ impl Options {
                 "--view-radius" => {
                     options.view_radius = value(&args, &mut i, arg, |raw, _| {
                         raw.parse::<i32>().unwrap_or_else(|_| {
-                            eprintln!("invalid value for --view-radius");
+                            qexed_log::stderr_line("invalid value for --view-radius");
                             process::exit(2);
                         })
                     });
@@ -118,7 +118,7 @@ impl Options {
                 "--out" => {
                     i += 1;
                     options.out = Some(args.get(i).cloned().unwrap_or_else(|| {
-                        eprintln!("missing value for --out");
+                        qexed_log::stderr_line("missing value for --out");
                         process::exit(2);
                     }));
                 }
@@ -126,7 +126,7 @@ impl Options {
                     options.scenarios = parse_list::<String>(arg, arg);
                 }
                 _ => {
-                    eprintln!("unknown option: {arg}");
+                    qexed_log::stderr_line(&format!("unknown option: {arg}"));
                     process::exit(2);
                 }
             }
@@ -157,14 +157,14 @@ impl Options {
 
 fn parse_usize(raw: &str, _arg: &str) -> usize {
     raw.parse::<usize>().unwrap_or_else(|_| {
-        eprintln!("invalid unsigned integer `{raw}`");
+        qexed_log::stderr_line(&format!("invalid unsigned integer `{raw}`"));
         process::exit(2);
     })
 }
 
 fn parse_u64(raw: &str, _arg: &str) -> u64 {
     raw.parse::<u64>().unwrap_or_else(|_| {
-        eprintln!("invalid unsigned integer `{raw}`");
+        qexed_log::stderr_line(&format!("invalid unsigned integer `{raw}`"));
         process::exit(2);
     })
 }
@@ -172,7 +172,7 @@ fn parse_u64(raw: &str, _arg: &str) -> u64 {
 fn value<T>(args: &[String], index: &mut usize, arg: &str, parse: impl Fn(&str, &str) -> T) -> T {
     *index += 1;
     let raw = args.get(*index).unwrap_or_else(|| {
-        eprintln!("missing value for {arg}");
+        qexed_log::stderr_line(&format!("missing value for {arg}"));
         process::exit(2);
     });
     parse(raw, arg)

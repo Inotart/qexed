@@ -23,7 +23,9 @@ fn free_port() -> u16 {
 
 fn start_server(port: u16) -> ChildGuard {
     let child = Command::new(env!("CARGO_BIN_EXE_qexed_server"))
+        .current_dir(std::env::temp_dir())
         .env("QEXED_BIND", format!("127.0.0.1:{port}"))
+        .env("QEXED_CONFIG_ROOT", std::env::temp_dir())
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -109,7 +111,7 @@ fn vanilla_26_4_1_client_play_break_place_and_chunk_streaming() {
 #[test]
 fn vanilla_26_4_1_real_main_with_agent_enters_play() {
     let Ok(mc_dir) = std::env::var("QEXED_REAL_CLIENT_MC_DIR") else {
-        eprintln!("skip real Main + agent test: set QEXED_REAL_CLIENT_MC_DIR to a .minecraft directory");
+        qexed_log::stderr_line("skip real Main + agent test: set QEXED_REAL_CLIENT_MC_DIR to a .minecraft directory");
         return;
     };
     let mc_dir = std::path::PathBuf::from(mc_dir);
@@ -135,7 +137,7 @@ fn vanilla_26_4_1_real_main_with_agent_enters_play() {
     })
     .expect("run real 26.4.1 Main with -javaagent");
 
-    eprintln!("real client agent: {}", report.summary());
+    qexed_log::stderr_line(&format!("real client agent: {}", report.summary()));
     // 优先输出自动诊断：失败时直接指出窗口不存在、卡在哪个状态机阶段、缺哪个协议事件。
     if let Some(diagnosis) = report.diagnose() {
         panic!("real client failed to enter world: {diagnosis}\n{}", report.summary());
@@ -196,7 +198,7 @@ fn vanilla_26_4_1_real_main_with_agent_enters_play() {
 #[test]
 fn vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive() {
     let Ok(mc_dir) = std::env::var("QEXED_REAL_CLIENT_MC_DIR") else {
-        eprintln!("skip real Main + agent walk test: set QEXED_REAL_CLIENT_MC_DIR to a .minecraft directory");
+        qexed_log::stderr_line("skip real Main + agent walk test: set QEXED_REAL_CLIENT_MC_DIR to a .minecraft directory");
         return;
     };
     let mc_dir = std::path::PathBuf::from(mc_dir);
@@ -223,7 +225,7 @@ fn vanilla_26_4_1_real_main_auto_walk_streams_chunks_and_keepalive() {
     })
     .expect("run real 26.4.1 Main with -javaagent autoWalk");
 
-    eprintln!("real client walk agent: {}", report.summary());
+    qexed_log::stderr_line(&format!("real client walk agent: {}", report.summary()));
     if let Some(diagnosis) = report.diagnose() {
         panic!("real client failed to enter world: {diagnosis}\n{}", report.summary());
     }

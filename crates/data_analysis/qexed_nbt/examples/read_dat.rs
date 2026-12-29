@@ -121,12 +121,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 检查文件是否存在
     if !Path::new(file_path).exists() {
-        eprintln!("错误: 文件 '{}' 不存在", file_path);
-        eprintln!("请提供有效的.dat文件路径");
-        eprintln!("常见的Minecraft .dat文件位置：");
-        eprintln!("  - 世界存档: <世界目录>/level.dat");
-        eprintln!("  - 玩家数据: <世界目录>/playerdata/<UUID>.dat");
-        eprintln!("  - 实体数据: <世界目录>/entities/*.dat");
+        qexed_log::stderr_line(&format!("错误: 文件 '{}' 不存在", file_path));
+        qexed_log::stderr_line("请提供有效的.dat文件路径");
+        qexed_log::stderr_line("常见的Minecraft .dat文件位置：");
+        qexed_log::stderr_line("  - 世界存档: <世界目录>/level.dat");
+        qexed_log::stderr_line("  - 玩家数据: <世界目录>/playerdata/<UUID>.dat");
+        qexed_log::stderr_line("  - 实体数据: <世界目录>/entities/*.dat");
         return Ok(());
     }
 
@@ -221,13 +221,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            eprintln!("\n=== 解析失败 ===");
-            eprintln!("错误: {}", e);
-            eprintln!("\n可能的原因:");
-            eprintln!("1. 文件不是有效的NBT格式");
-            eprintln!("2. 文件损坏或不完整");
-            eprintln!("3. 使用了不支持的NBT变体（如基岩版小端序）");
-            eprintln!("4. Gzip压缩损坏（如果是压缩文件）");
+            qexed_log::stderr_line("\n=== 解析失败 ===");
+            qexed_log::stderr_line(&format!("错误: {}", e));
+            qexed_log::stderr_line("\n可能的原因:");
+            qexed_log::stderr_line("1. 文件不是有效的NBT格式");
+            qexed_log::stderr_line("2. 文件损坏或不完整");
+            qexed_log::stderr_line("3. 使用了不支持的NBT变体（如基岩版小端序）");
+            qexed_log::stderr_line("4. Gzip压缩损坏（如果是压缩文件）");
 
             // 尝试显示文件基本信息
             if let Ok(metadata) = std::fs::metadata(file_path) {
@@ -244,10 +244,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // 建议的调试步骤
-            eprintln!("\n调试建议:");
-            eprintln!("1. 使用 hexdump 或类似工具检查文件头");
-            eprintln!("2. 确保文件是Java版Minecraft生成的NBT文件");
-            eprintln!("3. 尝试使用其他NBT工具（如NBTExplorer）验证文件");
+            qexed_log::stderr_line("\n调试建议:");
+            qexed_log::stderr_line("1. 使用 hexdump 或类似工具检查文件头");
+            qexed_log::stderr_line("2. 确保文件是Java版Minecraft生成的NBT文件");
+            qexed_log::stderr_line("3. 尝试使用其他NBT工具（如NBTExplorer）验证文件");
         }
     }
 

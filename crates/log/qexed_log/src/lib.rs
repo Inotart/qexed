@@ -1,10 +1,11 @@
 //! `qexed_log`：全局日志服务（基于 `tklog` + `log` 门面）。
 //!
-//! 项目内禁止使用 `println!` / `print!`：
+//! 项目内禁止使用 `println!` / `print!` / `eprintln!` / `eprint!`：
 //! - 服务端/库运行日志统一通过 `log::{trace,debug,info,warn,error}!` 输出，
 //!   由 [`init`] 注册的 `qexed_log` 处理器同时写入控制台与轮转文件；
 //! - CLI 的结构化数据输出（JSON、协议行、benchmark 结果）通过 [`stdout_line`] /
-//!   [`stdout_write`] 写入 stdout，保持机器可解析格式，不经过日志前缀。
+//!   [`stdout_write`] 写入 stdout，错误/诊断通过 [`stderr_line`] / [`stderr_write`]
+//!   写入 stderr，保持机器可解析格式，不经过日志前缀。
 //!
 //! 约束由 `tests/no_print_macros.rs` 在 `cargo test --workspace` 中强制检查。
 
@@ -111,6 +112,20 @@ pub fn stdout_write(text: &str) {
     let mut out = std::io::stdout().lock();
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
+}
+
+/// CLI 诊断输出：向 stderr 追加一行（替代 `eprintln!`，保持错误信息机器可读）。
+pub fn stderr_line(line: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{line}");
+    let _ = err.flush();
+}
+
+/// CLI 诊断输出：向 stderr 原样写入（替代 `eprint!`）。
+pub fn stderr_write(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(text.as_bytes());
+    let _ = err.flush();
 }
 
 fn format_level(level: &tklog::LEVEL) -> colored::ColoredString {

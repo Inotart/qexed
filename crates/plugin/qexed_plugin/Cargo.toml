@@ -28,6 +28,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true
+qexed_log.workspace = true
 
 [[bin]]
 name = "qexed-test-process-plugin"

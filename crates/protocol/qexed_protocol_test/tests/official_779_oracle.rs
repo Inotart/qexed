@@ -211,7 +211,7 @@ fn official_779_opaque_downgrade_list() {
             ));
         }
     }
-    eprintln!("779 opaque 降级清单 ({} 条):\n{}", downgraded.len(), downgraded.join("\n"));
+    qexed_log::stderr_line(&format!("779 opaque 降级清单 ({} 条):\n{}", downgraded.len(), downgraded.join("\n")));
     assert_eq!(
         downgraded.len(),
         48,
@@ -399,11 +399,11 @@ fn official_779_protocol_golden_roundtrip() {
 
     assert_eq!(protocol_count, 19, "协议层 golden 条数");
     assert_eq!(payload_count, 7, "STREAM_CODEC payload-only golden 条数");
-    eprintln!(
+    qexed_log::stderr_line(&format!(
         "779 golden 降级为 opaque 透传的条目 ({}):\n{}",
         downgraded_cases.len(),
         downgraded_cases.join("\n")
-    );
+    ));
     assert_eq!(downgraded_cases.len(), 2, "19+7 条中 1 个 opaque 组合共 2 条");
 }
 

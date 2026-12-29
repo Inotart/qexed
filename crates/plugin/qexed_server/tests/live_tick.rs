@@ -36,9 +36,12 @@ fn temp_base(label: &str) -> std::path::PathBuf {
 }
 
 fn start_server(port: u16, base: &std::path::Path) -> ChildGuard {
+    let _ = std::fs::create_dir_all(base);
     let child = Command::new(env!("CARGO_BIN_EXE_qexed_server"))
+        .current_dir(base)
         .env("QEXED_BIND", format!("127.0.0.1:{port}"))
         .env("QEXED_ROOT", base)
+        .env("QEXED_CONFIG_ROOT", base)
         .env("QEXED_TICK_INTERVAL_MS", "20")
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .stdout(Stdio::null())
@@ -186,10 +189,13 @@ fn real_server_live_tick_drives_plugin_tick_events() {
 fn tick_interval_zero_disables_live_tick() {
     let port = free_port();
     let base = temp_base("disabled");
+    let _ = std::fs::create_dir_all(&base);
     let child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_qexed_server"))
+            .current_dir(&base)
             .env("QEXED_BIND", format!("127.0.0.1:{port}"))
             .env("QEXED_ROOT", &base)
+            .env("QEXED_CONFIG_ROOT", &base)
             .env("QEXED_TICK_INTERVAL_MS", "0")
             .stdout(Stdio::null())
             .stderr(Stdio::null())

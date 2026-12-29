@@ -7,7 +7,7 @@ use std::{env, fs};
 fn tags_equal(tag1: &Tag, tag2: &Tag, depth: usize) -> bool {
     // 最大递归深度保护
     if depth > 100 {
-        eprintln!("警告：递归深度超过100，可能存在循环引用");
+        qexed_log::stderr_line("警告：递归深度超过100，可能存在循环引用");
         return false;
     }
 
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 检查输入文件是否存在
     if !input_path.exists() {
-        eprintln!("错误：输入文件 '{}' 不存在", input_path.display());
+        qexed_log::stderr_line(&format!("错误：输入文件 '{}' 不存在", input_path.display()));
         return Ok(());
     }
 
@@ -122,7 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             result
         }
         Err(e) => {
-            eprintln!("   ✗ 读取失败: {}", e);
+            qexed_log::stderr_line(&format!("   ✗ 读取失败: {}", e));
             return Ok(());
         }
     };
@@ -185,7 +185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Err(e) => {
-            eprintln!("   ✗ 写入失败: {}", e);
+            qexed_log::stderr_line(&format!("   ✗ 写入失败: {}", e));
             return Ok(());
         }
     }
@@ -247,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Err(e) => {
-                eprintln!("   ✗ 重新读取失败: {}", e);
+                qexed_log::stderr_line(&format!("   ✗ 重新读取失败: {}", e));
                 qexed_log::stdout_line("   验证失败：无法读取刚刚写入的文件");
             }
         }
@@ -260,7 +260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     qexed_log::stdout_line("   测试输出文件可读性...");
     match from_file(&output_path) {
         Ok(_) => qexed_log::stdout_line("   ✓ 输出文件可正常读取"),
-        Err(e) => eprintln!("   ✗ 输出文件读取失败: {}", e),
+        Err(e) => qexed_log::stderr_line(&format!("   ✗ 输出文件读取失败: {}", e)),
     }
 
     // 文件属性对比

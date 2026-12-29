@@ -110,6 +110,7 @@ fn start_server(root: &Path, bind: u16) -> (ChildGuard, PathBuf) {
     let stdout = std::fs::File::create(&stdout_path).unwrap();
     let stderr = std::fs::File::create(root.join("server.err.log")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_qexed_server"))
+        .current_dir(root)
         .env("QEXED_ROOT", root)
         .env("QEXED_CONFIG_ROOT", root)
         .env("QEXED_BIND", format!("127.0.0.1:{bind}"))

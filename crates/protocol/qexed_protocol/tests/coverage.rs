@@ -325,8 +325,8 @@ fn generator_check_reports_no_drift() {
         }
     }
     // 环境里没有 Python 解释器时无法运行生成器校验：显式忽略（不掩盖漂移——其它测试仍校验产物）。
-    eprintln!(
+    qexed_log::stderr_line(&format!(
         "note: no usable python interpreter found ({:?}); skipping gen_packets.py --check",
         last_err
-    );
+    ));
 }
