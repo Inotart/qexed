@@ -78,10 +78,10 @@ qexed-bench-playworld external-bridge --players 20 --ticks 1000 --latency-ms 2 -
 `detail`、`meta`（seed、参数、profile、OS、架构、可用核数、UTC 时间）。
 `block-edit-persist` 的 `written_bytes` 直接采集 `qexed_world::region::region_write_bytes()`
 （真实写盘字节：4KiB 对齐扇区数据 + 头表位置/时间戳 + 文件扩展），
+在 `on_exit` 触发异步批持久化刷盘之后采集，涵盖退出前全部标脏区块；
 写放大 = `written_bytes / (edits × 单块 NBT 字节数)`；
 `written_bytes_estimate` 保留同值以兼容旧消费者。
-PR #52 旧口径为「每次编辑后 region 文件大小之和」（对应 `--vanilla` 整文件重写语义），
-两组数字在同机、同参数下可直接对照（见文末「基线对照」）。
+PR #52 旧口径为「每次编辑后 region 文件大小之和」（对应 `--vanilla` 整文件重写语义）。
 
 ## 基线对照（Docker `--cpus 3`，release，`edits=10000`，`QEXED_WORLD_SEED=12345`）
 
@@ -96,7 +96,22 @@ PR #52 旧口径为「每次编辑后 region 文件大小之和」（对应 `--v
 同机 `--vanilla` 复测写放大为 3.4643× / 13.8521× / 117.2158×，与 PR #52 完全吻合，
 证明前后口径一致、增益来自 `qexed_world::region` 的扇区级增量写。
 p99 基本持平（约 1.9–2.4 ms）是因为单次编辑仍同步触发全量 `ChunkData::to_nbt_bytes`
-编码（`qexed_play_world` 属其它工作流）；进一步降低编辑 p99 需异步批持久化 + NBT 编码优化。
+编码与扇区写盘；后续引入异步批持久化后已显著下降（见下节）。
+
+### 异步批持久化对照（本机 debug，`edits=10000`，非 Docker release）
+
+`PlayWorld` 将方块编辑标脏，由每 20 tick / `on_exit` / `Drop` 批量刷盘，
+同区块多次编辑只写一次；本机 debug 对照：
+
+| chunks | 扇区级增量写 p99 | 异步批持久化 p99 | 扇区级写放大 | 异步批写放大 |
+|---|---|---|---|---|
+| 1 | ~2.42 ms | 0.51 ms | 1.16× | 0.000× |
+| 10 | ~2.30 ms | 0.57 ms | 1.16× | 0.003× |
+| 100 | ~2.30 ms | 0.99 ms | 1.17× | 0.023× |
+
+注：异步语义下编辑在落盘前仅存在内存缓存与 `.mca` 标脏集合，
+需要确定性落盘时调用 `PlayWorld::flush_dirty_chunks()`，`on_exit` 与 `Drop` 会自动刷盘；
+与 Docker release 基线不可直接横比（profile/CPU 不同）。
 
 全场景 `qexed-bench-playworld all --strict --json` 12 项 `STRICT_OK`，收紧后阈值实测余量：
 `chunk-encode` p99 0.467 ms ≤2.0、`chunk-stream` 4.34/9.82 ms ≤50、
