@@ -1,7 +1,8 @@
 # T3-0/T3-1 Bukkit/Paper JVM 子进程桥 MVP：覆盖矩阵与不兼容清单
 
-> 状态：**MVP 原型**，**不声称解决完整 SI-1**。本工作仅交付独立 workspace 的进程协议与最小 `org.bukkit.*` API 子集，
-> 未接入宿主 `qexed_server` / `qexed_play_world`，未加载 B1 批次任何真实 Paper jar，B1 ≥8/12 门禁尚未验证。
+> 状态：**T3-2 API 补齐，B1 ≥8/12 真实 jar 门禁已通过**（单 jar 隔离 VERIFIED=5、DEGRADED=3；12 jar 批量联合 VERIFIED=8/12）。
+> 仍未接入宿主 `qexed_server` / `qexed_play_world`，未加载 B2/B3 批次真实 Paper jar，**不声称解决完整 SI-1**；
+> 明确不做同进程 JNI、不兼容 NMS（`net.minecraft.*` / `org.bukkit.craftbukkit.*`）。
 > 设计基线：`.opencode/docs/t2-t3-plugin-runtime-plan.md` §3/§4.1–4.2、SI-1、`qexed_plugin::process` v1、`qexed_plugin_api::bridge`。
 
 ## 1. 架构与边界
@@ -31,7 +32,10 @@ qexed.bridge.Main (OpenJDK 25 子进程，无 Maven/Gradle 外部依赖)
 | 调度器 | `BukkitScheduler::{runTask, runTaskLater, runTaskTimer, runTaskAsynchronously, runTaskLaterAsynchronously, runTaskTimerAsynchronously, cancelTask, cancelTasks, cancelAllTasks}`；`BukkitTask`；同步任务在桥线程、异步走 daemon 池，由 dispatch/notify("tick") 推进 tick |
 | 配置 | `ConfigurationSection`/`MemorySection`/`FileConfiguration`/`YamlConfiguration` 子集：`getConfig`/`saveConfig`/`reloadConfig`/`saveDefaultConfig`、点路径读写、YAML 读写（自写解析/序列化，无 SnakeYAML） |
 | 插件消息 | `PluginMessageListener`/`Messenger`：`registerIncomingPluginChannel`/`registerOutgoingPluginChannel`；`Notify("PluginMessage")` → 入站回调，`Player.sendPluginMessage` → `STATUS_PUSH("SendPluginMessage")` 出站 |
-| 基础对象 | `Location`/`World`/`Material`(最小枚举)/`GameMode`/`NamespacedKey`/`ChatColor`/`Player`/`Block` |
+| 基础对象 | `Location`/`World`/`Material`(最小枚举)/`GameMode`/`NamespacedKey`/`ChatColor`/`Player`/`OfflinePlayer`/`Block`/`EntityType`/`SpawnCategory`/`Advancement`/`GameRule` |
+| 服务与跨插件加载 | `org.bukkit.plugin.ServicesManager`（接口）/`RegisteredServiceProvider`/`ServicePriority`/`Bukkit.getServicesManager()`；`PluginClassLoader` 兄弟插件类委派（跨插件 API 如 `com.qexed.pyrpc.api.EventCodec`、`com.qexed.database.api.DatabaseAPI`）；`PluginLoader.enable` 捕获 `Throwable` 隔离单 jar 崩溃 |
+| 第三方运行库子集 | `org.slf4j.Logger`/`LoggerFactory`、`com.google.gson.{Gson,JsonObject,JsonElement,JsonParseException,reflect.TypeToken}`、`net.kyori.adventure.text.{Component,TextComponent}`、`io.netty.util.AttributeKey`/`io.netty.channel.{Channel,ChannelHandler,ChannelHandlerContext,ChannelFuture}`、`com.google.common.{base.Splitter,collect.*,io.ByteStreams,util.concurrent.ThreadFactoryBuilder}`、`com.mojang.authlib.{GameProfile,properties.*}`；白名单只读引入 `mysql-connector-j-9.2.0.jar` 与 `sqlite-jdbc-3.49.1.0.jar` |
+| Folia/Paper 调度与事件 | `GlobalRegionScheduler`/`RegionScheduler`/`AsyncScheduler`/`ScheduledTask`、`BukkitTask`/`BukkitRunnable`、Paper 兼容签名（`JavaPlugin.getCommand(): PluginCommand`、`JavaPlugin.getConfig(): FileConfiguration`、`Messenger.registerIncomingPluginChannel(): PluginMessageListenerRegistration`、`BukkitScheduler.runTask*(): BukkitTask`、`YamlConfiguration.options()/isSet()/addDefault()`），`PlayerChangedWorldEvent`/`PlayerRespawnEvent`/`PlayerAdvancementDoneEvent`/`CreatureSpawnEvent`/`PreCreatureSpawnEvent`/`WorldLoadEvent`/`FurnaceExtractEvent`/`PluginDisableEvent` |
 | 协议/观测 | `Ping`/`Describe`/`Call`/`Notify`/`Shutdown`/`STATUS_PUSH`；`Call("plugins"|"commands"|"stats"|"subscriptions"|"push"|"kill")`；超时、异常退出、`crash_count` 与自动重启 |
 
 ## 3. 明确未覆盖 / 不兼容（不得据此声称 SI-1 已解决）
@@ -61,3 +65,9 @@ cargo tree -p qexed_server
 ```
 
 `JAVA` 环境变量可覆盖默认 `C:\Users\12198\.jdks\openjdk-25.0.2\bin\java.exe`；无 JDK 或 Java 产物缺失时集成测试优雅跳过并输出 `SKIP:` 原因。
+
+### B1 ≥8/12 真实 jar 门禁实测（T3-2 后）
+- 只读复制 `E:\浅屿闲游\server\{lobby,rpg1,dungeon,contract,bossgame}\plugins\` 中的 12 个 B1 jar 到临时目录，绝不写入 5 服目录、绝不启停 5 服。
+- 单 jar 隔离：`VERIFIED=5`（`QexedJoinShield`、`database`、`no_advancement`、`nospawn`、`pyrpc`），`DEGRADED=3`（`Limiter`、`QexedZeroAuth`、`queue_bridge` 仅因隔离缺硬依赖 `pyrpc`/`database`），`INCOMPATIBLE=4`。
+- 12 jar 批量：联合 `VERIFIED=8/12`（`QexedZeroAuth`、`queue_bridge`、`sync` 在批量中成功启用，Describe + 最小 `PlayerJoin`/`Command` 事件批 `dispatch_ok=true`），达到 B1 门禁 ≥8/12。
+- 仍不兼容：`LuckPerms`（需真实 bootstrap logger/存储后端）、`PlaceholderAPI`（依赖 Paper 完整 `org.bukkit.*` 签名）、`floodgate`（需 `net.minecraft.server.MinecraftServer` NMS 与 Guice 注入器，按 D1 明确拒绝 NMS）；真实 `qexed_play_world` 事件/动作双向接线与 B2/B3 仍待后续里程碑。
