@@ -46,6 +46,17 @@ fn mixed_and_named_forms_emit_root() {
 
 #[test]
 fn root_override_roundtrip_without_global_init() {
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let original = std::env::current_dir().unwrap();
+    let temp = std::env::temp_dir().join(format!(
+        "qexed_config_root_override_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    std::env::set_current_dir(&temp).unwrap();
+
     const ROOT: &str = "macros_root_test_tmp";
     let _ = std::fs::remove_dir_all(ROOT);
 
@@ -62,5 +73,7 @@ fn root_override_roundtrip_without_global_init() {
     assert!(std::path::Path::new(ROOT).join("sub").join("roundtrip.toml").exists());
     assert_eq!(RoundTrip::load_file(false).unwrap(), cfg);
 
-    std::fs::remove_dir_all(ROOT).unwrap();
+    let _ = std::fs::remove_dir_all(ROOT);
+    std::env::set_current_dir(original).unwrap();
+    let _ = std::fs::remove_dir_all(&temp);
 }
