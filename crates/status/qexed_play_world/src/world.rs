@@ -76,6 +76,7 @@ use crate::crafting::{
     table_slot_to_inventory,
 };
 use crate::dimension::{self, OVERWORLD};
+use crate::drops::{self, DropStore};
 use crate::durability;
 use crate::effects::{self, EffectSet};
 use crate::enchanting::{self, ENCHANTING_WINDOW_ID, EnchantingSession};
@@ -434,6 +435,10 @@ pub struct PlayWorld {
     player_tick_slots: Mutex<HashMap<Uuid, usize>>,
     /// 主世界自然生成生物（按区域桶分摊生成与上限）。
     natural_mobs: spawning::NaturalMobStore,
+    /// 玩家丢弃/击杀产生的物理掉落物实体（`minecraft:item`）。
+    dropped_items: DropStore,
+    /// 掉落物最近推进的世界 tick。
+    last_drop_tick: AtomicU64,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -715,6 +720,8 @@ impl PlayWorld {
             player_entity_ids: Mutex::new(HashMap::new()),
         player_tick_slots: Mutex::new(HashMap::new()),
         natural_mobs: spawning::NaturalMobStore::new(),
+        dropped_items: DropStore::new(),
+        last_drop_tick: AtomicU64::new(u64::MAX),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -1234,6 +1241,108 @@ impl PlayWorld {
             self.natural_mobs.insert(mob);
             self.broadcast_global_frames(actor, &spawn_frames, &mut frames);
         }
+        frames
+    }
+
+    /// 推进物理掉落物实体：重力下落与冷却后玩家拾取。
+    pub fn tick_dropped_items_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_drop_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let snapshots = self.dropped_items.snapshot();
+        if snapshots.is_empty() {
+            return Vec::new();
+        }
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        for mut drop in snapshots {
+            drop.age_ticks = drop.age_ticks.saturating_add(1);
+            let bx = drop.x.floor() as i32;
+            let bz = drop.z.floor() as i32;
+            let below_y = drop.y.floor() as i32 - 1;
+            let solid = self
+                .get_block_in(&drop.dimension, bx, below_y, bz)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| {
+                    !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                        && crate::fluid::fluid_at(name).is_none()
+                });
+            if solid {
+                let rest_y = below_y as f64 + 1.5;
+                if (drop.y - rest_y).abs() > 0.001 {
+                    drop.y = rest_y;
+                    drop.on_ground = true;
+                    let tp = (
+                        PACKET_TELEPORT_ENTITY,
+                        teleport_entity_payload(
+                            drop.entity_id,
+                            drop.x,
+                            drop.y,
+                            drop.z,
+                            0.0,
+                            0.0,
+                            true,
+                        ),
+                    );
+                    frames.push(tp.clone());
+                    broadcast.push(tp);
+                } else {
+                    drop.on_ground = true;
+                }
+            } else {
+                drop.y -= drops::GRAVITY_PER_TICK;
+                let tp = (
+                    PACKET_TELEPORT_ENTITY,
+                    teleport_entity_payload(
+                        drop.entity_id,
+                        drop.x,
+                        drop.y,
+                        drop.z,
+                        0.0,
+                        0.0,
+                        false,
+                    ),
+                );
+                frames.push(tp.clone());
+                broadcast.push(tp);
+            }
+            let picker = if drop.age_ticks >= drops::PICKUP_DELAY_TICKS {
+                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                players
+                    .iter()
+                    .filter(|(_, session)| {
+                        session.dimension == drop.dimension && !session.survival.dead
+                    })
+                    .map(|(id, session)| {
+                        let dx = session.position.0 - drop.x;
+                        let dz = session.position.2 - drop.z;
+                        (dx * dx + dz * dz, (session.position.1 - drop.y).abs(), *id)
+                    })
+                    .filter(|(d2, dy, _)| *d2 <= drops::PICKUP_RADIUS.powi(2) && *dy <= 2.0)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, _, id)| id)
+            } else {
+                None
+            };
+            if let Some(picker_uuid) = picker {
+                self.dropped_items.remove(&drop.dimension, drop.entity_id);
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(session) = players.get_mut(&picker_uuid) {
+                    session.inventory.add_item(drop.stack.item, drop.stack.count);
+                    let inv = Self::inventory_frames(&session.inventory);
+                    self.deliver_to_player(actor, &picker_uuid, &inv, &mut frames);
+                }
+                let rem = vec![(
+                    PACKET_REMOVE_ENTITIES,
+                    remove_entities_payload(&[drop.entity_id]),
+                )];
+                frames.extend(rem.iter().cloned());
+                broadcast.extend(rem);
+            } else {
+                self.dropped_items.insert(drop);
+            }
+        }
+        self.broadcast_except(actor, &broadcast);
         frames
     }
 
@@ -4639,6 +4748,14 @@ impl PlayWorld {
         {
             frames.extend(mob.spawn_frames());
         }
+        for drop in self
+            .dropped_items
+            .snapshot()
+            .into_iter()
+            .filter(|item| item.dimension == dimension)
+        {
+            frames.extend(drop.spawn_frames());
+        }
         frames
     }
 
@@ -4992,6 +5109,7 @@ impl PlayWorld {
         frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets.clone())));
         frames.extend(self.tick_natural_spawns_for(uuid, tick));
         frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets)));
+        frames.extend(self.tick_dropped_items_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -6098,13 +6216,15 @@ impl PlayWorld {
                         ));
                     }
                 }
-                // DROP_ALL_ITEMS / DROP_ITEM
+                // DROP_ALL_ITEMS / DROP_ITEM：扣减背包并生成物理掉落物实体。
                 4 | 5 => {
                     let slot = session.inventory.selected_index();
                     let stack = session.inventory.get(slot);
                     if !stack.is_empty() {
                         let remove = if action == 4 { stack.count } else { 1 };
                         let left = stack.count - remove;
+                        let mut thrown = stack.clone();
+                        thrown.count = remove;
                         session.inventory.set(
                             slot,
                             if left > 0 {
@@ -6118,6 +6238,23 @@ impl PlayWorld {
                             PACKET_CONTAINER_SET_SLOT,
                             container_set_slot_payload(inventory_to_menu_slot(slot), &current),
                         ));
+                        let yaw_rad = (session.yaw as f64).to_radians();
+                        let entity_id = self.dropped_items.allocate_id();
+                        let drop = drops::DroppedItem {
+                            entity_id,
+                            uuid: DropStore::stable_uuid(entity_id),
+                            dimension: dimension.clone(),
+                            stack: thrown,
+                            x: session.position.0 + yaw_rad.sin() * 0.6,
+                            y: session.position.1 + 1.2,
+                            z: session.position.2 - yaw_rad.cos() * 0.6,
+                            age_ticks: 0,
+                            on_ground: false,
+                        };
+                        let spawn = drop.spawn_frames();
+                        out.extend(spawn.iter().cloned());
+                        block_broadcast.extend(spawn);
+                        self.dropped_items.insert(drop);
                     }
                 }
                 _ => {}
@@ -14723,6 +14860,49 @@ message = "正在跳转"
             world.tick_natural_mob_ai_for(&alice, 40 + i * 20, None);
         }
         assert!(world.natural_mobs.get(OVERWORLD, id).is_none());
+    }
+
+    #[test]
+    fn dropped_items_fall_and_pick_up_after_delay() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(760);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 7..=10 {
+            for z in 7..=10 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        world.spawn_frames_for(&alice, "Alice");
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, ItemStack::new(stone, 3));
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 8.5);
+            session.yaw = 0.0;
+        }
+        let drop_frames = world.handle_inbound_for(&alice, &player_action(5, (0, 0, 0), 1));
+        assert_eq!(frame_count(&drop_frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&drop_frames, PACKET_SET_ENTITY_DATA), 1);
+        assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 2);
+        assert_eq!(world.dropped_items.snapshot().len(), 1);
+
+        // 等待冷却并推进重力，掉落物停在地面后被玩家拾取回背包。
+        let mut picked = false;
+        for tick in 1..=40 {
+            let frames = world.tick_dropped_items_for(&alice, tick);
+            if frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_REMOVE_ENTITIES)
+            {
+                picked = true;
+                break;
+            }
+        }
+        assert!(picked, "dropped item should be picked up");
+        assert!(world.dropped_items.snapshot().is_empty());
+        assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 3);
     }
 
     #[test]

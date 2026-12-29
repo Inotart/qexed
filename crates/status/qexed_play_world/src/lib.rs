@@ -20,6 +20,7 @@ pub mod containers;
 pub mod crafting;
 pub mod dimension;
 pub mod durability;
+pub mod drops;
 pub mod effects;
 pub mod enchantment;
 pub mod enchanting;
