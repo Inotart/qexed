@@ -180,6 +180,25 @@ pub(crate) fn furnace_registry() -> &'static FurnaceRegistry {
     REGISTRY.get_or_init(build_registry)
 }
 
+/// 原版风格熔炼经验（按输入物品；未列出的默认 0.1）。
+fn smelting_experience(input: &str) -> f32 {
+    let short = input.strip_prefix("minecraft:").unwrap_or(input);
+    match short {
+        "iron_ore" | "deepslate_iron_ore" | "raw_iron" | "gold_ore" | "deepslate_gold_ore"
+        | "raw_gold" | "copper_ore" | "deepslate_copper_ore" | "raw_copper" => 0.7,
+        "ancient_debris" => 2.0,
+        "diamond_ore" | "deepslate_diamond_ore" | "emerald_ore" | "deepslate_emerald_ore"
+        | "lapis_ore" | "deepslate_lapis_ore" | "redstone_ore" | "deepslate_redstone_ore"
+        | "coal_ore" | "deepslate_coal_ore" | "nether_gold_ore" | "nether_quartz_ore"
+        | "wet_sponge" => 0.2,
+        "beef" | "porkchop" | "chicken" | "mutton" | "cod" | "salmon" | "rabbit" | "potato"
+        | "kelp" => 0.35,
+        "clay" | "clay_ball" => 0.3,
+        "cactus" => 1.0,
+        _ => 0.1,
+    }
+}
+
 fn build_registry() -> FurnaceRegistry {
     let registry = Registry::get();
     let mut built = FurnaceRegistry::default();
@@ -197,11 +216,25 @@ fn build_registry() -> FurnaceRegistry {
             output_id,
             count: def.count,
             cook_time: def.cook_time.max(1),
-            experience: def.experience,
+            experience: if def.experience > 0.0 {
+                def.experience
+            } else {
+                smelting_experience(def.input)
+            },
         });
         built.by_input.insert(def.input.to_string(), idx);
     }
     built
+}
+
+/// 返回产出物品对应的最高熔炼经验（用于取走产物时奖励玩家经验）。
+pub fn experience_for_output(output_id: u32) -> f32 {
+    furnace_registry()
+        .recipes
+        .iter()
+        .filter(|recipe| recipe.output_id == output_id)
+        .map(|recipe| recipe.experience)
+        .fold(0.0, f32::max)
 }
 
 /// 物品名取自 `Registry`（26.4.1 `BuiltInRegistries.ITEM`）。
@@ -235,6 +268,43 @@ pub fn fuel_ticks(stack: &ItemStack) -> i32 {
         "blaze_rod" => 2400,
         "dried_kelp_block" => 4000,
         "bamboo" => 50,
+        "stick" | "bowl" | "dead_bush" => 100,
+        "crafting_table"
+        | "cartography_table"
+        | "fletching_table"
+        | "smithing_table"
+        | "loom"
+        | "composter"
+        | "chest"
+        | "trapped_chest"
+        | "barrel"
+        | "lectern"
+        | "bookshelf"
+        | "note_block"
+        | "jukebox"
+        | "ladder"
+        | "bow"
+        | "fishing_rod"
+        | "crossbow"
+        | "daylight_detector"
+        | "target"
+        | "beehive"
+        | "bee_nest" => 300,
+        "wooden_sword" | "wooden_pickaxe" | "wooden_shovel" | "wooden_axe" | "wooden_hoe" => {
+            200
+        }
+        short if short.ends_with("_boat") || short.ends_with("_chest_boat") => 1200,
+        short if short.ends_with("_door") => 200,
+        short
+            if short.ends_with("_trapdoor")
+                || short.ends_with("_fence")
+                || short.ends_with("_fence_gate")
+                || short.ends_with("_stairs")
+                || short.ends_with("_pressure_plate")
+                || short.ends_with("_banner") =>
+        {
+            300
+        }
         _ if short.ends_with("_planks")
             || short.ends_with("_log")
             || short.ends_with("_wood")
@@ -303,7 +373,18 @@ impl FurnaceState {
 
     /// 使用插件覆盖的熔炼配方推进 1 tick（对应 `FurnaceRecipeQuery` 钩子）。
     pub fn tick_with_override(&mut self, result: &ItemStack, cook_time: i32) -> bool {
+        self.tick_with_override_speed(result, cook_time, 1)
+    }
+
+    /// 带烹饪速度倍率的插件配方推进（高炉/烟熏炉 `cook_speed=2`）。
+    pub fn tick_with_override_speed(
+        &mut self,
+        result: &ItemStack,
+        cook_time: i32,
+        cook_speed: i32,
+    ) -> bool {
         let cook_time = cook_time.max(1);
+        let cook_speed = cook_speed.max(1);
         let blocked = !self.can_accept_output(result);
         if self.burn_time <= 0 {
             if blocked {
@@ -322,9 +403,7 @@ impl FurnaceState {
         let before = self.clone();
         self.burn_time = (self.burn_time - 1).max(0);
         self.cook_time_total = cook_time;
-        if self.cook_time < self.cook_time_total {
-            self.cook_time += 1;
-        }
+        self.cook_time = (self.cook_time + cook_speed).min(self.cook_time_total);
         if self.cook_time >= self.cook_time_total && self.can_accept_output(result) {
             Self::decrement_slot(&mut self.input);
             self.merge_output(result);
@@ -335,6 +414,12 @@ impl FurnaceState {
 
     /// 推进 1 tick；返回是否发生状态变化（用于 NBT 同步与持久化）。
     pub fn tick(&mut self) -> bool {
+        self.tick_with_speed(1)
+    }
+
+    /// 带烹饪速度倍率的 tick（高炉/烟熏炉 `cook_speed=2`，燃料消耗仍为每 tick 1 点）。
+    pub fn tick_with_speed(&mut self, cook_speed: i32) -> bool {
+        let cook_speed = cook_speed.max(1);
         let recipe = self.current_recipe();
         let blocked = recipe
             .as_ref()
@@ -357,9 +442,7 @@ impl FurnaceState {
         self.burn_time = (self.burn_time - 1).max(0);
         if let Some(recipe) = recipe {
             self.cook_time_total = recipe.cook_time;
-            if self.cook_time < self.cook_time_total {
-                self.cook_time += 1;
-            }
+            self.cook_time = (self.cook_time + cook_speed).min(self.cook_time_total);
             if self.cook_time >= self.cook_time_total && self.can_accept_output(&recipe.result()) {
                 let result = recipe.result();
                 Self::decrement_slot(&mut self.input);
@@ -445,5 +528,44 @@ mod tests {
         assert_eq!(fuel_ticks(&ItemStack::new(registry.item_id("minecraft:coal").unwrap(), 1)), 1600);
         assert_eq!(fuel_ticks(&ItemStack::new(registry.item_id("minecraft:oak_planks").unwrap(), 1)), 300);
         assert_eq!(fuel_ticks(&ItemStack::new(registry.item_id("minecraft:stone").unwrap(), 1)), 0);
+    }
+
+    #[test]
+    fn blast_furnace_speed_doubles_cooking_without_extra_fuel() {
+        let r = Registry::get();
+        let mut state = FurnaceState {
+            input: ItemStack::new(id_or_panic(r, "minecraft:raw_iron"), 1),
+            fuel: ItemStack::new(id_or_panic(r, "minecraft:coal"), 1),
+            ..FurnaceState::default()
+        };
+        for _ in 0..100 {
+            assert!(state.tick_with_speed(2));
+        }
+        assert_eq!(state.output.item, id_or_panic(r, "minecraft:iron_ingot"));
+        assert_eq!(state.output.count, 1);
+        assert!(state.input.is_empty());
+        assert_eq!(state.burn_time, 1600 - 100);
+        assert!(state.fuel.is_empty());
+        assert_eq!(state.cook_time, 0);
+    }
+
+    #[test]
+    fn expanded_fuels_match_vanilla_ticks() {
+        let r = Registry::get();
+        let fuel = |name: &str| fuel_ticks(&ItemStack::new(id_or_panic(r, name), 1));
+        assert_eq!(fuel("minecraft:stick"), 100);
+        assert_eq!(fuel("minecraft:oak_door"), 200);
+        assert_eq!(fuel("minecraft:oak_trapdoor"), 300);
+        assert_eq!(fuel("minecraft:oak_stairs"), 300);
+        assert_eq!(fuel("minecraft:composter"), 300);
+        assert_eq!(fuel("minecraft:wooden_pickaxe"), 200);
+        assert_eq!(fuel("minecraft:oak_boat"), 1200);
+        assert_eq!(fuel("minecraft:oak_sapling"), 100);
+        assert_eq!(fuel("minecraft:oak_slab"), 150);
+        assert_eq!(fuel("minecraft:oak_planks"), 300);
+    }
+
+    fn id_or_panic(registry: &Registry, name: &str) -> u32 {
+        registry.item_id(name).unwrap_or_else(|| panic!("missing item {name}"))
     }
 }

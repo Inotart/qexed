@@ -1289,13 +1289,21 @@ impl PlayWorld {
                             continue;
                         }
                         let mut state = entity.furnace_state(self.registry);
+                        let cook_speed = if matches!(
+                            entity.entity_type,
+                            block_entities::TYPE_BLAST_FURNACE | block_entities::TYPE_SMOKER
+                        ) {
+                            2
+                        } else {
+                            1
+                        };
                         let changed = if !state.input.is_empty()
                             && let Some(override_fn) = hooks.furnace_recipe.as_ref()
                             && let Some((result, cook_time)) = override_fn(state.input.clone())
                         {
-                            state.tick_with_override(&result, cook_time)
+                            state.tick_with_override_speed(&result, cook_time, cook_speed)
                         } else {
-                            state.tick()
+                            state.tick_with_speed(cook_speed)
                         };
                         if changed {
                             pending.push((index, state));
@@ -3986,6 +3994,7 @@ impl PlayWorld {
             return Vec::new();
         };
         let cursor = &mut session.inventory.cursor;
+        let mut xp_frames = ReplyFrames::new();
         match slot {
             0 | 1 => {
                 let target = if slot == 0 {
@@ -3999,6 +4008,7 @@ impl PlayWorld {
                 if !state.output.is_empty() && (cursor.is_empty() || cursor.item == state.output.item) {
                     let take = if button == 1 { 1 } else { state.output.count };
                     let remaining = state.output.count - take;
+                    let output_item = state.output.item;
                     cursor.count += take;
                     cursor.name = state.output.name.clone();
                     cursor.lore = state.output.lore.clone();
@@ -4011,6 +4021,22 @@ impl PlayWorld {
                     } else {
                         ItemStack::empty()
                     };
+                    if session.game_mode.is_survival_like() {
+                        let xp = furnace::experience_for_output(output_item);
+                        if xp > 0.0 {
+                            let gain = (xp * take as f32).round().max(1.0) as i32;
+                            let total = session.xp_total.saturating_add(gain);
+                            let (progress, level, total) = xp_state_for_total(total);
+                            session.xp_progress = progress;
+                            session.xp_level = level;
+                            session.xp_total = total;
+                            session.last_xp_sent = (progress, level, total);
+                            xp_frames.push((
+                                PACKET_SET_EXPERIENCE,
+                                set_experience_payload(progress, level, total),
+                            ));
+                        }
+                    }
                 }
             }
             _ => {
@@ -4035,6 +4061,7 @@ impl PlayWorld {
         out.push(content_frame);
         out.extend(furnace_data_frames(&state));
         out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out.extend(xp_frames);
         out
     }
 
@@ -6666,6 +6693,141 @@ message = "正在跳转"
             lower_hopper
                 .iter()
                 .any(|stack| stack.item == iron_ingot && stack.count == 1)
+        );
+    }
+
+    #[test]
+    fn taking_smelting_output_grants_survival_experience() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(615);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+        }
+        let mut furnace = BlockEntity::furnace(8, 63, 8, None);
+        furnace.set_furnace_state(
+            &FurnaceState {
+                output: ItemStack::new(iron_ingot, 2),
+                ..FurnaceState::default()
+            },
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, furnace);
+        let _ = world.open_furnace_for(&alice, OVERWORLD, 8, 63, 8);
+        let reply = world.handle_inbound_for(&alice, &container_click(FURNACE_WINDOW_ID, 2, 0));
+        assert!(
+            reply
+                .iter()
+                .any(|(name, _)| *name == PACKET_SET_EXPERIENCE)
+        );
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.xp_total, 1, "0.7 * 2 rounded to 1 experience");
+        assert_eq!(snapshot.inventory.cursor.item, iron_ingot);
+        assert_eq!(snapshot.inventory.cursor.count, 2);
+    }
+
+    #[test]
+    fn blast_furnace_and_smoker_cook_at_double_speed() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(614);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+        let beef = registry.item_id("minecraft:beef").unwrap();
+        let cooked_beef = registry.item_id("minecraft:cooked_beef").unwrap();
+        let coal = registry.item_id("minecraft:coal").unwrap();
+
+        let mut blast = BlockEntity::for_block_state(
+            8,
+            63,
+            8,
+            "minecraft:blast_furnace[facing=north,lit=false]",
+        )
+        .expect("blast furnace");
+        blast.set_furnace_state(
+            &FurnaceState {
+                input: ItemStack::new(raw_iron, 1),
+                fuel: ItemStack::new(coal, 1),
+                ..FurnaceState::default()
+            },
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, blast);
+
+        let mut smoker = BlockEntity::for_block_state(
+            9,
+            63,
+            8,
+            "minecraft:smoker[facing=north,lit=false]",
+        )
+        .expect("smoker");
+        smoker.set_furnace_state(
+            &FurnaceState {
+                input: ItemStack::new(beef, 1),
+                fuel: ItemStack::new(coal, 1),
+                ..FurnaceState::default()
+            },
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, smoker);
+
+        let mut furnace = BlockEntity::furnace(10, 63, 8, None);
+        furnace.set_furnace_state(
+            &FurnaceState {
+                input: ItemStack::new(raw_iron, 1),
+                fuel: ItemStack::new(coal, 1),
+                ..FurnaceState::default()
+            },
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, furnace);
+
+        for tick in 1..=100 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            world
+                .block_entity(OVERWORLD, 8, 63, 8)
+                .unwrap()
+                .furnace_state(registry)
+                .output
+                .item,
+            iron_ingot
+        );
+        assert_eq!(
+            world
+                .block_entity(OVERWORLD, 9, 63, 8)
+                .unwrap()
+                .furnace_state(registry)
+                .output
+                .item,
+            cooked_beef
+        );
+        let control = world
+            .block_entity(OVERWORLD, 10, 63, 8)
+            .unwrap()
+            .furnace_state(registry);
+        assert!(control.output.is_empty());
+        assert_eq!(control.cook_time, 100);
+
+        for tick in 101..=200 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            world
+                .block_entity(OVERWORLD, 10, 63, 8)
+                .unwrap()
+                .furnace_state(registry)
+                .output
+                .item,
+            iron_ingot
         );
     }
 
