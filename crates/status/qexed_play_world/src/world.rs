@@ -73,6 +73,7 @@ use crate::player::{
     block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
     xp_needed_for_level, xp_state_for_total,
 };
+use crate::redstone::{self, RedstoneQueue};
 use crate::registry::{AIR_STATE_ID, Registry};
 use crate::rules::{self, ServerRules};
 use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
@@ -334,6 +335,12 @@ pub struct PlayWorld {
     admin_dir: Option<PathBuf>,
     /// 游戏规则（难度/PvP/自然回血/摔落伤害/昼夜循环/死亡保留物品）。
     rules: Mutex<ServerRules>,
+    /// 当前世界 tick（供按钮自动复位等延时计划使用）。
+    world_tick: AtomicU64,
+    /// 红石待传播方块队列（按坐标去重）。
+    redstone_queue: Mutex<RedstoneQueue>,
+    /// 按钮自动复位计划：`(到期 tick, dimension, x, y, z)`。
+    button_releases: Mutex<Vec<(u64, String, i32, i32, i32)>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -538,6 +545,9 @@ impl PlayWorld {
             admin: Mutex::new(ServerAdmin::load(admin_dir.clone(), whitelist_enabled)),
             admin_dir,
             rules: Mutex::new(rules),
+            world_tick: AtomicU64::new(0),
+            redstone_queue: Mutex::new(RedstoneQueue::default()),
+            button_releases: Mutex::new(Vec::new()),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // 进程级世界：后台工作线程持 Weak，世界释放后下一个循环自动退出。
@@ -1124,6 +1134,12 @@ impl PlayWorld {
         };
         if prev.is_some() {
             self.persist_chunk_in(&dimension, cx, cz);
+            if let Some(name) = self.registry.block_state_name(state_id) {
+                let (base, props) = redstone::parse_state_name(name);
+                if redstone::is_wire_or_source(base, &props) || redstone::is_powered_consumer(base) {
+                    self.enqueue_redstone(&dimension, x, y, z);
+                }
+            }
         }
         prev
     }
@@ -1511,6 +1527,197 @@ impl PlayWorld {
             let _ = self.set_block_entity(&dimension, entity);
         }
         Vec::new()
+    }
+
+    /// 红石源交互：右键拉杆切换 `powered`，右键按钮置 `powered=true` 并计划自动复位。
+    /// 返回 `(block_update 帧, 是否命中)`；命中时由调用方追加 `block_changed_ack`。
+    fn toggle_redstone_input(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        tick: u64,
+    ) -> Option<ReplyFrames> {
+        let state = self.get_block_in(dimension, x, y, z)?;
+        let name = self.registry.block_state_name(state)?;
+        let (base, _) = redstone::parse_state_name(name);
+        let next = if base == "minecraft:lever" {
+            redstone::toggle_bool_prop(self.registry, name, "powered")
+        } else if base.ends_with("_button") {
+            let pressed = redstone::set_bool_prop(self.registry, name, "powered", true);
+            if pressed.is_some() {
+                self.button_releases
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((tick + 10, dimension.to_string(), x, y, z));
+            }
+            pressed
+        } else {
+            None
+        }?;
+        self.set_block_in(dimension, x, y, z, next)?;
+        self.enqueue_redstone(dimension, x, y, z);
+        Some(vec![(
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((x, y, z), next),
+        )])
+    }
+
+    fn enqueue_redstone(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        for (dx, dy, dz) in std::iter::once((0, 0, 0)).chain(redstone::NEIGHBORS) {
+            self.redstone_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .enqueue(dimension, (x + dx, y + dy, z + dz));
+        }
+    }
+
+    /// 世界每 tick 推进基础红石信号传播：电源 → 红石粉衰减 → 受电方块，
+    /// 结果经 `set_block_in` 落盘并广播 `block_update`。每 tick 上限 256 个方块，防震荡。
+    pub fn tick_redstone_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        self.world_tick.store(tick, Ordering::Relaxed);
+        let due: Vec<(String, i32, i32, i32)> = {
+            let mut releases = self.button_releases.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            let mut keep = Vec::with_capacity(releases.len());
+            for entry in releases.drain(..) {
+                if entry.0 <= tick {
+                    due.push((entry.1, entry.2, entry.3, entry.4));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *releases = keep;
+            due
+        };
+        for (dimension, x, y, z) in due {
+            if let Some(state) = self.get_block_in(&dimension, x, y, z)
+                && let Some(name) = self.registry.block_state_name(state)
+                && let Some(off) = redstone::set_bool_prop(self.registry, name, "powered", false)
+            {
+                self.set_block_in(&dimension, x, y, z, off);
+                self.enqueue_redstone(&dimension, x, y, z);
+            }
+        }
+        let mut out: HashMap<String, ReplyFrames> = HashMap::new();
+        let mut processed = 0_usize;
+        loop {
+            let pos = {
+                let mut queue = self.redstone_queue.lock().unwrap_or_else(|e| e.into_inner());
+                queue.pop()
+            };
+            let Some((queue_dimension, x, y, z)) = pos else {
+                break;
+            };
+            if processed >= 256 {
+                self.redstone_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .enqueue(&queue_dimension, (x, y, z));
+                break;
+            }
+            processed += 1;
+            let dimension = queue_dimension;
+            let Some(state) = self.get_block_in(&dimension, x, y, z) else {
+                continue;
+            };
+            let Some(name) = self.registry.block_state_name(state) else {
+                continue;
+            };
+            let (base, props) = redstone::parse_state_name(name);
+            // 读取 6 邻域（含上下）的方块状态名与信号强度。
+            let mut signals: Vec<(u8, &str)> = Vec::new();
+            for (dx, dy, dz) in redstone::NEIGHBORS {
+                let Some(neighbor_state) =
+                    self.get_block_in(&dimension, x + dx, y + dy, z + dz)
+                else {
+                    continue;
+                };
+                let Some(neighbor_name) = self.registry.block_state_name(neighbor_state) else {
+                    continue;
+                };
+                signals.push((redstone::strong_signal(neighbor_name), neighbor_name));
+            }
+            let max_signal = signals
+                .iter()
+                .map(|&(power, neighbor_name)| {
+                    let (nb_base, _) = redstone::parse_state_name(neighbor_name);
+                    if redstone::is_redstone_wire(nb_base) {
+                        power.saturating_sub(1)
+                    } else {
+                        power
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+            let next_state = if redstone::is_redstone_wire(base) {
+                let current = props
+                    .get("power")
+                    .and_then(|value| value.parse::<u8>().ok())
+                    .unwrap_or(0);
+                if current == max_signal {
+                    None
+                } else {
+                    let power = max_signal.to_string();
+                    redstone::state_id_with_props(self.registry, name, &[("power", &power)])
+                }
+            } else if redstone::is_redstone_torch(base) {
+                // 火把被相邻强电源（不含红石粉/火把自身反馈）关闭，否则点亮。
+                let powered = signals.iter().any(|&(power, neighbor_name)| {
+                    let (nb_base, _) = redstone::parse_state_name(neighbor_name);
+                    power > 0
+                        && !redstone::is_redstone_wire(nb_base)
+                        && !redstone::is_redstone_torch(nb_base)
+                });
+                if (props.get("lit") == Some(&"true")) == powered {
+                    redstone::set_bool_prop(self.registry, name, "lit", !powered)
+                } else {
+                    None
+                }
+            } else if redstone::is_powered_consumer(base) {
+                let key = if props.contains_key("lit") {
+                    "lit"
+                } else if props.contains_key("powered") {
+                    "powered"
+                } else {
+                    ""
+                };
+                if key.is_empty() {
+                    None
+                } else {
+                    let active = max_signal > 0;
+                    let current = props.get(key) == Some(&"true");
+                    if current == active {
+                        None
+                    } else {
+                        redstone::set_bool_prop(self.registry, name, key, active)
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(next_state) = next_state
+                && next_state != state
+                && self.set_block_in(&dimension, x, y, z, next_state).is_some()
+            {
+                out.entry(dimension.clone())
+                    .or_default()
+                    .push((
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((x, y, z), next_state),
+                    ));
+                self.enqueue_redstone(&dimension, x, y, z);
+            }
+        }
+        if out.is_empty() {
+            return Vec::new();
+        }
+        let mut delivered = ReplyFrames::new();
+        for (dimension, frames) in out {
+            self.deliver_frames_in_dimension(actor, &dimension, &frames, &mut delivered);
+        }
+        delivered
     }
 
     /// 世界每 tick 推进已注册行为槽的受管实体（`CoreSdk::flat_behaviors` 批量 AI）：
@@ -2391,6 +2598,7 @@ impl PlayWorld {
         frames.extend(self.tick_furnaces_for(tick));
         frames.extend(self.tick_hoppers_for(tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
+        frames.extend(self.tick_redstone_for(uuid, tick));
         if let Ok(mut map) = self.broadcasts.lock()
             && let Some(queue) = map.get_mut(uuid) {
                 while let Some(batch) = queue.pop_front() {
@@ -3126,52 +3334,86 @@ impl PlayWorld {
         }
         self.apply_death_event(uuid, death_event, &mut out);
         out.extend(self.update_center_for(uuid, cx, cz));
-        if external_bridge::has_sink() {
-            if let Some(player) = self.external_player(uuid) {
-                let block_name = self
-                    .get_block_in(&player.dimension, player.x.floor() as i32, player.y.floor() as i32, player.z.floor() as i32)
-                    .and_then(|state| self.registry.block_state_name(state).map(str::to_string))
-                    .unwrap_or_default();
-                let actions = external_bridge::dispatch(ExternalEvent::PlayerMove {
-                    player,
-                    previous,
-                    block_name,
-                });
-                out.extend(self.apply_external_actions(uuid, actions));
-            }
-            if on_ground {
-                self.dispatch_block_step_for(uuid, &mut out);
-            }
+        if external_bridge::has_sink()
+            && let Some(player) = self.external_player(uuid)
+        {
+            let block_name = self
+                .get_block_in(&player.dimension, player.x.floor() as i32, player.y.floor() as i32, player.z.floor() as i32)
+                .and_then(|state| self.registry.block_state_name(state).map(str::to_string))
+                .unwrap_or_default();
+            let actions = external_bridge::dispatch(ExternalEvent::PlayerMove {
+                player,
+                previous,
+                block_name,
+            });
+            out.extend(self.apply_external_actions(uuid, actions));
+        }
+        if on_ground {
+            self.dispatch_block_step_for(uuid, &mut out);
         }
         out
     }
 
     /// 脚下方块位置变化时派发 `BlockStep`（对齐 v4 `stepped_plugin_block`）。
     fn dispatch_block_step_for(&self, uuid: &Uuid, out: &mut ReplyFrames) {
-        let Some(player) = self.external_player(uuid) else {
-            return;
+        let (dimension, px, py, pz) = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get(uuid) else {
+                return;
+            };
+            (
+                session.dimension.clone(),
+                session.position.0,
+                session.position.1,
+                session.position.2,
+            )
         };
-        let sx = player.x.floor() as i32;
-        let sy = (player.y - 0.0001).floor() as i32;
-        let sz = player.z.floor() as i32;
+        let sx = px.floor() as i32;
+        let sy = (py - 0.0001).floor() as i32;
+        let sz = pz.floor() as i32;
         let step = self
-            .get_block_in(&player.dimension, sx, sy, sz)
+            .get_block_in(&dimension, sx, sy, sz)
             .filter(|&state| state != AIR_STATE_ID as u32)
-            .map(|state| (player.dimension.clone(), sx, sy, sz, state));
+            .map(|state| (dimension.clone(), sx, sy, sz, state));
         let should_dispatch = {
             let mut last = self.last_step.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((dim, sx, sy, sz, _)) = &step {
-                let key = (dim.clone(), *sx, *sy, *sz);
-                if last.get(uuid).is_some_and(|prev| prev.as_ref() == Some(&key)) {
-                    false
-                } else {
-                    last.insert(*uuid, Some(key));
-                    true
+            let next_key = step.as_ref().map(|(dim, x, y, z, _)| {
+                (dim.clone(), *x, *y, *z)
+            });
+            let previous = last.insert(*uuid, next_key.clone());
+            if let Some(Some((ref dim, x, y, z))) = previous
+                && next_key.as_ref() != Some(&(dim.clone(), x, y, z))
+            {
+                // 离开压力板：若没有其他玩家站在同一坐标，则复位为未通电。
+                let occupied = {
+                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    players.iter().any(|(other, session)| {
+                        *other != *uuid
+                            && session.dimension == *dim
+                            && (session.position.0.floor() as i32,
+                                (session.position.1 - 0.0001).floor() as i32,
+                                session.position.2.floor() as i32) == (x, y, z)
+                    })
+                };
+                if !occupied
+                    && let Some(state) = self.get_block_in(dim, x, y, z)
+                    && let Some(name) = self.registry.block_state_name(state)
+                {
+                    let (base, props) = redstone::parse_state_name(name);
+                    if base.ends_with("_pressure_plate") && props.get("powered") == Some(&"true")
+                        && let Some(off) = redstone::set_bool_prop(self.registry, name, "powered", false)
+                    {
+                        self.set_block_in(dim, x, y, z, off);
+                        out.push((
+                            PACKET_BLOCK_UPDATE,
+                            block_update_payload((x, y, z), off),
+                        ));
+                        self.enqueue_redstone(dim, x, y, z);
+                    }
                 }
-            } else {
-                last.insert(*uuid, None);
-                false
             }
+            next_key.is_some()
+                && previous.as_ref().is_none_or(|prev| prev.as_ref() != next_key.as_ref())
         };
         if !should_dispatch {
             return;
@@ -3184,15 +3426,29 @@ impl PlayWorld {
             .block_state_name(state)
             .unwrap_or_default()
             .to_string();
-        let actions = external_bridge::dispatch(ExternalEvent::BlockStep {
-            player,
-            x: sx,
-            y: sy,
-            z: sz,
-            block_state: state,
-            block_name,
-        });
-        out.extend(self.apply_external_actions(uuid, actions));
+        // 踩上压力板：置 powered=true 并触发红石传播（无外部桥接时同样生效）。
+        let (base, props) = redstone::parse_state_name(&block_name);
+        if base.ends_with("_pressure_plate") && props.get("powered") == Some(&"false")
+            && let Some(pressed) = redstone::set_bool_prop(self.registry, &block_name, "powered", true)
+        {
+            self.set_block_in(&dimension, sx, sy, sz, pressed);
+            out.push((
+                PACKET_BLOCK_UPDATE,
+                block_update_payload((sx, sy, sz), pressed),
+            ));
+            self.enqueue_redstone(&dimension, sx, sy, sz);
+        }
+        if let Some(player) = self.external_player(uuid) {
+            let actions = external_bridge::dispatch(ExternalEvent::BlockStep {
+                player,
+                x: sx,
+                y: sy,
+                z: sz,
+                block_state: state,
+                block_name,
+            });
+            out.extend(self.apply_external_actions(uuid, actions));
+        }
     }
 
     /// `ServerboundMovePlayerPacket$Rot`：yaw f32 + pitch f32 + flags。
@@ -3631,6 +3887,20 @@ impl PlayWorld {
                 block_changed_ack_payload(sequence),
             ));
             return opened;
+        }
+        // 右键拉杆/按钮：切换输入信号并触发红石传播。
+        if let Some(mut redstone_frames) = self.toggle_redstone_input(
+            &dimension,
+            x,
+            y,
+            z,
+            self.world_tick.load(Ordering::Relaxed),
+        ) {
+            redstone_frames.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            return redstone_frames;
         }
 
         let mut out = ReplyFrames::new();
@@ -6829,6 +7099,163 @@ message = "正在跳转"
                 .item,
             iron_ingot
         );
+    }
+
+    #[test]
+    fn redstone_lever_propagates_through_wire_to_lamp() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(616);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+        let power = |x: i32| -> u8 {
+            let id = world.get_block(x, 64, 8).unwrap();
+            let (_, props) = redstone::parse_state_name(r.block_state_name(id).unwrap());
+            props.get("power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        let lit = |x: i32| -> bool {
+            let id = world.get_block(x, 64, 8).unwrap();
+            let (_, props) = redstone::parse_state_name(r.block_state_name(id).unwrap());
+            props.get("lit") == Some(&"true")
+        };
+
+        world.set_block(8, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=false]"));
+        for x in 9..=11 {
+            world.set_block(x, 64, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
+        }
+        world.set_block(12, 64, 8, state("minecraft:redstone_lamp[lit=false]"));
+
+        let toggled = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(
+            toggled
+                .iter()
+                .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 64, 8).unwrap()),
+            Some("minecraft:lever[face=floor,facing=north,powered=true]")
+        );
+        world.on_tick_for(&alice, 1);
+        assert_eq!((power(9), power(10), power(11)), (15, 14, 13));
+        assert!(lit(12));
+
+        // 关闭拉杆后信号归零、红石灯熄灭。
+        world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 2));
+        world.on_tick_for(&alice, 2);
+        assert_eq!((power(9), power(10), power(11)), (0, 0, 0));
+        assert!(!lit(12));
+    }
+
+    #[test]
+    fn redstone_button_auto_releases_and_plate_activates_lamp() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(617);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+
+        world.set_block(8, 64, 8, state("minecraft:stone_button[face=floor,facing=north,powered=false]"));
+        world.set_block(8, 65, 8, state("minecraft:redstone_lamp[lit=false]"));
+        world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 64, 8).unwrap()),
+            Some("minecraft:stone_button[face=floor,facing=north,powered=true]")
+        );
+        for tick in 1..=10 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 64, 8).unwrap()),
+            Some("minecraft:stone_button[face=floor,facing=north,powered=false]")
+        );
+
+        // 压力板：玩家踩上后通电并点亮相邻红石灯（脚下方块为 y=63）。
+        world.set_block(8, 63, 8, state("minecraft:stone_pressure_plate[powered=false]"));
+        world.set_block(9, 63, 8, state("minecraft:redstone_lamp[lit=false]"));
+        world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 63, 8).unwrap()),
+            Some("minecraft:stone_pressure_plate[powered=true]")
+        );
+        for tick in 11..=12 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            r.block_state_name(world.get_block(9, 63, 8).unwrap()),
+            Some("minecraft:redstone_lamp[lit=true]")
+        );
+        // 玩家离开后压力板复位并熄灭红石灯。
+        world.handle_inbound_for(&alice, &move_player(24.5, 64.0, 8.5, true));
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 63, 8).unwrap()),
+            Some("minecraft:stone_pressure_plate[powered=false]")
+        );
+        for tick in 13..=14 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            r.block_state_name(world.get_block(9, 63, 8).unwrap()),
+            Some("minecraft:redstone_lamp[lit=false]")
+        );
+    }
+
+    #[test]
+    fn redstone_torch_inverts_adjacent_power_and_feeds_wire() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(618);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+
+        world.set_block(8, 64, 8, state("minecraft:stone"));
+        world.set_block(8, 65, 8, state("minecraft:redstone_torch[lit=true]"));
+        world.set_block(9, 65, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
+        world.set_block(9, 66, 8, state("minecraft:stone"));
+        world.set_block(8, 65, 9, state("minecraft:lever[face=wall,facing=north,powered=false]"));
+        world.on_tick_for(&alice, 1);
+        let wire_power = || -> u8 {
+            let id = world.get_block(9, 65, 8).unwrap();
+            let (_, props) = redstone::parse_state_name(r.block_state_name(id).unwrap());
+            props.get("power").and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 65, 8).unwrap()),
+            Some("minecraft:redstone_torch[lit=true]")
+        );
+        let torch_signal = redstone::strong_signal(
+            r.block_state_name(world.get_block_in(OVERWORLD, 8, 65, 8).unwrap())
+                .unwrap(),
+        );
+        assert_eq!(torch_signal, 15);
+        assert_eq!(
+            wire_power(),
+            15,
+            "lit redstone torch powers adjacent wire; wire={:?}",
+            r.block_state_name(world.get_block(9, 65, 8).unwrap())
+        );
+
+        // 打开相邻拉杆 → 火把熄灭（反相）→ 红石粉失电。
+        world.handle_inbound_for(&alice, &use_item_on(0, (8, 65, 9), 1, 1));
+        world.on_tick_for(&alice, 2);
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 65, 8).unwrap()),
+            Some("minecraft:redstone_torch[lit=false]")
+        );
+        assert_eq!(wire_power(), 0);
+
+        // 关闭拉杆 → 火把重新点亮并恢复供电。
+        world.handle_inbound_for(&alice, &use_item_on(0, (8, 65, 9), 1, 2));
+        world.on_tick_for(&alice, 3);
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 65, 8).unwrap()),
+            Some("minecraft:redstone_torch[lit=true]")
+        );
+        assert_eq!(wire_power(), 15);
     }
 
     #[test]
