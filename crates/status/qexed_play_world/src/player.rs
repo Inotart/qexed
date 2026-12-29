@@ -708,6 +708,8 @@ pub struct PlayerSession {
     pub yaw: f32,
     pub pitch: f32,
     pub pending_dig: Option<PendingDig>,
+    /// 个人重生点（床）：`(dimension, x, y, z)`；未设置时使用世界出生点。
+    pub spawn_point: Option<(String, i32, i32, i32)>,
     pub spawned: bool,
     pub death_notified: bool,
     pub last_health_sent: (f32, i32, f32),
@@ -734,6 +736,7 @@ impl PlayerSession {
             yaw: 0.0,
             pitch: 0.0,
             pending_dig: None,
+            spawn_point: None,
             spawned: false,
             death_notified: false,
             last_health_sent: survival.snapshot(),
@@ -1005,7 +1008,7 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
             pdc.insert(key.clone(), Tag::String(Arc::from(json)));
         }
     }
-    compound(vec![
+    let mut entries: Vec<(&str, Tag)> = vec![
         ("DataVersion", Tag::Int(DATA_VERSION)),
         ("Dimension", Tag::String(Arc::from(session.dimension.as_str()))),
         ("Pos", position),
@@ -1023,7 +1026,14 @@ pub fn player_data_to_nbt(session: &PlayerSession, registry: &Registry) -> Tag {
         ("XpTotal", Tag::Int(session.xp_total)),
         ("QexedPdc", Tag::Compound(Arc::new(pdc))),
         ("Inventory", list(10, inv_items)),
-    ])
+    ];
+    if let Some((dimension, x, y, z)) = &session.spawn_point {
+        entries.push(("SpawnDimension", Tag::String(Arc::from(dimension.as_str()))));
+        entries.push(("SpawnX", Tag::Int(*x)));
+        entries.push(("SpawnY", Tag::Int(*y)));
+        entries.push(("SpawnZ", Tag::Int(*z)));
+    }
+    compound(entries)
 }
 
 /// 将命名 NBT 恢复进已有会话；缺字段保留默认值。成功解析返回 `true`。
@@ -1053,6 +1063,20 @@ pub fn apply_player_data(tag: &Tag, registry: &Registry, session: &mut PlayerSes
     }
     if let Some(Tag::Float(v)) = root.get("Pitch") {
         session.pitch = *v;
+    }
+    if let (
+        Some(Tag::String(dimension)),
+        Some(Tag::Int(x)),
+        Some(Tag::Int(y)),
+        Some(Tag::Int(z)),
+    ) = (
+        root.get("SpawnDimension"),
+        root.get("SpawnX"),
+        root.get("SpawnY"),
+        root.get("SpawnZ"),
+    ) && let Some(normalized) = crate::dimension::normalize(dimension)
+    {
+        session.spawn_point = Some((normalized, *x, *y, *z));
     }
     if let Some(Tag::Int(v)) = root.get("GameMode")
         && let Some(mode) = GameMode::from_id(*v) {

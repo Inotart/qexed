@@ -2731,6 +2731,31 @@ impl PlayWorld {
         out
     }
 
+    /// 右键床设置个人重生点（维度 + 方块坐标）。
+    pub fn set_bed_spawn_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if session.survival.dead {
+            return Vec::new();
+        }
+        session.spawn_point = Some((dimension, x, y, z));
+        let mut out = ReplyFrames::new();
+        Self::system_msg(&mut out, &format!("已将重生点设置为 ({x}, {y}, {z})"));
+        out
+    }
+
     /// 打开铁砧窗口并建立玩家级会话（左右输入与重命名文本）。
     pub fn open_anvil_for(
         &self,
@@ -4805,6 +4830,8 @@ impl PlayWorld {
             Some(self.open_furnace_for(uuid, &dimension, x, y, z))
         } else if base_block == "minecraft:brewing_stand" {
             Some(self.open_brewing_for(uuid, &dimension, x, y, z))
+        } else if base_block.ends_with("_bed") {
+            Some(self.set_bed_spawn_for(uuid, &dimension, x, y, z))
         } else if (base_block == "minecraft:sign" || base_block.ends_with("_sign"))
             && self.block_entity(&dimension, x, y, z).is_some()
         {
@@ -6148,7 +6175,7 @@ impl PlayWorld {
             None => return Vec::new(),
         };
         let spawn_y = self.spawn_y_in(&dimension, 8, 8);
-        let (mode, username) = {
+        let (mode, username, respawn_dimension) = {
             let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
@@ -6158,16 +6185,24 @@ impl PlayWorld {
             }
             session.survival.reset();
             session.pending_dig = None;
-            session.position = (8.5, spawn_y as f64, 8.5);
+            let (respawn_dimension, position) = match session.spawn_point.clone() {
+                Some((dim, x, y, z)) => (
+                    dim,
+                    (x as f64 + 0.5, y as f64 + 1.0, z as f64 + 0.5),
+                ),
+                None => (dimension, (8.5, spawn_y as f64, 8.5)),
+            };
+            session.dimension = respawn_dimension.clone();
+            session.position = position;
             session.yaw = 0.0;
             session.pitch = 0.0;
             session.death_notified = false;
             session.last_health_sent = session.survival.snapshot();
-            (session.game_mode, session.username.clone())
+            (session.game_mode, session.username.clone(), respawn_dimension)
         };
         let mut frames = vec![(
             PACKET_RESPAWN,
-            respawn_payload_in(&dimension, mode.as_u8(), 3),
+            respawn_payload_in(&respawn_dimension, mode.as_u8(), 3),
         )];
         frames.extend(self.spawn_frames_with(uuid, &username, false, false));
         frames
@@ -8686,6 +8721,43 @@ message = "正在跳转"
         world.handle_inbound_for(&alice, &move_player(120.0, 64.0, -50.0, true));
         world.on_tick_for(&alice, 10);
         assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
+    }
+
+    #[test]
+    fn bed_use_sets_respawn_point_and_respawns_there() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(623);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let bed_item = registry.item_id("minecraft:red_bed").unwrap();
+        let bed_state = u32::try_from(registry.item(bed_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, bed_state);
+
+        let used = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&used, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert!(system_texts(&used).join("\n").contains("重生点"));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(
+            snapshot.spawn_point,
+            Some((OVERWORLD.to_string(), 8, 64, 8))
+        );
+        let tag = crate::player::player_data_to_nbt(&snapshot, registry);
+        let mut restored = PlayerSession::new("Alice", registry);
+        assert!(crate::player::apply_player_data(&tag, registry, &mut restored));
+        assert_eq!(restored.spawn_point, snapshot.spawn_point);
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.health = 0.0;
+            session.survival.dead = true;
+        }
+        let respawn = world.respawn_for(&alice);
+        assert_eq!(frame_count(&respawn, PACKET_RESPAWN), 1);
+        let after = world.session_snapshot(&alice).unwrap();
+        assert_eq!(after.dimension, OVERWORLD);
+        assert_eq!((after.position.0, after.position.1, after.position.2), (8.5, 65.0, 8.5));
     }
 
     #[test]
