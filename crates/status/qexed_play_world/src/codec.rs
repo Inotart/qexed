@@ -60,6 +60,7 @@ pub const PACKET_REMOVE_ENTITIES: &str = "minecraft:remove_entities";
 pub const PACKET_SET_ENTITY_DATA: &str = "minecraft:set_entity_data";
 pub const PACKET_UPDATE_MOB_EFFECT: &str = "minecraft:update_mob_effect";
 pub const PACKET_REMOVE_MOB_EFFECT: &str = "minecraft:remove_mob_effect";
+pub const PACKET_OPEN_SIGN_EDITOR: &str = "minecraft:open_sign_editor";
 pub const PACKET_TELEPORT_ENTITY: &str = "minecraft:teleport_entity";
 pub const PACKET_TRANSFER: &str = "minecraft:transfer";
 
@@ -88,6 +89,8 @@ pub const SERVERBOUND_PLAYER_ACTION: i32 = 41;
 pub const SERVERBOUND_RENAME_ITEM: i32 = 49;
 pub const SERVERBOUND_SET_CARRIED_ITEM: i32 = 54;
 pub const SERVERBOUND_SET_CREATIVE_MODE_SLOT: i32 = 57;
+/// 779 Play Serverbound `minecraft:sign_update`（告示牌文本提交）。
+pub const SERVERBOUND_SIGN_UPDATE: i32 = 62;
 pub const SERVERBOUND_USE_ITEM_ON: i32 = 66;
 pub const SERVERBOUND_USE_ITEM: i32 = 67;
 
@@ -1103,6 +1106,14 @@ pub fn add_entity_payload(
     out.push(pack_degrees(yaw));
     out.push(pack_degrees(head_yaw));
     write_varint(&mut out, 0); // data
+    out
+}
+
+/// `ClientboundOpenSignEditorPacket`：BlockPos + SignTextSlot（0 背面 / 1 正面 VarInt）。
+pub fn open_sign_editor_payload(pos: (i32, i32, i32), front: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+    write_varint(&mut out, if front { 1 } else { 0 });
     out
 }
 

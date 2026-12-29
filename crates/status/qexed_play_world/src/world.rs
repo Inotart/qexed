@@ -25,7 +25,7 @@ use crate::codec::{
     PACKET_BLOCK_UPDATE, PACKET_BOSS_EVENT, PACKET_CHUNK_BATCH_FINISHED, PACKET_CHUNK_BATCH_START,
     PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
     PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
-    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_OPEN_SIGN_EDITOR, PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
     PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
     PACKET_SET_CHUNK_CACHE_RADIUS, PACKET_SET_CURSOR_ITEM, PACKET_SET_DEFAULT_SPAWN_POSITION,
@@ -40,7 +40,7 @@ use crate::codec::{
     SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_RENAME_ITEM,
-    SERVERBOUND_SET_CARRIED_ITEM,
+    SERVERBOUND_SET_CARRIED_ITEM, SERVERBOUND_SIGN_UPDATE,
     SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM, SERVERBOUND_USE_ITEM_ON,
     add_entity_payload,
     block_changed_ack_payload, block_update_payload, boss_event_add_payload,
@@ -49,7 +49,7 @@ use crate::codec::{
     container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
     disconnect_payload,
     entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
-    inventory_to_menu_slot, menu_slot_to_inventory, parse_custom_payload,
+    inventory_to_menu_slot, menu_slot_to_inventory, open_sign_editor_payload, parse_custom_payload,
     player_abilities_payload_for, player_combat_kill_payload,
     player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
     read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, remove_entities_payload,
@@ -3287,6 +3287,7 @@ impl PlayWorld {
                 self.handle_container_button_click_for(uuid, payload)
             }
             SERVERBOUND_RENAME_ITEM => self.handle_rename_item_for(uuid, payload),
+            SERVERBOUND_SIGN_UPDATE => self.handle_sign_update_for(uuid, payload),
             SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
             SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
             SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
@@ -4660,6 +4661,13 @@ impl PlayWorld {
             Some(self.open_furnace_for(uuid, &dimension, x, y, z))
         } else if base_block == "minecraft:brewing_stand" {
             Some(self.open_brewing_for(uuid, &dimension, x, y, z))
+        } else if (base_block == "minecraft:sign" || base_block.ends_with("_sign"))
+            && self.block_entity(&dimension, x, y, z).is_some()
+        {
+            Some(vec![(
+                PACKET_OPEN_SIGN_EDITOR,
+                open_sign_editor_payload((x, y, z), true),
+            )])
         } else if let Some(entity) = self.block_entity(&dimension, x, y, z)
             && containers::is_container_block_entity(&entity)
         {
@@ -5158,6 +5166,53 @@ impl PlayWorld {
             anvil::anvil_content_frame(&session, &player.inventory),
             anvil::anvil_cost_frame(&session),
         ]
+    }
+
+    /// 告示牌文本提交（`minecraft:sign_update`）：BlockPos + 4 行文本 + 正反面槽位。
+    fn handle_sign_update_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(packed) = read_i64_be(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let mut lines: [String; 4] = std::array::from_fn(|_| String::new());
+        for line in &mut lines {
+            let Some(raw) = read_string(payload, &mut idx) else {
+                return Vec::new();
+            };
+            *line = raw
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(384)
+                .collect();
+        }
+        let Some(slot) = read_varint(payload, &mut idx) else {
+            return Vec::new();
+        };
+        if slot != 1 {
+            return Vec::new();
+        }
+        let dimension = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = players.get(uuid) else {
+                return Vec::new();
+            };
+            session.dimension.clone()
+        };
+        let (x, y, z) = unpack_block_pos(packed);
+        let Some(mut entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        if !matches!(
+            entity.entity_type,
+            block_entities::TYPE_SIGN | block_entities::TYPE_HANGING_SIGN
+        ) {
+            return Vec::new();
+        }
+        entity.set_sign_lines(lines);
+        let frames = self.set_block_entity(&dimension, entity);
+        let mut out = ReplyFrames::new();
+        self.deliver_frames_in_dimension(uuid, &dimension, &frames, &mut out);
+        out
     }
 
     /// 铁砧窗口点击（0 左输入、1 右输入、2 产物、3..38 玩家背包）。
@@ -8424,6 +8479,38 @@ message = "正在跳转"
                 .iter()
                 .any(|effect| effect.effect_id == speed_id)
         );
+    }
+
+    #[test]
+    fn sign_edit_opens_editor_and_persists_lines() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(619);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sign_item = registry.item_id("minecraft:oak_sign").unwrap();
+        let sign_state = u32::try_from(registry.item(sign_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, sign_state);
+        assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_some());
+
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SIGN_EDITOR), 1);
+        assert_eq!(frame_count(&opened, PACKET_BLOCK_CHANGED_ACK), 1);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&pack_block_pos(8, 64, 8).to_be_bytes());
+        for line in ["Hello", "", "A|B", "line4"] {
+            crate::codec::write_string(&mut body, line);
+        }
+        write_varint(&mut body, 1);
+        let updated = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_SIGN_UPDATE, &body));
+        assert!(
+            updated
+                .iter()
+                .any(|(name, _)| *name == block_entities::PACKET_BLOCK_ENTITY_DATA)
+        );
+        let entity = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        assert_eq!(entity.sign_lines(), ["Hello", "", "A|B", "line4"]);
     }
 
     #[test]
