@@ -29,6 +29,8 @@ pub enum IngredientTag {
     Logs,
     /// `#minecraft:wooden_slabs`
     WoodenSlabs,
+    /// `#minecraft:wool`
+    Wool,
     /// `#minecraft:cobblestone` / `#minecraft:cobbled_deepslate`
     Cobblestone,
 }
@@ -56,6 +58,7 @@ impl Ingredient {
                         || short.ends_with("_hyphae")
                 }
                 IngredientTag::WoodenSlabs => short.ends_with("_slab") && !short.starts_with("stone_"),
+                IngredientTag::Wool => short.ends_with("_wool"),
                 IngredientTag::Cobblestone => {
                     short == "cobblestone" || short == "cobbled_deepslate"
                 }
@@ -112,10 +115,16 @@ const fn shaped(
 const PLANKS: Ingredient = Ingredient::Tag(IngredientTag::Planks);
 const SLAB: Ingredient = Ingredient::Tag(IngredientTag::WoodenSlabs);
 const COBBLE: Ingredient = Ingredient::Tag(IngredientTag::Cobblestone);
+const WOOL: Ingredient = Ingredient::Tag(IngredientTag::Wool);
 const STICK: Ingredient = Ingredient::Item("minecraft:stick");
 const COAL: Ingredient = Ingredient::Item("minecraft:coal");
 const CHARCOAL: Ingredient = Ingredient::Item("minecraft:charcoal");
 const IRON: Ingredient = Ingredient::Item("minecraft:iron_ingot");
+const GOLD: Ingredient = Ingredient::Item("minecraft:gold_ingot");
+const DIAMOND: Ingredient = Ingredient::Item("minecraft:diamond");
+const LEATHER: Ingredient = Ingredient::Item("minecraft:leather");
+const STRING: Ingredient = Ingredient::Item("minecraft:string");
+const FLINT: Ingredient = Ingredient::Item("minecraft:flint");
 const OAK_PLANKS: Ingredient = Ingredient::Item("minecraft:oak_planks");
 
 const P_KEY: &[(char, Ingredient)] = &[('P', PLANKS)];
@@ -123,8 +132,18 @@ const C_KEY: &[(char, Ingredient)] = &[('C', COBBLE)];
 const PS_KEY: &[(char, Ingredient)] = &[('P', PLANKS), ('S', STICK)];
 const CS_KEY: &[(char, Ingredient)] = &[('C', COBBLE), ('S', STICK)];
 const IS_KEY: &[(char, Ingredient)] = &[('I', IRON), ('S', STICK)];
+const GS_KEY: &[(char, Ingredient)] = &[('G', GOLD), ('S', STICK)];
+const DS_KEY: &[(char, Ingredient)] = &[('D', DIAMOND), ('S', STICK)];
 const OAK_SIGN_KEY: &[(char, Ingredient)] = &[('P', OAK_PLANKS), ('S', STICK)];
 const BARREL_KEY: &[(char, Ingredient)] = &[('P', PLANKS), ('S', SLAB)];
+const LEATHER_ARMOR_KEY: &[(char, Ingredient)] = &[('M', LEATHER)];
+const IRON_ARMOR_KEY: &[(char, Ingredient)] = &[('M', IRON)];
+const GOLD_ARMOR_KEY: &[(char, Ingredient)] = &[('M', GOLD)];
+const DIAMOND_ARMOR_KEY: &[(char, Ingredient)] = &[('M', DIAMOND)];
+const BED_KEY: &[(char, Ingredient)] = &[('W', WOOL), ('P', PLANKS)];
+const BOW_KEY: &[(char, Ingredient)] = &[('S', STICK), ('T', STRING)];
+const SHIELD_KEY: &[(char, Ingredient)] = &[('W', PLANKS), ('I', IRON)];
+const FISHING_ROD_KEY: &[(char, Ingredient)] = &[('S', STICK), ('T', STRING)];
 
 /// 基础原版配方集；26.4.1 物品 ID 已对照 `data/779/items.tsv`。
 const RECIPE_DEFS: &[RecipeDef] = &[
@@ -170,6 +189,43 @@ const RECIPE_DEFS: &[RecipeDef] = &[
     shaped("minecraft:wooden_sword", &["P", "P", "S"], PS_KEY, "minecraft:wooden_sword", 1),
     shaped("minecraft:stone_sword", &["C", "C", "S"], CS_KEY, "minecraft:stone_sword", 1),
     shaped("minecraft:iron_sword", &["I", "I", "S"], IS_KEY, "minecraft:iron_sword", 1),
+    shaped("minecraft:golden_pickaxe", &["GGG", " S ", " S "], GS_KEY, "minecraft:golden_pickaxe", 1),
+    shaped("minecraft:diamond_pickaxe", &["DDD", " S ", " S "], DS_KEY, "minecraft:diamond_pickaxe", 1),
+    shaped("minecraft:stone_axe_mirrored", &[" CC", "S C", "S  "], CS_KEY, "minecraft:stone_axe", 1),
+    shaped("minecraft:iron_axe_mirrored", &[" II", "S I", "S  "], IS_KEY, "minecraft:iron_axe", 1),
+    shaped("minecraft:golden_axe", &["GG ", "G S", "  S"], GS_KEY, "minecraft:golden_axe", 1),
+    shaped("minecraft:golden_axe_mirrored", &[" GG", "S G", "S  "], GS_KEY, "minecraft:golden_axe", 1),
+    shaped("minecraft:diamond_axe", &["DD ", "D S", "  S"], DS_KEY, "minecraft:diamond_axe", 1),
+    shaped("minecraft:diamond_axe_mirrored", &[" DD", "S D", "S  "], DS_KEY, "minecraft:diamond_axe", 1),
+    shaped("minecraft:golden_shovel", &["G", "S", "S"], GS_KEY, "minecraft:golden_shovel", 1),
+    shaped("minecraft:diamond_shovel", &["D", "S", "S"], DS_KEY, "minecraft:diamond_shovel", 1),
+    shaped("minecraft:golden_sword", &["G", "G", "S"], GS_KEY, "minecraft:golden_sword", 1),
+    shaped("minecraft:diamond_sword", &["D", "D", "S"], DS_KEY, "minecraft:diamond_sword", 1),
+    // 工具/装备
+    shaped("minecraft:shears", &[" I", "I "], &[('I', IRON)], "minecraft:shears", 1),
+    shaped("minecraft:bucket", &["I I", " I "], &[('I', IRON)], "minecraft:bucket", 1),
+    shapeless("minecraft:flint_and_steel", &[IRON, FLINT], "minecraft:flint_and_steel", 1),
+    shaped("minecraft:bow", &[" ST", "S T", " ST"], BOW_KEY, "minecraft:bow", 1),
+    shaped("minecraft:shield", &["WIW", "WWW", " W "], SHIELD_KEY, "minecraft:shield", 1),
+    shaped("minecraft:fishing_rod", &["  S", " ST", "S T"], FISHING_ROD_KEY, "minecraft:fishing_rod", 1),
+    shaped("minecraft:red_bed", &["WWW", "PPP"], BED_KEY, "minecraft:red_bed", 1),
+    // 盔甲（皮革/铁/金/钻石）
+    shaped("minecraft:leather_helmet", &["MMM", "M M"], LEATHER_ARMOR_KEY, "minecraft:leather_helmet", 1),
+    shaped("minecraft:leather_chestplate", &["M M", "MMM", "MMM"], LEATHER_ARMOR_KEY, "minecraft:leather_chestplate", 1),
+    shaped("minecraft:leather_leggings", &["MMM", "M M", "M M"], LEATHER_ARMOR_KEY, "minecraft:leather_leggings", 1),
+    shaped("minecraft:leather_boots", &["M M", "M M"], LEATHER_ARMOR_KEY, "minecraft:leather_boots", 1),
+    shaped("minecraft:iron_helmet", &["MMM", "M M"], IRON_ARMOR_KEY, "minecraft:iron_helmet", 1),
+    shaped("minecraft:iron_chestplate", &["M M", "MMM", "MMM"], IRON_ARMOR_KEY, "minecraft:iron_chestplate", 1),
+    shaped("minecraft:iron_leggings", &["MMM", "M M", "M M"], IRON_ARMOR_KEY, "minecraft:iron_leggings", 1),
+    shaped("minecraft:iron_boots", &["M M", "M M"], IRON_ARMOR_KEY, "minecraft:iron_boots", 1),
+    shaped("minecraft:golden_helmet", &["MMM", "M M"], GOLD_ARMOR_KEY, "minecraft:golden_helmet", 1),
+    shaped("minecraft:golden_chestplate", &["M M", "MMM", "MMM"], GOLD_ARMOR_KEY, "minecraft:golden_chestplate", 1),
+    shaped("minecraft:golden_leggings", &["MMM", "M M", "M M"], GOLD_ARMOR_KEY, "minecraft:golden_leggings", 1),
+    shaped("minecraft:golden_boots", &["M M", "M M"], GOLD_ARMOR_KEY, "minecraft:golden_boots", 1),
+    shaped("minecraft:diamond_helmet", &["MMM", "M M"], DIAMOND_ARMOR_KEY, "minecraft:diamond_helmet", 1),
+    shaped("minecraft:diamond_chestplate", &["M M", "MMM", "MMM"], DIAMOND_ARMOR_KEY, "minecraft:diamond_chestplate", 1),
+    shaped("minecraft:diamond_leggings", &["MMM", "M M", "M M"], DIAMOND_ARMOR_KEY, "minecraft:diamond_leggings", 1),
+    shaped("minecraft:diamond_boots", &["M M", "M M"], DIAMOND_ARMOR_KEY, "minecraft:diamond_boots", 1),
 ];
 
 #[derive(Debug, Clone)]
@@ -560,6 +616,61 @@ pub fn table_slot_to_inventory(slot: i16) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_tool_armor_and_utility_recipes_match() {
+        let r = Registry::get();
+        let stack = |name: &str| ItemStack::new(r.item_id(name).unwrap(), 1);
+
+        let mut sword = CraftingGrid::new(3, 3);
+        sword.set_slot(0, stack("minecraft:diamond"));
+        sword.set_slot(3, stack("minecraft:diamond"));
+        sword.set_slot(6, stack("minecraft:stick"));
+        assert_eq!(
+            match_grid(&sword.slots, 3, 3).unwrap().output.item,
+            r.item_id("minecraft:diamond_sword").unwrap()
+        );
+
+        let mut bed = CraftingGrid::new(3, 3);
+        for col in 0..3 {
+            bed.set_slot(col, stack("minecraft:white_wool"));
+            bed.set_slot(3 + col, stack("minecraft:oak_planks"));
+        }
+        assert_eq!(
+            match_grid(&bed.slots, 3, 3).unwrap().output.item,
+            r.item_id("minecraft:red_bed").unwrap()
+        );
+
+        let mut bow = CraftingGrid::new(3, 3);
+        for index in [1, 3, 7] {
+            bow.set_slot(index, stack("minecraft:stick"));
+        }
+        for index in [2, 5, 8] {
+            bow.set_slot(index, stack("minecraft:string"));
+        }
+        assert_eq!(
+            match_grid(&bow.slots, 3, 3).unwrap().output.item,
+            r.item_id("minecraft:bow").unwrap()
+        );
+
+        let mut helmet = CraftingGrid::new(3, 3);
+        for index in [0, 1, 2, 3, 5] {
+            helmet.set_slot(index, stack("minecraft:iron_ingot"));
+        }
+        assert_eq!(
+            match_grid(&helmet.slots, 3, 3).unwrap().output.item,
+            r.item_id("minecraft:iron_helmet").unwrap()
+        );
+
+        let mut bucket = CraftingGrid::new(3, 3);
+        for index in [0, 2, 4] {
+            bucket.set_slot(index, stack("minecraft:iron_ingot"));
+        }
+        assert_eq!(
+            match_grid(&bucket.slots, 3, 3).unwrap().output.item,
+            r.item_id("minecraft:bucket").unwrap()
+        );
+    }
 
     #[test]
     fn all_recipe_definitions_resolve_against_779_registry() {
