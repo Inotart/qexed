@@ -6465,6 +6465,7 @@ impl PlayWorld {
                 on_ground,
             };
             let moved_horizontal = (x - session.position.0).hypot(z - session.position.2);
+            let prev_y = session.position.1;
             session.position = (x, y, z);
             if let Some(yaw) = yaw
                 && yaw.is_finite() {
@@ -6479,8 +6480,18 @@ impl PlayWorld {
                     let rules = self.rules_snapshot();
                     (rules.fall_damage, rules.damage_multiplier())
                 };
-                session.survival.exhaust_for_move(moved_horizontal, false);
-                if let Some(damage) = session.survival.on_move(y, on_ground)
+                let climbing = self.player_on_ladder(&session.dimension, &session.position);
+                if climbing {
+                    session.survival.fall_start_y = None;
+                    session.survival.exhaust_for_move(
+                        moved_horizontal + (y - prev_y).max(0.0),
+                        false,
+                    );
+                } else {
+                    session.survival.exhaust_for_move(moved_horizontal, false);
+                }
+                let grounded = on_ground || climbing;
+                if let Some(damage) = session.survival.on_move(y, grounded)
                     && fall_damage
                     && multiplier > 0.0
                 {
@@ -6511,6 +6522,24 @@ impl PlayWorld {
             self.dispatch_block_step_for(uuid, &mut out);
         }
         out
+    }
+
+    /// 玩家是否附着梯子/藤蔓（用于攀爬免摔落伤害）。
+    fn player_on_ladder(&self, dimension: &str, position: &(f64, f64, f64)) -> bool {
+        let bx = position.0.floor() as i32;
+        let by = position.1.floor() as i32;
+        let bz = position.2.floor() as i32;
+        let check = |x: i32, y: i32, z: i32| {
+            self.get_block_cached(dimension, x, y, z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| {
+                    let base = name.split('[').next().unwrap_or(name);
+                    base == "minecraft:ladder" || base == "minecraft:vine"
+                })
+        };
+        [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+            .iter()
+            .any(|(dx, dz)| check(bx + dx, by, bz + dz) || check(bx + dx, by + 1, bz + dz))
     }
 
     /// 脚下方块位置变化时派发 `BlockStep`（对齐 v4 `stepped_plugin_block`）。
@@ -15842,6 +15871,40 @@ message = "正在跳转"
         assert!(picked, "dropped item should be picked up");
         assert!(world.dropped_items.snapshot().is_empty());
         assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 3);
+    }
+
+    #[test]
+    fn climbing_ladder_cancels_fall_damage() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(820);
+        world.spawn_frames_for(&alice, "Alice");
+        let ladder = world
+            .registry
+            .block_state_id("minecraft:ladder[facing=north,waterlogged=false]")
+            .unwrap_or_else(|| {
+                world
+                    .registry
+                    .block_state_id("minecraft:ladder[facing=south,waterlogged=false]")
+                    .unwrap()
+            });
+        world.set_block_in(OVERWORLD, 8, 64, 7, ladder);
+        world.set_block_in(OVERWORLD, 8, 65, 7, ladder);
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (8.5, 70.0, 8.5);
+            session.survival.fall_start_y = Some(70.0);
+        }
+        let frames = world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, false));
+        assert!(
+            !frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_SET_HEALTH),
+            "ladder climb should not apply fall damage"
+        );
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
     }
 
     #[test]
