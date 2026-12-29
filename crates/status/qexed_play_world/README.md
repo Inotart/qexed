@@ -17,7 +17,7 @@
 
 ### `src/world/`（`PlayWorld` 分片实现）
 
-原 16,136 行单文件 `world.rs` 按职责拆为 20 个 impl 分片与 2 个测试文件；所有 `PlayWorld` 方法在原文件顺序下原样迁移，仅将私有方法提升为 `pub(super)` 以便兄弟分片调用，对外可见性不变。
+原 16,136 行单文件 `world.rs` 按职责与方法边界拆为 20 个 impl 分片与 6 个测试文件；所有 `PlayWorld` 方法在原文件顺序下原样迁移，仅将私有方法提升为 `pub(super)` 以便兄弟分片调用，对外可见性不变。
 
 - 构造/调度/访问器：`core.rs`、`admin.rs`
 - 区块缓存与流送：`chunks.rs`、`streaming.rs`、`session.rs`
@@ -25,7 +25,7 @@
 - 方块/交互：`blocks.rs`、`breaking.rs`、`movement.rs`、`interact.rs`
 - 菜单与合成：`crafting_flow.rs`、`menus_open.rs`、`menu_clicks_a.rs`、`menu_clicks_b.rs`
 - 战斗与插件桥：`combat.rs`、`external_actions.rs`、`external_meta.rs`、`external_commands.rs`
-- 测试：`tests_host.rs`、`tests_save_dir.rs`
+- 测试：`tests_common.rs`（共享夹具）+ `tests_host_a.rs`..`tests_host_d.rs`（71 个宿主行为测试原序四分）+ `tests_save_dir.rs`
 
 ## 验证
 
