@@ -60,6 +60,7 @@ pub const PACKET_REMOVE_ENTITIES: &str = "minecraft:remove_entities";
 pub const PACKET_SET_ENTITY_DATA: &str = "minecraft:set_entity_data";
 pub const PACKET_UPDATE_MOB_EFFECT: &str = "minecraft:update_mob_effect";
 pub const PACKET_REMOVE_MOB_EFFECT: &str = "minecraft:remove_mob_effect";
+pub const PACKET_INITIALIZE_BORDER: &str = "minecraft:initialize_border";
 pub const PACKET_OPEN_SIGN_EDITOR: &str = "minecraft:open_sign_editor";
 pub const PACKET_TELEPORT_ENTITY: &str = "minecraft:teleport_entity";
 pub const PACKET_TRANSFER: &str = "minecraft:transfer";
@@ -1106,6 +1107,29 @@ pub fn add_entity_payload(
     out.push(pack_degrees(yaw));
     out.push(pack_degrees(head_yaw));
     write_varint(&mut out, 0); // data
+    out
+}
+
+/// `ClientboundInitializeBorderPacket`：中心/旧新尺寸/插值刻/最大尺寸/警告。
+pub fn initialize_border_payload(
+    center_x: f64,
+    center_z: f64,
+    old_size: f64,
+    new_size: f64,
+    lerp_time: i64,
+    absolute_max_size: i32,
+    warning_blocks: i32,
+    warning_time: i32,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(&center_x.to_bits().to_be_bytes());
+    out.extend_from_slice(&center_z.to_bits().to_be_bytes());
+    out.extend_from_slice(&old_size.to_bits().to_be_bytes());
+    out.extend_from_slice(&new_size.to_bits().to_be_bytes());
+    write_varlong(&mut out, lerp_time);
+    write_varint(&mut out, absolute_max_size);
+    write_varint(&mut out, warning_blocks);
+    write_varint(&mut out, warning_time);
     out
 }
 

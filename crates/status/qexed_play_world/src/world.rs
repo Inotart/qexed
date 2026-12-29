@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::admin::ServerAdmin;
 use crate::anvil::{self, ANVIL_WINDOW_ID, AnvilSession};
 use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
+use crate::border::WorldBorder;
 use crate::brewing::{self, BREWING_WINDOW_ID, BrewingState};
 use crate::codec::{
     BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
@@ -62,7 +63,7 @@ use crate::codec::{
     stable_uuid_bytes, system_chat_payload, teleport_entity_payload, transfer_payload,
     unpack_block_pos, update_mob_effect_payload, MenuItemStack,
 };
-use crate::commands::{self, Command};
+use crate::commands::{self, Command, WorldBorderAction};
 use crate::containers::{self, CONTAINER_WINDOW_ID};
 use crate::crafting::{
     self, CRAFTING_TABLE_WINDOW_ID, CraftingGrid, table_crafting_content_payload,
@@ -359,6 +360,10 @@ pub struct PlayWorld {
     admin_dir: Option<PathBuf>,
     /// 游戏规则（难度/PvP/自然回血/摔落伤害/昼夜循环/死亡保留物品）。
     rules: Mutex<ServerRules>,
+    /// 世界边界（`/worldborder` 与边界外伤害）。
+    border: Mutex<WorldBorder>,
+    /// 世界边界最近推进的世界 tick。
+    last_border_tick: AtomicU64,
     /// 当前世界 tick（供按钮自动复位等延时计划使用）。
     world_tick: AtomicU64,
     /// 红石待传播方块队列（按坐标去重）。
@@ -557,6 +562,7 @@ impl PlayWorld {
             admin_dir.as_deref(),
             initial_difficulty(admin_dir.as_deref()).as_deref(),
         );
+        let border = WorldBorder::load(admin_dir.as_deref());
         let work = Arc::new(WorkQueueShared {
             inner: Mutex::new(WorkQueue::new()),
             cond: Condvar::new(),
@@ -595,6 +601,8 @@ impl PlayWorld {
             admin: Mutex::new(ServerAdmin::load(admin_dir.clone(), whitelist_enabled)),
             admin_dir,
             rules: Mutex::new(rules),
+            border: Mutex::new(border),
+            last_border_tick: AtomicU64::new(u64::MAX),
             world_tick: AtomicU64::new(0),
             redstone_queue: Mutex::new(RedstoneQueue::default()),
             button_releases: Mutex::new(Vec::new()),
@@ -752,6 +760,129 @@ impl PlayWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// 世界边界快照。
+    pub fn world_border_snapshot(&self) -> WorldBorder {
+        self.border
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 推进世界边界尺寸插值（同一 tick 只推进一次）。
+    pub fn tick_world_border_for(&self, tick: u64) -> ReplyFrames {
+        if self.last_border_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let mut border = self.border.lock().unwrap_or_else(|e| e.into_inner());
+        border.tick();
+        Vec::new()
+    }
+
+    fn broadcast_global_frames(
+        &self,
+        actor: &Uuid,
+        frames: &ReplyFrames,
+        out: &mut ReplyFrames,
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        out.extend(frames.iter().cloned());
+        let targets: Vec<Uuid> = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players.keys().copied().filter(|id| id != actor).collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in targets {
+            map.entry(target).or_default().push_back(frames.clone());
+        }
+    }
+
+    fn apply_world_border_action(
+        &self,
+        uuid: &Uuid,
+        action: WorldBorderAction,
+        out: &mut ReplyFrames,
+    ) {
+        let mut frames = ReplyFrames::new();
+        let message = {
+            let mut border = self.border.lock().unwrap_or_else(|e| e.into_inner());
+            match action {
+                WorldBorderAction::Query => Some(format!(
+                    "世界边界：中心 ({:.1}, {:.1})，大小 {:.1}，伤害 {:.2}/方块（缓冲 {:.1}），警告 {} 格/{} 秒",
+                    border.center_x,
+                    border.center_z,
+                    border.size,
+                    border.damage_per_block,
+                    border.damage_buffer,
+                    border.warning_blocks,
+                    border.warning_time
+                )),
+                WorldBorderAction::Set { size, seconds } => {
+                    if !size.is_finite() || size <= 0.0 || !seconds.is_finite() || seconds < 0.0 {
+                        Some("无效的边界大小或时间".to_string())
+                    } else {
+                        border.set_size(size, seconds);
+                        border.save(self.admin_dir.as_deref());
+                        frames.push(border.initialize_frame());
+                        Some(format!(
+                            "世界边界大小已设为 {:.1}{}",
+                            border.target_size,
+                            if border.lerp_total > 0 {
+                                format!("（{:.1} 秒内）", seconds)
+                            } else {
+                                String::new()
+                            }
+                        ))
+                    }
+                }
+                WorldBorderAction::Center { x, z } => {
+                    if !x.is_finite() || !z.is_finite() {
+                        Some("坐标无效".to_string())
+                    } else {
+                        border.set_center(x, z);
+                        border.save(self.admin_dir.as_deref());
+                        frames.push(border.initialize_frame());
+                        Some(format!("世界边界中心已设为 ({x:.1}, {z:.1})"))
+                    }
+                }
+                WorldBorderAction::Damage { amount, buffer } => {
+                    if !amount.is_finite() || amount < 0.0 || !buffer.is_finite() || buffer < 0.0 {
+                        Some("无效的伤害或缓冲值".to_string())
+                    } else {
+                        border.set_damage(amount, buffer);
+                        border.save(self.admin_dir.as_deref());
+                        Some(format!(
+                            "世界边界伤害已设为 {:.2}/方块（缓冲 {:.1}）",
+                            border.damage_per_block, border.damage_buffer
+                        ))
+                    }
+                }
+                WorldBorderAction::Warning { distance, time } => {
+                    border.set_warning(distance, time);
+                    border.save(self.admin_dir.as_deref());
+                    frames.push(border.initialize_frame());
+                    Some(format!(
+                        "世界边界警告：{} 格 / {} 秒",
+                        border.warning_blocks, border.warning_time
+                    ))
+                }
+                WorldBorderAction::Usage => Some(
+                    "用法：/worldborder get|set <size> [seconds]|center <x> <z>|damage <amount> [buffer]|warning <distance> [time]".to_string(),
+                ),
+            }
+        };
+        if !frames.is_empty() {
+            self.broadcast_global_frames(uuid, &frames, out);
+        }
+        if let Some(message) = message {
+            Self::system_msg(out, &message);
+        }
     }
 
     /// 设置难度并持久化，返回规范化名称。
@@ -2828,6 +2959,7 @@ impl PlayWorld {
 
     fn join_tail_frames(&self, snap: &SpawnSnapshot, spawn_y: i32) -> ReplyFrames {
         let time = self.world_time.load(Ordering::Relaxed);
+        let border_frame = self.world_border_snapshot().initialize_frame();
         vec![
             (
                 PACKET_PLAYER_POSITION,
@@ -2864,6 +2996,7 @@ impl PlayWorld {
                 PACKET_CONTAINER_SET_CONTENT,
                 container_set_content_payload(&snap.inventory),
             ),
+            border_frame,
             (PACKET_SET_HELD_SLOT, set_held_slot_payload(snap.selected)),
         ]
     }
@@ -3341,6 +3474,7 @@ impl PlayWorld {
         frames.extend(self.tick_furnaces_for(tick));
         frames.extend(self.tick_hoppers_for(tick));
         frames.extend(self.tick_brewing_for(tick));
+        frames.extend(self.tick_world_border_for(tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -3382,6 +3516,16 @@ impl PlayWorld {
                         peaceful,
                         damage_multiplier,
                     );
+                    if !session.survival.dead && tick > 0 && tick.is_multiple_of(10) {
+                        let damage = self.world_border_snapshot().damage_at(
+                            session.position.0,
+                            session.position.2,
+                            damage_multiplier,
+                        );
+                        if damage > 0.0 {
+                            session.survival.damage(damage);
+                        }
+                    }
                 }
                 let (sync, death) = self.prepare_survival_sync(uuid, session);
                 frames.extend(sync);
@@ -7043,6 +7187,7 @@ impl PlayWorld {
                 | Command::GameRule { .. }
                 | Command::Effect(_)
                 | Command::Enchant { .. }
+                | Command::WorldBorder(_)
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -7610,6 +7755,9 @@ impl PlayWorld {
                         &format!("无法将 {name} 应用到 {} 的选中物品", self.actor_name(&target_uuid)),
                     );
                 }
+            }
+            Command::WorldBorder(action) => {
+                self.apply_world_border_action(uuid, action, &mut out);
             }
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
@@ -8479,6 +8627,65 @@ message = "正在跳转"
                 .iter()
                 .any(|effect| effect.effect_id == speed_id)
         );
+    }
+
+    #[test]
+    fn worldborder_command_updates_state_broadcasts_and_damages_outside() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(620);
+        let bob = Uuid::from_u128(621);
+        let op = Uuid::from_u128(622);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+
+        let denied = world.execute_command_for(&alice, "worldborder set 10");
+        assert!(system_texts(&denied).join("\n").contains("权限"));
+
+        let updated = world.execute_command_for(&op, "worldborder set 10");
+        assert_eq!(
+            frame_count(&updated, crate::codec::PACKET_INITIALIZE_BORDER),
+            1
+        );
+        assert!(system_texts(&updated).join("\n").contains("边界大小已设为"));
+        assert_eq!(world.world_border_snapshot().size, 10.0);
+        let bobs = world.on_tick_for(&bob, 1);
+        assert_eq!(
+            frame_count(&bobs, crate::codec::PACKET_INITIALIZE_BORDER),
+            1
+        );
+
+        let centered = world.execute_command_for(&op, "worldborder center 100 -50");
+        assert_eq!(
+            frame_count(&centered, crate::codec::PACKET_INITIALIZE_BORDER),
+            1
+        );
+        assert_eq!(world.world_border_snapshot().center_x, 100.0);
+        assert_eq!(world.world_border_snapshot().center_z, -50.0);
+
+        let damage = world.execute_command_for(&op, "worldborder damage 0.2 5");
+        assert!(system_texts(&damage).join("\n").contains("世界边界伤害"));
+        let query = world.execute_command_for(&op, "worldborder get");
+        let text = system_texts(&query).join("\n");
+        assert!(text.contains("中心 (100.0, -50.0)"));
+        assert!(text.contains("大小 10.0"));
+        let warning = world.execute_command_for(&op, "worldborder warning 8 12");
+        assert!(system_texts(&warning).join("\n").contains("8 格 / 12 秒"));
+        assert_eq!(world.world_border_snapshot().warning_blocks, 8);
+        assert_eq!(world.world_border_snapshot().warning_time, 12);
+
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 20.0;
+            session.survival.food = 20;
+        }
+        world.handle_inbound_for(&alice, &move_player(120.0, 64.0, -50.0, true));
+        world.on_tick_for(&alice, 10);
+        assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
     }
 
     #[test]

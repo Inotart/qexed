@@ -47,7 +47,20 @@ pub enum Command {
     Effect(EffectAction),
     /// `/enchant [player] <enchantment> [level]`：给选中物品附魔。
     Enchant { target: Option<String>, enchantment: String, level: i32 },
+    /// `/worldborder get|set|center|damage|warning ...`：世界边界管理。
+    WorldBorder(WorldBorderAction),
     Unknown(String),
+}
+
+/// `/worldborder` 子命令。
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorldBorderAction {
+    Query,
+    Set { size: f64, seconds: f64 },
+    Center { x: f64, z: f64 },
+    Damage { amount: f32, buffer: f64 },
+    Warning { distance: Option<i32>, time: Option<i32> },
+    Usage,
 }
 
 /// `/effect` 子命令。
@@ -107,6 +120,7 @@ pub fn help_lines() -> Vec<String> {
         "/gamerule [name] [true|false|int] - 列出/查询/设置游戏规则".to_string(),
         "/effect give <effect> [seconds] [amplifier] | /effect clear - 给予/清除状态效果".to_string(),
         "/enchant [player] <enchantment> [level] - 给选中物品附魔".to_string(),
+        "/worldborder get|set <size> [seconds]|center <x> <z>|damage <amount> [buffer]|warning <distance> [time] - 世界边界".to_string(),
     ]
 }
 
@@ -347,6 +361,51 @@ pub fn parse(input: &str) -> Command {
                 level,
             }
         }
+        "worldborder" | "wb" => {
+            let action = match args.first().map(|raw| raw.to_ascii_lowercase()).as_deref() {
+                None | Some("get") | Some("query") | Some("list") => {
+                    WorldBorderAction::Query
+                }
+                Some("set") => match args.get(1).and_then(|raw| raw.parse::<f64>().ok()) {
+                    Some(size) => {
+                        let seconds = args
+                            .get(2)
+                            .and_then(|raw| raw.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        WorldBorderAction::Set { size, seconds }
+                    }
+                    None => WorldBorderAction::Usage,
+                },
+                Some("center") => match (
+                    args.get(1).and_then(|raw| raw.parse::<f64>().ok()),
+                    args.get(2).and_then(|raw| raw.parse::<f64>().ok()),
+                ) {
+                    (Some(x), Some(z)) => WorldBorderAction::Center { x, z },
+                    _ => WorldBorderAction::Usage,
+                },
+                Some("damage") => match args.get(1).and_then(|raw| raw.parse::<f32>().ok()) {
+                    Some(amount) => {
+                        let buffer = args
+                            .get(2)
+                            .and_then(|raw| raw.parse::<f64>().ok())
+                            .unwrap_or(5.0);
+                        WorldBorderAction::Damage { amount, buffer }
+                    }
+                    None => WorldBorderAction::Usage,
+                },
+                Some("warning") => {
+                    let distance = args.get(1).and_then(|raw| raw.parse::<i32>().ok());
+                    let time = args.get(2).and_then(|raw| raw.parse::<i32>().ok());
+                    if distance.is_none() && time.is_none() {
+                        WorldBorderAction::Usage
+                    } else {
+                        WorldBorderAction::Warning { distance, time }
+                    }
+                }
+                _ => WorldBorderAction::Usage,
+            };
+            Command::WorldBorder(action)
+        }
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -546,6 +605,40 @@ mod tests {
         // 未知命令与 /server 前缀词不混淆。
         assert!(matches!(parse("/serverlist"), Command::Unknown(_)));
         assert!(matches!(parse("/nope"), Command::Unknown(_)));
+
+        assert_eq!(
+            parse("/worldborder get"),
+            Command::WorldBorder(WorldBorderAction::Query)
+        );
+        assert_eq!(
+            parse("/wb set 100 2.5"),
+            Command::WorldBorder(WorldBorderAction::Set {
+                size: 100.0,
+                seconds: 2.5
+            })
+        );
+        assert_eq!(
+            parse("/worldborder center 10 -20"),
+            Command::WorldBorder(WorldBorderAction::Center { x: 10.0, z: -20.0 })
+        );
+        assert_eq!(
+            parse("/worldborder damage 0.5 3"),
+            Command::WorldBorder(WorldBorderAction::Damage {
+                amount: 0.5,
+                buffer: 3.0
+            })
+        );
+        assert_eq!(
+            parse("/worldborder warning 8 12"),
+            Command::WorldBorder(WorldBorderAction::Warning {
+                distance: Some(8),
+                time: Some(12)
+            })
+        );
+        assert_eq!(
+            parse("/worldborder bogus"),
+            Command::WorldBorder(WorldBorderAction::Usage)
+        );
     }
 
     #[test]

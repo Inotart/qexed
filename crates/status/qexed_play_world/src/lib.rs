@@ -11,6 +11,7 @@
 pub mod admin;
 pub mod anvil;
 pub mod block_entities;
+pub mod border;
 pub mod brewing;
 pub mod codec;
 pub mod commands;
