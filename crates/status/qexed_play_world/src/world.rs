@@ -1397,21 +1397,15 @@ impl PlayWorld {
                             continue;
                         }
                         let mut state = entity.furnace_state(self.registry);
-                        let cook_speed = if matches!(
-                            entity.entity_type,
-                            block_entities::TYPE_BLAST_FURNACE | block_entities::TYPE_SMOKER
-                        ) {
-                            2
-                        } else {
-                            1
-                        };
+                        let kind = furnace::FurnaceKind::from_entity_type(entity.entity_type);
+                        let cook_speed = kind.cook_speed();
                         let changed = if !state.input.is_empty()
                             && let Some(override_fn) = hooks.furnace_recipe.as_ref()
                             && let Some((result, cook_time)) = override_fn(state.input.clone())
                         {
                             state.tick_with_override_speed(&result, cook_time, cook_speed)
                         } else {
-                            state.tick_with_speed(cook_speed)
+                            state.tick_with_kind(kind)
                         };
                         if changed {
                             pending.push((index, state));
@@ -1538,7 +1532,9 @@ impl PlayWorld {
                         if let Some(source_index) = items.iter().position(|s| !s.is_empty()) {
                             let source_item = items[source_index].item;
                             let mut state = below.furnace_state(self.registry);
-                            let smeltable = furnace::recipe_for_input(source_item).is_some();
+                            let kind = furnace::FurnaceKind::from_entity_type(below.entity_type);
+                            let smeltable = furnace::recipe_for_input(source_item)
+                                .is_some_and(|recipe| kind.allows(recipe.input));
                             let to_input = smeltable
                                 && (state.input.is_empty()
                                     || (state.input.item == source_item

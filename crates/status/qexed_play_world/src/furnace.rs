@@ -23,6 +23,78 @@ pub const FURNACE_WINDOW_ID: i32 = 22;
 /// 26.4.1 `minecraft:furnace` 菜单注册表 ID。
 pub const FURNACE_MENU_TYPE: i32 = 15;
 
+/// 熔炉类方块类型（决定可接受配方与烹饪速度）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FurnaceKind {
+    Furnace,
+    BlastFurnace,
+    Smoker,
+}
+
+impl FurnaceKind {
+    /// 由 26.4.1 方块实体类型 ID 映射（其余按普通熔炉处理）。
+    pub fn from_entity_type(entity_type: i32) -> Self {
+        match entity_type {
+            crate::block_entities::TYPE_BLAST_FURNACE => Self::BlastFurnace,
+            crate::block_entities::TYPE_SMOKER => Self::Smoker,
+            _ => Self::Furnace,
+        }
+    }
+
+    /// 该炉型是否接受此输入物品。
+    pub fn allows(self, input: &str) -> bool {
+        let short = input.strip_prefix("minecraft:").unwrap_or(input);
+        match self {
+            Self::Furnace => true,
+            Self::BlastFurnace => matches!(
+                short,
+                "iron_ore"
+                    | "deepslate_iron_ore"
+                    | "raw_iron"
+                    | "gold_ore"
+                    | "deepslate_gold_ore"
+                    | "raw_gold"
+                    | "copper_ore"
+                    | "deepslate_copper_ore"
+                    | "raw_copper"
+                    | "coal_ore"
+                    | "deepslate_coal_ore"
+                    | "diamond_ore"
+                    | "deepslate_diamond_ore"
+                    | "emerald_ore"
+                    | "deepslate_emerald_ore"
+                    | "lapis_ore"
+                    | "deepslate_lapis_ore"
+                    | "redstone_ore"
+                    | "deepslate_redstone_ore"
+                    | "nether_gold_ore"
+                    | "nether_quartz_ore"
+                    | "ancient_debris"
+            ),
+            Self::Smoker => matches!(
+                short,
+                "beef"
+                    | "porkchop"
+                    | "chicken"
+                    | "mutton"
+                    | "cod"
+                    | "salmon"
+                    | "rabbit"
+                    | "potato"
+                    | "kelp"
+            ),
+        }
+    }
+
+    /// 烹饪速度倍率：高炉/烟熏炉为 2。
+    pub fn cook_speed(self) -> i32 {
+        match self {
+            Self::Furnace => 1,
+            Self::BlastFurnace | Self::Smoker => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FurnaceState {
     /// `Items[0]`：输入槽。
@@ -321,10 +393,15 @@ pub fn fuel_ticks(stack: &ItemStack) -> i32 {
 
 impl FurnaceState {
     pub fn current_recipe(&self) -> Option<&'static SmeltingRecipe> {
+        self.current_recipe_for(FurnaceKind::Furnace)
+    }
+
+    /// 按炉型过滤的当前配方（高炉仅矿物/金属，烟熏炉仅食物）。
+    pub fn current_recipe_for(&self, kind: FurnaceKind) -> Option<&'static SmeltingRecipe> {
         if self.input.is_empty() {
             return None;
         }
-        recipe_for_input(self.input.item)
+        recipe_for_input(self.input.item).filter(|recipe| kind.allows(recipe.input))
     }
 
     pub fn content_slots(&self) -> [ItemStack; 3] {
@@ -414,13 +491,22 @@ impl FurnaceState {
 
     /// 推进 1 tick；返回是否发生状态变化（用于 NBT 同步与持久化）。
     pub fn tick(&mut self) -> bool {
-        self.tick_with_speed(1)
+        self.tick_inner(FurnaceKind::Furnace, 1)
     }
 
-    /// 带烹饪速度倍率的 tick（高炉/烟熏炉 `cook_speed=2`，燃料消耗仍为每 tick 1 点）。
+    /// 带烹饪速度倍率的 tick（普通熔炉配方）。
     pub fn tick_with_speed(&mut self, cook_speed: i32) -> bool {
+        self.tick_inner(FurnaceKind::Furnace, cook_speed)
+    }
+
+    /// 按炉型推进 1 tick（高炉/烟熏炉自动 2 倍速并过滤不适用配方）。
+    pub fn tick_with_kind(&mut self, kind: FurnaceKind) -> bool {
+        self.tick_inner(kind, kind.cook_speed())
+    }
+
+    fn tick_inner(&mut self, kind: FurnaceKind, cook_speed: i32) -> bool {
         let cook_speed = cook_speed.max(1);
-        let recipe = self.current_recipe();
+        let recipe = self.current_recipe_for(kind);
         let blocked = recipe
             .as_ref()
             .is_some_and(|recipe| !self.can_accept_output(&recipe.result()));
@@ -547,6 +633,56 @@ mod tests {
         assert_eq!(state.burn_time, 1600 - 100);
         assert!(state.fuel.is_empty());
         assert_eq!(state.cook_time, 0);
+    }
+
+    #[test]
+    fn appliance_filters_recipes_and_speed() {
+        let r = Registry::get();
+        let raw_iron = id_or_panic(r, "minecraft:raw_iron");
+        let beef = id_or_panic(r, "minecraft:beef");
+        let cooked_beef = id_or_panic(r, "minecraft:cooked_beef");
+        let coal = id_or_panic(r, "minecraft:coal");
+
+        assert_eq!(
+            FurnaceKind::from_entity_type(crate::block_entities::TYPE_BLAST_FURNACE),
+            FurnaceKind::BlastFurnace
+        );
+        assert_eq!(FurnaceKind::Smoker.cook_speed(), 2);
+        assert!(FurnaceKind::BlastFurnace.allows("minecraft:raw_iron"));
+        assert!(!FurnaceKind::BlastFurnace.allows("minecraft:beef"));
+        assert!(FurnaceKind::Smoker.allows("minecraft:beef"));
+        assert!(!FurnaceKind::Smoker.allows("minecraft:raw_iron"));
+
+        let mut blast_wrong = FurnaceState {
+            input: ItemStack::new(beef, 1),
+            fuel: ItemStack::new(coal, 1),
+            ..FurnaceState::default()
+        };
+        for _ in 0..10 {
+            assert!(!blast_wrong.tick_with_kind(FurnaceKind::BlastFurnace));
+        }
+        assert!(blast_wrong.output.is_empty());
+        assert_eq!(blast_wrong.input.count, 1);
+
+        let mut smoker_wrong = FurnaceState {
+            input: ItemStack::new(raw_iron, 1),
+            fuel: ItemStack::new(coal, 1),
+            ..FurnaceState::default()
+        };
+        for _ in 0..10 {
+            assert!(!smoker_wrong.tick_with_kind(FurnaceKind::Smoker));
+        }
+        assert!(smoker_wrong.output.is_empty());
+
+        let mut normal = FurnaceState {
+            input: ItemStack::new(beef, 1),
+            fuel: ItemStack::new(coal, 1),
+            ..FurnaceState::default()
+        };
+        for _ in 0..COOK_TIME_TICKS {
+            assert!(normal.tick());
+        }
+        assert_eq!(normal.output.item, cooked_beef);
     }
 
     #[test]
