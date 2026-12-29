@@ -127,7 +127,9 @@ tklog = "0.3"
 opt-level = 2
 
 [profile.dev.package."*"]
-opt-level = 2
+# 第三方依赖在 dev profile 保持 O0，缩短 IDE check 与本地增量编译时间；
+# workspace 成员（含基准测试）仍由 [profile.dev] 的 opt-level = 2 优化。
+opt-level = 0
 
 [profile.release]
 opt-level = 3

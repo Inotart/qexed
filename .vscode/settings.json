@@ -1,5 +1,5 @@
 {
-  "rust-analyzer.check.command": "clippy",
-  "rust-analyzer.check.allTargets": true,
-  "rust-analyzer.linkedProjects": ["Cargo.toml", "plugins/v4-compat/Cargo.toml"]
+  "rust-analyzer.check.command": "check",
+  "rust-analyzer.check.allTargets": false,
+  "rust-analyzer.linkedProjects": ["Cargo.toml"]
 }
