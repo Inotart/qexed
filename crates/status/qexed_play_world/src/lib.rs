@@ -33,6 +33,7 @@ pub mod grindstone;
 pub mod hooks;
 pub mod menus;
 pub mod nbt_chunk;
+pub mod orbs;
 pub mod player;
 pub mod projectiles;
 pub mod random_ticks;

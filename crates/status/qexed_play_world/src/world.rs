@@ -90,6 +90,7 @@ use crate::smithing::{self, SMITHING_WINDOW_ID, SmithingSession};
 use crate::spawning;
 use crate::menus::{MenuAction, MenuActionKind, Menus, menu_window_id};
 use crate::nbt_chunk::ChunkData;
+use crate::orbs::{self, OrbStore};
 use crate::projectiles::{self, Projectile, ProjectileKind, ProjectileStore};
 use crate::player::{
     GameMode, Inventory, ItemStack, MAX_HEALTH, MIN_BREAK_DURATION, PendingDig, PlayerSession,
@@ -444,6 +445,10 @@ pub struct PlayWorld {
     projectiles: ProjectileStore,
     /// 投射物最近推进的世界 tick。
     last_projectile_tick: AtomicU64,
+    /// 经验球实体（`minecraft:experience_orb`）。
+    xp_orbs: OrbStore,
+    /// 经验球最近推进的世界 tick。
+    last_orb_tick: AtomicU64,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -729,6 +734,8 @@ impl PlayWorld {
         last_drop_tick: AtomicU64::new(u64::MAX),
         projectiles: ProjectileStore::new(),
         last_projectile_tick: AtomicU64::new(u64::MAX),
+        xp_orbs: OrbStore::new(),
+        last_orb_tick: AtomicU64::new(u64::MAX),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -1447,29 +1454,24 @@ impl PlayWorld {
                                 tick,
                                 self.seed,
                             ) {
-                                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(session) = players.get_mut(&p.owner) {
-                                    session.inventory.add_item(drop.item, drop.count);
-                                    let inv = Self::inventory_frames(&session.inventory);
-                                    self.deliver_to_player(actor, &p.owner, &inv, &mut frames);
-                                    if xp > 0 {
-                                        let total = xp_total_for_level_progress(
-                                            session.xp_level,
-                                            session.xp_progress,
-                                        ) + xp;
-                                        let (prog, lvl, total) = xp_state_for_total(total);
-                                        session.xp_progress = prog;
-                                        session.xp_level = lvl;
-                                        session.xp_total = total;
-                                        session.last_xp_sent = (prog, lvl, total);
-                                        let xp_frame = (
-                                            PACKET_SET_EXPERIENCE,
-                                            set_experience_payload(prog, lvl, total),
-                                        );
-                                        frames.push(xp_frame.clone());
-                                        broadcast.push(xp_frame);
+                                {
+                                    let mut players =
+                                        self.players.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(session) = players.get_mut(&p.owner) {
+                                        session.inventory.add_item(drop.item, drop.count);
+                                        let inv = Self::inventory_frames(&session.inventory);
+                                        self.deliver_to_player(actor, &p.owner, &inv, &mut frames);
                                     }
                                 }
+                                self.spawn_xp_orb_for(
+                                    &p.owner,
+                                    &mob.dimension,
+                                    mob.x,
+                                    mob.y,
+                                    mob.z,
+                                    xp,
+                                    &mut frames,
+                                );
                             }
                         } else {
                             self.natural_mobs.insert(mob.clone());
@@ -1514,6 +1516,156 @@ impl PlayWorld {
             self.broadcast_except(&uuid, &others);
             self.deliver_to_player(actor, &uuid, &sync, &mut frames);
             self.apply_death_event(&uuid, death, &mut frames);
+        }
+        self.broadcast_except(actor, &broadcast);
+        frames
+    }
+
+    /// 在击杀位置生成经验球实体（替代直接加经验），并广播给同维度玩家。
+    fn spawn_xp_orb_for(
+        &self,
+        actor: &Uuid,
+        dimension: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        amount: i32,
+        out: &mut ReplyFrames,
+    ) {
+        if amount <= 0 {
+            return;
+        }
+        let entity_id = self.xp_orbs.allocate_id();
+        let orb = orbs::XpOrb {
+            entity_id,
+            uuid: OrbStore::stable_uuid(entity_id),
+            dimension: dimension.to_string(),
+            amount,
+            x: x + 0.5,
+            y: y + 0.8,
+            z: z + 0.5,
+            age_ticks: 0,
+        };
+        let spawn = orb.spawn_frames();
+        self.xp_orbs.insert(orb);
+        out.extend(spawn.iter().cloned());
+        self.broadcast_except_in(actor, Some(dimension), &spawn);
+    }
+
+    /// 推进经验球重力、玩家吸附与拾取结算。
+    pub fn tick_xp_orbs_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        if self.last_orb_tick.swap(tick, Ordering::Relaxed) == tick {
+            return Vec::new();
+        }
+        let snapshots = self.xp_orbs.snapshot();
+        if snapshots.is_empty() {
+            return Vec::new();
+        }
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        for mut orb in snapshots {
+            orb.age_ticks = orb.age_ticks.saturating_add(1);
+            let bx = orb.x.floor() as i32;
+            let bz = orb.z.floor() as i32;
+            let below = orb.y.floor() as i32 - 1;
+            let solid = self
+                .get_block_in(&orb.dimension, bx, below, bz)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| {
+                    !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                        && crate::fluid::fluid_at(name).is_none()
+                });
+            if solid {
+                let rest = below as f64 + 1.3;
+                if (orb.y - rest).abs() > 0.001 {
+                    orb.y = rest;
+                    let tp = (
+                        PACKET_TELEPORT_ENTITY,
+                        teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, true),
+                    );
+                    frames.push(tp.clone());
+                    broadcast.push(tp);
+                }
+            } else {
+                orb.y -= orbs::GRAVITY_PER_TICK;
+                let tp = (
+                    PACKET_TELEPORT_ENTITY,
+                    teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, false),
+                );
+                frames.push(tp.clone());
+                broadcast.push(tp);
+            }
+            let owner = if orb.age_ticks >= orbs::PICKUP_DELAY_TICKS {
+                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                players
+                    .iter()
+                    .filter(|(_, s)| s.dimension == orb.dimension && !s.survival.dead)
+                    .map(|(id, s)| {
+                        let dx = s.position.0 - orb.x;
+                        let dz = s.position.2 - orb.z;
+                        (dx * dx + dz * dz, (s.position.1 - orb.y).abs(), *id)
+                    })
+                    .filter(|(d2, dy, _)| *d2 <= orbs::PICKUP_RADIUS.powi(2) && *dy <= 2.0)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, _, id)| id)
+            } else {
+                None
+            };
+            if let Some(picker) = owner {
+                self.xp_orbs.remove(&orb.dimension, orb.entity_id);
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(session) = players.get_mut(&picker) {
+                    let total = xp_total_for_level_progress(session.xp_level, session.xp_progress)
+                        + orb.amount;
+                    let (progress, level, total) = xp_state_for_total(total);
+                    session.xp_progress = progress;
+                    session.xp_level = level;
+                    session.xp_total = total;
+                    session.last_xp_sent = (progress, level, total);
+                    let xp = (
+                        PACKET_SET_EXPERIENCE,
+                        set_experience_payload(progress, level, total),
+                    );
+                    frames.push(xp.clone());
+                    self.deliver_to_player(actor, &picker, &vec![xp], &mut frames);
+                }
+                let rem = vec![(
+                    PACKET_REMOVE_ENTITIES,
+                    remove_entities_payload(&[orb.entity_id]),
+                )];
+                frames.extend(rem.iter().cloned());
+                broadcast.extend(rem);
+            } else {
+                // 3 格内吸附靠近玩家。
+                {
+                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((dx, dz)) = players
+                        .values()
+                        .filter(|s| s.dimension == orb.dimension && !s.survival.dead)
+                        .map(|s| (s.position.0 - orb.x, s.position.2 - orb.z))
+                        .find(|(dx, dz)| dx * dx + dz * dz <= orbs::ATTRACT_RADIUS.powi(2))
+                    {
+                        let dist = dx.hypot(dz).max(0.001);
+                        orb.x += dx * 0.08 / dist;
+                        orb.z += dz * 0.08 / dist;
+                        let tp = (
+                            PACKET_TELEPORT_ENTITY,
+                            teleport_entity_payload(
+                                orb.entity_id,
+                                orb.x,
+                                orb.y,
+                                orb.z,
+                                0.0,
+                                0.0,
+                                true,
+                            ),
+                        );
+                        frames.push(tp.clone());
+                        broadcast.push(tp);
+                    }
+                }
+                self.xp_orbs.insert(orb);
+            }
         }
         self.broadcast_except(actor, &broadcast);
         frames
@@ -4937,6 +5089,14 @@ impl PlayWorld {
         {
             frames.extend(proj.spawn_frames());
         }
+        for orb in self
+            .xp_orbs
+            .snapshot()
+            .into_iter()
+            .filter(|o| o.dimension == dimension)
+        {
+            frames.extend(orb.spawn_frames());
+        }
         frames
     }
 
@@ -5292,6 +5452,7 @@ impl PlayWorld {
         frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets)));
         frames.extend(self.tick_dropped_items_for(uuid, tick));
         frames.extend(self.tick_projectiles_for(uuid, tick));
+        frames.extend(self.tick_xp_orbs_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -8741,26 +8902,14 @@ impl PlayWorld {
                         self.world_tick.load(Ordering::Relaxed),
                         self.seed,
                     ) {
-                        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(session) = players.get_mut(uuid) {
-                            session.inventory.add_item(drop.item, drop.count);
-                            out.extend(Self::inventory_frames(&session.inventory));
-                            if xp > 0 {
-                                let total = xp_total_for_level_progress(
-                                    session.xp_level,
-                                    session.xp_progress,
-                                ) + xp;
-                                let (progress, level, total) = xp_state_for_total(total);
-                                session.xp_progress = progress;
-                                session.xp_level = level;
-                                session.xp_total = total;
-                                session.last_xp_sent = (progress, level, total);
-                                out.push((
-                                    PACKET_SET_EXPERIENCE,
-                                    set_experience_payload(progress, level, total),
-                                ));
+                        {
+                            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(session) = players.get_mut(uuid) {
+                                session.inventory.add_item(drop.item, drop.count);
+                                out.extend(Self::inventory_frames(&session.inventory));
                             }
                         }
+                        self.spawn_xp_orb_for(uuid, &mob.dimension, mob.x, mob.y, mob.z, xp, &mut out);
                     }
                 } else {
                     let mut updated = mob;
@@ -15085,6 +15234,67 @@ message = "正在跳转"
         assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
         let snapshot = world.session_snapshot(&alice).unwrap();
         assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn mob_kill_spawns_xp_orb_that_grants_experience_on_pickup() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(790);
+        world.spawn_frames_for(&alice, "Alice");
+        let sword = world.registry.item_id("minecraft:diamond_sword").unwrap();
+        let id = world.natural_mobs.allocate_id();
+        world.natural_mobs.insert(spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_COW,
+            hostile: false,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 6.0,
+            max_health: 10.0,
+            bucket: 0,
+        });
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory.set(0, ItemStack::new(sword, 1));
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 8.5);
+        }
+        let mut body = Vec::new();
+        write_varint(&mut body, id);
+        let kill = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &body));
+        let names: Vec<&str> = kill.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            frame_count(&kill, PACKET_ADD_ENTITY),
+            1,
+            "frames={names:?} mobs={} orbs={} bridge={}",
+            world.natural_mobs.snapshot_all().len(),
+            world.xp_orbs.snapshot().len(),
+            external_bridge::has_sink()
+        );
+        assert_eq!(world.xp_orbs.snapshot().len(), 1);
+        assert_eq!(world.session_snapshot(&alice).unwrap().xp_total, 0);
+        let mut picked = false;
+        for tick in 1..=30 {
+            let frames = world.tick_xp_orbs_for(&alice, tick);
+            if frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_SET_EXPERIENCE)
+            {
+                picked = true;
+                break;
+            }
+        }
+        assert!(picked, "xp orb should grant experience");
+        assert!(world.xp_orbs.snapshot().is_empty());
+        assert!(world.session_snapshot(&alice).unwrap().xp_total > 0);
     }
 
     #[test]
