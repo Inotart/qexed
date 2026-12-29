@@ -25,6 +25,8 @@ pub struct Options {
     pub vanilla: bool,
     /// 入服时将玩家分散到不同区块（验证兴趣管理/追踪距离裁剪）。
     pub spread: bool,
+    /// play-tick 场景的并行连接 worker 数（默认 1，保持单线程串行口径）。
+    pub workers: usize,
     pub json: bool,
     pub strict: bool,
     pub out: Option<String>,
@@ -66,6 +68,7 @@ impl Options {
             error_every: 0,
             vanilla: false,
             spread: false,
+            workers: 1,
             json: false,
             strict: false,
             out: None,
@@ -119,6 +122,7 @@ impl Options {
                 "--error-every" => options.error_every = value(&args, &mut i, arg, parse_u64),
                 "--vanilla" => options.vanilla = true,
                 "--spread" => options.spread = true,
+                "--workers" => options.workers = value(&args, &mut i, arg, parse_usize).max(1),
                 "--out" => {
                     i += 1;
                     options.out = Some(args.get(i).cloned().unwrap_or_else(|| {

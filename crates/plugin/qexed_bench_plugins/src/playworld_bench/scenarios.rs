@@ -444,41 +444,113 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
         let mut tick_durations: Vec<(u64, f64)> = Vec::new();
         let mut edits = 0_u64;
         let mut moves = 0_u64;
-        for tick in 0..ticks {
-            let tick_start = Instant::now();
-            for (i, uuid) in uuids.iter().enumerate() {
-                let t_in = Instant::now();
-                if tick % 10 == 0 {
-                    let step = (tick / 10) as i32;
-                    let cx = step + (i as i32 % 3);
-                    let cz = i as i32 / 3;
-                    let frame = move_step_frame(
-                        8.5 + (cx * 16) as f64,
-                        64.0,
-                        8.5 + (cz * 16) as f64,
-                    );
-                    sink.record(&world.handle_inbound_for(uuid, &frame));
-                    moves += 1;
-                }
-                if tick % 20 == 0 {
-                    let x = i as i32 * 3 + ((tick / 20) % 4) as i32;
-                    let z = 0;
-                    let state = if tick % 40 == 0 { air } else { stone };
-                    if world.set_block_in(OVERWORLD, x, 0, z, state).is_some() {
-                        edits += 1;
-                    }
-                }
-                input_samples.record(t_in.elapsed());
-                let t = Instant::now();
-                let frames = world.on_tick_for(uuid, tick);
-                player_samples.record(t.elapsed());
+        let workers = opt.workers.max(1).min(players);
+        if workers > 1 {
+            // Folia 式多连接线程分摊：按玩家索引轮转分配至 worker，帧按玩家原序合并。
+            let per_worker = players.div_ceil(workers);
+            let groups: Vec<Vec<(usize, Uuid)>> = (0..workers)
+                .map(|w| {
+                    uuids
+                        .iter()
+                        .enumerate()
+                        .skip(w * per_worker)
+                        .take(per_worker)
+                        .map(|(i, uuid)| (i, *uuid))
+                        .collect()
+                })
+                .filter(|group: &Vec<(usize, Uuid)>| !group.is_empty())
+                .collect();
+            for tick in 0..ticks {
+                let tick_start = Instant::now();
+                let mut merged: Vec<(usize, Vec<(&'static str, Vec<u8>)>)> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = groups
+                            .iter()
+                            .map(|group| {
+                                scope.spawn(|| {
+                                    group
+                                        .iter()
+                                        .map(|&(i, uuid)| {
+                                            let mut frames: Vec<(&'static str, Vec<u8>)> = Vec::new();
+                                            if tick % 10 == 0 {
+                                                let step = (tick / 10) as i32;
+                                                let cx = step + (i as i32 % 3);
+                                                let cz = i as i32 / 3;
+                                                let frame = move_step_frame(
+                                                    8.5 + (cx * 16) as f64,
+                                                    64.0,
+                                                    8.5 + (cz * 16) as f64,
+                                                );
+                                                frames.extend(world.handle_inbound_for(&uuid, &frame));
+                                            }
+                                            if tick % 20 == 0 {
+                                                let x = i as i32 * 3 + ((tick / 20) % 4) as i32;
+                                                let state = if tick % 40 == 0 { air } else { stone };
+                                                let _ = world.set_block_in(OVERWORLD, x, 0, 0, state);
+                                            }
+                                            frames.extend(world.on_tick_for(&uuid, tick));
+                                            (i, frames)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|handle| handle.join().expect("play-tick worker panicked"))
+                            .collect()
+                    });
+                merged.sort_by_key(|(i, _)| *i);
                 let t_sink = Instant::now();
-                sink.record(&frames);
+                for (_, frames) in merged {
+                    sink.record(&frames);
+                }
                 sink_samples.record(t_sink.elapsed());
+                let elapsed = tick_start.elapsed();
+                tick_samples.record(elapsed);
+                tick_durations.push((tick, elapsed.as_secs_f64() * 1000.0));
             }
-            let elapsed = tick_start.elapsed();
-            tick_samples.record(elapsed);
-            tick_durations.push((tick, elapsed.as_secs_f64() * 1000.0));
+            let move_ticks = (0..ticks).filter(|t| t % 10 == 0).count() as u64;
+            let edit_ticks = (0..ticks).filter(|t| t % 20 == 0).count() as u64;
+            moves = move_ticks * players as u64;
+            edits = edit_ticks * players as u64;
+        } else {
+            for tick in 0..ticks {
+                let tick_start = Instant::now();
+                for (i, uuid) in uuids.iter().enumerate() {
+                    let t_in = Instant::now();
+                    if tick % 10 == 0 {
+                        let step = (tick / 10) as i32;
+                        let cx = step + (i as i32 % 3);
+                        let cz = i as i32 / 3;
+                        let frame = move_step_frame(
+                            8.5 + (cx * 16) as f64,
+                            64.0,
+                            8.5 + (cz * 16) as f64,
+                        );
+                        sink.record(&world.handle_inbound_for(uuid, &frame));
+                        moves += 1;
+                    }
+                    if tick % 20 == 0 {
+                        let x = i as i32 * 3 + ((tick / 20) % 4) as i32;
+                        let z = 0;
+                        let state = if tick % 40 == 0 { air } else { stone };
+                        if world.set_block_in(OVERWORLD, x, 0, z, state).is_some() {
+                            edits += 1;
+                        }
+                    }
+                    input_samples.record(t_in.elapsed());
+                    let t = Instant::now();
+                    let frames = world.on_tick_for(uuid, tick);
+                    player_samples.record(t.elapsed());
+                    let t_sink = Instant::now();
+                    sink.record(&frames);
+                    sink_samples.record(t_sink.elapsed());
+                }
+                let elapsed = tick_start.elapsed();
+                tick_samples.record(elapsed);
+                tick_durations.push((tick, elapsed.as_secs_f64() * 1000.0));
+            }
         }
         let mut slowest = tick_durations.clone();
         slowest.sort_by(|a, b| b.1.total_cmp(&a.1));

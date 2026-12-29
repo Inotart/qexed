@@ -27,6 +27,7 @@ fn opts() -> Options {
         error_every: 0,
         vanilla: false,
         spread: false,
+        workers: 1,
         json: true,
         strict: true,
         out: None,
@@ -100,4 +101,22 @@ fn playworld_bench_scenarios_hold_count_invariants() {
         reports[0].counters["expected_rpc_calls"].as_u64()
     );
     assert!(!external_bridge::has_sink());
+}
+
+#[test]
+fn play_tick_parallel_workers_preserve_invariants() {
+    external_bridge::uninstall();
+    let mut opt = opts();
+    opt.players = vec![4];
+    opt.ticks = 5;
+    opt.spread = true;
+    opt.workers = 4;
+    let meta = base_meta(opt.seed, &opt.argv);
+    let reports = scenarios::play_tick(&opt, &meta).expect("parallel play-tick");
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].invariants_ok, "{}", reports[0].json_line());
+    let counters = &reports[0].counters;
+    assert_eq!(counters["sent_chunks_ok"].as_bool(), Some(true));
+    assert_eq!(counters["moves"].as_u64(), Some(4));
+    assert_eq!(counters["edits"].as_u64(), Some(4));
 }
