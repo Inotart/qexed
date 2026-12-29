@@ -138,7 +138,8 @@ pub fn chunk_encode(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioRepo
         chunk_count,
         encodes,
         &samples,
-        Some(2.0),
+        // 调试构建下 8 区块 × 3 轮编码的宽松 smoke 门禁（release 实测远低于该值）。
+        Some(20.0),
         invariants_ok,
         counters,
         format!("codec=level_chunk_with_light_payload variants=4 golden={golden_ok}"),
