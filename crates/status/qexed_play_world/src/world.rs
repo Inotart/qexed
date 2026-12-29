@@ -17,6 +17,7 @@ use qexed_sdk_core::{
 use uuid::Uuid;
 
 use crate::admin::ServerAdmin;
+use crate::anvil::{self, ANVIL_WINDOW_ID, AnvilSession};
 use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
 use crate::codec::{
     BUNGEECORD_CHANNEL_MODERN, MIN_Y, PACKET_ADD_ENTITY, PACKET_BLOCK_CHANGED_ACK,
@@ -36,7 +37,8 @@ use crate::codec::{
     SERVERBOUND_CONTAINER_CLICK, SERVERBOUND_CONTAINER_CLOSE, SERVERBOUND_CUSTOM_PAYLOAD,
     SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
-    SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_SET_CARRIED_ITEM,
+    SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_RENAME_ITEM,
+    SERVERBOUND_SET_CARRIED_ITEM,
     SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM, SERVERBOUND_USE_ITEM_ON,
     add_entity_payload,
     block_changed_ack_payload, block_update_payload, boss_event_add_payload,
@@ -76,7 +78,7 @@ use crate::nbt_chunk::ChunkData;
 use crate::player::{
     GameMode, Inventory, ItemStack, MAX_HEALTH, MIN_BREAK_DURATION, PendingDig, PlayerSession,
     block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
-    xp_needed_for_level, xp_state_for_total,
+    xp_needed_for_level, xp_state_for_total, xp_total_for_level_progress,
 };
 use crate::random_ticks;
 use crate::redstone::{self, RedstoneQueue};
@@ -332,6 +334,8 @@ pub struct PlayWorld {
     crafting_grids: Mutex<HashMap<Uuid, (CraftingGrid, CraftingGrid)>>,
     /// 当前打开的熔炉方块实体坐标：`uuid -> (dimension, x, y, z)`。
     active_furnace: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
+    /// 当前打开的铁砧会话（含左右输入与重命名文本）。
+    anvils: Mutex<HashMap<Uuid, AnvilSession>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
@@ -571,6 +575,7 @@ impl PlayWorld {
             on_ground: Mutex::new(HashMap::new()),
             crafting_grids: Mutex::new(HashMap::new()),
             active_furnace: Mutex::new(HashMap::new()),
+            anvils: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_hopper_tick: AtomicU64::new(u64::MAX),
@@ -2507,6 +2512,38 @@ impl PlayWorld {
         out
     }
 
+    /// 打开铁砧窗口并建立玩家级会话（左右输入与重命名文本）。
+    pub fn open_anvil_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let session = AnvilSession {
+            dimension,
+            x,
+            y,
+            z,
+            ..AnvilSession::default()
+        };
+        self.anvils
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, session.clone());
+        let mut out = anvil::anvil_open_frames();
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = players.get(uuid) {
+            out.push(anvil::anvil_content_frame(&session, &player.inventory));
+        }
+        out.push(anvil::anvil_cost_frame(&session));
+        out
+    }
+
     /// 打开方块容器（箱子/木桶/潜影盒）窗口并绑定方块实体坐标。
     pub fn open_container_for(
         &self,
@@ -3095,6 +3132,7 @@ impl PlayWorld {
             SERVERBOUND_SET_CARRIED_ITEM => self.handle_set_carried_item_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLICK => self.handle_container_click_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLOSE => self.handle_container_close_for(uuid, payload),
+            SERVERBOUND_RENAME_ITEM => self.handle_rename_item_for(uuid, payload),
             SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
             SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
             SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
@@ -4421,6 +4459,11 @@ impl PlayWorld {
             Some(self.open_crafting_table_for(uuid))
         } else if matches!(
             base_block.as_str(),
+            "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil"
+        ) {
+            Some(self.open_anvil_for(uuid, &dimension, x, y, z))
+        } else if matches!(
+            base_block.as_str(),
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
         ) {
             Some(self.open_furnace_for(uuid, &dimension, x, y, z))
@@ -4571,6 +4614,7 @@ impl PlayWorld {
             || container_id == menu_window_id()
             || container_id == CRAFTING_TABLE_WINDOW_ID
             || container_id == FURNACE_WINDOW_ID
+            || container_id == ANVIL_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
             return Vec::new();
@@ -4595,6 +4639,9 @@ impl PlayWorld {
         }
         if container_id == FURNACE_WINDOW_ID {
             return self.handle_furnace_click_for(uuid, slot, button);
+        }
+        if container_id == ANVIL_WINDOW_ID {
+            return self.handle_anvil_click_for(uuid, slot, button);
         }
         if container_id == CONTAINER_WINDOW_ID {
             return self.handle_block_container_click_for(uuid, slot, button);
@@ -4887,6 +4934,124 @@ impl PlayWorld {
         out
     }
 
+    /// 铁砧改名包（`minecraft:rename_item`）：更新重命名文本并刷新产物预览。
+    fn handle_rename_item_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let mut idx = 0;
+        let Some(name) = read_string(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let session = {
+            let mut anvils = self.anvils.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(session) = anvils.get_mut(uuid) else {
+                return Vec::new();
+            };
+            session.rename = Some(name);
+            session.clone()
+        };
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(player) = players.get(uuid) else {
+            return Vec::new();
+        };
+        vec![
+            anvil::anvil_content_frame(&session, &player.inventory),
+            anvil::anvil_cost_frame(&session),
+        ]
+    }
+
+    /// 铁砧窗口点击（0 左输入、1 右输入、2 产物、3..38 玩家背包）。
+    fn handle_anvil_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(player) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut anvils = self.anvils.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = anvils.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let mut xp_frames = ReplyFrames::new();
+        match slot {
+            0 | 1 => {
+                let target = if slot == 0 {
+                    &mut session.left
+                } else {
+                    &mut session.right
+                };
+                apply_furnace_slot_click(target, &mut player.inventory.cursor, button == 1);
+            }
+            2 => {
+                if let Ok(result) = anvil::combine(
+                    &session.left,
+                    &session.right,
+                    session.rename.as_deref(),
+                ) {
+                    let survival = player.game_mode.is_survival_like();
+                    let can_afford = !survival || player.xp_level >= result.cost;
+                    let cursor = &mut player.inventory.cursor;
+                    let cursor_fits = cursor.is_empty()
+                        || (cursor.item == result.stack.item
+                            && cursor.name == result.stack.name
+                            && cursor.lore == result.stack.lore
+                            && cursor.enchantments == result.stack.enchantments
+                            && cursor.custom_model_data == result.stack.custom_model_data
+                            && cursor.damage == result.stack.damage
+                            && cursor.count + result.stack.count
+                                <= crate::player::MAX_STACK);
+                    if can_afford && cursor_fits {
+                        if cursor.is_empty() {
+                            *cursor = result.stack.clone();
+                        } else {
+                            cursor.count += result.stack.count;
+                        }
+                        session.left = ItemStack::empty();
+                        if result.consume_right {
+                            session.right.count -= 1;
+                            if session.right.count <= 0 {
+                                session.right = ItemStack::empty();
+                            }
+                        }
+                        if survival && result.cost > 0 {
+                            let new_level = (player.xp_level - result.cost).max(0);
+                            let total = xp_total_for_level_progress(
+                                new_level,
+                                player.xp_progress,
+                            );
+                            let (progress, level, total) = xp_state_for_total(total);
+                            player.xp_progress = progress;
+                            player.xp_level = level;
+                            player.xp_total = total;
+                            player.last_xp_sent = (progress, level, total);
+                            xp_frames.push((
+                                PACKET_SET_EXPERIENCE,
+                                set_experience_payload(progress, level, total),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                let inv_index = match slot {
+                    3..=29 => Some((slot - 3) as usize + 9),
+                    30..=38 => Some((slot - 30) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let creative = player.game_mode.is_creative();
+                    let menu_slot = inventory_to_menu_slot(index);
+                    let _ = player.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+                }
+            }
+        }
+        let content_frame = anvil::anvil_content_frame(session, &player.inventory);
+        let cost_frame = anvil::anvil_cost_frame(session);
+        let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
+        drop(anvils);
+        drop(players);
+        let mut out = vec![content_frame, cost_frame];
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out.extend(xp_frames);
+        out
+    }
+
     /// 配置箱子菜单点击：清光标、重同步内容、执行槽位动作。
     fn handle_menu_click_for(&self, uuid: &Uuid, slot: i16, button: u8) -> ReplyFrames {
         let active = self
@@ -4950,6 +5115,23 @@ impl PlayWorld {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
+        }
+        if window_id == ANVIL_WINDOW_ID {
+            let session = self
+                .anvils
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+            if let Some(session) = session {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(player) = players.get_mut(uuid) {
+                    for stack in [session.left, session.right] {
+                        if !stack.is_empty() {
+                            let _ = player.inventory.add_stack(stack);
+                        }
+                    }
+                }
+            }
         }
         if external_bridge::has_sink()
             && let Some(player) = self.external_player(uuid) {
@@ -7652,6 +7834,77 @@ message = "正在跳转"
                 .iter()
                 .any(|stack| stack.item == iron_ingot && stack.count == 1)
         );
+    }
+
+    #[test]
+    fn anvil_combines_tools_renames_and_charges_levels() {
+        use qexed_plugin_api::ItemEnchantment;
+
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(616);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let mut left = ItemStack::new(sword, 1);
+        left.damage = Some(100);
+        left.enchantments.push(ItemEnchantment {
+            id: "sharpness".to_string(),
+            level: 1,
+        });
+        let mut right = ItemStack::new(sword, 1);
+        right.damage = Some(100);
+        right.enchantments.push(ItemEnchantment {
+            id: "sharpness".to_string(),
+            level: 1,
+        });
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.xp_level = 10;
+            session.xp_total = 0;
+            session.xp_progress = 0.0;
+            session.inventory.cursor = left;
+        }
+
+        let opened = world.open_anvil_for(&alice, OVERWORLD, 8, 63, 8);
+        assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
+        assert_eq!(ANVIL_WINDOW_ID, 24);
+        assert_eq!(anvil::ANVIL_MENU_TYPE, 9);
+
+        world.handle_inbound_for(&alice, &container_click(ANVIL_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock()
+            .unwrap()
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = right;
+        world.handle_inbound_for(&alice, &container_click(ANVIL_WINDOW_ID, 1, 0));
+
+        let mut body = Vec::new();
+        crate::codec::write_string(&mut body, "Excalibur");
+        let renamed = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_RENAME_ITEM, &body));
+        assert!(renamed.iter().any(|(name, _)| *name == PACKET_CONTAINER_SET_CONTENT));
+
+        let taken = world.handle_inbound_for(&alice, &container_click(ANVIL_WINDOW_ID, 2, 0));
+        assert!(taken.iter().any(|(name, _)| *name == PACKET_SET_EXPERIENCE));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.cursor.item, sword);
+        assert_eq!(snapshot.inventory.cursor.name, "Excalibur");
+        assert_eq!(snapshot.inventory.cursor.damage, None);
+        assert_eq!(
+            snapshot.inventory.cursor.enchantments,
+            vec![ItemEnchantment {
+                id: "sharpness".to_string(),
+                level: 2,
+            }]
+        );
+        // base 2 + sharpness 升级 2 + 改名 1 = 5 级。
+        assert_eq!(snapshot.xp_level, 5);
+        assert_eq!(snapshot.xp_total, 55);
     }
 
     #[test]

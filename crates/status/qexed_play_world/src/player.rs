@@ -772,6 +772,17 @@ pub fn xp_state_for_total(total: i32) -> (f32, i32, i32) {
     }
 }
 
+/// 由等级与当前等级内进度（0.0..1.0）反算累计经验，供铁砧扣等级时保持进度比例。
+pub fn xp_total_for_level_progress(level: i32, progress: f32) -> i32 {
+    let level = level.max(0);
+    let mut total: i32 = (0..level).map(xp_needed_for_level).sum();
+    let fraction = progress.clamp(0.0, 1.0);
+    total = total.saturating_add(
+        (fraction * xp_needed_for_level(level) as f32).floor() as i32,
+    );
+    total
+}
+
 /// 26.4.1 方块硬度（简化表，未知方块默认 1.0；不可破坏返回 `f32::INFINITY`）。
 pub fn block_hardness(state_name: &str) -> f32 {
     let name = state_name.split('[').next().unwrap_or(state_name);

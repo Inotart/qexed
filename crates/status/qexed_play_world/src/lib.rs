@@ -9,6 +9,7 @@
 //! 同样启用原生 Play 世界（[`hooks::supports_native_world`]）。
 
 pub mod admin;
+pub mod anvil;
 pub mod block_entities;
 pub mod codec;
 pub mod commands;
