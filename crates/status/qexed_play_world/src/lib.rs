@@ -35,6 +35,7 @@ pub mod nbt_chunk;
 pub mod player;
 pub mod random_ticks;
 pub mod redstone;
+pub mod region;
 pub mod registry;
 pub mod registry_docs;
 pub mod rules;
