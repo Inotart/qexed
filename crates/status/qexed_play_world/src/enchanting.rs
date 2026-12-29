@@ -80,6 +80,25 @@ impl EnchantingSession {
             .is_some_and(|info| info.name == "minecraft:lapis_lazuli")
     }
 
+    /// 某档选项的提示：`(附魔注册表 ID, 等级 - 1)`；无选项返回 `None`。
+    pub fn option_clue(&self, index: usize) -> Option<(i32, i32)> {
+        let option = (*self.options.get(index)?)?;
+        if self.item.is_empty() {
+            return None;
+        }
+        let item_name = Registry::get()
+            .item(self.item.item)
+            .map(|info| info.name.to_string())?;
+        let seed = (self.seed as u64)
+            ^ (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let rolled = enchantment::roll_table_enchantments(&item_name, option.table_level, seed);
+        let first = rolled.first()?;
+        let def = enchantment::enchantment_by_name(&first.id)?;
+        let registry_id = crate::codec::enchantment_registry_id(&first.id);
+        let level = first.level.clamp(1, def.max_level);
+        Some((registry_id, level - 1))
+    }
+
     /// 生成某档选项的附魔后物品；无可用选项或无法新增附魔时返回 `None`。
     pub fn roll_option(&self, index: usize) -> Option<ItemStack> {
         let option = (*self.options.get(index)?)?;
@@ -125,9 +144,10 @@ pub fn enchanting_content_payload(session: &EnchantingSession, inventory: &Inven
     container_set_content_window_payload(ENCHANTING_WINDOW_ID, 0, &slots, &empty)
 }
 
-/// 数据属性帧：0..2 为三档等级需求（不可用为 0），3 为种子低 15 位。
+/// 数据属性帧：0..2 三档等级需求、3 种子低 15 位、4..6 附魔提示 ID（无则 -1）、
+/// 7..9 提示等级（等级 - 1）。
 pub fn enchanting_data_frames(session: &EnchantingSession) -> Vec<(&'static str, Vec<u8>)> {
-    let mut frames = Vec::with_capacity(4);
+    let mut frames = Vec::with_capacity(10);
     for index in 0..OPTION_COUNT {
         let cost = session.options[index].map(|o| o.cost_levels).unwrap_or(0);
         frames.push((
@@ -147,6 +167,20 @@ pub fn enchanting_data_frames(session: &EnchantingSession) -> Vec<(&'static str,
             (session.seed & 0x7fff) as i16,
         ),
     ));
+    for index in 0..OPTION_COUNT {
+        let clue = session.option_clue(index).map(|(id, _)| id).unwrap_or(-1);
+        frames.push((
+            PACKET_CONTAINER_SET_DATA,
+            container_set_data_payload(ENCHANTING_WINDOW_ID, 4 + index as i32, clue as i16),
+        ));
+    }
+    for index in 0..OPTION_COUNT {
+        let clue = session.option_clue(index).map(|(_, level)| level).unwrap_or(0);
+        frames.push((
+            PACKET_CONTAINER_SET_DATA,
+            container_set_data_payload(ENCHANTING_WINDOW_ID, 7 + index as i32, clue as i16),
+        ));
+    }
     frames
 }
 
@@ -217,6 +251,20 @@ mod tests {
 
         let empty = EnchantingSession::new("minecraft:overworld".to_string(), 0, 64, 0, 1);
         assert!(empty.roll_option(0).is_none());
+        assert!(empty.option_clue(0).is_none());
+    }
+
+    #[test]
+    fn clues_are_deterministic_and_match_roll() {
+        let session = session_with_item("minecraft:diamond_sword");
+        let clue = session.option_clue(2).expect("third option clue");
+        assert!(clue.0 >= 0);
+        assert!(clue.1 >= 0);
+        let rolled = session.roll_option(2).expect("roll");
+        let first = &rolled.enchantments[0];
+        assert_eq!(clue.0, crate::codec::enchantment_registry_id(&first.id));
+        assert_eq!(clue.1, first.level - 1);
+        assert_eq!(enchanting_data_frames(&session).len(), 10);
     }
 
     #[test]
