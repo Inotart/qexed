@@ -105,6 +105,46 @@ use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer
 pub type ReplyFrames = Vec<(&'static str, Vec<u8>)>;
 /// 单个区块缓存分片：按 `(规范化维度, cx, cz)` 索引，不同分片可并发读/写。
 type ChunkShard = HashMap<(String, i32, i32), Arc<ChunkData>>;
+/// Folia 式区域 tick 桶数：每个连接按 UUID 拥有固定桶，同桶区域仅在一个连接上推进。
+const TICK_BUCKETS: usize = 16;
+
+fn uuid_tick_bucket(uuid: &Uuid) -> usize {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in uuid.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as usize) % TICK_BUCKETS
+}
+
+fn region_tick_bucket(dimension: &str, cx: i32, cz: i32) -> usize {
+    let coord = region::RegionCoord::of(dimension, cx, cz);
+    (region::hash_coord(&coord.dimension, coord.rx, coord.rz) as usize) % TICK_BUCKETS
+}
+
+/// 稳定槽位分配：为在线玩家分配 `0..TICK_BUCKETS` 槽位，
+/// 使任意在线规模下全部区域桶都被覆盖且尽量互不重叠。
+fn claim_player_slot(slots: &mut HashMap<Uuid, usize>, uuid: &Uuid) -> usize {
+    if let Some(&slot) = slots.get(uuid) {
+        return slot;
+    }
+    let Some(slot) = (0..TICK_BUCKETS)
+        .find(|candidate| !slots.values().any(|used| used == candidate))
+    else {
+        // 已满 16 槽：玩家直接映射到对应区域桶，复用已有槽位的去重守卫。
+        return uuid_tick_bucket(uuid);
+    };
+    slots.insert(*uuid, slot);
+    slot
+}
+
+fn owned_tick_buckets(slots: &HashMap<Uuid, usize>, uuid: &Uuid) -> Vec<usize> {
+    let Some(&slot) = slots.get(uuid) else {
+        return vec![uuid_tick_bucket(uuid)];
+    };
+    let stride = slots.len().clamp(1, TICK_BUCKETS);
+    (slot..TICK_BUCKETS).step_by(stride).collect()
+}
 
 /// 宿主玩法事件回调上下文（字段对齐 `qexed_plugin_api::payload` 的查询/动作类型）。
 /// 后续接入 `ExternalEvent::CraftingRecipe/CraftItem/FurnaceTick` 时只需把这里转成对应 payload。
@@ -389,6 +429,8 @@ pub struct PlayWorld {
     entities: Mutex<HashMap<String, EntityRecord>>,
     /// 在线玩家稳定实体 ID（与受管实体 0x4000_0000+ 段隔离）。
     player_entity_ids: Mutex<HashMap<Uuid, i32>>,
+    /// Folia 式区域 tick 槽位：每玩家独占一个槽位，保证全部区域桶被覆盖。
+    player_tick_slots: Mutex<HashMap<Uuid, usize>>,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -414,12 +456,12 @@ pub struct PlayWorld {
     active_beacon: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
-    /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
-    last_furnace_tick: AtomicU64,
-    /// 漏斗最近推进的世界 tick（避免多玩家同 tick 重复推进）。
-    last_hopper_tick: AtomicU64,
-    /// 酿造台最近推进的世界 tick。
-    last_brewing_tick: AtomicU64,
+    /// 熔炉最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_furnace_tick: Vec<AtomicU64>,
+    /// 漏斗最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_hopper_tick: Vec<AtomicU64>,
+    /// 酿造台最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_brewing_tick: Vec<AtomicU64>,
     /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_entity_tick: AtomicU64,
     /// 账号级管理数据（OP / 白名单 / 封禁）。
@@ -438,8 +480,8 @@ pub struct PlayWorld {
     last_weather_tick: AtomicU64,
     /// 当前活跃火焰位置（按维度），供火焰推进/蔓延/熄灭扫描。
     fires: Mutex<HashSet<(String, i32, i32, i32)>>,
-    /// 火焰最近推进的世界 tick。
-    last_fire_tick: AtomicU64,
+    /// 火焰最近推进的世界 tick（按区域 tick 桶独立去重）。
+    last_fire_tick: Vec<AtomicU64>,
     /// Folia 式区域所有权锁（同一区域串行写，不同区域可并发）。
     region_locks: region::RegionLocks,
     /// 区域任务调度器（按区域并行编码/持久化预处理）。
@@ -668,6 +710,7 @@ impl PlayWorld {
             hidden_players: Mutex::new(HashSet::new()),
             entities: Mutex::new(HashMap::new()),
             player_entity_ids: Mutex::new(HashMap::new()),
+        player_tick_slots: Mutex::new(HashMap::new()),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -682,9 +725,15 @@ impl PlayWorld {
             active_ender_chest: Mutex::new(HashSet::new()),
             active_beacon: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
-            last_furnace_tick: AtomicU64::new(u64::MAX),
-            last_hopper_tick: AtomicU64::new(u64::MAX),
-            last_brewing_tick: AtomicU64::new(u64::MAX),
+            last_furnace_tick: (0..TICK_BUCKETS)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
+            last_hopper_tick: (0..TICK_BUCKETS)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
+            last_brewing_tick: (0..TICK_BUCKETS)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
             last_entity_tick: AtomicU64::new(u64::MAX),
             admin: Mutex::new(ServerAdmin::load(admin_dir.clone(), whitelist_enabled)),
             admin_dir,
@@ -694,7 +743,9 @@ impl PlayWorld {
             weather: Mutex::new(WeatherState::default()),
             last_weather_tick: AtomicU64::new(u64::MAX),
             fires: Mutex::new(HashSet::new()),
-            last_fire_tick: AtomicU64::new(u64::MAX),
+            last_fire_tick: (0..TICK_BUCKETS)
+                .map(|_| AtomicU64::new(u64::MAX))
+                .collect(),
             region_locks: region::RegionLocks::default(),
             region_scheduler: region::RegionScheduler::default(),
             world_tick: AtomicU64::new(0),
@@ -940,7 +991,21 @@ impl PlayWorld {
 
     /// 推进活跃火焰（age 递增、支撑/雨天熄灭、向邻近可燃方块蔓延）。
     pub fn tick_fires_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
-        if self.last_fire_tick.swap(tick, Ordering::Relaxed) == tick {
+        self.tick_fires_for_bucket(actor, tick, None)
+    }
+
+    fn tick_fires_for_bucket(
+        &self,
+        actor: &Uuid,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        let buckets: Vec<usize> = buckets
+            .unwrap_or_else(|| (0..TICK_BUCKETS).collect())
+            .into_iter()
+            .filter(|&b| self.last_fire_tick[b].swap(tick, Ordering::Relaxed) != tick)
+            .collect();
+        if buckets.is_empty() {
             return Vec::new();
         }
         let (random_tick_speed, raining, seed) = {
@@ -963,6 +1028,9 @@ impl PlayWorld {
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
         for (dim, x, y, z) in positions {
+            if !buckets.contains(&region_tick_bucket(&dim, x, z)) {
+                continue;
+            }
             let Some(state) = self.get_block_in(&dim, x, y, z) else {
                 self.fires
                     .lock()
@@ -1930,7 +1998,20 @@ impl PlayWorld {
 
     /// 世界每 tick 推进已加载区块中的熔炉；同一 `tick` 只推进一次。
     pub fn tick_furnaces_for(&self, tick: u64) -> ReplyFrames {
-        if self.last_furnace_tick.swap(tick, Ordering::Relaxed) == tick {
+        self.tick_furnaces_for_bucket(tick, None)
+    }
+
+    fn tick_furnaces_for_bucket(
+        &self,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        let buckets: Vec<usize> = buckets
+            .unwrap_or_else(|| (0..TICK_BUCKETS).collect())
+            .into_iter()
+            .filter(|&b| self.last_furnace_tick[b].swap(tick, Ordering::Relaxed) != tick)
+            .collect();
+        if buckets.is_empty() {
             return Vec::new();
         }
         let hooks = self.gameplay_hooks();
@@ -1944,6 +2025,9 @@ impl PlayWorld {
         let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
         let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
         for (dimension, cx, cz, chunk_arc) in self.all_chunk_entries() {
+            if !buckets.contains(&region_tick_bucket(&dimension, cx, cz)) {
+                continue;
+            }
             // 先只读扫描：没有熔炉变化时不触发写时复制克隆。
             let mut pending: Vec<(usize, FurnaceState)> = Vec::new();
             for (index, entity) in chunk_arc.block_entities.iter().enumerate() {
@@ -2036,7 +2120,20 @@ impl PlayWorld {
 
     /// 世界每 tick 推进已加载区块中的酿造台（400 tick 完成、消耗烈焰粉燃料与原料）。
     pub fn tick_brewing_for(&self, tick: u64) -> ReplyFrames {
-        if self.last_brewing_tick.swap(tick, Ordering::Relaxed) == tick {
+        self.tick_brewing_for_bucket(tick, None)
+    }
+
+    fn tick_brewing_for_bucket(
+        &self,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        let buckets: Vec<usize> = buckets
+            .unwrap_or_else(|| (0..TICK_BUCKETS).collect())
+            .into_iter()
+            .filter(|&b| self.last_brewing_tick[b].swap(tick, Ordering::Relaxed) != tick)
+            .collect();
+        if buckets.is_empty() {
             return Vec::new();
         }
         let viewer = {
@@ -2049,6 +2146,9 @@ impl PlayWorld {
         let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
         let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
         for (dimension, cx, cz, chunk_arc) in self.all_chunk_entries() {
+            if !buckets.contains(&region_tick_bucket(&dimension, cx, cz)) {
+                continue;
+            }
             let mut pending: Vec<(usize, BrewingState)> = Vec::new();
             for (index, entity) in chunk_arc.block_entities.iter().enumerate() {
                 if entity.entity_type != block_entities::TYPE_BREWING_STAND {
@@ -2115,7 +2215,20 @@ impl PlayWorld {
     /// 世界每 tick 推进已加载区块中的漏斗：冷却递减，归零时先向下方容器输出 1 个物品，
     /// 否则从上方容器抽取 1 个；成功传输后冷却重置为 8 tick。同一 tick 只推进一次。
     pub fn tick_hoppers_for(&self, tick: u64) -> ReplyFrames {
-        if self.last_hopper_tick.swap(tick, Ordering::Relaxed) == tick {
+        self.tick_hoppers_for_bucket(tick, None)
+    }
+
+    fn tick_hoppers_for_bucket(
+        &self,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        let buckets: Vec<usize> = buckets
+            .unwrap_or_else(|| (0..TICK_BUCKETS).collect())
+            .into_iter()
+            .filter(|&b| self.last_hopper_tick[b].swap(tick, Ordering::Relaxed) != tick)
+            .collect();
+        if buckets.is_empty() {
             return Vec::new();
         }
         struct HopperSnapshot {
@@ -2125,7 +2238,10 @@ impl PlayWorld {
             below: Option<BlockEntity>,
         }
         let mut snapshots = Vec::new();
-        for (dimension, _cx, _cz, chunk) in self.all_chunk_entries() {
+        for (dimension, cx, cz, chunk) in self.all_chunk_entries() {
+            if !buckets.contains(&region_tick_bucket(&dimension, cx, cz)) {
+                continue;
+            }
             for entity in &chunk.block_entities {
                 if entity.entity_type == block_entities::TYPE_HOPPER {
                     snapshots.push((dimension.clone(), entity.clone()));
@@ -4038,6 +4154,11 @@ impl PlayWorld {
                 session.username = username.to_string();
                 let dimension = session.dimension.clone();
                 players.insert(*uuid, session);
+                let mut slots = self
+                    .player_tick_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                claim_player_slot(&mut slots, uuid);
                 (!loaded, dimension)
             }
         };
@@ -4564,13 +4685,20 @@ impl PlayWorld {
 
     /// 玩家每 tick 更新：下发区块/广播/时间/生存状态，并处理挖掘完成与周期存档。
     pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        let buckets = {
+            let slots = self
+                .player_tick_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            owned_tick_buckets(&slots, uuid)
+        };
         let mut frames = self.poll_ready_for(uuid);
-        frames.extend(self.tick_furnaces_for(tick));
-        frames.extend(self.tick_hoppers_for(tick));
-        frames.extend(self.tick_brewing_for(tick));
+        frames.extend(self.tick_furnaces_for_bucket(tick, Some(buckets.clone())));
+        frames.extend(self.tick_hoppers_for_bucket(tick, Some(buckets.clone())));
+        frames.extend(self.tick_brewing_for_bucket(tick, Some(buckets.clone())));
         frames.extend(self.tick_world_border_for(tick));
         frames.extend(self.tick_weather_for(uuid, tick));
-        frames.extend(self.tick_fires_for(uuid, tick));
+        frames.extend(self.tick_fires_for_bucket(uuid, tick, Some(buckets)));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
         frames.extend(self.tick_redstone_for(uuid, tick));
         frames.extend(self.tick_random_ticks_for(uuid, tick));
@@ -4739,6 +4867,9 @@ impl PlayWorld {
         let entity_id = self.player_entity_id(uuid);
         if let Ok(mut ids) = self.player_entity_ids.lock() {
             ids.remove(uuid);
+        }
+        if let Ok(mut slots) = self.player_tick_slots.lock() {
+            slots.remove(uuid);
         }
         let mut bytes = [0u8; 16];
         bytes.copy_from_slice(uuid.as_bytes());
@@ -14098,6 +14229,30 @@ message = "正在跳转"
             }
         });
         assert_eq!(world.get_block_in(OVERWORLD, 8, 61, 8), Some(stone));
+    }
+
+    #[test]
+    fn folia_tick_slot_assignment_covers_all_region_buckets() {
+        for count in [1_usize, 2, 4, 8, 16, 32] {
+            let mut slots = HashMap::new();
+            let uuids: Vec<Uuid> = (0..count)
+                .map(|i| Uuid::from_u128(900 + i as u128))
+                .collect();
+            for uuid in &uuids {
+                claim_player_slot(&mut slots, uuid);
+            }
+            assert_eq!(slots.len(), count.min(TICK_BUCKETS));
+            let mut covered = HashSet::new();
+            for uuid in &uuids {
+                covered.extend(owned_tick_buckets(&slots, uuid));
+            }
+            assert_eq!(
+                covered.len(),
+                TICK_BUCKETS,
+                "count={count} covered={}",
+                covered.len()
+            );
+        }
     }
 
     #[test]
