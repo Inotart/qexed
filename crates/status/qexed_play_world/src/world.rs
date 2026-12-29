@@ -4495,6 +4495,11 @@ impl PlayWorld {
                 PACKET_PLAYER_COMBAT_KILL,
                 player_combat_kill_payload(1, &message),
             ));
+            Self::system_msg(&mut out, &format!("{name} died"));
+            out.push((
+                PACKET_GAME_EVENT,
+                game_event_payload(3, session.game_mode.as_u8() as f32),
+            ));
             if external_bridge::has_sink() {
                 death_event = Some(ExternalEvent::PlayerDeath {
                     player: self.external_player_snapshot(uuid, session),
@@ -10265,6 +10270,23 @@ message = "正在跳转"
         write_varint(&mut close, GRINDSTONE_WINDOW_ID);
         world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
         assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn death_broadcasts_death_screen_and_system_message() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(636);
+        world.spawn_frames_for(&alice, "Alice");
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+        }
+        let reply = world.execute_command_for(&alice, "kill");
+        assert_eq!(frame_count(&reply, PACKET_PLAYER_COMBAT_KILL), 1);
+        assert_eq!(frame_count(&reply, PACKET_GAME_EVENT), 1);
+        assert!(system_texts(&reply).join("\n").contains("died"));
     }
 
     #[test]
