@@ -248,6 +248,11 @@ fn is_furnace_entity(entity: &BlockEntity) -> bool {
     )
 }
 
+/// 酿造台（槽位 `[瓶0, 瓶1, 瓶2, 原料, 燃料]`）。
+fn is_brewing_stand_entity(entity: &BlockEntity) -> bool {
+    entity.entity_type == block_entities::TYPE_BREWING_STAND
+}
+
 /// 在槽位列表中查找可放入 `item` 的目标槽（空槽或同类未满堆叠）。
 fn stackable_slot(slots: &[ItemStack], item: u32) -> Option<usize> {
     slots.iter().position(|slot| {
@@ -1789,6 +1794,45 @@ impl PlayWorld {
                                 moved = true;
                             }
                         }
+                    } else if is_brewing_stand_entity(&below) {
+                        if let Some(source_index) = items.iter().position(|s| !s.is_empty()) {
+                            let source = items[source_index].clone();
+                            let source_name = self
+                                .registry
+                                .item(source.item)
+                                .map(|info| info.name)
+                                .unwrap_or("");
+                            let mut state = below.brewing_state(self.registry);
+                            let can_stack = |slot: &ItemStack, item: &ItemStack| {
+                                slot.is_empty()
+                                    || (slot.item == item.item
+                                        && slot.potion == item.potion
+                                        && slot.count < crate::player::MAX_STACK)
+                            };
+                            let mut dest: Option<usize> = None;
+                            if brewing::is_potion_item_name(source_name) {
+                                dest = (0..3).find(|&index| can_stack(&state.bottles[index], &source));
+                            } else if brewing::is_blaze_powder(&source)
+                                && can_stack(&state.fuel, &source)
+                            {
+                                dest = Some(3);
+                            } else if brewing::is_brewing_ingredient(source_name)
+                                && can_stack(&state.ingredient, &source)
+                            {
+                                dest = Some(4);
+                            }
+                            if let Some(dest) = dest {
+                                let moving = take_one(&mut items[source_index]);
+                                match dest {
+                                    0..=2 => put_one(&mut state.bottles[dest], moving),
+                                    3 => put_one(&mut state.fuel, moving),
+                                    _ => put_one(&mut state.ingredient, moving),
+                                }
+                                below.set_brewing_state(&state, self.registry);
+                                changed.push((snapshot.dimension.clone(), below));
+                                moved = true;
+                            }
+                        }
                     } else if is_item_container(&below)
                         && let Some(source_index) = items.iter().position(|s| !s.is_empty())
                     {
@@ -1815,6 +1859,23 @@ impl PlayWorld {
                             let moving = take_one(&mut state.output);
                             put_one(&mut items[dest_index], moving);
                             above.set_furnace_state(&state, self.registry);
+                            changed.push((snapshot.dimension.clone(), above));
+                            moved = true;
+                        }
+                    } else if is_brewing_stand_entity(&above) {
+                        let mut state = above.brewing_state(self.registry);
+                        if let Some(bottle_index) =
+                            (0..3).find(|&index| !state.bottles[index].is_empty())
+                            && let Some(dest_index) = items.iter().position(|slot| {
+                                slot.is_empty()
+                                    || (slot.item == state.bottles[bottle_index].item
+                                        && slot.potion == state.bottles[bottle_index].potion
+                                        && slot.count < crate::player::MAX_STACK)
+                            })
+                        {
+                            let moving = take_one(&mut state.bottles[bottle_index]);
+                            put_one(&mut items[dest_index], moving);
+                            above.set_brewing_state(&state, self.registry);
                             changed.push((snapshot.dimension.clone(), above));
                             moved = true;
                         }
@@ -8764,6 +8825,77 @@ message = "正在跳转"
         let air = u32::from(AIR_STATE_ID);
         assert!(world.set_block_in(OVERWORLD, 8, 64, 8, air).is_some());
         assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_none());
+    }
+
+    #[test]
+    fn hopper_feeds_brewing_stand_and_pulls_finished_potion() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(628);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let potion = registry.item_id("minecraft:potion").unwrap();
+        let wart = registry.item_id("minecraft:nether_wart").unwrap();
+        let blaze = registry.item_id("minecraft:blaze_powder").unwrap();
+        let mut water = ItemStack::new(potion, 1);
+        water.potion = Some("water".to_string());
+
+        let mut upper = BlockEntity::for_block_state(
+            8,
+            64,
+            8,
+            "minecraft:hopper[facing=down,enabled=true]",
+        )
+        .expect("hopper");
+        upper.set_items(
+            &[
+                water,
+                ItemStack::new(wart, 1),
+                ItemStack::new(blaze, 1),
+            ],
+            registry,
+        );
+        let _ = world.set_block_entity(OVERWORLD, upper);
+        let mut brewing = BlockEntity::brewing(8, 63, 8);
+        brewing.set_brewing_state(&BrewingState::default(), registry);
+        let _ = world.set_block_entity(OVERWORLD, brewing);
+
+        for tick in 1..=18 {
+            world.on_tick_for(&alice, tick);
+        }
+        let state = world
+            .block_entity(OVERWORLD, 8, 63, 8)
+            .unwrap()
+            .brewing_state(registry);
+        assert_eq!(state.bottles[0].potion.as_deref(), Some("water"));
+        assert_eq!(state.ingredient.item, wart);
+        // tick 18 开始时酿造已消耗烈焰粉启动，燃料转换为 20 次使用额度。
+        assert_eq!(state.fuel_power, brewing::FUEL_PER_POWDER);
+
+        let mut brewing = world.block_entity(OVERWORLD, 8, 63, 8).unwrap();
+        let mut state = brewing.brewing_state(registry);
+        state.brew_time = brewing::BREW_TIME_TICKS - 1;
+        brewing.set_brewing_state(&state, registry);
+        let _ = world.set_block_entity(OVERWORLD, brewing);
+        world.on_tick_for(&alice, 19);
+        let lower = BlockEntity::for_block_state(
+            8,
+            62,
+            8,
+            "minecraft:hopper[facing=down,enabled=true]",
+        )
+        .expect("hopper below");
+        let _ = world.set_block_entity(OVERWORLD, lower);
+        world.on_tick_for(&alice, 20);
+        let lower_items = world
+            .block_entity(OVERWORLD, 8, 62, 8)
+            .unwrap()
+            .items(registry);
+        assert!(
+            lower_items
+                .iter()
+                .any(|stack| stack.item == potion && stack.potion.as_deref() == Some("awkward"))
+        );
     }
 
     #[test]

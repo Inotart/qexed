@@ -95,6 +95,30 @@ pub fn is_blaze_powder(stack: &ItemStack) -> bool {
         .is_some_and(|info| info.name == "minecraft:blaze_powder")
 }
 
+/// 是否为酿造原料（下界疣/红石/萤石/发酵蛛眼/火药/龙息及各基础材料）。
+pub fn is_brewing_ingredient(item_name: &str) -> bool {
+    matches!(
+        item_name.strip_prefix("minecraft:").unwrap_or(item_name),
+        "nether_wart"
+            | "redstone"
+            | "glowstone_dust"
+            | "fermented_spider_eye"
+            | "sugar"
+            | "rabbit_foot"
+            | "glistering_melon_slice"
+            | "spider_eye"
+            | "ghast_tear"
+            | "magma_cream"
+            | "blaze_powder"
+            | "golden_carrot"
+            | "pufferfish"
+            | "turtle_helmet"
+            | "phantom_membrane"
+            | "gunpowder"
+            | "dragon_breath"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrewedItem {
     pub item: u32,
