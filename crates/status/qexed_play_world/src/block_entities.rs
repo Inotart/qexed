@@ -17,6 +17,7 @@ use qexed_nbt::{ListHeader, Tag, tag_id};
 use qexed_packet::net_types::{OptionalNbt, Position, VarInt};
 use qexed_packet::{PacketCodec as _, PacketWriter};
 
+use crate::beacon::BeaconState;
 use crate::brewing::BrewingState;
 use crate::furnace::{COOK_TIME_TICKS, FurnaceState};
 use crate::player::{ItemStack, MAX_STACK};
@@ -32,6 +33,7 @@ pub const TYPE_ENDER_CHEST: i32 = 3;
 pub const TYPE_SIGN: i32 = 7;
 pub const TYPE_HANGING_SIGN: i32 = 8;
 pub const TYPE_BREWING_STAND: i32 = 12;
+pub const TYPE_BEACON: i32 = 15;
 pub const TYPE_SHULKER_BOX: i32 = 24;
 pub const TYPE_BARREL: i32 = 26;
 pub const TYPE_SMOKER: i32 = 27;
@@ -125,6 +127,10 @@ impl BlockEntity {
             5,
             None,
         )
+    }
+
+    pub fn beacon(x: i32, y: i32, z: i32) -> Self {
+        Self::container(x, y, z, "minecraft:beacon", TYPE_BEACON, 1, None)
     }
 
     pub fn furnace(x: i32, y: i32, z: i32, custom_name: Option<&str>) -> Self {
@@ -236,6 +242,7 @@ impl BlockEntity {
                 None,
             )),
             "brewing_stand" => Some(Self::brewing(x, y, z)),
+            "beacon" => Some(Self::beacon(x, y, z)),
             "shulker_box" => Some(Self::container(
                 x,
                 y,
@@ -444,6 +451,50 @@ impl BlockEntity {
         self.nbt = Tag::Compound(Arc::new(map));
     }
 
+    /// 读取信标状态（`Levels` / `Primary` / `Secondary`）。
+    pub fn beacon_state(&self) -> BeaconState {
+        let Tag::Compound(map) = &self.nbt else {
+            return BeaconState::default();
+        };
+        let int = |key: &str| match map.get(key) {
+            Some(Tag::Int(value)) => Some(*value),
+            Some(Tag::Short(value)) => Some(*value as i32),
+            _ => None,
+        };
+        BeaconState {
+            levels: int("Levels").unwrap_or(0).max(0),
+            primary: int("Primary").filter(|id| *id >= 0),
+            secondary: int("Secondary").filter(|id| *id >= 0),
+        }
+    }
+
+    /// 写回信标状态与支付槽。
+    pub fn set_beacon_state(&mut self, state: &BeaconState, payment: &ItemStack, registry: &Registry) {
+        self.set_items(std::slice::from_ref(payment), registry);
+        let Tag::Compound(map) = &self.nbt else {
+            return;
+        };
+        let mut map = map.as_ref().clone();
+        map.insert("Levels".into(), Tag::Int(state.levels.max(0)));
+        match state.primary {
+            Some(id) => {
+                map.insert("Primary".into(), Tag::Int(id));
+            }
+            None => {
+                map.remove("Primary");
+            }
+        }
+        match state.secondary {
+            Some(id) => {
+                map.insert("Secondary".into(), Tag::Int(id));
+            }
+            None => {
+                map.remove("Secondary");
+            }
+        }
+        self.nbt = Tag::Compound(Arc::new(map));
+    }
+
     pub fn sign_lines(&self) -> [String; 4] {
         let Tag::Compound(map) = &self.nbt else {
             return empty_lines();
@@ -534,6 +585,7 @@ pub fn block_entity_type_for_id(id: &str) -> Option<(&'static str, i32)> {
         "blast_furnace" => Some(("minecraft:blast_furnace", TYPE_BLAST_FURNACE)),
         "hopper" => Some(("minecraft:hopper", TYPE_HOPPER)),
         "brewing_stand" => Some(("minecraft:brewing_stand", TYPE_BREWING_STAND)),
+        "beacon" => Some(("minecraft:beacon", TYPE_BEACON)),
         _ => None,
     }
 }

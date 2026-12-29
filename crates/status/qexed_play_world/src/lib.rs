@@ -10,6 +10,7 @@
 
 pub mod admin;
 pub mod anvil;
+pub mod beacon;
 pub mod block_entities;
 pub mod border;
 pub mod brewing;

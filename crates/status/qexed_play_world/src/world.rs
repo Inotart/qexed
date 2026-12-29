@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::admin::ServerAdmin;
 use crate::anvil::{self, ANVIL_WINDOW_ID, AnvilSession};
+use crate::beacon::{self, BEACON_WINDOW_ID};
 use crate::block_entities::{self, BlockEntity, block_entity_data_frame};
 use crate::border::WorldBorder;
 use crate::brewing::{self, BREWING_WINDOW_ID, BrewingState};
@@ -43,7 +44,7 @@ use crate::codec::{
     SERVERBOUND_INTERACT,
     SERVERBOUND_MOVE_PLAYER_POS, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_MOVE_PLAYER_ROT,
     SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, SERVERBOUND_PLAYER_ACTION, SERVERBOUND_RENAME_ITEM,
-    SERVERBOUND_SET_CARRIED_ITEM, SERVERBOUND_SIGN_UPDATE,
+    SERVERBOUND_SET_BEACON, SERVERBOUND_SET_CARRIED_ITEM, SERVERBOUND_SIGN_UPDATE,
     SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM, SERVERBOUND_USE_ITEM_ON,
     add_entity_payload,
     block_changed_ack_payload, block_update_payload, boss_event_add_payload,
@@ -398,6 +399,8 @@ pub struct PlayWorld {
     active_brewing: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开末影箱的玩家。
     active_ender_chest: Mutex<HashSet<Uuid>>,
+    /// 当前打开的信标坐标：`uuid -> (dimension, x, y, z)`。
+    active_beacon: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 当前打开的方块容器（箱子/木桶/潜影盒）坐标：`uuid -> (dimension, x, y, z)`。
     active_container: Mutex<HashMap<Uuid, (String, i32, i32, i32)>>,
     /// 熔炉最近推进的世界 tick（避免多玩家同 tick 重复推进）。
@@ -650,6 +653,7 @@ impl PlayWorld {
             smithing_sessions: Mutex::new(HashMap::new()),
             active_brewing: Mutex::new(HashMap::new()),
             active_ender_chest: Mutex::new(HashSet::new()),
+            active_beacon: Mutex::new(HashMap::new()),
             active_container: Mutex::new(HashMap::new()),
             last_furnace_tick: AtomicU64::new(u64::MAX),
             last_hopper_tick: AtomicU64::new(u64::MAX),
@@ -2949,6 +2953,282 @@ impl PlayWorld {
         out
     }
 
+    /// 扫描信标金字塔层级（1..=4）：每层 (2t+1)^2 均为矿物块。
+    fn beacon_levels_at(&self, dimension: &str, x: i32, y: i32, z: i32) -> i32 {
+        let mut levels = 0;
+        for tier in 1..=4 {
+            let layer_y = y - tier;
+            let mut complete = true;
+            'layer: for dx in -tier..=tier {
+                for dz in -tier..=tier {
+                    let Some(state) = self.get_block_in(dimension, x + dx, layer_y, z + dz)
+                    else {
+                        complete = false;
+                        break 'layer;
+                    };
+                    let name = self
+                        .registry
+                        .block_state_name(state)
+                        .map(|raw| raw.split('[').next().unwrap_or(raw))
+                        .unwrap_or("");
+                    if !matches!(
+                        name,
+                        "minecraft:iron_block"
+                            | "minecraft:gold_block"
+                            | "minecraft:diamond_block"
+                            | "minecraft:emerald_block"
+                            | "minecraft:netherite_block"
+                    ) {
+                        complete = false;
+                        break 'layer;
+                    }
+                }
+            }
+            if !complete {
+                break;
+            }
+            levels = tier;
+        }
+        levels
+    }
+
+    /// 打开信标窗口（窗口 30 / 菜单类型 10），刷新金字塔层级并下发状态。
+    pub fn open_beacon_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let Some(dimension) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let mut entity = match self.block_entity(&dimension, x, y, z) {
+            Some(entity) if entity.entity_type == block_entities::TYPE_BEACON => entity,
+            _ => BlockEntity::beacon(x, y, z),
+        };
+        let mut state = entity.beacon_state();
+        state.levels = self.beacon_levels_at(&dimension, x, y, z);
+        if state.levels == 0 {
+            state.primary = None;
+            state.secondary = None;
+        } else if state.levels < beacon::SECONDARY_LEVEL {
+            state.secondary = None;
+        }
+        let payment = entity.items(self.registry).into_iter().next().unwrap_or_default();
+        entity.set_beacon_state(&state, &payment, self.registry);
+        self.active_beacon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(*uuid, (dimension.clone(), x, y, z));
+        let _ = self.set_block_entity(&dimension, entity);
+        let mut out = beacon::beacon_open_frames();
+        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = players.get(uuid) {
+            out.push(beacon::beacon_content_frame(&payment, &player.inventory));
+        }
+        out.extend(beacon::beacon_data_frames(&state));
+        out
+    }
+
+    /// 信标窗口点击（0 支付物品、1..36 玩家背包）。
+    fn handle_beacon_click_for(
+        &self,
+        uuid: &Uuid,
+        slot: i16,
+        button: u8,
+        input: i32,
+    ) -> ReplyFrames {
+        let active = self
+            .active_beacon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned();
+        let Some((dimension, x, y, z)) = active else {
+            return Vec::new();
+        };
+        let Some(mut entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        let state = entity.beacon_state();
+        let mut payment = entity.items(self.registry).into_iter().next().unwrap_or_default();
+        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if input == 1 {
+            if slot == 0 {
+                let stack = std::mem::replace(&mut payment, ItemStack::empty());
+                payment = quick_move_into(&mut session.inventory.slots, stack);
+            } else {
+                let inv_index = match slot {
+                    1..=27 => Some((slot - 1) as usize + 9),
+                    28..=36 => Some((slot - 28) as usize),
+                    _ => None,
+                };
+                if let Some(index) = inv_index {
+                    let stack = std::mem::replace(
+                        &mut session.inventory.slots[index],
+                        ItemStack::empty(),
+                    );
+                    let leftover = if beacon::is_payment_stack(&stack)
+                        && (payment.is_empty()
+                            || (payment.item == stack.item
+                                && payment.count < crate::player::MAX_STACK))
+                    {
+                        quick_move_into(std::slice::from_mut(&mut payment), stack)
+                    } else {
+                        stack
+                    };
+                    session.inventory.slots[index] = leftover;
+                }
+            }
+        } else if slot == 0 {
+            let cursor = &session.inventory.cursor;
+            let cursor_ok = cursor.is_empty() || beacon::is_payment_stack(cursor);
+            if cursor_ok {
+                apply_furnace_slot_click(
+                    &mut payment,
+                    &mut session.inventory.cursor,
+                    button == 1,
+                );
+            }
+        } else {
+            let inv_index = match slot {
+                1..=27 => Some((slot - 1) as usize + 9),
+                28..=36 => Some((slot - 28) as usize),
+                _ => None,
+            };
+            if let Some(index) = inv_index {
+                let creative = session.game_mode.is_creative();
+                let menu_slot = inventory_to_menu_slot(index);
+                let _ = session.inventory.click(menu_slot, (button as i8) & 1, 0, creative);
+            }
+        }
+        let content_frame = beacon::beacon_content_frame(&payment, &session.inventory);
+        let data_frames = beacon::beacon_data_frames(&state);
+        let cursor_frame = set_cursor_item_payload(&session.inventory.cursor);
+        drop(players);
+        entity.set_beacon_state(&state, &payment, self.registry);
+        let mut out = self.set_block_entity(&dimension, entity);
+        out.push(content_frame);
+        out.extend(data_frames);
+        out.push((PACKET_SET_CURSOR_ITEM, cursor_frame));
+        out
+    }
+
+    /// `ServerboundSetBeaconPacket`：optional primary + optional secondary（各 bool + VarInt 效果 ID）。
+    fn handle_set_beacon_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let active = self
+            .active_beacon
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .cloned();
+        let Some((dimension, x, y, z)) = active else {
+            return Vec::new();
+        };
+        let mut idx = 0;
+        let Some(has_primary) = read_u8(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let primary = if has_primary != 0 {
+            read_varint(payload, &mut idx)
+        } else {
+            Some(-1)
+        };
+        let Some(has_secondary) = read_u8(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let secondary = if has_secondary != 0 {
+            read_varint(payload, &mut idx)
+        } else {
+            Some(-1)
+        };
+        let (Some(primary), Some(secondary)) = (primary, secondary) else {
+            return Vec::new();
+        };
+        let Some(mut entity) = self.block_entity(&dimension, x, y, z) else {
+            return Vec::new();
+        };
+        let mut state = entity.beacon_state();
+        if state.levels <= 0 {
+            return Vec::new();
+        }
+        state.primary = (primary >= 0 && beacon::effect_allowed(primary)).then_some(primary);
+        state.secondary = (state.levels >= beacon::SECONDARY_LEVEL
+            && secondary >= 0
+            && beacon::effect_allowed(secondary)
+            && state.primary != Some(secondary))
+        .then_some(secondary);
+        let mut payment = entity.items(self.registry).into_iter().next().unwrap_or_default();
+        if !beacon::is_payment_stack(&payment) || state.primary.is_none() {
+            state.primary = None;
+            state.secondary = None;
+        } else {
+            payment.count -= 1;
+            if payment.count <= 0 {
+                payment = ItemStack::empty();
+            }
+        }
+        entity.set_beacon_state(&state, &payment, self.registry);
+        let mut out = self.set_block_entity(&dimension, entity);
+        let content_frame = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            players
+                .get(uuid)
+                .map(|session| beacon::beacon_content_frame(&payment, &session.inventory))
+        };
+        if let Some(frame) = content_frame {
+            out.push(frame);
+        }
+        out.extend(beacon::beacon_data_frames(&state));
+
+        // 对范围内同维度玩家应用信标效果。
+        let mut targets: Vec<(Uuid, bool)> = Vec::new();
+        let (cx, cz) = (x as f64 + 0.5, z as f64 + 0.5);
+        let radius = beacon::range(state.levels);
+        {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            for (player_uuid, session) in players.iter() {
+                if session.dimension != dimension || session.survival.dead {
+                    continue;
+                }
+                let dx = session.position.0 - cx;
+                let dz = session.position.2 - cz;
+                if dx * dx + dz * dz <= radius * radius {
+                    targets.push((*player_uuid, player_uuid == uuid));
+                }
+            }
+        }
+        for (target, is_actor) in targets {
+            let mut effects = Vec::new();
+            if let Some(primary) = state.primary {
+                let amplifier = i32::from(state.secondary == Some(primary));
+                effects.push((primary, amplifier));
+            }
+            if let Some(secondary) = state.secondary {
+                effects.push((secondary, 0));
+            }
+            for (effect_id, amplifier) in effects {
+                let frames = self.apply_effect(
+                    &target,
+                    effect_id as u32,
+                    amplifier,
+                    beacon::EFFECT_DURATION_TICKS,
+                );
+                if is_actor {
+                    out.extend(frames);
+                } else {
+                    self.deliver_to_player(uuid, &target, &frames, &mut out);
+                }
+            }
+        }
+        out
+    }
+
     /// 打开末影箱窗口（窗口 29 / `generic_9x3`，读取玩家个人末影箱 27 格）。
     pub fn open_ender_chest_for(&self, uuid: &Uuid) -> ReplyFrames {
         let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
@@ -3787,6 +4067,7 @@ impl PlayWorld {
             }
             SERVERBOUND_RENAME_ITEM => self.handle_rename_item_for(uuid, payload),
             SERVERBOUND_SIGN_UPDATE => self.handle_sign_update_for(uuid, payload),
+            SERVERBOUND_SET_BEACON => self.handle_set_beacon_for(uuid, payload),
             SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
             SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
             SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
@@ -5242,6 +5523,8 @@ impl PlayWorld {
             Some(self.open_smithing_for(uuid, &dimension, x, y, z))
         } else if base_block == "minecraft:ender_chest" {
             Some(self.open_ender_chest_for(uuid))
+        } else if base_block == "minecraft:beacon" {
+            Some(self.open_beacon_for(uuid, &dimension, x, y, z))
         } else if matches!(
             base_block.as_str(),
             "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker"
@@ -5427,6 +5710,7 @@ impl PlayWorld {
             || container_id == SMITHING_WINDOW_ID
             || container_id == BREWING_WINDOW_ID
             || container_id == ENDER_CHEST_WINDOW_ID
+            || container_id == BEACON_WINDOW_ID
             || container_id == CONTAINER_WINDOW_ID)
         {
             return Vec::new();
@@ -5469,6 +5753,9 @@ impl PlayWorld {
         }
         if container_id == ENDER_CHEST_WINDOW_ID {
             return self.handle_ender_chest_click_for(uuid, slot, button, input);
+        }
+        if container_id == BEACON_WINDOW_ID {
+            return self.handle_beacon_click_for(uuid, slot, button, input);
         }
         if container_id == CONTAINER_WINDOW_ID {
             return self.handle_block_container_click_for(uuid, slot, button, input);
@@ -6580,6 +6867,12 @@ impl PlayWorld {
         }
         if window_id == ENDER_CHEST_WINDOW_ID {
             self.active_ender_chest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+        }
+        if window_id == BEACON_WINDOW_ID {
+            self.active_beacon
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
@@ -9745,6 +10038,70 @@ message = "正在跳转"
         write_varint(&mut close, GRINDSTONE_WINDOW_ID);
         world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
         assert!(world.grindstones.lock().unwrap().get(&alice).is_none());
+    }
+
+    #[test]
+    fn beacon_pyramid_applies_primary_effect_and_consumes_payment() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(635);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let iron_block = registry.item_id("minecraft:iron_block").unwrap();
+        let iron_block_state =
+            u32::try_from(registry.item(iron_block).unwrap().block_state_id).unwrap();
+        for dx in -1..=1 {
+            for dz in -1..=1 {
+                world.set_block_in(OVERWORLD, 8 + dx, 63, 8 + dz, iron_block_state);
+            }
+        }
+        let beacon_item = registry.item_id("minecraft:beacon").unwrap();
+        let beacon_state = u32::try_from(registry.item(beacon_item).unwrap().block_state_id).unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, beacon_state);
+        assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_some());
+        let ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(ingot, 2);
+            session.position = (8.5, 64.0, 8.5);
+        }
+        let opened = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        assert_eq!(frame_count(&opened, PACKET_OPEN_SCREEN), 1);
+        world.handle_inbound_for(&alice, &container_click(BEACON_WINDOW_ID, 0, 0));
+        let entity = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        let state = entity.beacon_state();
+        assert_eq!(state.levels, 1);
+        assert_eq!(entity.items(registry)[0].count, 2);
+
+        let mut body = Vec::new();
+        body.push(1);
+        write_varint(&mut body, 4);
+        body.push(0);
+        let applied = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_SET_BEACON, &body));
+        assert!(
+            applied
+                .iter()
+                .any(|(name, _)| *name == PACKET_UPDATE_MOB_EFFECT)
+        );
+        let entity = world.block_entity(OVERWORLD, 8, 64, 8).unwrap();
+        let state = entity.beacon_state();
+        assert_eq!(state.primary, Some(4));
+        assert_eq!(state.secondary, None);
+        assert_eq!(entity.items(registry)[0].count, 1);
+        let strength = effects::effect_id("strength").unwrap();
+        assert!(
+            world
+                .effect_snapshot(&alice)
+                .iter()
+                .any(|effect| effect.effect_id == strength)
+        );
+        let mut close = Vec::new();
+        write_varint(&mut close, BEACON_WINDOW_ID);
+        world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CONTAINER_CLOSE, &close));
+        assert!(world.active_beacon.lock().unwrap().get(&alice).is_none());
     }
 
     #[test]

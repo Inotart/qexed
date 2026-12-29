@@ -92,6 +92,8 @@ pub const SERVERBOUND_MOVE_PLAYER_STATUS_ONLY: i32 = 33;
 pub const SERVERBOUND_PLAYER_ACTION: i32 = 41;
 /// 779 Play Serverbound `minecraft:rename_item`（铁砧改名）。
 pub const SERVERBOUND_RENAME_ITEM: i32 = 49;
+/// 779 Play Serverbound `minecraft:set_beacon`（信标效果选择）。
+pub const SERVERBOUND_SET_BEACON: i32 = 53;
 pub const SERVERBOUND_SET_CARRIED_ITEM: i32 = 54;
 pub const SERVERBOUND_SET_CREATIVE_MODE_SLOT: i32 = 57;
 /// 779 Play Serverbound `minecraft:sign_update`（告示牌文本提交）。
