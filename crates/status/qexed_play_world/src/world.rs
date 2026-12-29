@@ -7223,6 +7223,7 @@ impl PlayWorld {
                 | Command::Effect(_)
                 | Command::Enchant { .. }
                 | Command::WorldBorder(_)
+                | Command::SpawnPoint { .. }
         );
         if requires_op && !self.is_operator_player(uuid) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
@@ -7793,6 +7794,31 @@ impl PlayWorld {
             }
             Command::WorldBorder(action) => {
                 self.apply_world_border_action(uuid, action, &mut out);
+            }
+            Command::SpawnPoint { position } => {
+                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = players.get_mut(uuid) else {
+                    return out;
+                };
+                let invalid = position.is_some_and(|(x, y, z)| {
+                    !x.is_finite() || !y.is_finite() || !z.is_finite()
+                });
+                if invalid {
+                    Self::system_msg(&mut out, "坐标无效");
+                } else {
+                    let (x, y, z) = position.unwrap_or((
+                        session.position.0.floor(),
+                        session.position.1.floor(),
+                        session.position.2.floor(),
+                    ));
+                    let (x, y, z) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
+                    let dimension = session.dimension.clone();
+                    session.spawn_point = Some((dimension, x, y, z));
+                    Self::system_msg(
+                        &mut out,
+                        &format!("已将重生点设置为 ({x}, {y}, {z})"),
+                    );
+                }
             }
             Command::Unknown(message) => {
                 Self::system_msg(&mut out, &message);
@@ -8758,6 +8784,18 @@ message = "正在跳转"
         let after = world.session_snapshot(&alice).unwrap();
         assert_eq!(after.dimension, OVERWORLD);
         assert_eq!((after.position.0, after.position.1, after.position.2), (8.5, 65.0, 8.5));
+
+        let op = Uuid::from_u128(624);
+        world.spawn_frames_for(&op, "Operator");
+        assert!(world.set_operator_for(Some(op), "Operator", true));
+        let denied = world.execute_command_for(&alice, "spawnpoint 4 70 6");
+        assert!(system_texts(&denied).join("\n").contains("权限"));
+        let set = world.execute_command_for(&op, "spawnpoint 4 70 6");
+        assert!(system_texts(&set).join("\n").contains("(4, 70, 6)"));
+        assert_eq!(
+            world.session_snapshot(&op).unwrap().spawn_point,
+            Some((OVERWORLD.to_string(), 4, 70, 6))
+        );
     }
 
     #[test]

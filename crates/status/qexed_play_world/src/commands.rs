@@ -49,6 +49,8 @@ pub enum Command {
     Enchant { target: Option<String>, enchantment: String, level: i32 },
     /// `/worldborder get|set|center|damage|warning ...`：世界边界管理。
     WorldBorder(WorldBorderAction),
+    /// `/spawnpoint [x y z]`：设置个人重生点到当前或指定坐标。
+    SpawnPoint { position: Option<(f64, f64, f64)> },
     Unknown(String),
 }
 
@@ -121,6 +123,7 @@ pub fn help_lines() -> Vec<String> {
         "/effect give <effect> [seconds] [amplifier] | /effect clear - 给予/清除状态效果".to_string(),
         "/enchant [player] <enchantment> [level] - 给选中物品附魔".to_string(),
         "/worldborder get|set <size> [seconds]|center <x> <z>|damage <amount> [buffer]|warning <distance> [time] - 世界边界".to_string(),
+        "/spawnpoint [x y z] - 设置个人重生点".to_string(),
     ]
 }
 
@@ -406,6 +409,20 @@ pub fn parse(input: &str) -> Command {
             };
             Command::WorldBorder(action)
         }
+        "spawnpoint" => match args.len() {
+            0 => Command::SpawnPoint { position: None },
+            3 => match (
+                args[0].parse::<f64>(),
+                args[1].parse::<f64>(),
+                args[2].parse::<f64>(),
+            ) {
+                (Ok(x), Ok(y), Ok(z)) => Command::SpawnPoint {
+                    position: Some((x, y, z)),
+                },
+                _ => Command::Unknown("用法：/spawnpoint [x y z]".to_string()),
+            },
+            _ => Command::Unknown("用法：/spawnpoint [x y z]".to_string()),
+        },
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
     }
 }
@@ -639,6 +656,14 @@ mod tests {
             parse("/worldborder bogus"),
             Command::WorldBorder(WorldBorderAction::Usage)
         );
+        assert_eq!(parse("/spawnpoint"), Command::SpawnPoint { position: None });
+        assert_eq!(
+            parse("/spawnpoint 1 64 -2"),
+            Command::SpawnPoint {
+                position: Some((1.0, 64.0, -2.0))
+            }
+        );
+        assert!(matches!(parse("/spawnpoint 1 2"), Command::Unknown(_)));
     }
 
     #[test]
