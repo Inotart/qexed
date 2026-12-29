@@ -3299,6 +3299,30 @@ impl PlayWorld {
 
     /// 红石源交互：右键拉杆切换 `powered`，右键按钮置 `powered=true` 并计划自动复位。
     /// 返回 `(block_update 帧, 是否命中)`；命中时由调用方追加 `block_changed_ack`。
+    /// 右键木门/活板门/栅栏门切换 `open` 属性，并广播 `block_update`。
+    fn toggle_openable_for(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<ReplyFrames> {
+        let state = self.get_block_in(dimension, x, y, z)?;
+        let name = self.registry.block_state_name(state)?;
+        let (base, _) = redstone::parse_state_name(name);
+        let openable = base.ends_with("_door")
+            || base.ends_with("_trapdoor")
+            || base.ends_with("_fence_gate");
+        if !openable {
+            return None;
+        }
+        let next = redstone::toggle_bool_prop(self.registry, name, "open")?;
+        self.set_block_in(dimension, x, y, z, next)?;
+        let frame = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next));
+        self.broadcast_except_in(&Uuid::nil(), Some(dimension), std::slice::from_ref(&frame));
+        Some(vec![frame])
+    }
+
     fn toggle_redstone_input(
         &self,
         dimension: &str,
@@ -7329,6 +7353,14 @@ impl PlayWorld {
                 block_changed_ack_payload(sequence),
             ));
             return opened;
+        }
+        // 右键木门/活板门/栅栏门：切换 open 状态。
+        if let Some(mut open_frames) = self.toggle_openable_for(&dimension, x, y, z) {
+            open_frames.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            return open_frames;
         }
         // 右键拉杆/按钮：切换输入信号并触发红石传播。
         if let Some(mut redstone_frames) = self.toggle_redstone_input(
@@ -15808,6 +15840,37 @@ message = "正在跳转"
         assert!(picked, "dropped item should be picked up");
         assert!(world.dropped_items.snapshot().is_empty());
         assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 3);
+    }
+
+    #[test]
+    fn right_click_toggles_door_trapdoor_and_fence_gate_open_state() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(810);
+        world.spawn_frames_for(&alice, "Alice");
+        for (name, expected) in [
+            (
+                "minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=true]",
+                "minecraft:oak_door[facing=north,half=upper,hinge=left,open=true,powered=true]",
+            ),
+            (
+                "minecraft:oak_trapdoor[facing=north,half=top,open=false,powered=true,waterlogged=true]",
+                "minecraft:oak_trapdoor[facing=north,half=top,open=true,powered=true,waterlogged=true]",
+            ),
+            (
+                "minecraft:oak_fence_gate[facing=north,in_wall=true,open=false,powered=true]",
+                "minecraft:oak_fence_gate[facing=north,in_wall=true,open=true,powered=true]",
+            ),
+        ] {
+            let closed = world.registry.block_state_id(name).unwrap();
+            let opened = world.registry.block_state_id(expected).unwrap();
+            world.set_block_in(OVERWORLD, 8, 64, 8, closed);
+            let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 11));
+            assert!(frames
+                .iter()
+                .any(|(id, payload)| *id == PACKET_BLOCK_UPDATE && payload == &block_update_payload((8, 64, 8), opened)));
+            assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(opened));
+        }
     }
 
     #[test]
