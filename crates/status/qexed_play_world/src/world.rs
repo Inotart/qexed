@@ -96,6 +96,7 @@ use crate::random_ticks;
 use crate::redstone::{self, RedstoneQueue};
 use crate::registry::{AIR_STATE_ID, Registry};
 use crate::rules::{self, ServerRules};
+use crate::tools;
 use crate::weather::{self, WeatherState};
 use crate::external_bridge::{self, ExternalAction, ExternalEvent, ExternalPlayer, ExternalPose};
 
@@ -5608,6 +5609,116 @@ impl PlayWorld {
         out
     }
 
+    /// 水桶/岩浆桶放置与收集、打火石点火；返回 `None` 表示未处理，继续默认放置流程。
+    fn apply_bucket_or_flint_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        clicked: (i32, i32, i32),
+        target: (i32, i32, i32),
+        sequence: i32,
+    ) -> Option<ReplyFrames> {
+        let clicked_name = self
+            .get_block_in(dimension, clicked.0, clicked.1, clicked.2)
+            .and_then(|id| self.registry.block_state_name(id))
+            .unwrap_or("minecraft:air")
+            .to_string();
+        let target_name = self
+            .get_block_in(dimension, target.0, target.1, target.2)
+            .and_then(|id| self.registry.block_state_name(id))
+            .unwrap_or("minecraft:air")
+            .to_string();
+        enum Action {
+            Place(u32, Option<&'static str>),
+            Collect(u32, Option<&'static str>),
+            Ignite(u32, bool),
+        }
+        let (action, slot_index) = {
+            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let session = players.get(uuid)?;
+            if session.survival.dead {
+                return None;
+            }
+            let stack = session.inventory.selected_stack();
+            let item_name = self.registry.item(stack.item)?.name;
+            let survival = session.game_mode == GameMode::Survival;
+            let slot_index = session.inventory.selected_index();
+            let action = if let Some(kind) = tools::bucket_place_fluid(item_name)
+                && fluid::is_replaceable(&target_name, kind)
+                && self.player_can_place(dimension, target.0, target.1, target.2)
+            {
+                let state_id = fluid::fluid_state_id(self.registry, kind, 0)?;
+                Action::Place(state_id, survival.then_some("minecraft:bucket"))
+            } else if tools::is_empty_bucket(item_name)
+                && let Some((kind, 0)) = fluid::fluid_at(&clicked_name)
+                && self.player_can_break(dimension, clicked.0, clicked.1, clicked.2)
+            {
+                let bucket_name = match kind {
+                    fluid::FluidKind::Water => "minecraft:water_bucket",
+                    fluid::FluidKind::Lava => "minecraft:lava_bucket",
+                };
+                Action::Collect(u32::from(AIR_STATE_ID), survival.then_some(bucket_name))
+            } else if item_name == "minecraft:flint_and_steel"
+                && target_name == "minecraft:air"
+                && tools::is_ignitable_support(&clicked_name)
+                && self.player_can_place(dimension, target.0, target.1, target.2)
+            {
+                Action::Ignite(self.registry.block_state_id(tools::FIRE_STATE)?, survival)
+            } else {
+                return None;
+            };
+            (action, slot_index)
+        };
+        let (pos, state_id) = match &action {
+            Action::Place(state, _) | Action::Ignite(state, _) => (target, *state),
+            Action::Collect(state, _) => (clicked, *state),
+        };
+        self.set_block_in(dimension, pos.0, pos.1, pos.2, state_id)?;
+        let updated_stack = {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let session = players.get_mut(uuid)?;
+            match &action {
+                Action::Place(_, Some(name)) | Action::Collect(_, Some(name)) => {
+                    if let Some(item_id) = self.registry.item_id(name) {
+                        let mut stack = session.inventory.selected_stack();
+                        stack.item = item_id;
+                        session.inventory.set(slot_index, stack);
+                        Some(session.inventory.selected_stack())
+                    } else {
+                        None
+                    }
+                }
+                Action::Ignite(_, wear) => {
+                    if *wear {
+                        durability::wear_selected_tool(self.registry, session);
+                        Some(session.inventory.selected_stack())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let mut out = ReplyFrames::new();
+        out.push((PACKET_BLOCK_UPDATE, block_update_payload(pos, state_id)));
+        out.push((
+            PACKET_BLOCK_CHANGED_ACK,
+            block_changed_ack_payload(sequence),
+        ));
+        if let Some(stack) = updated_stack {
+            out.push((
+                PACKET_CONTAINER_SET_SLOT,
+                container_set_slot_payload(inventory_to_menu_slot(slot_index), &stack),
+            ));
+        }
+        self.broadcast_except_in(
+            uuid,
+            Some(dimension),
+            &[(PACKET_BLOCK_UPDATE, block_update_payload(pos, state_id))],
+        );
+        Some(out)
+    }
+
     fn handle_use_item_on_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
         let mut idx = 0;
         let hand_id = read_varint(payload, &mut idx);
@@ -5746,6 +5857,13 @@ impl PlayWorld {
                 block_changed_ack_payload(sequence),
             ));
             return redstone_frames;
+        }
+
+        // 水桶/岩浆桶放置与收集、打火石点火。
+        if let Some(frames) =
+            self.apply_bucket_or_flint_for(uuid, &dimension, (x, y, z), (tx, ty, tz), sequence)
+        {
+            return frames;
         }
 
         // 骨粉催熟：右键作物且主手为骨粉时优先于方块放置。
@@ -13701,6 +13819,68 @@ message = "正在跳转"
         assert_eq!(last_events[0].1, level_event_payload(EVENT_END_THUNDER, (0, 0, 0), 0, true));
         assert_eq!(last_events[1].1, level_event_payload(EVENT_END_RAIN, (0, 0, 0), 0, true));
         assert!(world.weather_frames_for().is_empty());
+    }
+
+    #[test]
+    fn buckets_place_and_collect_fluids_and_flint_ignites_fire() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(710);
+        world.spawn_frames_for(&alice, "Alice");
+        let water_bucket = world.registry.item_id("minecraft:water_bucket").unwrap();
+        let empty_bucket = world.registry.item_id("minecraft:bucket").unwrap();
+        let flint = world.registry.item_id("minecraft:flint_and_steel").unwrap();
+        let water = world.registry.block_state_id("minecraft:water[level=0]").unwrap();
+        let planks = world.registry.block_state_id("minecraft:oak_planks").unwrap();
+        let fire = world
+            .registry
+            .block_state_id(crate::tools::FIRE_STATE)
+            .unwrap();
+        world.set_block_in(OVERWORLD, 8, 63, 8, planks);
+
+        let select = |world: &PlayWorld, item: u32| {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            let mut stack = ItemStack::empty();
+            stack.item = item;
+            stack.count = 1;
+            session.inventory.set(0, stack);
+            session.inventory.selected = 0;
+        };
+        select(&world, water_bucket);
+        let placed = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 100));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(water));
+        assert_eq!(frame_count(&placed, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(frame_count(&placed, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().inventory.slots[0].item,
+            empty_bucket
+        );
+
+        // 空桶右键水源：收集为空气并返还水桶。
+        select(&world, empty_bucket);
+        let collected = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 101));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(AIR_STATE_ID as u32));
+        assert_eq!(frame_count(&collected, PACKET_BLOCK_UPDATE), 1);
+        assert!(collected
+            .iter()
+            .any(|(name, payload)| *name == PACKET_BLOCK_CHANGED_ACK
+                && payload == &block_changed_ack_payload(101)));
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().inventory.slots[0].item,
+            water_bucket
+        );
+
+        // 打火石在可燃气方块上点火，生存消耗 1 点耐久。
+        select(&world, flint);
+        let ignited = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 102));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(fire));
+        assert_eq!(frame_count(&ignited, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().inventory.slots[0].damage,
+            Some(1)
+        );
     }
 }
 
