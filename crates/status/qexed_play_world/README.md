@@ -1,0 +1,33 @@
+# qexed_play_world
+
+协议 779（26.4.1）原生可玩世界层。仅挂在 `PlayHooks` 上 opt-in，不改 `qexed_play` 基线。
+
+## 模块结构
+
+拆分后保持 `qexed_play_world` 门面 API 完全不变（旧 `crate::region` / `crate::registry` / `crate::admin` / `crate::dimension` / `crate::weather` / `crate::effects` / `crate::food` 路径均以 `pub use` 别名保留）。
+
+### 独立 crate（零内部依赖，按域拆出）
+
+| crate | 职责 |
+|---|---|
+| `qexed_play_region` | 8×8 区块 `RegionCoord`、所有权 striped 锁、`RegionScheduler` 区域任务调度 |
+| `qexed_play_registry` | 26.4.1 物品/方块状态注册表（复用 `data/779/registry_779.gz` 与 `entity_types.tsv`） |
+| `qexed_play_admin` | OP/白名单/封禁持久化 |
+| `qexed_play_env` | 维度、天气、状态效果、食物定义 |
+
+### `src/world/`（`PlayWorld` 分片实现）
+
+原 16,136 行单文件 `world.rs` 按职责拆为 20 个 impl 分片与 2 个测试文件；所有 `PlayWorld` 方法在原文件顺序下原样迁移，仅将私有方法提升为 `pub(super)` 以便兄弟分片调用，对外可见性不变。
+
+- 构造/调度/访问器：`core.rs`、`admin.rs`
+- 区块缓存与流送：`chunks.rs`、`streaming.rs`、`session.rs`
+- 世界 tick：`tick_living.rs`、`tick_environment.rs`、`status_effects.rs`
+- 方块/交互：`blocks.rs`、`breaking.rs`、`movement.rs`、`interact.rs`
+- 菜单与合成：`crafting_flow.rs`、`menus_open.rs`、`menu_clicks_a.rs`、`menu_clicks_b.rs`
+- 战斗与插件桥：`combat.rs`、`external_actions.rs`、`external_meta.rs`、`external_commands.rs`
+- 测试：`tests_host.rs`、`tests_save_dir.rs`
+
+## 验证
+
+- 主机：`cargo check --workspace --all-targets --locked` = 0、`cargo clippy --workspace --all-targets --locked -- -D clippy::disallowed_macros` = 0、`cargo test --workspace --locked` 181 套件 0 failed。
+- Docker 隔离镜像 `vsc-qexed_r1`（`--cpus 3`、独立 target/cargo registry volume、干净 worktree、`--locked`）：5 个相关 crate `cargo test` 与全仓 `cargo clippy` exit 0。
