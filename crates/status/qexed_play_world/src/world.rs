@@ -4042,13 +4042,12 @@ impl PlayWorld {
     }
 
     /// 为已缓存区块构造 `level_chunk_with_light` 帧；未缓存坐标返回空。
+    /// 多区块时按区域并行编码，仍按输入坐标顺序输出，保证客户端顺序确定。
     fn cached_chunk_frames(
         &self,
         dimension: &str,
         coords: &[(i32, i32)],
     ) -> (ReplyFrames, Vec<(i32, i32)>) {
-        let mut frames = ReplyFrames::new();
-        let mut loaded = Vec::new();
         let entries: Vec<(i32, i32, Arc<ChunkData>)> = coords
             .iter()
             .filter_map(|&coord| {
@@ -4056,13 +4055,38 @@ impl PlayWorld {
                     .map(|chunk| (coord.0, coord.1, chunk))
             })
             .collect();
-        for (cx, cz, chunk) in entries {
-            frames.push((
-                PACKET_LEVEL_CHUNK_WITH_LIGHT,
-                chunk.level_chunk_with_light_payload(),
-            ));
+        if entries.len() <= 1 {
+            let mut frames = ReplyFrames::new();
+            let mut loaded = Vec::new();
+            for (cx, cz, chunk) in entries {
+                frames.push((
+                    PACKET_LEVEL_CHUNK_WITH_LIGHT,
+                    chunk.level_chunk_with_light_payload(),
+                ));
+                loaded.push((cx, cz));
+                frames.extend(chunk.block_entities.iter().map(block_entity_data_frame));
+            }
+            return (frames, loaded);
+        }
+        let tasks = entries
+            .into_iter()
+            .map(|(cx, cz, chunk)| {
+                (
+                    region::RegionCoord::of(dimension, cx, cz),
+                    move || (cx, cz, chunk.level_chunk_with_light_payload()),
+                )
+            })
+            .collect();
+        let mut encoded = self.region_scheduler.run_regions(tasks);
+        encoded.sort_by_key(|(_, (cx, cz, _))| (*cx, *cz));
+        let mut frames = ReplyFrames::new();
+        let mut loaded = Vec::new();
+        for (_, (cx, cz, payload)) in encoded {
+            frames.push((PACKET_LEVEL_CHUNK_WITH_LIGHT, payload));
             loaded.push((cx, cz));
-            frames.extend(chunk.block_entities.iter().map(block_entity_data_frame));
+            if let Some(chunk) = self.chunk_arc(dimension, cx, cz) {
+                frames.extend(chunk.block_entities.iter().map(block_entity_data_frame));
+            }
         }
         (frames, loaded)
     }
