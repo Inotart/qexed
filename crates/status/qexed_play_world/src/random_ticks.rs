@@ -29,6 +29,23 @@ pub fn next_crop_state(registry: &Registry, name: &str) -> Option<u32> {
     registry.block_state_id(&format!("{base}[{age_key}={next}]"))
 }
 
+/// 骨粉催熟：按 `seed` 确定性推进 2..=5 个 age 并夹到最大 age；已成熟/非作物返回 `None`。
+pub fn bone_meal_crop(registry: &Registry, name: &str, seed: u64) -> Option<u32> {
+    let mut current = registry.block_state_id(name)?;
+    let mut steps = 2 + (pseudo_rand(seed) % 4) as u8;
+    let mut changed = false;
+    while steps > 0 {
+        let current_name = registry.block_state_name(current)?;
+        let Some(next) = next_crop_state(registry, current_name) else {
+            break;
+        };
+        current = next;
+        changed = true;
+        steps -= 1;
+    }
+    changed.then_some(current)
+}
+
 /// 确定性伪随机整数（splitmix64 步进），用于随机刻采样，保证同 seed/tick 结果可复现。
 pub fn pseudo_rand(seed: u64) -> u64 {
     let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -68,6 +85,18 @@ mod tests {
         assert_eq!(crop_max_age("minecraft:stone"), None);
         let ripe = r.block_state_id("minecraft:wheat[age=7]").unwrap();
         assert!(next_crop_state(r, r.block_state_name(ripe).unwrap()).is_none());
+        let grown = bone_meal_crop(r, "minecraft:wheat[age=0]", 42).unwrap();
+        let age: u8 = r
+            .block_state_name(grown)
+            .unwrap()
+            .split("age=")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']')
+            .parse()
+            .unwrap();
+        assert!((2..=5).contains(&age));
+        assert!(bone_meal_crop(r, "minecraft:wheat[age=7]", 42).is_none());
     }
 
     #[test]

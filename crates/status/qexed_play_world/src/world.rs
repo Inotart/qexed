@@ -2800,6 +2800,75 @@ impl PlayWorld {
         out
     }
 
+    /// 骨粉催熟：推进目标作物 age（确定性 2..=5），生存消耗 1 个骨粉并广播方块更新。
+    fn apply_bone_meal_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        sequence: i32,
+    ) -> ReplyFrames {
+        let mut out = ReplyFrames::new();
+        let Some(current) = self.get_block_in(dimension, x, y, z) else {
+            return Vec::new();
+        };
+        let Some(name) = self.registry.block_state_name(current) else {
+            return Vec::new();
+        };
+        let seed = self.world_tick.load(Ordering::Relaxed)
+            ^ (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (z as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+            ^ (uuid.as_u128() as u64);
+        let Some(next) = random_ticks::bone_meal_crop(self.registry, name, seed) else {
+            out.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            return out;
+        };
+        if self.set_block_in(dimension, x, y, z, next).is_none() {
+            out.push((
+                PACKET_BLOCK_CHANGED_ACK,
+                block_changed_ack_payload(sequence),
+            ));
+            return out;
+        }
+        let block_frame = (
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((x, y, z), next),
+        );
+        self.broadcast_except_in(uuid, Some(dimension), std::slice::from_ref(&block_frame));
+        out.push(block_frame);
+        let mut inventory_frames = ReplyFrames::new();
+        {
+            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = players.get_mut(uuid)
+                && session.game_mode.is_survival_like()
+                && !session.survival.dead
+            {
+                let slot_index = session.inventory.selected_index();
+                let mut stack = session.inventory.get(slot_index);
+                if !stack.is_empty() {
+                    stack.count -= 1;
+                    if stack.count <= 0 {
+                        stack = ItemStack::empty();
+                    }
+                    session.inventory.set(slot_index, stack);
+                    inventory_frames = Self::inventory_frames(&session.inventory);
+                }
+            }
+        }
+        out.extend(inventory_frames);
+        out.push((
+            PACKET_BLOCK_CHANGED_ACK,
+            block_changed_ack_payload(sequence),
+        ));
+        out
+    }
+
     /// 右键床设置个人重生点（维度 + 方块坐标）。
     pub fn set_bed_spawn_for(
         &self,
@@ -5041,6 +5110,22 @@ impl PlayWorld {
                 block_changed_ack_payload(sequence),
             ));
             return redstone_frames;
+        }
+
+        // 骨粉催熟：右键作物且主手为骨粉时优先于方块放置。
+        if random_ticks::crop_max_age(&base_block).is_some() {
+            let uses_bone_meal = {
+                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                players.get(uuid).is_some_and(|session| {
+                    let stack = session.inventory.selected_stack();
+                    self.registry
+                        .item(stack.item)
+                        .is_some_and(|info| info.name == "minecraft:bone_meal")
+                })
+            };
+            if uses_bone_meal {
+                return self.apply_bone_meal_for(uuid, &dimension, x, y, z, sequence);
+            }
         }
 
         let mut out = ReplyFrames::new();
@@ -9368,6 +9453,47 @@ message = "正在跳转"
             world.session_snapshot(&op).unwrap().spawn_point,
             Some((OVERWORLD.to_string(), 4, 70, 6))
         );
+    }
+
+    #[test]
+    fn bone_meal_grows_crop_and_consumes_item() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(629);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let wheat = registry.block_state_id("minecraft:wheat[age=0]").unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, wheat);
+        let bone_meal = registry.item_id("minecraft:bone_meal").unwrap();
+        {
+            let mut players = world.players.lock().unwrap();
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory = Inventory::empty();
+            session.inventory.slots[0] = ItemStack::new(bone_meal, 2);
+            session.inventory.selected = 0;
+        }
+        let reply = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 5));
+        assert_eq!(frame_count(&reply, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(frame_count(&reply, PACKET_BLOCK_CHANGED_ACK), 1);
+        let state = world.get_block_in(OVERWORLD, 8, 64, 8).unwrap();
+        let name = registry.block_state_name(state).unwrap();
+        let age: u8 = name
+            .split("age=")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']')
+            .parse()
+            .unwrap();
+        assert!((2..=5).contains(&age));
+        assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 1);
+
+        let ripe = registry.block_state_id("minecraft:wheat[age=7]").unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, ripe);
+        let reply = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 6));
+        assert_eq!(frame_count(&reply, PACKET_BLOCK_UPDATE), 0);
+        assert_eq!(frame_count(&reply, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 1);
     }
 
     #[test]
