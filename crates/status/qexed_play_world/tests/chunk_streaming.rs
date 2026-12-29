@@ -408,12 +408,14 @@ fn player_block_edits_survive_chunk_unload_and_reload() {
     assert!(!world.sent_chunks().contains(&(0, 0)));
     assert_eq!(world.get_block(8, y, 8), Some(air), "dirty chunk must stay cached");
 
-    let back = world.handle_inbound(&move_pos_frame(
+    let mut back = world.handle_inbound(&move_pos_frame(
         SERVERBOUND_MOVE_PLAYER_POS_ROT,
         8.5,
         64.0,
         8.5,
     ));
+    // 跨区块移动统一走多区域后台 worker 编码，tx 帧经 poll_ready 下发。
+    back.extend(drain_background(&world));
     assert_eq!(
         unpack_chunk_payloads(&back, PACKET_LEVEL_CHUNK_WITH_LIGHT),
         vec![(0, 0)]

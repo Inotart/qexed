@@ -441,6 +441,7 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
         let mut input_samples = Samples::default();
         let mut sink_samples = Samples::default();
         let mut tick_samples = Samples::default();
+        let mut tick_durations: Vec<(u64, f64)> = Vec::new();
         let mut edits = 0_u64;
         let mut moves = 0_u64;
         for tick in 0..ticks {
@@ -475,8 +476,17 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
                 sink.record(&frames);
                 sink_samples.record(t_sink.elapsed());
             }
-            tick_samples.record(tick_start.elapsed());
+            let elapsed = tick_start.elapsed();
+            tick_samples.record(elapsed);
+            tick_durations.push((tick, elapsed.as_secs_f64() * 1000.0));
         }
+        let mut slowest = tick_durations.clone();
+        slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let slowest_ticks: Vec<serde_json::Value> = slowest
+            .into_iter()
+            .take(3)
+            .map(|(tick, ms)| serde_json::json!({"tick": tick, "ms": ms}))
+            .collect();
         let tail = drain_background(&world, &uuids);
         sink.record(&tail.frames);
         let stats = tick_samples.summary();
@@ -508,6 +518,7 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
             "tick_p50_ms": stats.p50_ms,
             "tick_avg_ms": stats.avg_ms,
             "tick_max_ms": stats.max_ms,
+            "slowest_ticks": slowest_ticks,
             "input_p99_ms": input_samples.summary().p99_ms,
             "sink_p99_ms": sink_samples.summary().p99_ms,
             "top_frames": sink.top_frames(6),

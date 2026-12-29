@@ -456,6 +456,8 @@ pub struct PlayWorld {
     tnt_fuses: Mutex<HashMap<(String, i32, i32, i32), u64>>,
     /// TNT 引信最近推进的世界 tick。
     last_tnt_tick: AtomicU64,
+    /// 区块缓存淘汰最近执行的世界 tick（避免每次玩家移动扫描全部分片）。
+    last_prune_tick: AtomicU64,
     next_player_entity_id: AtomicI32,
     /// 插件运行时编辑区域保护：`(normalized_dimension, id) -> EditRegion`。
     edit_regions: Mutex<HashMap<(String, String), EditRegion>>,
@@ -745,6 +747,7 @@ impl PlayWorld {
         last_orb_tick: AtomicU64::new(u64::MAX),
         tnt_fuses: Mutex::new(HashMap::new()),
         last_tnt_tick: AtomicU64::new(u64::MAX),
+        last_prune_tick: AtomicU64::new(u64::MAX),
             next_player_entity_id: AtomicI32::new(1),
             edit_regions: Mutex::new(HashMap::new()),
             last_step: Mutex::new(HashMap::new()),
@@ -2316,6 +2319,11 @@ impl PlayWorld {
         sent: &HashSet<(i32, i32)>,
         max_chunks: usize,
     ) {
+        // 每 20 tick 最多扫描一次全部分片：玩家移动热路径无需逐次遍历 64 把分片锁。
+        let now = self.world_tick.load(Ordering::Relaxed);
+        if now.saturating_sub(self.last_prune_tick.swap(now, Ordering::Relaxed)) < 20 {
+            return;
+        }
         let mut coords = Vec::new();
         for shard in &self.chunks {
             let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -2636,6 +2644,15 @@ impl PlayWorld {
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
         self.chunk_in(&dimension, cx, cz).ok()?;
+        self.chunk_arc(&dimension, cx, cz)?
+            .block(x.rem_euclid(16), y, z.rem_euclid(16))
+    }
+
+    /// 只读已缓存区块的方块，不触发同步区块加载/生成（移动热路径避免阻塞）。
+    pub fn get_block_cached(&self, dimension: &str, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dimension = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
         self.chunk_arc(&dimension, cx, cz)?
             .block(x.rem_euclid(16), y, z.rem_euclid(16))
     }
@@ -5482,6 +5499,7 @@ impl PlayWorld {
 
     pub fn update_center_for(&self, uuid: &Uuid, cx: i32, cz: i32) -> ReplyFrames {
         let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let async_stream = players.len() > 32;
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -5513,21 +5531,28 @@ impl PlayWorld {
             .into_iter()
             .filter(|coord| !session.sent.contains(coord))
             .collect();
-        let (chunk_frames, loaded) = self.cached_chunk_frames(&dimension, &load);
-        if !chunk_frames.is_empty() {
-            out.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
-            out.extend(chunk_frames);
-            out.push((
-                PACKET_CHUNK_BATCH_FINISHED,
-                chunk_batch_finished_payload(loaded.len() as i32),
-            ));
-            session.sent.extend(loaded);
+        // 小服同步下发已缓存区块以最小化延迟；大服（>32 在线）统一走后台多区域 worker，
+        // 避免 tick 线程同步编码 50KB 区块帧造成单 tick 峰值。
+        if !async_stream {
+            let (chunk_frames, loaded) = self.cached_chunk_frames(&dimension, &load);
+            if !chunk_frames.is_empty() {
+                out.push((PACKET_CHUNK_BATCH_START, chunk_batch_start_payload()));
+                out.extend(chunk_frames);
+                out.push((
+                    PACKET_CHUNK_BATCH_FINISHED,
+                    chunk_batch_finished_payload(loaded.len() as i32),
+                ));
+                session.sent.extend(loaded);
+            }
         }
         session.center = (cx, cz);
-        let still_needed: Vec<(i32, i32)> = load
-            .into_iter()
-            .filter(|coord| !session.sent.contains(coord))
-            .collect();
+        let still_needed: Vec<(i32, i32)> = if async_stream {
+            load
+        } else {
+            load.into_iter()
+                .filter(|coord| !session.sent.contains(coord))
+                .collect()
+        };
         drop(players);
         self.enqueue_for(uuid, &dimension, &still_needed);
         out
@@ -6446,7 +6471,7 @@ impl PlayWorld {
             && let Some(player) = self.external_player(uuid)
         {
             let block_name = self
-                .get_block_in(&player.dimension, player.x.floor() as i32, player.y.floor() as i32, player.z.floor() as i32)
+                .get_block_cached(&player.dimension, player.x.floor() as i32, player.y.floor() as i32, player.z.floor() as i32)
                 .and_then(|state| self.registry.block_state_name(state).map(str::to_string))
                 .unwrap_or_default();
             let actions = external_bridge::dispatch(ExternalEvent::PlayerMove {
@@ -6480,7 +6505,7 @@ impl PlayWorld {
         let sy = (py - 0.0001).floor() as i32;
         let sz = pz.floor() as i32;
         let step = self
-            .get_block_in(&dimension, sx, sy, sz)
+            .get_block_cached(&dimension, sx, sy, sz)
             .filter(|&state| state != AIR_STATE_ID as u32)
             .map(|state| (dimension.clone(), sx, sy, sz, state));
         let should_dispatch = {
