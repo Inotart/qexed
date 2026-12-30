@@ -117,12 +117,11 @@ impl PlayWorld {
             return Vec::new();
         }
         let chunks: Vec<(String, i32, i32)> = self
-            .all_chunk_entries()
+            .all_chunk_coords()
             .into_iter()
-            .filter(|(dimension, cx, cz, _)| {
+            .filter(|(dimension, cx, cz)| {
                 buckets.contains(&region_tick_bucket(dimension, *cx, *cz))
             })
-            .map(|(dimension, cx, cz, _)| (dimension, cx, cz))
             .collect();
         if chunks.is_empty() {
             return Vec::new();

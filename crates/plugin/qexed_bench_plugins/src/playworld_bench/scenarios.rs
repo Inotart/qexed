@@ -23,8 +23,9 @@ use super::alloc;
 use super::bridge::MockRemoteService;
 use super::fast_chunk::{ChunkVariant, chunk_nbt};
 use super::harness::{
-    AIR, OVERWORLD, STONE, Samples, block_state, drain_background, fast_core, move_step_frame,
-    player_name, player_uuid, surrounding,
+    AIR, OVERWORLD, STONE, Samples, attack_frame, block_state, drain_background, fast_core,
+    move_step_frame, player_action_frame, player_name, player_uuid, surrounding, use_item_frame,
+    use_item_on_frame,
 };
 use super::options::Options;
 use super::report::{ScenarioReport, base_meta};
@@ -437,6 +438,38 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
             return Err("play-tick spawn drain timed out".into());
         }
         sink.record(&drain.frames);
+        // 模拟服务端在玩家活动前预热区块缓存：仅填充 chunks，不发帧、不改会话 sent。
+        // --cold-start 可关闭预热以复现首批区块同步生成的冷启动峰值。
+        let mut prewarmed = 0_usize;
+        if !opt.cold_start {
+            let mut coords = Vec::new();
+            for t in 0..ticks {
+                if t % 10 == 0 {
+                    let step = (t / 10) as i32;
+                    for i in 0..players {
+                        let cx = step + (i as i32 % 3);
+                        let cz = i as i32 / 3;
+                        let wx = 8.5 + (cx * 16) as f64;
+                        let wz = 8.5 + (cz * 16) as f64;
+                        coords.push((
+                            (wx.floor() as i64).div_euclid(16) as i32,
+                            (wz.floor() as i64).div_euclid(16) as i32,
+                        ));
+                    }
+                }
+                if t % 20 == 0 {
+                    for i in 0..players {
+                        let x = i as i32 * 3 + ((t / 20) % 4) as i32;
+                        coords.push((x.div_euclid(16), 0));
+                    }
+                }
+            }
+            prewarmed = world.prewarm_chunks_parallel(
+                OVERWORLD,
+                &coords,
+                opt.workers.max(std::thread::available_parallelism().map_or(4, |n| n.get())),
+            );
+        }
         let mut player_samples = Samples::default();
         let mut input_samples = Samples::default();
         let mut sink_samples = Samples::default();
@@ -581,6 +614,7 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
             "edits": edits,
             "moves": moves,
             "generated": source.generated(),
+            "prewarmed_chunks": prewarmed,
             "player_on_tick_p50_ms": player_samples.summary().p50_ms,
             "player_on_tick_p99_ms": player_samples.summary().p99_ms,
             "player_on_tick_p999_ms": player_samples.summary().p999_ms,
@@ -868,6 +902,224 @@ pub fn external_bridge_bench(opt: &Options, base_meta: &Value) -> Result<Vec<Sce
     Ok(vec![report])
 }
 
+
+/// 场景⑥：1000 玩家持续真实活动（PvP / 挖掘 / 放置 / 使用物品 / 小幅移动）下的 MSPT 压测。
+/// 与 `play-tick` 的稀疏编辑不同，本场景每个玩家每 4 tick 都执行一种真实交互动作。
+pub fn active_play(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    let radius = if opt.view_radius_set {
+        opt.view_radius.clamp(0, 3)
+    } else {
+        0
+    };
+    let ticks = opt.scenario_ticks(60);
+    let mut reports = Vec::new();
+    for &players in &opt.scenario_players(&[8, 1000]) {
+        let (core, source) = fast_core(ChunkVariant::Uniform);
+        let world = PlayWorld::with_view_radius(core, radius);
+        let uuids: Vec<Uuid> = (0..players).map(player_uuid).collect();
+        let mut sink = super::harness::MockPacketSink::default();
+        let mut positions = Vec::with_capacity(players);
+        for (i, uuid) in uuids.iter().enumerate() {
+            let group = i / 4;
+            let cx = ((group % 12) * 6) as i32;
+            let cz = ((group / 12) * 6) as i32;
+            let x = (cx * 16) as f64 + 8.5 + (i % 2) as f64;
+            let z = (cz * 16) as f64 + 8.5 + ((i / 2) % 2) as f64;
+            positions.push((x, 64.0, z, cx, cz));
+            sink.record(&world.spawn_frames_for(uuid, &player_name(i)));
+            sink.record(&world.update_center_for(uuid, cx, cz));
+            sink.record(&world.handle_inbound_for(uuid, &move_step_frame(x, 64.0, z)));
+        }
+        let drain = drain_background(&world, &uuids);
+        if drain.timed_out {
+            return Err("active-play spawn drain timed out".into());
+        }
+        sink.record(&drain.frames);
+        let mut prewarmed = 0_usize;
+        if !opt.cold_start {
+            let coords: Vec<(i32, i32)> = positions
+                .iter()
+                .map(|&(x, _, z, _, _)| {
+                    ((x.floor() as i64).div_euclid(16) as i32, (z.floor() as i64).div_euclid(16) as i32)
+                })
+                .collect();
+            prewarmed = world.prewarm_chunks_parallel(
+                OVERWORLD,
+                &coords,
+                opt.workers.max(std::thread::available_parallelism().map_or(4, |n| n.get())),
+            );
+        }
+
+        let workers = opt.workers.max(1).min(players);
+        let per_worker = players.div_ceil(workers);
+        let groups: Vec<Vec<(usize, Uuid)>> = (0..workers)
+            .map(|w| {
+                uuids
+                    .iter()
+                    .enumerate()
+                    .skip(w * per_worker)
+                    .take(per_worker)
+                    .map(|(i, uuid)| (i, *uuid))
+                    .collect()
+            })
+            .filter(|g: &Vec<(usize, Uuid)>| !g.is_empty())
+            .collect();
+        let mut tick_samples = Samples::default();
+        let mut tick_durations: Vec<(u64, f64)> = Vec::new();
+        let mut totals = [0_u64; 5];
+        for tick in 0..ticks {
+            let tick_start = Instant::now();
+            let (mut merged, tick_counts) = std::thread::scope(|scope| {
+                    let handles: Vec<_> = groups
+                        .iter()
+                        .map(|group| {
+                            scope.spawn(|| {
+                                let mut counts = [0_u64; 5];
+                                let rows = group
+                                    .iter()
+                                    .map(|&(i, uuid)| {
+                                        let (x, y, z, _, _) = positions[i];
+                                        let mut frames: Vec<(&'static str, Vec<u8>)> = Vec::new();
+                                        match (tick as usize + i) % 4 {
+                                            0 => {
+                                                let target = uuids[(i & !3) + ((i + 1) & 3)];
+                                                frames.extend(world.handle_inbound_for(
+                                                    &uuid,
+                                                    &attack_frame(world.player_entity_id(&target)),
+                                                ));
+                                                counts[0] += 1;
+                                            }
+                                            1 => {
+                                                let pos = (x.floor() as i32 + 1, 63, z.floor() as i32);
+                                                frames.extend(world.handle_inbound_for(
+                                                    &uuid,
+                                                    &player_action_frame(0, pos, tick as i32),
+                                                ));
+                                                if tick % 6 == 0 {
+                                                    frames.extend(world.handle_inbound_for(
+                                                        &uuid,
+                                                        &player_action_frame(2, pos, tick as i32),
+                                                    ));
+                                                }
+                                                counts[1] += 1;
+                                            }
+                                            2 => {
+                                                let pos = (x.floor() as i32 + 1, 63, z.floor() as i32);
+                                                frames.extend(world.handle_inbound_for(
+                                                    &uuid,
+                                                    &use_item_on_frame(0, pos, 1, tick as i32),
+                                                ));
+                                                counts[2] += 1;
+                                            }
+                                            _ => {
+                                                frames.extend(world.handle_inbound_for(
+                                                    &uuid,
+                                                    &use_item_frame(0, tick as i32),
+                                                ));
+                                                counts[3] += 1;
+                                            }
+                                        }
+                                        if tick % 5 == 0 {
+                                            let wobble = ((tick / 5) % 2) as f64 * 0.25;
+                                            frames.extend(world.handle_inbound_for(
+                                                &uuid,
+                                                &move_step_frame(x + wobble, y, z),
+                                            ));
+                                            counts[4] += 1;
+                                        }
+                                        frames.extend(world.on_tick_for(&uuid, tick));
+                                        (i, frames)
+                                    })
+                                    .collect::<Vec<_>>();
+                                (rows, counts)
+                            })
+                        })
+                        .collect();
+                    let mut rows = Vec::new();
+                    let mut sum = [0_u64; 5];
+                    for handle in handles {
+                        let (r, c) = handle.join().expect("active-play worker panicked");
+                        rows.extend(r);
+                        for k in 0..5 {
+                            sum[k] += c[k];
+                        }
+                    }
+                    (rows, sum)
+                });
+            merged.sort_by_key(|(i, _)| *i);
+            for k in 0..5 {
+                totals[k] += tick_counts[k];
+            }
+            let t_sink = Instant::now();
+            for (_, frames) in merged {
+                sink.record(&frames);
+            }
+            let _ = t_sink.elapsed();
+            let elapsed = tick_start.elapsed();
+            tick_samples.record(elapsed);
+            tick_durations.push((tick, elapsed.as_secs_f64() * 1000.0));
+        }
+        let mut slowest = tick_durations.clone();
+        slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let slowest_ticks: Vec<Value> = slowest
+            .into_iter()
+            .take(3)
+            .map(|(tick, ms)| json!({"tick": tick, "ms": ms}))
+            .collect();
+        let tail = drain_background(&world, &uuids);
+        sink.record(&tail.frames);
+        let sent_ok = uuids.iter().all(|uuid| {
+            let c = world.center_for(uuid);
+            world.sent_chunks_for(uuid) == surrounding(c.0, c.1, radius)
+        });
+        let actions_ok = totals[0] > 0 && totals[1] > 0 && totals[2] > 0 && totals[3] > 0;
+        let invariants_ok = sent_ok && actions_ok && !tail.timed_out;
+        let stats = tick_samples.summary();
+        let mspt = stats.p99_ms;
+        let counters = json!({
+            "players": players,
+            "ticks": ticks,
+            "workers": workers,
+            "view_radius": radius,
+            "frames": sink.frames,
+            "bytes": sink.bytes,
+            "level_chunks": sink.count(PACKET_LEVEL_CHUNK_WITH_LIGHT),
+            "block_updates": sink.count(PACKET_BLOCK_UPDATE),
+            "pvp_attacks": totals[0],
+            "mine_actions": totals[1],
+            "place_actions": totals[2],
+            "item_uses": totals[3],
+            "moves": totals[4],
+            "generated": source.generated(),
+            "prewarmed_chunks": prewarmed,
+            "mspt_p99": mspt,
+            "tick_p50_ms": stats.p50_ms,
+            "tick_avg_ms": stats.avg_ms,
+            "tick_max_ms": stats.max_ms,
+            "slowest_ticks": slowest_ticks,
+            "sent_chunks_ok": sent_ok,
+            "top_frames": sink.top_frames(6),
+        });
+        reports.push(sample_report(
+            "active-play",
+            players,
+            ticks,
+            &tick_samples,
+            Some(10.0),
+            invariants_ok,
+            counters,
+            format!("mspt_p99={mspt:.3}ms p50={:.3}ms pvp={} mine={} place={} item={}",
+                stats.p50_ms, totals[0], totals[1], totals[2], totals[3]),
+            meta_with(base_meta, json!({"players": players, "ticks": ticks, "view_radius": radius})),
+        ));
+        for uuid in &uuids {
+            world.on_exit(uuid);
+        }
+        external_bridge::uninstall();
+    }
+    Ok(reports)
+}
+
 pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
     let meta = base_meta(opt.seed, &opt.argv);
     let mut all = Vec::new();
@@ -879,6 +1131,7 @@ pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
                 out.extend(chunk_stream(opt, &meta)?);
                 out.extend(block_edit_persist(opt, &meta)?);
                 out.extend(play_tick(opt, &meta)?);
+                out.extend(active_play(opt, &meta)?);
                 out.extend(entity_sync(opt, &meta)?);
                 out.extend(external_bridge_bench(opt, &meta)?);
                 out
@@ -887,6 +1140,7 @@ pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
             "chunk-stream" => chunk_stream(opt, &meta)?,
             "block-edit-persist" => block_edit_persist(opt, &meta)?,
             "play-tick" => play_tick(opt, &meta)?,
+            "active-play" => active_play(opt, &meta)?,
             "entity-sync" => entity_sync(opt, &meta)?,
             "external-bridge" => external_bridge_bench(opt, &meta)?,
             other => {

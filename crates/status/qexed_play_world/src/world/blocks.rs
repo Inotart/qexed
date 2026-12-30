@@ -156,7 +156,7 @@ impl PlayWorld {
         });
         let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
         let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
-        for (dimension, cx, cz, chunk_arc) in self.all_chunk_entries() {
+        for (dimension, cx, cz, chunk_arc) in self.active_block_entity_entries() {
             if !buckets.contains(&region_tick_bucket(&dimension, cx, cz)) {
                 continue;
             }
@@ -278,7 +278,7 @@ impl PlayWorld {
         });
         let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
         let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
-        for (dimension, cx, cz, chunk_arc) in self.all_chunk_entries() {
+        for (dimension, cx, cz, chunk_arc) in self.active_block_entity_entries() {
             if !buckets.contains(&region_tick_bucket(&dimension, cx, cz)) {
                 continue;
             }
@@ -371,7 +371,7 @@ impl PlayWorld {
             below: Option<BlockEntity>,
         }
         let mut snapshots = Vec::new();
-        for (dimension, cx, cz, chunk) in self.all_chunk_entries() {
+        for (dimension, cx, cz, chunk) in self.active_block_entity_entries() {
             if !buckets.contains(&region_tick_bucket(&dimension, cx, cz)) {
                 continue;
             }

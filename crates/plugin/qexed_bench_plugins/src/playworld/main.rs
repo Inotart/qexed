@@ -16,6 +16,7 @@
 //!   --error-every N      每 N 次 RPC 注入一次错误（默认 0，不注入）
 //!   --spread             入服时分散玩家至不同区块（兴趣裁剪/追踪距离）
 //!   --workers N          play-tick 并行连接 worker 数（默认 1；Folia 式多连接分摊对照）
+//!   --cold-start         play-tick 跳过区块预热（对照冷启动首次生成峰值）
 //!   --strict             计数/行为不变量硬断言 + 宽松 smoke 时间门禁
 //!   --json               单行 JSON 输出（可配合 --out 落盘）
 //!   --out PATH           写入 JSON 行到指定文件

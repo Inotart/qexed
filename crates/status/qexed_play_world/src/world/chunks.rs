@@ -65,14 +65,46 @@ impl PlayWorld {
         guard.get(&(dimension.to_string(), cx, cz)).cloned()
     }
 
+    fn note_block_entities(&self, dimension: &str, cx: i32, cz: i32, chunk: &ChunkData) {
+        let key = (dimension.to_string(), cx, cz);
+        let mut active = self
+            .active_block_entity_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if chunk.block_entities.is_empty() {
+            active.remove(&key);
+        } else {
+            active.insert(key);
+        }
+    }
+
+    /// 仅返回含方块实体的已加载区块快照，避免 tick 热路径扫描全部缓存区块。
+    pub(super) fn active_block_entity_entries(&self) -> Vec<(String, i32, i32, Arc<ChunkData>)> {
+        let keys: Vec<(String, i32, i32)> = self
+            .active_block_entity_chunks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for (dimension, cx, cz) in keys {
+            if let Some(chunk) = self.chunk_arc(&dimension, cx, cz) {
+                out.push((dimension, cx, cz, chunk));
+            }
+        }
+        out
+    }
+
     pub(super) fn insert_chunk(&self, dimension: &str, cx: i32, cz: i32, data: ChunkData) {
         let mut guard = self
             .chunk_shard(dimension, cx, cz)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard
+        let entry = guard
             .entry((dimension.to_string(), cx, cz))
             .or_insert_with(|| Arc::new(data));
+        self.note_block_entities(dimension, cx, cz, entry);
     }
 
     /// 在单分片锁内按写时复制修改区块，返回 `f` 的结果。
@@ -89,7 +121,9 @@ impl PlayWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let chunk = guard.get_mut(&key)?;
-        f(Arc::make_mut(chunk))
+        let result = f(Arc::make_mut(chunk));
+        self.note_block_entities(dimension, cx, cz, chunk);
+        result
     }
 
     /// 仅移除未标脏的区块（玩家移出视距后的缓存回收）。
@@ -101,6 +135,11 @@ impl PlayWorld {
             .unwrap_or_else(|e| e.into_inner());
         if guard.get(&key).is_some_and(|data| !data.dirty) {
             guard.remove(&key);
+            let mut active = self
+                .active_block_entity_chunks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            active.remove(&key);
         }
     }
 
@@ -140,14 +179,12 @@ impl PlayWorld {
         }
     }
 
-    /// 收集所有分片中的区块快照（逐个分片短暂持锁，不跨分片同时持锁）。
-    pub(super) fn all_chunk_entries(&self) -> Vec<(String, i32, i32, Arc<ChunkData>)> {
+    /// 只收集缓存区块坐标（不克隆 Arc），用于随机刻等仅需坐标的采样。
+    pub(super) fn all_chunk_coords(&self) -> Vec<(String, i32, i32)> {
         let mut out = Vec::new();
         for shard in &self.chunks {
             let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
-            for ((dimension, cx, cz), data) in guard.iter() {
-                out.push((dimension.clone(), *cx, *cz, data.clone()));
-            }
+            out.extend(guard.keys().cloned());
         }
         out
     }
@@ -534,4 +571,43 @@ impl PlayWorld {
         prev
     }
 
+    /// 并行预热指定区块到缓存（仅填充 `chunks`，不下发客户端帧、不改会话 `sent`）。
+    /// 供服务端提前预热出生区/活动区域，避免玩家移动或方块编辑热路径触发同步地形生成。
+    pub fn prewarm_chunks_parallel(
+        &self,
+        dimension: &str,
+        coords: &[(i32, i32)],
+        workers: usize,
+    ) -> usize {
+        let Some(dim) = dimension::normalize(dimension) else {
+            return 0;
+        };
+        let unique: HashSet<(i32, i32)> = coords.iter().copied().collect();
+        let list: Vec<(i32, i32)> = unique
+            .into_iter()
+            .filter(|&(cx, cz)| self.chunk_arc(&dim, cx, cz).is_none())
+            .collect();
+        if list.is_empty() {
+            return 0;
+        }
+        let workers = workers.max(1).min(list.len());
+        let per = list.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = list
+                .chunks(per)
+                .map(|slice| {
+                    scope.spawn(|| {
+                        slice
+                            .iter()
+                            .filter(|&&(cx, cz)| self.chunk_in(&dim, cx, cz).is_ok())
+                            .count()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or(0))
+                .sum()
+        })
+    }
 }

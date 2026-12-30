@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use qexed_kernel::{EngineMode, PluginId};
-use qexed_play_world::codec::{SERVERBOUND_MOVE_PLAYER_POS_ROT, write_varint};
+use qexed_play_world::codec::{
+    SERVERBOUND_ATTACK, SERVERBOUND_MOVE_PLAYER_POS_ROT, SERVERBOUND_PLAYER_ACTION,
+    SERVERBOUND_USE_ITEM, SERVERBOUND_USE_ITEM_ON, pack_block_pos, write_varint,
+};
 use qexed_play_world::{PlayWorld, ReplyFrames};
 use qexed_sdk_core::CoreSdk;
 use uuid::Uuid;
@@ -62,6 +65,61 @@ pub fn move_pos_frame(id: i32, x: f64, y: f64, z: f64) -> BytesMut {
 
 pub fn move_step_frame(x: f64, y: f64, z: f64) -> BytesMut {
     move_pos_frame(SERVERBOUND_MOVE_PLAYER_POS_ROT, x, y, z)
+}
+
+/// 构造任意 779 入站帧（VarInt 包 ID + body）。
+pub fn inbound_frame(id: i32, body: &[u8]) -> BytesMut {
+    let mut full = Vec::with_capacity(8 + body.len());
+    write_varint(&mut full, id);
+    full.extend_from_slice(body);
+    BytesMut::from(&full[..])
+}
+
+/// `SERVERBOUND_ATTACK`：VarInt entityId。
+pub fn attack_frame(entity_id: i32) -> BytesMut {
+    let mut body = Vec::new();
+    write_varint(&mut body, entity_id);
+    inbound_frame(SERVERBOUND_ATTACK, &body)
+}
+
+/// `SERVERBOUND_PLAYER_ACTION`：VarInt action + packed BlockPos + u8 face + VarInt sequence。
+pub fn player_action_frame(action: i32, pos: (i32, i32, i32), sequence: i32) -> BytesMut {
+    let mut body = Vec::new();
+    write_varint(&mut body, action);
+    body.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+    body.push(1);
+    write_varint(&mut body, sequence);
+    inbound_frame(SERVERBOUND_PLAYER_ACTION, &body)
+}
+
+/// `SERVERBOUND_USE_ITEM_ON`：VarInt hand + BlockHitResult + VarInt sequence。
+pub fn use_item_on_frame(
+    hand: i32,
+    pos: (i32, i32, i32),
+    direction: u8,
+    sequence: i32,
+) -> BytesMut {
+    let mut body = Vec::new();
+    write_varint(&mut body, hand);
+    body.extend_from_slice(&pack_block_pos(pos.0, pos.1, pos.2).to_be_bytes());
+    body.push(direction);
+    for _ in 0..3 {
+        body.extend_from_slice(&0.5_f32.to_bits().to_be_bytes());
+    }
+    body.push(0);
+    body.push(0);
+    write_varint(&mut body, sequence);
+    inbound_frame(SERVERBOUND_USE_ITEM_ON, &body)
+}
+
+/// `SERVERBOUND_USE_ITEM`：VarInt hand + VarInt sequence + 2×f32 yaw/pitch。
+pub fn use_item_frame(hand: i32, sequence: i32) -> BytesMut {
+    let mut body = Vec::new();
+    write_varint(&mut body, hand);
+    write_varint(&mut body, sequence);
+    body.extend_from_slice(&0.0_f32.to_bits().to_be_bytes());
+    body.extend_from_slice(&0.0_f32.to_bits().to_be_bytes());
+    inbound_frame(SERVERBOUND_USE_ITEM, &body)
 }
 
 pub fn surrounding(cx: i32, cz: i32, radius: i32) -> HashSet<(i32, i32)> {

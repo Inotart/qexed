@@ -91,9 +91,11 @@ impl PlayWorld {
             view_radius: view_radius.clamp(0, 3),
             save_dir,
             players: PlayerTable::new(),
+online_players: AtomicUsize::new(0),
             chunks: (0..region::CHUNK_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))
             .collect(),
+            active_block_entity_chunks: Mutex::new(HashSet::new()),
             loading: Mutex::new(HashSet::new()),
             loading_cond: Condvar::new(),
             work: work.clone(),

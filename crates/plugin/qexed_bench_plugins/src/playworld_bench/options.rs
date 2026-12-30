@@ -25,8 +25,10 @@ pub struct Options {
     pub vanilla: bool,
     /// 入服时将玩家分散到不同区块（验证兴趣管理/追踪距离裁剪）。
     pub spread: bool,
-    /// play-tick 场景的并行连接 worker 数（默认 1，保持单线程串行口径）。
+    /// play-tick/active-play 并行连接 worker 数（默认 min(可用核数,8)；--workers 1 为单线程对照）。
     pub workers: usize,
+    /// 跳过区块预热，保留冷启动单 tick 峰值对照（默认 false）。
+    pub cold_start: bool,
     pub json: bool,
     pub strict: bool,
     pub out: Option<String>,
@@ -68,7 +70,8 @@ impl Options {
             error_every: 0,
             vanilla: false,
             spread: false,
-            workers: 1,
+            workers: std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+            cold_start: false,
             json: false,
             strict: false,
             out: None,
@@ -123,6 +126,7 @@ impl Options {
                 "--vanilla" => options.vanilla = true,
                 "--spread" => options.spread = true,
                 "--workers" => options.workers = value(&args, &mut i, arg, parse_usize).max(1),
+                "--cold-start" => options.cold_start = true,
                 "--out" => {
                     i += 1;
                     options.out = Some(args.get(i).cloned().unwrap_or_else(|| {

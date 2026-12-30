@@ -1,5 +1,7 @@
 //! 将 `CoreSdk::generate_chunk` 返回的 26.4.1 命名 NBT 转为 779 区块载荷。
 
+use std::sync::Arc;
+
 use qexed_nbt::{ListHeader, Tag, tag_id};
 
 use crate::block_entities::BlockEntity;
@@ -16,7 +18,7 @@ pub struct ChunkData {
     /// 长度 `CHUNK_VOLUME`，全局 26.4.1 方块状态 ID。
     pub blocks: Vec<u32>,
     /// 长度 `CHUNK_VOLUME`，全局 26.4.1 生物群系 ID。
-    pub biomes: Vec<u32>,
+    pub biomes: Arc<Vec<u32>>,
     /// 按 `Heightmap.Types` ordinal 索引（0..=5）；发往客户端的是 1/4/5。
     pub heightmaps: [Vec<i64>; 6],
     /// 是否发生过玩家方块改动（卸载时保留脏区块，避免丢失改动）。
@@ -34,7 +36,7 @@ impl ChunkData {
             x,
             z,
             blocks: vec![AIR_STATE_ID as u32; CHUNK_VOLUME],
-            biomes: vec![plains_id; CHUNK_VOLUME],
+            biomes: Arc::new(vec![plains_id; CHUNK_VOLUME]),
             heightmaps: std::array::from_fn(|_| Vec::new()),
             dirty: false,
             block_entities: Vec::new(),
@@ -185,7 +187,7 @@ impl ChunkData {
             x,
             z,
             blocks,
-            biomes,
+            biomes: Arc::new(biomes),
             heightmaps,
             dirty: false,
             block_entities,
@@ -245,7 +247,7 @@ impl ChunkData {
                 !(entity.x == abs_x && entity.y == y && entity.z == abs_z)
             });
         }
-        self.recompute_heightmaps();
+        self.recompute_heightmap_column(x, z);
         true
     }
 
@@ -272,9 +274,39 @@ impl ChunkData {
             changed.push(true);
         }
         if changed.iter().any(|c| *c) {
-            self.recompute_heightmaps();
+            let mut columns = Vec::new();
+            for (i, &(lx, _, lz, _)) in edits.iter().enumerate() {
+                if changed[i] && !columns.contains(&(lx, lz)) {
+                    columns.push((lx, lz));
+                }
+            }
+            for (lx, lz) in columns {
+                self.recompute_heightmap_column(lx, lz);
+            }
         }
         changed
+    }
+
+    /// 只重算被编辑方块所在列的高度图（原全量实现每编辑一次都扫描 98,304 个方块）。
+    fn recompute_heightmap_column(&mut self, x: i32, z: i32) {
+        let col = z.rem_euclid(16) as usize * 16 + x.rem_euclid(16) as usize;
+        let mut height = 0u32;
+        for y in (MIN_Y..MIN_Y + CHUNK_HEIGHT).rev() {
+            if self.blocks[((y - MIN_Y) as usize * 256) + col] != AIR_STATE_ID as u32 {
+                height = (y + 1 - MIN_Y) as u32;
+                break;
+            }
+        }
+        let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
+        let per_long = 64 / bits as usize;
+        let word_idx = col / per_long;
+        let bit_offset = (col % per_long) as u32 * bits;
+        let mask = ((1u64 << bits) - 1) << bit_offset;
+        for ordinal in [1usize, 4, 5] {
+            if let Some(word) = self.heightmaps[ordinal].get_mut(word_idx) {
+                *word = (*word & !mask as i64) | ((height as u64) << bit_offset) as i64;
+            }
+        }
     }
 
     fn recompute_heightmaps(&mut self) {

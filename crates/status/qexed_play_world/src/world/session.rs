@@ -75,7 +75,7 @@ impl PlayWorld {
     }
 
     pub fn update_center_for(&self, uuid: &Uuid, cx: i32, cz: i32) -> ReplyFrames {
-        let async_stream = self.players.fold_shards(0, |n, map| n + map.len()) > 32;
+        let async_stream = self.online_players.load(Ordering::Relaxed) > 32;
         let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
@@ -91,10 +91,11 @@ impl PlayWorld {
         unload.sort_by_key(|&(x, z)| std::cmp::Reverse((x - cx).abs().max((z - cz).abs())));
 
         let mut out = ReplyFrames::new();
+        // 仅卸载客户端缓存帧并从 sent 移除；干净区块由周期性 prune_dimension_chunks 统一回收，
+        // 避免移动热路径逐次获取 chunk_shard 锁与后台区块 worker 争用。
         for (x, z) in unload {
             out.push((PACKET_FORGET_LEVEL_CHUNK, forget_level_chunk_payload(x, z)));
             session.sent.remove(&(x, z));
-            self.remove_unsent_chunk(&dimension, x, z);
         }
 
         // 防止区块缓存无限增长：超限时淘汰该维度离当前中心最远的非已发送区块。
@@ -400,7 +401,11 @@ impl PlayWorld {
         let v4_leave = self.external_player(uuid);
         let session = {
             let mut players = self.players.lock_shard(uuid);
-            players.remove(uuid)
+            let removed = players.remove(uuid);
+            if removed.is_some() {
+                self.online_players.fetch_sub(1, Ordering::Relaxed);
+            }
+            removed
         };
         if let (Some(save), Some(session)) = (&self.save_dir, &session) {
             let _ = save_player_data(save, uuid, self.registry, session);
@@ -472,12 +477,38 @@ impl PlayWorld {
         if frames.is_empty() {
             return;
         }
+        // 同维度实体/方块广播按 64 格玩家追踪距离裁剪（原版 tracking range），
+        // 避免 1000 玩家场景下 O(N²) 全网广播；全局广播（dimension=None，如聊天）保持全量。
+        let actor_origin = self
+            .players
+            .lock_shard(actor)
+            .get(actor)
+            .and_then(|session| {
+                dimension
+                    .filter(|dim| session.dimension == *dim)
+                    .map(|_| session.center)
+            });
         let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, players| {
             out.extend(
                 players
                     .iter()
                     .filter(|(u, session)| {
-                        *u != actor && dimension.is_none_or(|dim| session.dimension == dim)
+                        if *u == actor {
+                            return false;
+                        }
+                        let Some(dim) = dimension else {
+                            return true;
+                        };
+                        if session.dimension != dim {
+                            return false;
+                        }
+                        match actor_origin {
+                            Some((cx, cz)) => {
+                                (session.center.0 - cx).abs() <= PLAYER_TRACKING_CHUNKS
+                                    && (session.center.1 - cz).abs() <= PLAYER_TRACKING_CHUNKS
+                            }
+                            None => true,
+                        }
                     })
                     .map(|(u, _)| *u),
             );
@@ -504,21 +535,32 @@ impl PlayWorld {
         if frames.is_empty() {
             return;
         }
-        let (actor_in_dim, targets) = {
-            let shards = self.players.lock_all();
-            let actor_in_dim = shards
-                .iter()
-                .find_map(|map| map.get(actor))
-                .is_some_and(|session| session.dimension == dimension);
-            let targets: Vec<Uuid> = shards
-                .iter()
-                .flat_map(|map| map.iter())
-                .filter(|(u, session)| **u != *actor && session.dimension == dimension)
-                .map(|(u, _)| *u)
-                .collect();
-            (actor_in_dim, targets)
-        };
-        if actor_in_dim {
+        let actor_center = self
+            .players
+            .lock_shard(actor)
+            .get(actor)
+            .and_then(|session| (session.dimension == dimension).then_some(session.center));
+        let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(
+                players
+                    .iter()
+                    .filter(|(u, session)| {
+                        if *u == actor || session.dimension != dimension {
+                            return false;
+                        }
+                        match actor_center {
+                            Some((cx, cz)) => {
+                                (session.center.0 - cx).abs() <= PLAYER_TRACKING_CHUNKS
+                                    && (session.center.1 - cz).abs() <= PLAYER_TRACKING_CHUNKS
+                            }
+                            None => true,
+                        }
+                    })
+                    .map(|(u, _)| *u),
+            );
+            out
+        });
+        if actor_center.is_some() {
             out.extend(frames.iter().cloned());
         }
         if targets.is_empty() {

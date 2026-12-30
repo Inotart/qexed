@@ -221,18 +221,18 @@ impl PlayWorld {
                 .unwrap_or_else(|e| e.into_inner());
             (rules, spawning::is_raining(weather.kind))
         };
-        let chunks = self.all_chunk_entries();
+        let chunks = self.all_chunk_coords();
         let mut frames = ReplyFrames::new();
         for bucket in 0..TICK_BUCKETS {
             if self.natural_mobs.count_in_bucket(bucket) >= spawning::MAX_MOBS_PER_BUCKET {
                 continue;
             }
-            let bucket_chunks: Vec<(i32, i32, Arc<ChunkData>)> = chunks
+            let bucket_chunks: Vec<(i32, i32)> = chunks
                 .iter()
-                .filter(|(dim, cx, cz, _)| {
+                .filter(|(dim, cx, cz)| {
                     dim == OVERWORLD && region_tick_bucket(dim, *cx, *cz) == bucket
                 })
-                .map(|(_, cx, cz, arc)| (*cx, *cz, arc.clone()))
+                .map(|(_, cx, cz)| (*cx, *cz))
                 .collect();
             if bucket_chunks.is_empty() {
                 continue;
@@ -243,7 +243,7 @@ impl PlayWorld {
                 continue;
             }
             let pick = spawning::roll(tick, self.seed, bucket, 23) % bucket_chunks.len() as u64;
-            let (cx, cz, _) = &bucket_chunks[pick as usize];
+            let (cx, cz) = &bucket_chunks[pick as usize];
             let x = (*cx * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 31) % 12) as i32) as f64 + 0.5;
             let z = (*cz * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 47) % 12) as i32) as f64 + 0.5;
             let bx = x.floor() as i32;

@@ -28,6 +28,7 @@ fn opts() -> Options {
         vanilla: false,
         spread: false,
         workers: 1,
+        cold_start: false,
         json: true,
         strict: true,
         out: None,

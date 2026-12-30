@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -465,8 +465,12 @@ pub struct PlayWorld {
     view_radius: i32,
     save_dir: Option<PathBuf>,
     players: PlayerTable,
+    /// 在线会话原子计数：避免热路径为判断 >32 在线而遍历 16 把玩家分片锁。
+    online_players: AtomicUsize,
     /// Folia 式区域分片区块缓存：按 `(dimension, cx, cz)` 哈希分到独立锁分片。
     chunks: Vec<Mutex<ChunkShard>>,
+    /// 含至少一个方块实体的区块坐标索引（避免无方块实体时全量扫描 64 个分片）。
+    active_block_entity_chunks: Mutex<HashSet<(String, i32, i32)>>,
     /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。
     loading: Mutex<HashSet<(String, (i32, i32))>>,
     loading_cond: Condvar,

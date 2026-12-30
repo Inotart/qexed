@@ -194,6 +194,7 @@ impl PlayWorld {
                 session.username = username.to_string();
                 let dimension = session.dimension.clone();
                 players.insert(*uuid, session);
+                self.online_players.fetch_add(1, Ordering::Relaxed);
                 let mut slots = self
                     .player_tick_slots
                     .lock()
@@ -331,7 +332,7 @@ impl PlayWorld {
     }
 
     /// 受管实体 `add_entity` + `set_entity_data` 帧。
-    pub(super) fn player_entity_id(&self, uuid: &Uuid) -> i32 {
+    pub fn player_entity_id(&self, uuid: &Uuid) -> i32 {
         let mut ids = self.player_entity_ids.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = ids.get(uuid) {
             return *id;
