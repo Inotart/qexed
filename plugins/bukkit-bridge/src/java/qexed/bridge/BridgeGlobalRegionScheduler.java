@@ -45,6 +45,10 @@ public final class BridgeGlobalRegionScheduler implements GlobalRegionScheduler 
         return bridge.scheduler().runTaskTimer(null, runnable, initialDelayTicks, periodTicks);
     }
 
+    @Override public void cancelTasks(Plugin plugin) {
+        bridge.scheduler().cancelTasks(plugin);
+    }
+
     static final class TaskHandle implements ScheduledTask {
         private final BridgeScheduler scheduler;
         private final int id;

@@ -3,11 +3,12 @@ package org.bukkit.entity;
 import java.util.UUID;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.OfflinePlayer;
 import org.bukkit.command.CommandSender;
 import org.bukkit.plugin.Plugin;
 
 /** Minimal Player handle backed by bridge ExternalPlayer state. */
-public interface Player extends LivingEntity, CommandSender {
+public interface Player extends LivingEntity, CommandSender, OfflinePlayer {
     UUID getUniqueId();
     String getDisplayName();
     void setDisplayName(String name);

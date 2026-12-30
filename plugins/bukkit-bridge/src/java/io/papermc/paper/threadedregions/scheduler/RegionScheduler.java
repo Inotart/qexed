@@ -11,4 +11,5 @@ public interface RegionScheduler {
     void execute(Plugin plugin, int chunkX, int chunkZ, Consumer<ScheduledTask> task);
     void runDelayed(Plugin plugin, int chunkX, int chunkZ, Consumer<ScheduledTask> task, long delayTicks);
     boolean isOwnedByCurrentRegion(Plugin plugin, org.bukkit.Location location);
+    default void cancelTasks(Plugin plugin) { }
 }

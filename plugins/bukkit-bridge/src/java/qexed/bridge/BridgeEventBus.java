@@ -24,7 +24,8 @@ import org.bukkit.plugin.PluginManager;
 public final class BridgeEventBus implements PluginManager {
     private record Registration(Plugin plugin, Listener listener, Method method,
                                 Class<? extends Event> eventClass, EventPriority priority,
-                                boolean ignoreCancelled, int order) {}
+                                boolean ignoreCancelled, int order,
+                                org.bukkit.plugin.EventExecutor executor) {}
 
     private final Bridge bridge;
     private final List<Registration> registrations = new CopyOnWriteArrayList<>();
@@ -47,8 +48,17 @@ public final class BridgeEventBus implements PluginManager {
             Class<? extends Event> eventClass = (Class<? extends Event>) params[0];
             method.setAccessible(true);
             registrations.add(new Registration(plugin, listener, method, eventClass,
-                    annotation.priority(), annotation.ignoreCancelled(), nextOrder++));
+                    annotation.priority(), annotation.ignoreCancelled(), nextOrder++, null));
         }
+    }
+
+    @Override
+    public void registerEvent(Class<? extends Event> eventClass, Listener listener,
+                              EventPriority priority, org.bukkit.plugin.EventExecutor executor,
+                              Plugin plugin) {
+        if (eventClass == null || listener == null || executor == null) return;
+        registrations.add(new Registration(plugin, listener, null, eventClass,
+                priority == null ? EventPriority.NORMAL : priority, false, nextOrder++, executor));
     }
 
     public boolean hasListeners(Class<? extends Event> eventClass) {
@@ -72,13 +82,18 @@ public final class BridgeEventBus implements PluginManager {
                 continue;
             }
             try {
-                registration.method().invoke(registration.listener(), event);
+                if (registration.executor() != null) {
+                    registration.executor().execute(registration.listener(), event);
+                } else {
+                    registration.method().invoke(registration.listener(), event);
+                }
                 bridge.recordCallback();
-            } catch (IllegalAccessException | InvocationTargetException ex) {
+            } catch (IllegalAccessException | InvocationTargetException
+                    | org.bukkit.plugin.EventException ex) {
                 Throwable cause = ex instanceof InvocationTargetException invocation
                         ? invocation.getTargetException() : ex;
                 logger.log(Level.WARNING, "EventHandler failed in plugin " + registration.plugin().getName()
-                        + ": " + registration.method().getName(), cause);
+                        + (registration.method() == null ? "" : ": " + registration.method().getName()), cause);
             }
         }
         return event;

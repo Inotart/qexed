@@ -14,4 +14,10 @@ public final class Sets {
     }
 
     public static <E> HashSet<E> newHashSet() { return new HashSet<>(); }
+
+    public static <E> HashSet<E> newHashSet(Iterable<? extends E> elements) {
+        HashSet<E> set = new HashSet<>();
+        for (E element : elements) set.add(element);
+        return set;
+    }
 }

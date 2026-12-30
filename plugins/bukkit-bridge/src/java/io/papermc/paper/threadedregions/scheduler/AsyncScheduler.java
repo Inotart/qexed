@@ -8,4 +8,5 @@ public interface AsyncScheduler {
     ScheduledTask runNow(Plugin plugin, Consumer<ScheduledTask> task);
     ScheduledTask runDelayed(Plugin plugin, Consumer<ScheduledTask> task, long delayTicks);
     ScheduledTask runAtFixedRate(Plugin plugin, Consumer<ScheduledTask> task, long initialDelayTicks, long periodTicks);
+    default void cancelTasks(Plugin plugin) { }
 }

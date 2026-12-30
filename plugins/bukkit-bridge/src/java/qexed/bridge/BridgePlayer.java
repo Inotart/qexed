@@ -69,6 +69,8 @@ public final class BridgePlayer implements Player {
     @Override public int getEntityId() { return entityId; }
     @Override public UUID getUniqueId() { return uuid; }
     @Override public String getName() { return name; }
+@Override public boolean isOnline() { return true; }
+@Override public boolean hasPlayedBefore() { return true; }
     @Override public String getDisplayName() { return displayName == null ? name : displayName; }
     @Override public void setDisplayName(String displayName) { this.displayName = displayName; }
     @Override public Location getLocation() {

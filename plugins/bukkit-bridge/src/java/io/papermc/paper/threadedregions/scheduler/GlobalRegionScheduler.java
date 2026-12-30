@@ -13,4 +13,5 @@ public interface GlobalRegionScheduler {
     ScheduledTask execute(Runnable runnable);
     ScheduledTask runDelayed(Runnable runnable, long delayTicks);
     ScheduledTask runAtFixedRate(Runnable runnable, long initialDelayTicks, long periodTicks);
+    void cancelTasks(Plugin plugin);
 }
