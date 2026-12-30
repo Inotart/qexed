@@ -1,6 +1,6 @@
 # T3-0/T3-1 Bukkit/Paper JVM 子进程桥 MVP：覆盖矩阵与不兼容清单
 
-> 状态：**T3-2 API 补齐，B1 ≥8/12 真实 jar 门禁已通过**（单 jar 隔离 VERIFIED=5、DEGRADED=3；12 jar 批量联合 VERIFIED=8/12）。
+> 状态：**T3-2 API 补齐，B1 ≥8/12 真实 jar 门禁已通过**（单 jar 隔离 VERIFIED=6、DEGRADED=3；12 jar 批量联合 VERIFIED=9/12）。
 > 仍未接入宿主 `qexed_server` / `qexed_play_world`，未加载 B2/B3 批次真实 Paper jar，**不声称解决完整 SI-1**；
 > 明确不做同进程 JNI、不兼容 NMS（`net.minecraft.*` / `org.bukkit.craftbukkit.*`）。
 > 设计基线：`.opencode/docs/t2-t3-plugin-runtime-plan.md` §3/§4.1–4.2、SI-1、`qexed_plugin::process` v1、`qexed_plugin_api::bridge`。
@@ -68,6 +68,6 @@ cargo tree -p qexed_server
 
 ### B1 ≥8/12 真实 jar 门禁实测（T3-2 后）
 - 只读复制 `E:\浅屿闲游\server\{lobby,rpg1,dungeon,contract,bossgame}\plugins\` 中的 12 个 B1 jar 到临时目录，绝不写入 5 服目录、绝不启停 5 服。
-- 单 jar 隔离：`VERIFIED=5`（`QexedJoinShield`、`database`、`no_advancement`、`nospawn`、`pyrpc`），`DEGRADED=3`（`Limiter`、`QexedZeroAuth`、`queue_bridge` 仅因隔离缺硬依赖 `pyrpc`/`database`），`INCOMPATIBLE=4`。
-- 12 jar 批量：联合 `VERIFIED=8/12`（`QexedZeroAuth`、`queue_bridge`、`sync` 在批量中成功启用，Describe + 最小 `PlayerJoin`/`Command` 事件批 `dispatch_ok=true`），达到 B1 门禁 ≥8/12。
-- 仍不兼容：`LuckPerms`（需真实 bootstrap logger/存储后端）、`PlaceholderAPI`（依赖 Paper 完整 `org.bukkit.*` 签名）、`floodgate`（需 `net.minecraft.server.MinecraftServer` NMS 与 Guice 注入器，按 D1 明确拒绝 NMS）；真实 `qexed_play_world` 事件/动作双向接线与 B2/B3 仍待后续里程碑。
+- 单 jar 隔离：`VERIFIED=6`（`QexedJoinShield`、`database`、`no_advancement`、`nospawn`、`pyrpc`、`PlaceholderAPI`），`DEGRADED=3`（`Limiter`、`QexedZeroAuth`、`queue_bridge` 仅因隔离缺硬依赖 `pyrpc`/`database`），`INCOMPATIBLE=3`。
+- 12 jar 批量：联合 `VERIFIED=9/12`（`QexedZeroAuth`、`queue_bridge`、`sync` 在批量中成功启用，Describe + 最小 `PlayerJoin`/`Command` 事件批 `dispatch_ok=true`），高于 B1 门禁 ≥8/12。
+- 仍不兼容：`LuckPerms`（自定义 `luckperms-bukkit.jarinjar` 加载器与 bootstrap logger，需独立服务桥/等价实现）、`floodgate`（需 `net.minecraft.server.MinecraftServer` NMS 与 Guice 注入器，按 D1 明确拒绝 NMS）；真实 `qexed_play_world` 事件/动作双向接线已由 `qexed_bukkit_bridge` opt-in 进程插件提供（见其 README），B2/B3 仍待后续里程碑。
