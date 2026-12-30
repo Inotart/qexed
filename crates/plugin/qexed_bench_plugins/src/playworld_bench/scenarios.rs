@@ -22,8 +22,11 @@ use uuid::Uuid;
 use super::alloc;
 use super::bridge::MockRemoteService;
 use super::fast_chunk::{ChunkVariant, chunk_nbt};
+use qexed_play_world::dimension::{OVERWORLD, THE_END, THE_NETHER};
+use qexed_play_world::spawning::SPAWN_INTERVAL_TICKS;
+
 use super::harness::{
-    AIR, OVERWORLD, STONE, Samples, attack_frame, block_state, drain_background, fast_core,
+    AIR, STONE, Samples, attack_frame, block_state, drain_background, fast_core, inbound_frame,
     move_step_frame, player_action_frame, player_name, player_uuid, surrounding, use_item_frame,
     use_item_on_frame,
 };
@@ -1120,6 +1123,270 @@ pub fn active_play(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioRepor
     Ok(reports)
 }
 
+
+/// 场景⑦：混沌真实玩家行为压测（随机移速、出生点群架、鞘翅跑图、跑酷打村民、
+/// 珍珠炮/超远传送、地狱传送门跨维度、滞留药水区域效果、正常刷怪与自然生物 AI）。
+pub fn chaos_play(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>, String> {
+    use qexed_play_world::codec::SERVERBOUND_MOVE_PLAYER_STATUS_ONLY;
+
+    let radius = if opt.view_radius_set {
+        opt.view_radius.clamp(0, 3)
+    } else {
+        0
+    };
+    let ticks = opt.scenario_ticks(60);
+    let mut reports = Vec::new();
+    for &players in &opt.scenario_players(&[6, 1000]) {
+        let (core, source) = fast_core(ChunkVariant::Uniform);
+        let world = PlayWorld::with_view_radius(core, radius);
+        let uuids: Vec<Uuid> = (0..players).map(player_uuid).collect();
+        let mut sink = super::harness::MockPacketSink::default();
+        // 每个角色有独立移速（0.5..=3.0×），位置按角色分配。
+        let mut positions = Vec::with_capacity(players);
+        let mut speeds = Vec::with_capacity(players);
+        for (i, uuid) in uuids.iter().enumerate() {
+            let role = i % 6;
+            let (x, z, cx, cz) = if role == 0 {
+                // 出生点群架（集中在 8×8 区域，彼此 0.8 格内）
+                (8.5 + (i % 4) as f64 * 0.8, 8.5 + ((i / 4) % 4) as f64 * 0.8, 0, 0)
+            } else if role == 2 {
+                // 跑酷打村民：出生点周边自然刷怪区
+                (8.5 + (i % 20) as f64 * 0.6, 8.5 + ((i / 20) % 20) as f64 * 0.6, 0, 0)
+            } else {
+                let group = i / 4;
+                let cx = ((group % 12) * 6) as i32;
+                let cz = ((group / 12) * 6) as i32;
+                (
+                    (cx * 16) as f64 + 8.5 + (i % 2) as f64,
+                    (cz * 16) as f64 + 8.5 + ((i / 2) % 2) as f64,
+                    cx,
+                    cz,
+                )
+            };
+            positions.push((x, 64.0, z, cx, cz));
+            speeds.push(0.5 + ((i * 37) % 26) as f64 / 10.0);
+            sink.record(&world.spawn_frames_for(uuid, &player_name(i)));
+            sink.record(&world.update_center_for(uuid, cx, cz));
+            sink.record(&world.handle_inbound_for(uuid, &move_step_frame(x, 64.0, z)));
+        }
+        let drain = drain_background(&world, &uuids);
+        if drain.timed_out {
+            return Err("chaos-play spawn drain timed out".into());
+        }
+        sink.record(&drain.frames);
+        // 正常刷怪：初始化触发一轮自然生成，并记录自然生物/村民目标。
+        sink.record(&world.tick_natural_spawns_for(&uuids[0], SPAWN_INTERVAL_TICKS));
+        let mobs = world.natural_mob_snapshot();
+        let mob_count = mobs.len();
+        let mut prewarmed = 0_usize;
+        if !opt.cold_start {
+            let coords: Vec<(i32, i32)> = positions
+                .iter()
+                .map(|&(x, _, z, _, _)| {
+                    ((x.floor() as i64).div_euclid(16) as i32, (z.floor() as i64).div_euclid(16) as i32)
+                })
+                .collect();
+            prewarmed = world.prewarm_chunks_parallel(
+                OVERWORLD,
+                &coords,
+                opt.workers.max(std::thread::available_parallelism().map_or(4, |n| n.get())),
+            );
+        }
+        // 并行 worker 与各角色行为
+        let workers = opt.workers.max(1).min(players);
+        let per_worker = players.div_ceil(workers);
+        let groups: Vec<Vec<(usize, Uuid)>> = (0..workers)
+            .map(|w| {
+                uuids.iter().enumerate().skip(w * per_worker).take(per_worker)
+                    .map(|(i, uuid)| (i, *uuid)).collect()
+            })
+            .filter(|g: &Vec<(usize, Uuid)>| !g.is_empty())
+            .collect();
+
+        let mut tick_samples = Samples::default();
+        let mut tick_durations: Vec<(u64, f64)> = Vec::new();
+        let mut totals = [0_u64; 8];
+        let dims = [OVERWORLD, THE_NETHER, THE_END];
+        for tick in 0..ticks {
+            let tick_start = Instant::now();
+            if tick > 0 && tick.is_multiple_of(SPAWN_INTERVAL_TICKS) {
+                sink.record(&world.tick_natural_spawns_for(&uuids[0], tick));
+            }
+            let (mut merged, tick_counts) = std::thread::scope(|scope| {
+                let handles: Vec<_> = groups.iter().map(|group| {
+                    scope.spawn(|| {
+                        let mut counts = [0_u64; 8];
+                        let rows = group.iter().map(|&(i, uuid)| {
+                            let role = i % 6;
+                            let (cur_x, y, cur_z, _, _) = positions[i];
+                            let speed = speeds[i];
+                            let mut frames: Vec<(&'static str, Vec<u8>)> = Vec::new();
+                            match role {
+                                0 => {
+                                    // 出生点主动打人 + 小范围随机移动
+                                    let target = uuids[((i / 4) * 4) + ((i + 1) % 4)];
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &attack_frame(world.player_entity_id(&target))));
+                                    counts[0] += 1;
+                                    let jitter = (((tick + i as u64) % 3) as f64 - 1.0) * 0.4 * speed;
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &move_step_frame(cur_x + jitter, y, cur_z + jitter)));
+                                    counts[7] += 1;
+                                }
+                                1 => {
+                                    // 鞘翅高速跑图：gliding 标志 + 跨区块跳跃位移
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &inbound_frame(SERVERBOUND_MOVE_PLAYER_STATUS_ONLY, &[0x02])));
+                                    let step = (8.0 + speed * 10.0) * (((tick + i as u64) % 4) as f64 + 1.0);
+                                    let nx = cur_x + step;
+                                    let nz = cur_z + step * 0.6;
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &move_step_frame(nx, y + 8.0, nz)));
+                                    counts[1] += 1;
+                                }
+                                2 => {
+                                    // 变跑酷变打村民/自然生物
+                                    let jump_y = y + (((tick / 3 + i as u64) % 2) as f64 * 0.9);
+                                    let nx = cur_x + (speed * 0.35) * (((tick + i as u64) % 3) as f64 - 1.0);
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &move_step_frame(nx, jump_y, cur_z)));
+                                    counts[7] += 1;
+                                    let target_id = if tick % 3 == 0 && !mobs.is_empty() {
+                                        // 优先攻击附近自然生物/村民
+                                        mobs[(i + tick as usize) % mobs.len()].1
+                                    } else {
+                                        world.player_entity_id(&uuids[(i + 1) % players])
+                                    };
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &attack_frame(target_id)));
+                                    counts[2] += 1;
+                                }
+                                3 => {
+                                    // 珍珠炮 / 超距离传送
+                                    if tick % 5 == 0 {
+                                        frames.extend(world.launch_projectile(
+                                            &uuid, OVERWORLD, "minecraft:ender_pearl",
+                                            cur_x, y + 1.6, cur_z,
+                                            (i % 360) as f32, -35.0));
+                                        counts[3] += 1;
+                                    }
+                                    if tick % 7 == 0 {
+                                        let far = (40 + (i % 12) * 8) as f64;
+                                        let nx = cur_x + far * (((tick / 7 + i as u64) % 2) as f64 * 2.0 - 1.0);
+                                        let nz = cur_z + far * 0.5;
+                                        frames.extend(world.handle_inbound_for(
+                                            &uuid, &move_step_frame(nx, y, nz)));
+                                        counts[4] += 1;
+                                    }
+                                }
+                                4 => {
+                                    // 地狱传送门不断跨维度
+                                    if tick % 4 == 0 {
+                                        let dim = dims[((tick / 4 + i as u64) % 3) as usize];
+                                        frames.extend(world.switch_dimension_for(&uuid, dim));
+                                        counts[5] += 1;
+                                    }
+                                    let nx = cur_x + speed * 0.5;
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &move_step_frame(nx, y, cur_z)));
+                                    counts[7] += 1;
+                                }
+                                _ => {
+                                    // 滞留型药水区域效果（等效范围效果）+ 随机移速漫步
+                                    if tick % 4 == 0 {
+                                        let effect = [1_u32, 3, 8, 9][(i + tick as usize) % 4];
+                                        frames.extend(world.apply_effect(&uuid, effect, 0, 200));
+                                        counts[6] += 1;
+                                    }
+                                    let jitter = (((tick * 3 + i as u64) % 5) as f64 - 2.0) * 0.3 * speed;
+                                    frames.extend(world.handle_inbound_for(
+                                        &uuid, &move_step_frame(cur_x + jitter, y, cur_z + jitter)));
+                                    counts[7] += 1;
+                                }
+                            }
+                            frames.extend(world.on_tick_for(&uuid, tick));
+                            (i, frames)
+                        }).collect::<Vec<_>>();
+                        (rows, counts)
+                    })
+                }).collect();
+                let mut rows = Vec::new();
+                let mut sum = [0_u64; 8];
+                for h in handles {
+                    let (r, c) = h.join().expect("chaos-play worker panicked");
+                    rows.extend(r);
+                    for k in 0..8 { sum[k] += c[k]; }
+                }
+                (rows, sum)
+            });
+            for k in 0..8 { totals[k] += tick_counts[k]; }
+            merged.sort_by_key(|(i, _)| *i);
+            for (_, frames) in merged { sink.record(&frames); }
+            let elapsed = tick_start.elapsed();
+            tick_samples.record(elapsed);
+            tick_durations.push((tick, elapsed.as_secs_f64() * 1000.0));
+        }
+        let mut slowest = tick_durations.clone();
+        slowest.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let slowest_ticks: Vec<Value> = slowest.into_iter().take(3)
+            .map(|(tick, ms)| json!({"tick": tick, "ms": ms})).collect();
+        let tail = drain_background(&world, &uuids);
+        sink.record(&tail.frames);
+        let sent_ok = uuids.iter().all(|uuid| {
+            let c = world.center_for(uuid);
+            world.sent_chunks_for(uuid) == surrounding(c.0, c.1, radius)
+        });
+        let actions_ok = totals[0] > 0 && totals[1] > 0 && totals[2] > 0
+            && totals[3] > 0 && totals[4] > 0 && totals[5] > 0 && totals[6] > 0;
+        let invariants_ok = actions_ok && !tail.timed_out;
+        let stats = tick_samples.summary();
+        let mspt = stats.p99_ms;
+        let counters = json!({
+            "players": players,
+            "ticks": ticks,
+            "workers": workers,
+            "view_radius": radius,
+            "frames": sink.frames,
+            "bytes": sink.bytes,
+            "level_chunks": sink.count(PACKET_LEVEL_CHUNK_WITH_LIGHT),
+            "block_updates": sink.count(PACKET_BLOCK_UPDATE),
+            "spawn_area_pvp": totals[0],
+            "elytra_dash": totals[1],
+            "parkour_mob_attack": totals[2],
+            "pearl_launches": totals[3],
+            "long_range_teleports": totals[4],
+            "dimension_switches": totals[5],
+            "lingering_effects": totals[6],
+            "random_moves": totals[7],
+            "natural_mobs_spawned": mob_count,
+            "generated": source.generated(),
+            "prewarmed_chunks": prewarmed,
+            "sent_chunks_ok": sent_ok,
+            "mspt_p99": mspt,
+            "tick_p50_ms": stats.p50_ms,
+            "tick_avg_ms": stats.avg_ms,
+            "tick_max_ms": stats.max_ms,
+            "slowest_ticks": slowest_ticks,
+            "top_frames": sink.top_frames(6),
+        });
+        reports.push(sample_report(
+            "chaos-play",
+            players,
+            ticks,
+            &tick_samples,
+            Some(10.0),
+            invariants_ok,
+            counters,
+            format!("mspt_p99={mspt:.3}ms p50={:.3}ms pvp={} elytra={} mob={} pearl={} dim={}",
+                stats.p50_ms, totals[0], totals[1], totals[2], totals[3], totals[5]),
+            meta_with(base_meta, json!({"players": players, "ticks": ticks, "view_radius": radius})),
+        ));
+        for uuid in &uuids { world.on_exit(uuid); }
+        external_bridge::uninstall();
+    }
+    Ok(reports)
+}
+
 pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
     let meta = base_meta(opt.seed, &opt.argv);
     let mut all = Vec::new();
@@ -1141,6 +1408,7 @@ pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
             "block-edit-persist" => block_edit_persist(opt, &meta)?,
             "play-tick" => play_tick(opt, &meta)?,
             "active-play" => active_play(opt, &meta)?,
+            "chaos-play" => chaos_play(opt, &meta)?,
             "entity-sync" => entity_sync(opt, &meta)?,
             "external-bridge" => external_bridge_bench(opt, &meta)?,
             other => {

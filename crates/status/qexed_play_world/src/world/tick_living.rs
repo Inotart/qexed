@@ -1059,4 +1059,41 @@ impl PlayWorld {
         frames
     }
 
+    /// 当前自然生物的只读快照 `(dimension, entity_id, x, y, z)`，供宿主/压测选择攻击目标。
+    pub fn natural_mob_snapshot(&self) -> Vec<(String, i32, f64, f64, f64)> {
+        self.natural_mobs
+            .snapshot_all()
+            .into_iter()
+            .map(|mob| (mob.dimension, mob.entity_id, mob.x, mob.y, mob.z))
+            .collect()
+    }
+
+    /// 按物品名发射投掷物（如 `minecraft:ender_pearl` / `minecraft:snowball`），
+    /// 命中后由 `tick_projectiles_for` 执行末影珍珠传送等原版效果。
+    pub fn launch_projectile(
+        &self,
+        owner: &Uuid,
+        dimension: &str,
+        item_name: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    ) -> ReplyFrames {
+        let Some(kind) = crate::projectiles::ProjectileKind::from_item(item_name) else {
+            return Vec::new();
+        };
+        let Some(dim) = crate::dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let id = self.projectiles.allocate_id();
+        let projectile = crate::projectiles::Projectile::launch(
+            id, *owner, &dim, kind, x, y, z, yaw, pitch,
+        );
+        let frames = projectile.spawn_frames();
+        self.projectiles.insert(projectile);
+        frames
+    }
+
 }
