@@ -23,6 +23,7 @@ public interface Player extends LivingEntity, CommandSender, OfflinePlayer {
     void sendTitle(String title, String subtitle);
     void sendActionBar(String message);
     void teleport(Location location);
+    default boolean isGliding() { return false; }
     Spigot spigot();
 
     /** Spigot compatibility facade subset. */

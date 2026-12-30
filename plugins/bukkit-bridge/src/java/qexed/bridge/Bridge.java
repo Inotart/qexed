@@ -27,6 +27,7 @@ import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.ServicesManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -99,6 +100,10 @@ public final class Bridge {
     public List<String> getFailedPlugins() { return Collections.unmodifiableList(failedPlugins); }
     public void addFailedPlugin(String reason) { failedPlugins.add(reason); }
     public Map<String, BridgeCommand> getCommands() { return Collections.unmodifiableMap(commands); }
+
+    public void unregisterCommandsOf(Plugin plugin) {
+        commands.values().removeIf(command -> command.getPlugin() == plugin);
+    }
 
     public void registerPlugin(JavaPlugin plugin) { plugins.put(plugin.getName(), plugin); }
 

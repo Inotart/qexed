@@ -76,7 +76,7 @@ public final class BridgeServer implements Server {
     }
 
     public void unregisterPlugin(Plugin plugin) {
-        bridge.getCommands().values().removeIf(command -> command.getPlugin() == plugin);
+        bridge.unregisterCommandsOf(plugin);
     }
 
     public void log(Level level, String message) { logger.log(level, message); }

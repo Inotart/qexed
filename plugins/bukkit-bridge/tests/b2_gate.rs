@@ -65,7 +65,7 @@ const B1_BASE_JARS: &[(&str, &str)] = &[
 ];
 
 /// B2 门禁最低成功加载数（T3-3 目标 >=15/22）。
-const MIN_VERIFIED: usize = 1; // 基线测量阶段（当前 1/22）；T3-3 目标 >=15/22
+const MIN_VERIFIED: usize = 15; // T3-3 B2 门禁目标 >=15/22
 
 fn report(message: &str) {
     let mut stderr = std::io::stderr().lock();

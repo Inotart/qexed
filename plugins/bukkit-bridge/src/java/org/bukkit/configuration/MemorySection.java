@@ -123,7 +123,34 @@ public class MemorySection implements ConfigurationSection {
         return defaultValue;
     }
 
-    @Override
+    public List<?> getList(String path, List<?> defaultValue) {
+        Object raw = get(path);
+        if (raw instanceof List<?> list) return list;
+        return defaultValue;
+    }
+
+    public List<String> getStringList(String path, List<String> defaultValue) {
+        List<?> list = getList(path);
+        if (list == null) return defaultValue;
+        List<String> result = new ArrayList<>();
+        for (Object item : list) result.add(String.valueOf(item));
+        return result;
+    }
+
+    public List<java.util.Map<?, ?>> getMapList(String path) {
+        List<?> list = getList(path);
+        if (list == null) return new ArrayList<>();
+        List<java.util.Map<?, ?>> result = new ArrayList<>();
+        for (Object item : list) {
+            if (item instanceof java.util.Map<?, ?> map) result.add(map);
+        }
+        return result;
+    }
+
+    public void addDefault(String path, Object value) {
+        if (get(path) == null) set(path, value);
+    }
+
     public List<String> getStringList(String path) {
         List<?> list = getList(path);
         if (list == null) return new ArrayList<>();
