@@ -1,7 +1,7 @@
 # T3-0/T3-1 Bukkit/Paper JVM 子进程桥 MVP：覆盖矩阵与不兼容清单
 
-> 状态：**T3-2 API 补齐，B1 ≥8/12 真实 jar 门禁已通过**（单 jar 隔离 VERIFIED=6、DEGRADED=3；12 jar 批量联合 VERIFIED=9/12）。
-> 仍未接入宿主 `qexed_server` / `qexed_play_world`，未加载 B2/B3 批次真实 Paper jar，**不声称解决完整 SI-1**；
+> 状态：**T3-2/T3-3 API 补齐，B1 ≥8/12 与 B2 ≥15/22 真实 jar 门禁均已通过**（B1：隔离 VERIFIED=6、DEGRADED=3、联合 9/12；B2：隔离 VERIFIED=13、DEGRADED=9、INCOMPATIBLE=0、联合 15/22）。
+> 宿主已由 `crates/plugin/qexed_bukkit_bridge` opt-in 进程插件接入 `qexed.play.events` 并完成真实 JVM `dispatch` 端到端回合；B3 批次与 5 服全量切换未完成，**不声称解决完整 SI-1**；
 > 明确不做同进程 JNI、不兼容 NMS（`net.minecraft.*` / `org.bukkit.craftbukkit.*`）。
 > 设计基线：`.opencode/docs/t2-t3-plugin-runtime-plan.md` §3/§4.1–4.2、SI-1、`qexed_plugin::process` v1、`qexed_plugin_api::bridge`。
 
@@ -72,7 +72,8 @@ cargo tree -p qexed_server
 - 12 jar 批量：联合 `VERIFIED=9/12`（`QexedZeroAuth`、`queue_bridge`、`sync` 在批量中成功启用，Describe + 最小 `PlayerJoin`/`Command` 事件批 `dispatch_ok=true`），高于 B1 门禁 ≥8/12。
 - 仍不兼容：`LuckPerms`（自定义 `luckperms-bukkit.jarinjar` 加载器与 bootstrap logger，需独立服务桥/等价实现）、`floodgate`（需 `net.minecraft.server.MinecraftServer` NMS 与 Guice 注入器，按 D1 明确拒绝 NMS）；真实 `qexed_play_world` 事件/动作双向接线已由 `qexed_bukkit_bridge` opt-in 进程插件提供（见其 README），B2/B3 仍待后续里程碑。
 
-### B2 ≥15/22 真实 jar 门禁基线（T3-3 前置）
+### B2 ≥15/22 真实 jar 门禁已通过（T3-3 API 补齐后）
 - `tests/b2_gate.rs` 只读复制 B2 22 个代表 jar 到临时目录；批量阶段与 B1 12 个基础 jar 同目录 stage，模拟 5 服真实部署与兄弟插件委派，**绝不写 5 服目录、绝不启停 5 服**。
-- 基线实测：`VERIFIED=0 DEGRADED=9 INCOMPATIBLE=13 COMBINED_VERIFIED=1/22`（仅 `navigation` 成功）；`MIN_VERIFIED=1` 仅作基线记录，T3-3 目标 ≥15/22 尚未开始补齐 API。
-- 高频缺口（按出现次数）：`com.qexed.database.api.DatabaseAPI`(13)、`com.qexed.pyrpc.api.EventCodec`(4)、`org.geysermc.cumulus.form.Form`(4)、`org.bukkit.inventory.Recipe`(4)、`PlayerToggleFlightEvent`/`EntitySpawnEvent`/`FoodLevelChangeEvent`/`PlayerItemConsumeEvent`、`net.kyori.adventure.text.event.HoverEventSource`/`TextReplacementConfig$Builder`/`format.TextColor`、`org.bukkit.entity.Projectile`、`org.bukkit.potion.PotionEffect`、`com.qexed.entitylevel.api.EntityLevelAPI`。
+- 实测演进：基线 `COMBINED_VERIFIED=1/22` → 补齐跨插件 API 与 Bukkit/Adventure/Geyser 子集后 `VERIFIED=13 DEGRADED=9 INCOMPATIBLE=0 COMBINED_VERIFIED=15/22 ≥ 15`（`MIN_VERIFIED=15`）。DEGRADED 9 个均仅因隔离环境缺 `pyrpc`/`database`/`QexedChat`/`QexedCore`/`task` 等硬依赖，批量阶段已按兄弟插件委派解析。
+- 补齐范围：跨插件 `com.qexed.{database.api, pyrpc.api, entitylevel.api}`；Bukkit `Chunk`/`World.getLoadedChunks`/`Recipe`/`ItemStack`/`ItemMeta`/`Projectile`/`Item`/`Inventory`/`PotionEffect`/`Enchantment`/`Vector`/`HandlerList.unregisterAll(Plugin)`/`MemorySection` 配置重载与 14 个事件；Adventure `HoverEventSource`/`TextReplacementConfig`/`LegacyComponentSerializer`；Geyser Cumulus `Form`/`ModalForm`；GsonBuilder；并修复 `BridgeServer.unregisterPlugin` 对不可变集合调用 `removeIf` 的桥自身缺陷。
+- 仍待：B3 批次（23 插件/47 jar）、真实 5 服全量切换与 SI-1 解除，以及客户端实机验证（SI-2）。
