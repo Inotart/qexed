@@ -18,4 +18,9 @@ public enum ChatColor {
         if (input == null) return null;
         return input.replaceAll("§[0-9a-fk-or]", "");
     }
+
+    public static String translateAlternateColorCodes(char altColorChar, String inputText) {
+        if (inputText == null) return null;
+        return inputText.replace(altColorChar, '§');
+    }
 }

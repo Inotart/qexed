@@ -96,4 +96,19 @@ public abstract class JavaPlugin implements Plugin, CommandExecutor, TabComplete
     public Messenger getMessenger() { return Bukkit.getMessenger(); }
     /** Paper-compatible descriptor: FileConfiguration (covariant override not used). */
     public FileConfiguration getConfig() { return config; }
+
+    /** Copy a bundled plugin resource into the data folder. */
+    public void saveResource(String resourcePath, boolean replace) {
+        if (resourcePath == null || resourcePath.isEmpty()) return;
+        java.io.File out = new java.io.File(dataFolder, resourcePath);
+        if (out.exists() && !replace) return;
+        try (java.io.InputStream in = getClass().getClassLoader().getResourceAsStream(resourcePath)) {
+            if (in == null) return;
+            java.io.File parent = out.getParentFile();
+            if (parent != null) parent.mkdirs();
+            java.nio.file.Files.copy(in, out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (java.io.IOException ex) {
+            getLogger().warning("saveResource failed: " + ex);
+        }
+    }
 }

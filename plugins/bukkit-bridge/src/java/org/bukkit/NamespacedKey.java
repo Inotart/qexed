@@ -26,6 +26,16 @@ public final class NamespacedKey {
         return new NamespacedKey("minecraft", key);
     }
 
+    public static NamespacedKey fromString(String string) {
+        if (string == null) return null;
+        int idx = string.indexOf(':');
+        if (idx <= 0 || idx >= string.length() - 1) return null;
+        String namespace = string.substring(0, idx).toLowerCase(java.util.Locale.ROOT);
+        String key = string.substring(idx + 1);
+        if (!namespace.matches("[a-z0-9_.-]+") || !key.matches("[a-z0-9_./-]+")) return null;
+        return new NamespacedKey(namespace, key);
+    }
+
     public String getNamespace() { return namespace; }
     public String getKey() { return key; }
 

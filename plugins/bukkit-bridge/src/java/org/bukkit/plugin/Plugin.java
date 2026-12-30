@@ -11,6 +11,7 @@ public interface Plugin {
     boolean isEnabled();
     Server getServer();
     String getName();
+    default org.bukkit.configuration.file.FileConfiguration getConfig() { return null; }
     void onLoad();
     void onEnable();
     void onDisable();

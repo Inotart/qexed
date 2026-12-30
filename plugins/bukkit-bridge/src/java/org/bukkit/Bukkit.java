@@ -44,6 +44,10 @@ public final class Bukkit {
         return server == null ? java.util.Collections.emptyList() : server.getWorlds();
     }
 
+    public static java.util.Collection<? extends org.bukkit.entity.Player> getOnlinePlayers() {
+        return server == null ? java.util.Collections.emptyList() : server.getOnlinePlayers();
+    }
+
     public static ServicesManager getServicesManager() {
         return server == null ? null : server.getServicesManager();
     }

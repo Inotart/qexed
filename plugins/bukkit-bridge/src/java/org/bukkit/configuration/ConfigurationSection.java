@@ -22,7 +22,11 @@ public interface ConfigurationSection {
     double getDouble(String path);
     double getDouble(String path, double defaultValue);
     List<String> getStringList(String path);
+    List<String> getStringList(String path, List<String> defaultValue);
     List<?> getList(String path);
+    List<?> getList(String path, List<?> defaultValue);
+    List<Map<?, ?>> getMapList(String path);
+    void addDefault(String path, Object value);
     ConfigurationSection getConfigurationSection(String path);
     boolean isConfigurationSection(String path);
     void set(String path, Object value);
