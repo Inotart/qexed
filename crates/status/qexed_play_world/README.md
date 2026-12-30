@@ -20,8 +20,9 @@
 原 16,136 行单文件 `world.rs` 按职责与方法边界拆为 20 个 impl 分片与 6 个测试文件；所有 `PlayWorld` 方法在原文件顺序下原样迁移，仅将私有方法提升为 `pub(super)` 以便兄弟分片调用，对外可见性不变。
 
 - 构造/调度/访问器：`core.rs`、`admin.rs`；玩家会话 `PlayerTable` 按 UUID 映射到与 `TICK_BUCKETS` 对齐的 16 路 striped 锁，跨玩家遍历按固定分片序 `fold_shards`/`lock_all`，避免死锁环
-- 区块缓存与流送：`chunks.rs`、`streaming.rs`、`session.rs`
-- 世界 tick：`tick_living.rs`、`tick_environment.rs`、`status_effects.rs`
+- 区块缓存与流送：`chunks.rs`、`streaming.rs`、`session.rs`；`prewarm_chunks_parallel` 支持并行预热缓存而不下发帧；移动卸载仅删客户端缓存帧，干净区块由周期性 `prune_dimension_chunks` 回收；`ChunkData` 的不可变 `biomes` 用 `Arc` 共享降低写时复制成本
+- 世界 tick：`tick_living.rs`、`tick_environment.rs`、`status_effects.rs`；活跃方块实体区块索引跳过无实体时的熔炉/酿造/漏斗全量扫描；随机刻与自然生成仅收集区块坐标不克隆 `Arc`；广播按 64 格 `PLAYER_TRACKING_CHUNKS` 兴趣裁剪
+- 方块高度图：`ChunkData::set_block` / `set_blocks` 只重算被编辑列的高度图（`recompute_heightmap_column`），避免每次编辑扫描 98,304 方块
 - 方块/交互：`blocks.rs`、`breaking.rs`、`movement.rs`、`interact.rs`
 - 菜单与合成：`crafting_flow.rs`、`menus_open.rs`、`menu_clicks_a.rs`、`menu_clicks_b.rs`
 - 战斗与插件桥：`combat.rs`、`external_actions.rs`、`external_meta.rs`、`external_commands.rs`
