@@ -187,7 +187,7 @@ impl PlayWorld {
         let Some(drops) = drops.filter(|drops| !drops.is_empty()) else {
             return;
         };
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return;
         };

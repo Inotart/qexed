@@ -72,7 +72,7 @@ impl PlayWorld {
         if (0..=4).contains(&slot) {
             return self.handle_inventory_crafting_click_for(uuid, slot, button, input);
         }
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -120,7 +120,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -168,7 +168,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -239,7 +239,7 @@ impl PlayWorld {
         }
         let size = entity.container_size();
         let mut items = entity.items(self.registry);
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -304,7 +304,7 @@ impl PlayWorld {
             return Vec::new();
         };
         let mut state = entity.furnace_state(self.registry);
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -441,7 +441,7 @@ impl PlayWorld {
             session.rename = Some(name);
             session.clone()
         };
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         let Some(player) = players.get(uuid) else {
             return Vec::new();
         };
@@ -475,7 +475,7 @@ impl PlayWorld {
             return Vec::new();
         }
         let dimension = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             let Some(session) = players.get(uuid) else {
                 return Vec::new();
             };
@@ -506,7 +506,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -645,7 +645,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -794,7 +794,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
         };

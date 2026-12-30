@@ -42,7 +42,7 @@ impl PlayWorld {
         let previous: ExternalPose;
         let mut death_event = None;
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -135,7 +135,7 @@ impl PlayWorld {
     /// 脚下方块位置变化时派发 `BlockStep`（对齐 v4 `stepped_plugin_block`）。
     pub(super) fn dispatch_block_step_for(&self, uuid: &Uuid, out: &mut ReplyFrames) {
         let (dimension, px, py, pz) = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             let Some(session) = players.get(uuid) else {
                 return;
             };
@@ -163,16 +163,16 @@ impl PlayWorld {
                 && next_key.as_ref() != Some(&(dim.clone(), x, y, z))
             {
                 // 离开压力板：若没有其他玩家站在同一坐标，则复位为未通电。
-                let occupied = {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                    players.iter().any(|(other, session)| {
-                        *other != *uuid
-                            && session.dimension == *dim
-                            && (session.position.0.floor() as i32,
-                                (session.position.1 - 0.0001).floor() as i32,
-                                session.position.2.floor() as i32) == (x, y, z)
-                    })
-                };
+                let occupied = self.players.fold_shards(false, |occupied, players| {
+                    occupied
+                        || players.iter().any(|(other, session)| {
+                            *other != *uuid
+                                && session.dimension == *dim
+                                && (session.position.0.floor() as i32,
+                                    (session.position.1 - 0.0001).floor() as i32,
+                                    session.position.2.floor() as i32) == (x, y, z)
+                        })
+                });
                 if !occupied
                     && let Some(state) = self.get_block_in(dim, x, y, z)
                     && let Some(name) = self.registry.block_state_name(state)
@@ -238,7 +238,7 @@ impl PlayWorld {
         let Some(pitch) = read_f32_be(payload, &mut idx) else {
             return Vec::new();
         };
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         if let Some(session) = players.get_mut(uuid) {
             if yaw.is_finite() {
                 session.yaw = yaw;

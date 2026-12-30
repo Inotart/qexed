@@ -234,7 +234,7 @@ message = "正在跳转"
 
     pub(super) fn make_survival_with_empty_inventory(world: &Arc<PlayWorld>, uuid: &Uuid) {
         let _ = world.set_game_mode_for(uuid, GameMode::Survival);
-        let mut players = world.players.lock().unwrap();
+        let mut players = world.players.lock_shard(uuid);
         let session = players.get_mut(uuid).unwrap();
         let size = session.inventory.pairs().len();
         for slot in 0..size {

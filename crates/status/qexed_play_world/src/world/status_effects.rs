@@ -5,7 +5,7 @@ use super::*;
 impl PlayWorld {
     /// 给玩家当前选中物品附加附魔；返回是否成功（物品不适用/附魔未知时返回 false）。
     pub fn enchant_selected(&self, uuid: &Uuid, raw: &str, level: i32) -> bool {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return false;
         };
@@ -42,7 +42,7 @@ impl PlayWorld {
         let mut out = ReplyFrames::new();
         if effect_id == 5 || effect_id == 6 {
             let delta = ((amplifier.max(0) + 1) * 4) as f32;
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -80,7 +80,7 @@ impl PlayWorld {
         }
         // 力量/虚弱影响玩家攻击伤害属性。
         if matches!(effect_id, 4 | 17) {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid) {
                 let strength = self
                     .effect_snapshot(uuid)
@@ -112,7 +112,7 @@ impl PlayWorld {
         if ids.is_empty() {
             return Vec::new();
         }
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         if let Some(session) = players.get_mut(uuid) {
             session.attack_damage = 1.0;
         }
@@ -149,7 +149,7 @@ impl PlayWorld {
             {
                 continue;
             }
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 continue;
             };
@@ -175,7 +175,7 @@ impl PlayWorld {
             }
         }
         if !periodic.is_empty() {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid) {
                 let (sync, _) = self.prepare_survival_sync(uuid, session);
                 out.extend(sync);

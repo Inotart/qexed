@@ -366,26 +366,34 @@ impl PlayWorld {
                 broadcast.push(tp);
             }
             let picker = if drop.age_ticks >= drops::PICKUP_DELAY_TICKS {
-                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                players
-                    .iter()
-                    .filter(|(_, session)| {
-                        session.dimension == drop.dimension && !session.survival.dead
+                self.players
+                    .fold_shards(None::<(f64, f64, Uuid)>, |best, players| {
+                        let candidate = players
+                            .iter()
+                            .filter(|(_, session)| {
+                                session.dimension == drop.dimension && !session.survival.dead
+                            })
+                            .map(|(id, session)| {
+                                let dx = session.position.0 - drop.x;
+                                let dz = session.position.2 - drop.z;
+                                (dx * dx + dz * dz, (session.position.1 - drop.y).abs(), *id)
+                            })
+                            .filter(|(d2, dy, _)| {
+                                *d2 <= drops::PICKUP_RADIUS.powi(2) && *dy <= 2.0
+                            })
+                            .min_by(|a, b| a.0.total_cmp(&b.0));
+                        match (best, candidate) {
+                            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                            (a, b) => a.or(b),
+                        }
                     })
-                    .map(|(id, session)| {
-                        let dx = session.position.0 - drop.x;
-                        let dz = session.position.2 - drop.z;
-                        (dx * dx + dz * dz, (session.position.1 - drop.y).abs(), *id)
-                    })
-                    .filter(|(d2, dy, _)| *d2 <= drops::PICKUP_RADIUS.powi(2) && *dy <= 2.0)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|(_, _, id)| id)
             } else {
                 None
             };
             if let Some(picker_uuid) = picker {
                 self.dropped_items.remove(&drop.dimension, drop.entity_id);
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(&picker_uuid);
                 if let Some(session) = players.get_mut(&picker_uuid) {
                     session.inventory.add_item(drop.stack.item, drop.stack.count);
                     let inv = Self::inventory_frames(&session.inventory);
@@ -446,20 +454,23 @@ impl PlayWorld {
                 if !pvp {
                     None
                 } else {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                    players
-                        .iter()
-                        .filter(|(id, s)| {
-                            **id != p.owner
-                                && s.dimension == p.dimension
-                                && !s.survival.dead
-                                && (s.position.0 - p.x).powi(2)
-                                    + (s.position.1 + 1.0 - p.y).powi(2)
-                                    + (s.position.2 - p.z).powi(2)
-                                    <= 2.25
+                    self.players.fold_shards(None, |found, players| {
+                        found.or_else(|| {
+                            players
+                                .iter()
+                                .filter(|(id, s)| {
+                                    **id != p.owner
+                                        && s.dimension == p.dimension
+                                        && !s.survival.dead
+                                        && (s.position.0 - p.x).powi(2)
+                                            + (s.position.1 + 1.0 - p.y).powi(2)
+                                            + (s.position.2 - p.z).powi(2)
+                                            <= 2.25
+                                })
+                                .map(|(id, _)| *id)
+                                .next()
                         })
-                        .map(|(id, _)| *id)
-                        .next()
+                    })
                 }
             };
             let impact = !alive || solid || hit_mob.is_some() || hit_player.is_some();
@@ -476,7 +487,7 @@ impl PlayWorld {
                     let ground_y = self.spawn_y_in(&p.dimension, tx, tz);
                     let safe_y = if ty <= ground_y { ground_y } else { ty + 1 };
                     self.teleport_for(&p.owner, tx as f64 + 0.5, safe_y as f64, tz as f64 + 0.5);
-                    let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut players = self.players.lock_shard(&p.owner);
                     if let Some(session) = players.get_mut(&p.owner) {
                         session.survival.damage(5.0);
                     }
@@ -501,7 +512,7 @@ impl PlayWorld {
                             ) {
                                 {
                                     let mut players =
-                                        self.players.lock().unwrap_or_else(|e| e.into_inner());
+                                        self.players.lock_shard(&p.owner);
                                     if let Some(session) = players.get_mut(&p.owner) {
                                         session.inventory.add_item(drop.item, drop.count);
                                         let inv = Self::inventory_frames(&session.inventory);
@@ -544,7 +555,7 @@ impl PlayWorld {
         }
         for (uuid, damage) in player_hits {
             let (sync, death) = {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(&uuid);
                 let Some(session) = players.get_mut(&uuid) else {
                     continue;
                 };
@@ -690,7 +701,7 @@ impl PlayWorld {
                         spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
                     {
                         self.spawn_xp_orb_for(actor, &dim, mob.x, mob.y, mob.z, xp, &mut frames);
-                        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut players = self.players.lock_shard(actor);
                         if let Some(session) = players.get_mut(actor) {
                             session.inventory.add_item(drop.item, drop.count);
                         }
@@ -705,24 +716,26 @@ impl PlayWorld {
                     broadcast.push(hp);
                 }
             }
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, session) in players.iter() {
-                if session.dimension != dim || session.survival.dead {
-                    continue;
+            player_damage = self.players.fold_shards(player_damage, |mut out, players| {
+                for (id, session) in players.iter() {
+                    if session.dimension != dim || session.survival.dead {
+                        continue;
+                    }
+                    let dist = ((session.position.0 - x as f64).powi(2)
+                        + (session.position.1 - y as f64).powi(2)
+                        + (session.position.2 - z as f64).powi(2))
+                    .sqrt();
+                    let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
+                    if dmg > 0.0 {
+                        out.push((*id, dmg));
+                    }
                 }
-                let dist = ((session.position.0 - x as f64).powi(2)
-                    + (session.position.1 - y as f64).powi(2)
-                    + (session.position.2 - z as f64).powi(2))
-                .sqrt();
-                let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
-                if dmg > 0.0 {
-                    player_damage.push((*id, dmg));
-                }
-            }
+                out
+            });
         }
         for (uuid, damage) in player_damage {
             let (sync, death) = {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(&uuid);
                 let Some(session) = players.get_mut(&uuid) else {
                     continue;
                 };
@@ -788,24 +801,32 @@ impl PlayWorld {
                 broadcast.push(tp);
             }
             let owner = if orb.age_ticks >= orbs::PICKUP_DELAY_TICKS {
-                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                players
-                    .iter()
-                    .filter(|(_, s)| s.dimension == orb.dimension && !s.survival.dead)
-                    .map(|(id, s)| {
-                        let dx = s.position.0 - orb.x;
-                        let dz = s.position.2 - orb.z;
-                        (dx * dx + dz * dz, (s.position.1 - orb.y).abs(), *id)
+                self.players
+                    .fold_shards(None::<(f64, f64, Uuid)>, |best, players| {
+                        let candidate = players
+                            .iter()
+                            .filter(|(_, s)| s.dimension == orb.dimension && !s.survival.dead)
+                            .map(|(id, s)| {
+                                let dx = s.position.0 - orb.x;
+                                let dz = s.position.2 - orb.z;
+                                (dx * dx + dz * dz, (s.position.1 - orb.y).abs(), *id)
+                            })
+                            .filter(|(d2, dy, _)| {
+                                *d2 <= orbs::PICKUP_RADIUS.powi(2) && *dy <= 2.0
+                            })
+                            .min_by(|a, b| a.0.total_cmp(&b.0));
+                        match (best, candidate) {
+                            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                            (a, b) => a.or(b),
+                        }
                     })
-                    .filter(|(d2, dy, _)| *d2 <= orbs::PICKUP_RADIUS.powi(2) && *dy <= 2.0)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|(_, _, id)| id)
             } else {
                 None
             };
             if let Some(picker) = owner {
                 self.xp_orbs.remove(&orb.dimension, orb.entity_id);
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(&picker);
                 if let Some(session) = players.get_mut(&picker) {
                     let total = xp_total_for_level_progress(session.xp_level, session.xp_progress)
                         + orb.amount;
@@ -830,13 +851,17 @@ impl PlayWorld {
             } else {
                 // 3 格内吸附靠近玩家。
                 {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((dx, dz)) = players
-                        .values()
-                        .filter(|s| s.dimension == orb.dimension && !s.survival.dead)
-                        .map(|s| (s.position.0 - orb.x, s.position.2 - orb.z))
-                        .find(|(dx, dz)| dx * dx + dz * dz <= orbs::ATTRACT_RADIUS.powi(2))
-                    {
+                    if let Some((dx, dz)) = self.players.fold_shards(None, |found, players| {
+                        found.or_else(|| {
+                            players
+                                .values()
+                                .filter(|s| s.dimension == orb.dimension && !s.survival.dead)
+                                .map(|s| (s.position.0 - orb.x, s.position.2 - orb.z))
+                                .find(|(dx, dz)| {
+                                    dx * dx + dz * dz <= orbs::ATTRACT_RADIUS.powi(2)
+                                })
+                        })
+                    }) {
                         let dist = dx.hypot(dz).max(0.001);
                         orb.x += dx * 0.08 / dist;
                         orb.z += dz * 0.08 / dist;
@@ -906,19 +931,25 @@ impl PlayWorld {
                     }
                 }
                 let target = if mob.hostile {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                    players
-                        .iter()
-                        .filter(|(_, session)| {
-                            session.dimension == mob.dimension && !session.survival.dead
+                    self.players
+                        .fold_shards(None::<(f64, (f64, f64, f64))>, |best, players| {
+                            let candidate = players
+                                .iter()
+                                .filter(|(_, session)| {
+                                    session.dimension == mob.dimension && !session.survival.dead
+                                })
+                                .map(|(_, session)| {
+                                    let dx = session.position.0 - mob.x;
+                                    let dz = session.position.2 - mob.z;
+                                    (dx * dx + dz * dz, session.position)
+                                })
+                                .filter(|(d2, _)| *d2 <= 24.0 * 24.0)
+                                .min_by(|a, b| a.0.total_cmp(&b.0));
+                            match (best, candidate) {
+                                (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                                (a, b) => a.or(b),
+                            }
                         })
-                        .map(|(_, session)| {
-                            let dx = session.position.0 - mob.x;
-                            let dz = session.position.2 - mob.z;
-                            (dx * dx + dz * dz, session.position)
-                        })
-                        .filter(|(d2, _)| *d2 <= 24.0 * 24.0)
-                        .min_by(|a, b| a.0.total_cmp(&b.0))
                         .map(|(_, pos)| pos)
                 } else {
                     None
@@ -926,17 +957,25 @@ impl PlayWorld {
                 let (nx, nz, yaw, attack) = spawning::ai_step(&mob, tick, self.seed, target);
                 if attack
                     && let Some((uuid, ..)) = {
-                        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                        players
-                            .iter()
-                            .filter(|(_, s)| s.dimension == mob.dimension && !s.survival.dead)
-                            .map(|(id, s)| {
-                                let dx = s.position.0 - mob.x;
-                                let dz = s.position.2 - mob.z;
-                                (dx * dx + dz * dz, *id)
+                        self.players
+                            .fold_shards(None::<(f64, Uuid)>, |best, players| {
+                                let candidate = players
+                                    .iter()
+                                    .filter(|(_, s)| {
+                                        s.dimension == mob.dimension && !s.survival.dead
+                                    })
+                                    .map(|(id, s)| {
+                                        let dx = s.position.0 - mob.x;
+                                        let dz = s.position.2 - mob.z;
+                                        (dx * dx + dz * dz, *id)
+                                    })
+                                    .filter(|(d2, _)| *d2 <= 2.0 * 2.0)
+                                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                                match (best, candidate) {
+                                    (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                                    (a, b) => a.or(b),
+                                }
                             })
-                            .filter(|(d2, _)| *d2 <= 2.0 * 2.0)
-                            .min_by(|a, b| a.0.total_cmp(&b.0))
                             .map(|(_, id)| (id, (), ()))
                     } {
                         player_damage.push((uuid, spawning::mob_attack_damage(mob.entity_type)));
@@ -998,7 +1037,7 @@ impl PlayWorld {
         }
         for (uuid, damage) in player_damage {
             let (sync, death) = {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(&uuid);
                 let Some(session) = players.get_mut(&uuid) else {
                     continue;
                 };

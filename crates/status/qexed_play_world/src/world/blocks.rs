@@ -146,13 +146,14 @@ impl PlayWorld {
             return Vec::new();
         }
         let hooks = self.gameplay_hooks();
-        let viewer = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players
-                .iter()
-                .next()
-                .map(|(uuid, session)| (*uuid, session.dimension.clone(), session.sent.clone()))
-        };
+        let viewer = self.players.fold_shards(None, |found, players| {
+            found.or_else(|| {
+                players
+                    .iter()
+                    .next()
+                    .map(|(uuid, session)| (*uuid, session.dimension.clone(), session.sent.clone()))
+            })
+        });
         let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
         let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
         for (dimension, cx, cz, chunk_arc) in self.all_chunk_entries() {
@@ -267,13 +268,14 @@ impl PlayWorld {
         if buckets.is_empty() {
             return Vec::new();
         }
-        let viewer = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players
-                .iter()
-                .next()
-                .map(|(uuid, session)| (*uuid, session.dimension.clone(), session.sent.clone()))
-        };
+        let viewer = self.players.fold_shards(None, |found, players| {
+            found.or_else(|| {
+                players
+                    .iter()
+                    .next()
+                    .map(|(uuid, session)| (*uuid, session.dimension.clone(), session.sent.clone()))
+            })
+        });
         let mut changed_entities: Vec<(String, (i32, i32), BlockEntity)> = Vec::new();
         let mut dirty_chunks: Vec<(String, i32, i32)> = Vec::new();
         for (dimension, cx, cz, chunk_arc) in self.all_chunk_entries() {

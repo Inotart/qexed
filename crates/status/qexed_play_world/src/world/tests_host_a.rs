@@ -430,7 +430,7 @@ use super::tests_common::*;
         let sword = registry.item_id("minecraft:diamond_sword").unwrap();
         let lapis = registry.item_id("minecraft:lapis_lazuli").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.xp_level = 10;
@@ -444,9 +444,7 @@ use super::tests_common::*;
         assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
         world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
         world
-            .players
-            .lock()
-            .unwrap()
+            .players.lock_shard(&alice)
             .get_mut(&alice)
             .unwrap()
             .inventory
@@ -514,27 +512,21 @@ use super::tests_common::*;
         let mut water = ItemStack::new(potion_item, 1);
         water.potion = Some("water".to_string());
         world
-            .players
-            .lock()
-            .unwrap()
+            .players.lock_shard(&alice)
             .get_mut(&alice)
             .unwrap()
             .inventory
             .cursor = water;
         world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 0, 0));
         world
-            .players
-            .lock()
-            .unwrap()
+            .players.lock_shard(&alice)
             .get_mut(&alice)
             .unwrap()
             .inventory
             .cursor = ItemStack::new(nether_wart, 1);
         world.handle_inbound_for(&alice, &container_click(BREWING_WINDOW_ID, 3, 0));
         world
-            .players
-            .lock()
-            .unwrap()
+            .players.lock_shard(&alice)
             .get_mut(&alice)
             .unwrap()
             .inventory
@@ -561,7 +553,7 @@ use super::tests_common::*;
         assert!(after.ingredient.is_empty());
 
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.food = crate::player::MAX_FOOD;
@@ -630,7 +622,7 @@ use super::tests_common::*;
         assert_eq!(world.world_border_snapshot().warning_time, 12);
 
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.health = 20.0;
@@ -658,7 +650,7 @@ use super::tests_common::*;
         let sword = registry.item_id("minecraft:diamond_sword").unwrap();
         let ingot = registry.item_id("minecraft:netherite_ingot").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.inventory = Inventory::empty();
             session.inventory.cursor = ItemStack::new(template, 1);
@@ -675,9 +667,7 @@ use super::tests_common::*;
         });
         {
             world
-                .players
-                .lock()
-                .unwrap()
+                .players.lock_shard(&alice)
                 .get_mut(&alice)
                 .unwrap()
                 .inventory
@@ -686,9 +676,7 @@ use super::tests_common::*;
         world.handle_inbound_for(&alice, &container_click(SMITHING_WINDOW_ID, 1, 0));
         {
             world
-                .players
-                .lock()
-                .unwrap()
+                .players.lock_shard(&alice)
                 .get_mut(&alice)
                 .unwrap()
                 .inventory
@@ -740,7 +728,7 @@ use super::tests_common::*;
             },
         ];
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory = Inventory::empty();
@@ -782,7 +770,7 @@ use super::tests_common::*;
         let bob_id = world.player_entity_id(&bob);
         let sword = Registry::get().item_id("minecraft:diamond_sword").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory = Inventory::empty();
@@ -793,9 +781,14 @@ use super::tests_common::*;
             });
             session.inventory.slots[0] = stack;
             session.inventory.selected = 0;
-            players.get_mut(&bob).unwrap().game_mode = GameMode::Survival;
-            let _ = world.set_operator_for(Some(op), "Operator", true);
         }
+        world
+            .players
+            .lock_shard(&bob)
+            .get_mut(&bob)
+            .unwrap()
+            .game_mode = GameMode::Survival;
+        let _ = world.set_operator_for(Some(op), "Operator", true);
         let mut attack = Vec::new();
         write_varint(&mut attack, bob_id);
         let hit = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_ATTACK, &attack));
@@ -831,7 +824,7 @@ use super::tests_common::*;
         let alice = Uuid::from_u128(636);
         world.spawn_frames_for(&alice, "Alice");
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
         }
@@ -862,7 +855,7 @@ use super::tests_common::*;
         assert!(world.block_entity(OVERWORLD, 8, 64, 8).is_some());
         let ingot = registry.item_id("minecraft:iron_ingot").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory = Inventory::empty();
@@ -916,7 +909,7 @@ use super::tests_common::*;
         let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
         let coal = registry.item_id("minecraft:coal").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.inventory = Inventory::empty();
             session.inventory.slots[9] = ItemStack::new(diamond, 5);
@@ -984,7 +977,7 @@ use super::tests_common::*;
         world.set_block_in(OVERWORLD, 8, 64, 8, ender_state);
         let diamond = registry.item_id("minecraft:diamond").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.inventory = Inventory::empty();
             session.inventory.cursor = ItemStack::new(diamond, 5);
@@ -1064,7 +1057,7 @@ use super::tests_common::*;
         assert_eq!(restored.spawn_point, snapshot.spawn_point);
 
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.health = 0.0;
             session.survival.dead = true;

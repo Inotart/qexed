@@ -90,7 +90,7 @@ impl PlayWorld {
             registry,
             view_radius: view_radius.clamp(0, 3),
             save_dir,
-            players: Mutex::new(HashMap::new()),
+            players: PlayerTable::new(),
             chunks: (0..region::CHUNK_SHARDS)
             .map(|_| Mutex::new(HashMap::new()))
             .collect(),
@@ -222,14 +222,10 @@ impl PlayWorld {
                     Some(payload) => {
                         // 在释放 work 锁前把 ready 入队，避免 drain 观察到
                         // pending==0 而 ready 尚未写入的竞态。
-                        let online: Vec<Uuid> = {
-                            let players =
-                                world.players.lock().unwrap_or_else(|e| e.into_inner());
-                            final_waiters
-                                .into_iter()
-                                .filter(|uuid| players.contains_key(uuid))
-                                .collect()
-                        };
+                        let online: Vec<Uuid> = final_waiters
+                            .into_iter()
+                            .filter(|id| world.players.lock_shard(id).contains_key(id))
+                            .collect();
                         if !online.is_empty() {
                             let mut payload = Some(payload);
                             let mut ready =
@@ -276,17 +272,14 @@ impl PlayWorld {
         coord: (i32, i32),
         waiters: &HashSet<Uuid>,
     ) -> Option<Vec<u8>> {
-        let needed = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            waiters.iter().any(|uuid| {
-                players.get(uuid).is_some_and(|session| {
-                    session.dimension == dimension
-                        && !session.sent.contains(&coord)
-                        && (session.center.0 - coord.0).abs() <= self.view_radius
-                        && (session.center.1 - coord.1).abs() <= self.view_radius
-                })
+        let needed = waiters.iter().any(|id| {
+            self.players.lock_shard(id).get(id).is_some_and(|session| {
+                session.dimension == dimension
+                    && !session.sent.contains(&coord)
+                    && (session.center.0 - coord.0).abs() <= self.view_radius
+                    && (session.center.1 - coord.1).abs() <= self.view_radius
             })
-        };
+        });
         if !needed {
             return None;
         }

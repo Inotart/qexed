@@ -11,7 +11,7 @@ impl PlayWorld {
     /// 取出指定玩家后台已生成的区块并批量下发；过滤已离开视距/已切换维度的区块。
     pub fn poll_ready_for(&self, uuid: &Uuid) -> ReplyFrames {
         let (center, dimension) = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             match players.get(uuid) {
                 Some(session) => (session.center, session.dimension.clone()),
                 None => return Vec::new(),
@@ -31,7 +31,7 @@ impl PlayWorld {
         let mut mine_payload_coords = Vec::new();
         let mut missing = Vec::new();
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -75,8 +75,8 @@ impl PlayWorld {
     }
 
     pub fn update_center_for(&self, uuid: &Uuid, cx: i32, cz: i32) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-        let async_stream = players.len() > 32;
+        let async_stream = self.players.fold_shards(0, |n, map| n + map.len()) > 32;
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -200,19 +200,16 @@ impl PlayWorld {
         let Some(text) = read_string(payload, &mut idx) else {
             return Vec::new();
         };
-        let players: Vec<String> = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players
-                .values()
-                .map(|session| {
-                    if session.username.is_empty() {
-                        "Player".to_string()
-                    } else {
-                        session.username.clone()
-                    }
-                })
-                .collect()
-        };
+        let players: Vec<String> = self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(players.values().map(|session| {
+                if session.username.is_empty() {
+                    "Player".to_string()
+                } else {
+                    session.username.clone()
+                }
+            }));
+            out
+        });
         let (start, length, matches) = commands::suggestions_for(&text, &players);
         vec![(
             PACKET_COMMAND_SUGGESTIONS,
@@ -289,7 +286,7 @@ impl PlayWorld {
         let mut death_event: Option<ExternalEvent> = None;
         let block_dimension: Option<String>;
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return frames;
             };
@@ -402,7 +399,7 @@ impl PlayWorld {
     pub fn on_exit(&self, uuid: &Uuid) {
         let v4_leave = self.external_player(uuid);
         let session = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             players.remove(uuid)
         };
         if let (Some(save), Some(session)) = (&self.save_dir, &session) {
@@ -475,17 +472,17 @@ impl PlayWorld {
         if frames.is_empty() {
             return;
         }
-        let targets: Vec<Uuid> = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players
-                .iter()
-                .filter(|(u, session)| {
-                    *u != actor
-                        && dimension.is_none_or(|dim| session.dimension == dim)
-                })
-                .map(|(u, _)| *u)
-                .collect()
-        };
+        let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(
+                players
+                    .iter()
+                    .filter(|(u, session)| {
+                        *u != actor && dimension.is_none_or(|dim| session.dimension == dim)
+                    })
+                    .map(|(u, _)| *u),
+            );
+            out
+        });
         if targets.is_empty() {
             return;
         }
@@ -508,12 +505,14 @@ impl PlayWorld {
             return;
         }
         let (actor_in_dim, targets) = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            let actor_in_dim = players
-                .get(actor)
-                .is_some_and(|session| session.dimension == dimension);
-            let targets: Vec<Uuid> = players
+            let shards = self.players.lock_all();
+            let actor_in_dim = shards
                 .iter()
+                .find_map(|map| map.get(actor))
+                .is_some_and(|session| session.dimension == dimension);
+            let targets: Vec<Uuid> = shards
+                .iter()
+                .flat_map(|map| map.iter())
                 .filter(|(u, session)| **u != *actor && session.dimension == dimension)
                 .map(|(u, _)| *u)
                 .collect();
@@ -549,9 +548,7 @@ impl PlayWorld {
             return;
         }
         let online = self
-            .players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .players.lock_shard(target)
             .contains_key(target);
         if online
             && let Ok(mut map) = self.broadcasts.lock() {
@@ -578,10 +575,10 @@ impl PlayWorld {
             self.deliver_to_player(actor, &target, &frames, out);
             return;
         }
-        let targets: Vec<Uuid> = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players.keys().copied().collect()
-        };
+        let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(players.keys().copied());
+            out
+        });
         if targets.contains(actor) {
             out.extend(frames.iter().cloned());
         }

@@ -17,7 +17,7 @@ use super::tests_common::*;
         let milk = registry.item_id("minecraft:milk_bucket").unwrap();
         let bucket = registry.item_id("minecraft:bucket").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory = Inventory::empty();
@@ -40,7 +40,7 @@ use super::tests_common::*;
         assert!(world.session_snapshot(&alice).unwrap().inventory.slots[0].is_empty());
 
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.food = crate::player::MAX_FOOD;
             session.inventory.slots[0] = ItemStack::new(milk, 1);
@@ -66,7 +66,7 @@ use super::tests_common::*;
         let registry = Registry::get();
         let apple = registry.item_id("minecraft:apple").expect("apple item");
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.food = 10;
@@ -101,7 +101,7 @@ use super::tests_common::*;
 
         // 饥饿值已满时不消耗食物。
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.food = crate::player::MAX_FOOD;
             let slot = session.inventory.selected_index();
@@ -118,7 +118,7 @@ use super::tests_common::*;
         // 非食物不触发消耗。
         let stone = registry.item_id("minecraft:stone").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.food = 10;
             let slot = session.inventory.selected_index();
@@ -520,7 +520,7 @@ use super::tests_common::*;
         world.spawn_frames_for(&bob, "Bob");
         let sword = world.registry.item_id("minecraft:diamond_sword").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             let slot = session.inventory.selected_index();
             session.inventory.set(slot, ItemStack::new(sword, 3));

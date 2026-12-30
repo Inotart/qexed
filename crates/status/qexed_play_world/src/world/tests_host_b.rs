@@ -45,7 +45,7 @@ use super::tests_common::*;
         world.set_block_in(OVERWORLD, 8, 64, 8, wheat);
         let bone_meal = registry.item_id("minecraft:bone_meal").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory = Inventory::empty();
@@ -130,7 +130,7 @@ use super::tests_common::*;
             level: 1,
         });
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.xp_level = 10;
@@ -146,9 +146,7 @@ use super::tests_common::*;
 
         world.handle_inbound_for(&alice, &container_click(ANVIL_WINDOW_ID, 0, 0));
         world
-            .players
-            .lock()
-            .unwrap()
+            .players.lock_shard(&alice)
             .get_mut(&alice)
             .unwrap()
             .inventory
@@ -187,7 +185,7 @@ use super::tests_common::*;
         let registry = Registry::get();
         let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
         }
@@ -682,7 +680,7 @@ use super::tests_common::*;
         // fallDamage=false 时落地不掉血；开启后正常计算摔落伤害。
         world.execute_command_for(&op, "gamerule fallDamage false");
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.health = 20.0;
@@ -701,7 +699,7 @@ use super::tests_common::*;
 
         // naturalRegeneration=false 不回血；开启后 80 tick 回复 1 点。
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.health = 10.0;
             session.survival.food = 20;
@@ -738,7 +736,7 @@ use super::tests_common::*;
         // keepInventory=false 死亡清空背包；true 时保留。
         let apple = world.registry.item_id("minecraft:apple").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.health = 20.0;
             session.survival.dead = false;
@@ -757,7 +755,7 @@ use super::tests_common::*;
                 .all(ItemStack::is_empty)
         );
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&bob);
             let session = players.get_mut(&bob).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.health = 20.0;
@@ -787,7 +785,7 @@ use super::tests_common::*;
         assert!(world.set_operator_for(Some(alice), "Alice", true));
         let sword = world.registry().item_id("minecraft:diamond_sword").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             let slot = session.inventory.selected_index();
             session.inventory.set(slot, ItemStack::new(sword, 1));
@@ -834,7 +832,7 @@ use super::tests_common::*;
         assert!(world.set_operator_for(Some(op), "Operator", true));
         assert!(world.set_operator_for(Some(alice), "Alice", true));
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.health = 10.0;
@@ -911,7 +909,7 @@ use super::tests_common::*;
         world.spawn_frames_for(&op, "Operator");
         assert!(world.set_operator_for(Some(op), "Operator", true));
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.survival.health = 20.0;
@@ -924,7 +922,7 @@ use super::tests_common::*;
         world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
         world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.survival.food = 0;
             session.survival.saturation = 0.0;
@@ -943,7 +941,7 @@ use super::tests_common::*;
         // 困难模式：摔落伤害按 1.5 倍缩放（至少 1 点）。
         world.execute_command_for(&op, "difficulty hard");
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             players.get_mut(&alice).unwrap().survival.health = 20.0;
         }
         world.handle_inbound_for(&alice, &move_player(8.5, 80.0, 8.5, false));
@@ -963,7 +961,7 @@ use super::tests_common::*;
             .expect("diamond pickaxe");
         let dirt_state = registry.block_state_id("minecraft:dirt").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             let slot = session.inventory.selected_index();
@@ -973,7 +971,7 @@ use super::tests_common::*;
         world.set_block_in(OVERWORLD, 8, 64, 8, dirt_state);
         let mut frames = Vec::new();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             let _ = world.apply_break(&alice, session, 8, 64, 8, dirt_state, &mut frames);
             assert_eq!(
@@ -993,7 +991,7 @@ use super::tests_common::*;
         // 达到耐久上限后工具损坏并从槽位移除。
         world.set_block_in(OVERWORLD, 8, 64, 8, dirt_state);
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             let slot = session.inventory.selected_index();
             let mut stack = session.inventory.get(slot);
@@ -1006,7 +1004,7 @@ use super::tests_common::*;
 
         // 攻击实体同样消耗主手工具耐久。
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             let slot = session.inventory.selected_index();
             session.inventory.set(slot, ItemStack::new(pickaxe, 1));

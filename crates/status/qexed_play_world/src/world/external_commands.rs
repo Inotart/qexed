@@ -83,19 +83,16 @@ impl PlayWorld {
                 }
             }
             Command::List => {
-                let names: Vec<String> = {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                    players
-                        .values()
-                        .map(|session| {
-                            if session.username.is_empty() {
-                                "Player".to_string()
-                            } else {
-                                session.username.clone()
-                            }
-                        })
-                        .collect()
-                };
+                let names: Vec<String> = self.players.fold_shards(Vec::new(), |mut out, players| {
+                    out.extend(players.values().map(|session| {
+                        if session.username.is_empty() {
+                            "Player".to_string()
+                        } else {
+                            session.username.clone()
+                        }
+                    }));
+                    out
+                });
                 Self::system_msg(
                     &mut out,
                     &format!("在线玩家 ({}): {}", names.len(), names.join(", ")),
@@ -181,7 +178,7 @@ impl PlayWorld {
                 }
                 None => {
                     let current = {
-                        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        let players = self.players.lock_shard(uuid);
                         players.get(uuid).map(|s| s.game_mode.name())
                     };
                     Self::system_msg(
@@ -208,7 +205,7 @@ impl PlayWorld {
                 match self.registry.item_id(&name) {
                     Some(item_id) => {
                         let mut players =
-                            self.players.lock().unwrap_or_else(|e| e.into_inner());
+                            self.players.lock_shard(uuid);
                         if let Some(session) = players.get_mut(uuid) {
                             let leftover = session.inventory.add_item(item_id, count);
                             let added = count - leftover;
@@ -250,7 +247,7 @@ impl PlayWorld {
             Command::Kill => {
                 let mut death_event = None;
                 {
-                    let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut players = self.players.lock_shard(uuid);
                     if let Some(session) = players.get_mut(uuid) {
                         if !session.survival.dead {
                             session.survival.damage(MAX_HEALTH);
@@ -263,7 +260,7 @@ impl PlayWorld {
                 self.apply_death_event(uuid, death_event, &mut out);
             }
             Command::Clear => {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(session) = players.get_mut(uuid) {
                     session.inventory.clear();
                     out.extend(Self::inventory_frames(&session.inventory));
@@ -272,7 +269,7 @@ impl PlayWorld {
                 }
             }
             Command::XpAdd(amount) => {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(session) = players.get_mut(uuid) {
                     let total = (session.xp_total + amount).max(0);
                     let (progress, level, total) = xp_state_for_total(total);
@@ -292,7 +289,7 @@ impl PlayWorld {
                 }
             }
             Command::XpSet(level) => {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(session) = players.get_mut(uuid) {
                     let target = level.clamp(0, 1000);
                     let mut total = 0i32;
@@ -314,7 +311,7 @@ impl PlayWorld {
             }
             Command::XpQuery => {
                 let (level, total, progress) = {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let players = self.players.lock_shard(uuid);
                     players
                         .get(uuid)
                         .map(|s| (s.xp_level, s.xp_total, s.xp_progress))
@@ -618,7 +615,7 @@ impl PlayWorld {
                 };
                 if self.enchant_selected(&target_uuid, &name, level) {
                     let frames = {
-                        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                        let players = self.players.lock_shard(&target_uuid);
                         players
                             .get(&target_uuid)
                             .map(|session| Self::inventory_frames(&session.inventory))
@@ -643,7 +640,7 @@ impl PlayWorld {
                 self.apply_world_border_action(uuid, action, &mut out);
             }
             Command::SpawnPoint { position } => {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 let Some(session) = players.get_mut(uuid) else {
                     return out;
                 };
@@ -678,7 +675,7 @@ impl PlayWorld {
                     return out;
                 };
                 let (x, y, z) = position.unwrap_or_else(|| {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let players = self.players.lock_shard(uuid);
                     players
                         .get(uuid)
                         .map(|s| {
@@ -728,7 +725,7 @@ impl PlayWorld {
 
     pub(super) fn teleport_for(&self, uuid: &Uuid, x: f64, y: f64, z: f64) -> ReplyFrames {
         let (yaw, pitch, cx, cz) = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };

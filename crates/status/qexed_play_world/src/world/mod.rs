@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -131,6 +131,53 @@ fn region_tick_bucket(dimension: &str, cx: i32, cz: i32) -> usize {
 
 /// 稳定槽位分配：为在线玩家分配 `0..TICK_BUCKETS` 槽位，
 /// 使任意在线规模下全部区域桶都被覆盖且尽量互不重叠。
+/// Folia 式玩家会话分片表：按 UUID 映射到与区域 tick 桶一致的 16 路 striped 锁，
+/// 使不同连接线程的会话读写互不阻塞；跨玩家遍历按固定分片序加锁，避免死锁环。
+pub(super) struct PlayerTable {
+    shards: Vec<Mutex<HashMap<Uuid, PlayerSession>>>,
+}
+
+impl PlayerTable {
+    pub(super) fn new() -> Self {
+        Self {
+            shards: (0..TICK_BUCKETS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn shard(&self, uuid: &Uuid) -> &Mutex<HashMap<Uuid, PlayerSession>> {
+        &self.shards[uuid_tick_bucket(uuid)]
+    }
+
+    #[inline]
+    pub(super) fn lock_shard(&self, uuid: &Uuid) -> MutexGuard<'_, HashMap<Uuid, PlayerSession>> {
+        self.shard(uuid).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 按固定分片序归约全部在线玩家（只读），用于跨玩家查找/聚合。
+    pub(super) fn fold_shards<R>(
+        &self,
+        init: R,
+        mut f: impl FnMut(R, &HashMap<Uuid, PlayerSession>) -> R,
+    ) -> R {
+        let mut acc = init;
+        for shard in &self.shards {
+            acc = f(acc, &shard.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        acc
+    }
+
+    /// 按升序同时持有全部分片（仅在需要跨玩家一致视图时使用）。
+    pub(super) fn lock_all(&self) -> Vec<MutexGuard<'_, HashMap<Uuid, PlayerSession>>> {
+        self.shards
+            .iter()
+            .map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    }
+}
+
 fn claim_player_slot(slots: &mut HashMap<Uuid, usize>, uuid: &Uuid) -> usize {
     if let Some(&slot) = slots.get(uuid) {
         return slot;
@@ -417,7 +464,7 @@ pub struct PlayWorld {
     registry: &'static Registry,
     view_radius: i32,
     save_dir: Option<PathBuf>,
-    players: Mutex<HashMap<Uuid, PlayerSession>>,
+    players: PlayerTable,
     /// Folia 式区域分片区块缓存：按 `(dimension, cx, cz)` 哈希分到独立锁分片。
     chunks: Vec<Mutex<ChunkShard>>,
     /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。

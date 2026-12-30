@@ -31,7 +31,7 @@ impl PlayWorld {
 
         let dimension: String;
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -245,7 +245,7 @@ impl PlayWorld {
                 }
             });
             let required = required_dig_duration(hardness, speed);
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid)
                 && session.game_mode.is_survival_like()
                     && !session.survival.dead
@@ -298,7 +298,7 @@ impl PlayWorld {
         let mut potion_effects: Vec<(u32, i32, i32)> = Vec::new();
         let mut clear_effects = false;
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -395,7 +395,7 @@ impl PlayWorld {
         }
         // 弓/弩/雪球/鸡蛋/末影珍珠：按客户端 yaw/pitch 发射投射物。
         let launched = (|| -> Option<ReplyFrames> {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let session = players.get_mut(uuid)?;
             let slot_index = session.inventory.selected_index();
             let stack = session.inventory.selected_stack();
@@ -483,7 +483,7 @@ impl PlayWorld {
             Ignite(u32, bool),
         }
         let (action, slot_index) = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             let session = players.get(uuid)?;
             if session.survival.dead {
                 return None;
@@ -550,7 +550,7 @@ impl PlayWorld {
                 );
         }
         let updated_stack = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let session = players.get_mut(uuid)?;
             match &action {
                 Action::Place(_, Some(name)) | Action::Collect(_, Some(name)) => {
@@ -659,7 +659,7 @@ impl PlayWorld {
 
         // 右键方块交互：工作台/熔炉/容器窗口优先打开，不触发放置。
         let dimension = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             let Some(session) = players.get(uuid) else {
                 return Vec::new();
             };
@@ -752,7 +752,7 @@ impl PlayWorld {
         // 骨粉催熟：右键作物且主手为骨粉时优先于方块放置。
         if random_ticks::crop_max_age(&base_block).is_some() {
             let uses_bone_meal = {
-                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let players = self.players.lock_shard(uuid);
                 players.get(uuid).is_some_and(|session| {
                     let stack = session.inventory.selected_stack();
                     self.registry
@@ -767,7 +767,7 @@ impl PlayWorld {
 
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -863,7 +863,7 @@ impl PlayWorld {
         if !(0..9).contains(&slot) {
             return Vec::new();
         }
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };

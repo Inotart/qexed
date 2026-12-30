@@ -33,7 +33,7 @@ impl PlayWorld {
     pub fn craft(&self, uuid: &Uuid, width: usize, height: usize) -> Option<ItemStack> {
         let table = width >= 3 && height >= 3;
         let hooks = self.gameplay_hooks();
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let session = players.get_mut(uuid)?;
         let mut grids = self.crafting_grids.lock().unwrap_or_else(|e| e.into_inner());
         let (inv, work) = grids
@@ -70,7 +70,7 @@ impl PlayWorld {
         if crafted.is_none() {
             return Vec::new();
         }
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         let Some(session) = players.get(uuid) else {
             return Vec::new();
         };
@@ -88,7 +88,7 @@ impl PlayWorld {
 
     /// 打开 3×3 工作台窗口（供菜单与后续事件桥调用）。
     pub fn open_crafting_table_for(&self, uuid: &Uuid) -> ReplyFrames {
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         let Some(session) = players.get(uuid) else {
             return Vec::new();
         };
@@ -119,7 +119,7 @@ impl PlayWorld {
             .insert(*uuid, (dimension.clone(), x, y, z));
         let mut out = furnace::furnace_open_frames();
         if let Some(state) = self.furnace_state_at(&dimension, x, y, z) {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             if let Some(session) = players.get(uuid) {
                 out.push(furnace_content_frame(&state, &session.inventory));
             }
@@ -172,7 +172,7 @@ impl PlayWorld {
         out.push(block_frame);
         let mut inventory_frames = ReplyFrames::new();
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid)
                 && session.game_mode.is_survival_like()
                 && !session.survival.dead
@@ -209,7 +209,7 @@ impl PlayWorld {
         let Some(dimension) = dimension::normalize(dimension) else {
             return Vec::new();
         };
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -304,7 +304,7 @@ impl PlayWorld {
             .insert(*uuid, (dimension.clone(), x, y, z));
         let _ = self.set_block_entity(&dimension, entity);
         let mut out = beacon::beacon_open_frames();
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         if let Some(player) = players.get(uuid) {
             out.push(beacon::beacon_content_frame(&payment, &player.inventory));
         }
@@ -334,7 +334,7 @@ impl PlayWorld {
         };
         let state = entity.beacon_state();
         let mut payment = entity.items(self.registry).into_iter().next().unwrap_or_default();
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -456,7 +456,7 @@ impl PlayWorld {
         entity.set_beacon_state(&state, &payment, self.registry);
         let mut out = self.set_block_entity(&dimension, entity);
         let content_frame = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             players
                 .get(uuid)
                 .map(|session| beacon::beacon_content_frame(&payment, &session.inventory))
@@ -467,11 +467,9 @@ impl PlayWorld {
         out.extend(beacon::beacon_data_frames(&state));
 
         // 对范围内同维度玩家应用信标效果。
-        let mut targets: Vec<(Uuid, bool)> = Vec::new();
         let (cx, cz) = (x as f64 + 0.5, z as f64 + 0.5);
         let radius = beacon::range(state.levels);
-        {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = self.players.fold_shards(Vec::new(), |mut targets, players| {
             for (player_uuid, session) in players.iter() {
                 if session.dimension != dimension || session.survival.dead {
                     continue;
@@ -482,7 +480,8 @@ impl PlayWorld {
                     targets.push((*player_uuid, player_uuid == uuid));
                 }
             }
-        }
+            targets
+        });
         for (target, is_actor) in targets {
             let mut effects = Vec::new();
             if let Some(primary) = state.primary {

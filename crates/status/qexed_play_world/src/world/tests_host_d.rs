@@ -432,7 +432,7 @@ use super::tests_common::*;
         // 高伤害武器（钻石剑）一击击杀，掉落物入背包。
         let sword = world.registry.item_id("minecraft:diamond_sword").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             let mut stack = ItemStack::new(sword, 1);
             stack.damage = Some(0);
@@ -477,7 +477,7 @@ use super::tests_common::*;
         }
         world.set_block_in(OVERWORLD, 8, 64, 8, tnt);
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory.set(0, ItemStack::new(flint, 1));
@@ -533,7 +533,7 @@ use super::tests_common::*;
             bucket: 0,
         });
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory.set(0, ItemStack::new(sword, 1));
@@ -578,7 +578,7 @@ use super::tests_common::*;
         world.spawn_frames_for(&alice, "Alice");
         let bow = world.registry.item_id("minecraft:bow").unwrap();
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.inventory.set(0, ItemStack::new(bow, 1));
@@ -683,7 +683,7 @@ use super::tests_common::*;
         };
         world.natural_mobs.insert(zombie);
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.position = (8.5, 64.0, 8.5);
@@ -728,7 +728,7 @@ use super::tests_common::*;
         }
         world.spawn_frames_for(&alice, "Alice");
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.inventory.set(0, ItemStack::new(stone, 3));
             session.inventory.selected = 0;
@@ -776,7 +776,7 @@ use super::tests_common::*;
         world.set_block_in(OVERWORLD, 8, 64, 7, ladder);
         world.set_block_in(OVERWORLD, 8, 65, 7, ladder);
         {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             session.position = (8.5, 70.0, 8.5);
@@ -884,7 +884,7 @@ use super::tests_common::*;
         world.set_block_in(OVERWORLD, 8, 63, 8, planks);
 
         let select = |world: &PlayWorld, item: u32| {
-            let mut players = world.players.lock().unwrap();
+            let mut players = world.players.lock_shard(&alice);
             let session = players.get_mut(&alice).unwrap();
             session.game_mode = GameMode::Survival;
             let mut stack = ItemStack::empty();

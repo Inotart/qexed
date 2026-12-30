@@ -37,7 +37,7 @@ impl PlayWorld {
                     }
                 } else {
                     if (yaw.is_some() || pitch.is_some())
-                        && let Ok(mut players) = self.players.lock()
+                        && let Ok(mut players) = self.players.shard(uuid).lock()
                             && let Some(session) = players.get_mut(uuid) {
                                 if let Some(yaw) = yaw {
                                     session.yaw = yaw;
@@ -94,7 +94,7 @@ impl PlayWorld {
                         stack.enchantments = enchantments;
                         stack.custom_model_data = custom_model_data;
                         stack.damage = damage;
-                        if let Ok(mut players) = self.players.lock()
+                        if let Ok(mut players) = self.players.shard(uuid).lock()
                             && let Some(session) = players.get_mut(uuid) {
                                 session.inventory.add_stack(stack);
                                 out.extend(Self::inventory_frames(&session.inventory));
@@ -102,7 +102,7 @@ impl PlayWorld {
                     }
             }
             ExternalAction::ResetInventory => {
-                if let Ok(mut players) = self.players.lock()
+                if let Ok(mut players) = self.players.shard(uuid).lock()
                     && let Some(session) = players.get_mut(uuid) {
                         session.inventory.clear();
                         out.extend(Self::inventory_frames(&session.inventory));
@@ -122,7 +122,7 @@ impl PlayWorld {
             }
             ExternalAction::DamagePlayer(amount) => {
                 let mut death_event = None;
-                if let Ok(mut players) = self.players.lock()
+                if let Ok(mut players) = self.players.shard(uuid).lock()
                     && let Some(session) = players.get_mut(uuid)
                         && session.survival.damage(amount) {
                             Self::system_msg(out, &format!("{} died", session.username));

@@ -179,7 +179,7 @@ impl PlayWorld {
             set_chunk_cache_radius_payload(self.view_radius),
         ));
         let (fresh_unpositioned, dimension) = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid) {
                 if !username.is_empty() {
                     session.username = username.to_string();
@@ -204,7 +204,7 @@ impl PlayWorld {
         };
         let spawn_y = self.spawn_y_in(&dimension, 8, 8);
         let snap = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let session = players.get_mut(uuid).expect("session inserted");
             if fresh_unpositioned {
                 session.position = (8.5, spawn_y as f64, 8.5);
@@ -262,7 +262,7 @@ impl PlayWorld {
             chunk_batch_finished_payload(loaded.len() as i32),
         ));
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid) {
                 session.sent.clear();
                 session.sent.extend(loaded);
@@ -279,35 +279,33 @@ impl PlayWorld {
         if emit_join {
             // 兴趣管理：仅交换同维度 64 格追踪范围内的玩家实体（多玩家时避免 O(N²) 全网广播）。
             let (other_ids, targets) = {
-                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-                if !players.contains_key(uuid) {
-                    (Vec::new(), Vec::new())
-                } else {
-                let self_session = &players[uuid];
-                let dim = self_session.dimension.clone();
-                let (cx, cz) = self_session.center;
-                let hidden = self
-                    .hidden_players
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let in_range = |session: &PlayerSession| {
-                    session.dimension == dim
-                        && (session.center.0 - cx).abs() <= PLAYER_TRACKING_CHUNKS
-                        && (session.center.1 - cz).abs() <= PLAYER_TRACKING_CHUNKS
-                };
-                let others = players
-                    .iter()
-                    .filter(|(id, s)| {
-                        *id != uuid && in_range(s) && !hidden.contains(id)
-                    })
-                    .map(|(id, _)| *id)
-                    .collect();
-                let targets = players
-                    .iter()
-                    .filter(|(id, s)| *id != uuid && in_range(s))
-                    .map(|(id, _)| *id)
-                    .collect();
-                (others, targets)
+                let shards = self.players.lock_all();
+                match shards.iter().find_map(|map| map.get(uuid)) {
+                    None => (Vec::new(), Vec::new()),
+                    Some(self_session) => {
+                        let dim = self_session.dimension.clone();
+                        let (cx, cz) = self_session.center;
+                        let hidden = self
+                            .hidden_players
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let in_range = |session: &PlayerSession| {
+                            session.dimension == dim
+                                && (session.center.0 - cx).abs() <= PLAYER_TRACKING_CHUNKS
+                                && (session.center.1 - cz).abs() <= PLAYER_TRACKING_CHUNKS
+                        };
+                        let mut others = Vec::new();
+                        let mut targets = Vec::new();
+                        for (id, session) in shards.iter().flat_map(|map| map.iter()) {
+                            if id != uuid && in_range(session) {
+                                targets.push(*id);
+                                if !hidden.contains(id) {
+                                    others.push(*id);
+                                }
+                            }
+                        }
+                        (others, targets)
+                    }
                 }
             };
             for other in other_ids {
@@ -347,7 +345,7 @@ impl PlayWorld {
 
     /// 单个玩家的 `add_entity` + 自定义名 + Tab 列表帧。
     pub(super) fn player_spawn_entity_frames(&self, uuid: &Uuid) -> ReplyFrames {
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         let Some(session) = players.get(uuid) else {
             return Vec::new();
         };
@@ -460,9 +458,7 @@ impl PlayWorld {
 
     /// 玩家当前维度键；未进入世界返回 `None`。
     pub fn dimension_of(&self, uuid: &Uuid) -> Option<String> {
-        self.players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.players.lock_shard(uuid)
             .get(uuid)
             .map(|session| session.dimension.clone())
     }
@@ -474,7 +470,7 @@ impl PlayWorld {
             return Vec::new();
         };
         let (mode, username, previous) = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -491,7 +487,7 @@ impl PlayWorld {
         let _ = previous;
         let spawn_y = self.spawn_y_in(&normalized, 8, 8);
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -526,7 +522,7 @@ impl PlayWorld {
             return Vec::new();
         };
         let (mode, username) = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };

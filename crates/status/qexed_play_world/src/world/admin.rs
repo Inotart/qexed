@@ -13,10 +13,10 @@ impl PlayWorld {
             return;
         }
         out.extend(frames.iter().cloned());
-        let targets: Vec<Uuid> = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players.keys().copied().filter(|id| id != actor).collect()
-        };
+        let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(players.keys().copied().filter(|id| id != actor));
+            out
+        });
         if targets.is_empty() {
             return;
         }
@@ -185,9 +185,7 @@ impl PlayWorld {
             return true;
         }
         let name = self
-            .players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .players.lock_shard(uuid)
             .get(uuid)
             .map(|session| session.username.clone())
             .unwrap_or_default();
@@ -198,20 +196,21 @@ impl PlayWorld {
     }
 
     pub(super) fn resolve_online_player(&self, name: &str) -> Option<(Uuid, String)> {
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-        players
-            .iter()
-            .find(|(_, session)| session.username.eq_ignore_ascii_case(name))
-            .map(|(uuid, session)| (*uuid, session.username.clone()))
+        self.players.fold_shards(None, |found, players| {
+            found.or_else(|| {
+                players
+                    .iter()
+                    .find(|(_, session)| session.username.eq_ignore_ascii_case(name))
+                    .map(|(uuid, session)| (*uuid, session.username.clone()))
+            })
+        })
     }
 
     pub(super) fn actor_name(&self, uuid: &Uuid) -> String {
         if uuid.is_nil() {
             return "Server".to_string();
         }
-        self.players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.players.lock_shard(uuid)
             .get(uuid)
             .map(|session| session.username.clone())
             .filter(|name| !name.is_empty())

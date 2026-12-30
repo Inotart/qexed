@@ -5,7 +5,7 @@ use super::*;
 impl PlayWorld {
     /// 当前玩家快照（供 v4 WASM 插件事件载荷使用）。
     pub(super) fn external_player(&self, uuid: &Uuid) -> Option<ExternalPlayer> {
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         let session = players.get(uuid)?;
         Some(self.external_player_snapshot(uuid, session))
     }
@@ -189,7 +189,7 @@ impl PlayWorld {
             return;
         }
         let target = Self::resolve_player_uuid(actor, player_uuid);
-        if let Ok(mut players) = self.players.lock()
+        if let Ok(mut players) = self.players.shard(&target).lock()
             && let Some(session) = players.get_mut(&target)
         {
             match value {
@@ -284,7 +284,7 @@ impl PlayWorld {
     ) {
         let target = Self::resolve_player_uuid(actor, player_uuid);
         let (frames, death_event) = {
-            let Ok(mut players) = self.players.lock() else {
+            let Ok(mut players) = self.players.shard(&target).lock() else {
                 return;
             };
             let Some(session) = players.get_mut(&target) else {
@@ -359,7 +359,7 @@ impl PlayWorld {
         }
         let target = Self::resolve_player_uuid(actor, player_uuid);
         let (frames, death_event) = {
-            let Ok(mut players) = self.players.lock() else {
+            let Ok(mut players) = self.players.shard(&target).lock() else {
                 return;
             };
             let Some(session) = players.get_mut(&target) else {

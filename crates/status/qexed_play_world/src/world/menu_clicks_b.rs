@@ -26,7 +26,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -121,7 +121,7 @@ impl PlayWorld {
         if index >= enchanting::OPTION_COUNT {
             return Vec::new();
         }
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -197,7 +197,7 @@ impl PlayWorld {
             return Vec::new();
         };
         let mut state = entity.brewing_state(self.registry);
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -390,7 +390,7 @@ impl PlayWorld {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
             if let Some(session) = session {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.left, session.right] {
                         if !stack.is_empty() {
@@ -407,7 +407,7 @@ impl PlayWorld {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
             if let Some(session) = session {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.item, session.lapis] {
                         if !stack.is_empty() {
@@ -424,7 +424,7 @@ impl PlayWorld {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
             if let Some(session) = session {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.template, session.base, session.addition] {
                         if !stack.is_empty() {
@@ -441,7 +441,7 @@ impl PlayWorld {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uuid);
             if let Some(session) = session {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(player) = players.get_mut(uuid) {
                     for stack in [session.left, session.right] {
                         if !stack.is_empty() {

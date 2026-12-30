@@ -8,9 +8,7 @@ impl PlayWorld {
     }
 
     pub fn center_for(&self, uuid: &Uuid) -> (i32, i32) {
-        self.players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.players.lock_shard(uuid)
             .get(uuid)
             .map(|session| session.center)
             .unwrap_or((0, 0))
@@ -21,9 +19,7 @@ impl PlayWorld {
     }
 
     pub fn sent_chunks_for(&self, uuid: &Uuid) -> HashSet<(i32, i32)> {
-        self.players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.players.lock_shard(uuid)
             .get(uuid)
             .map(|session| session.sent.clone())
             .unwrap_or_default()
@@ -31,9 +27,7 @@ impl PlayWorld {
 
     /// 玩家会话快照（只读副本；未进入世界返回 `None`）。
     pub fn session_snapshot(&self, uuid: &Uuid) -> Option<PlayerSession> {
-        self.players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.players.lock_shard(uuid)
             .get(uuid)
             .cloned()
     }

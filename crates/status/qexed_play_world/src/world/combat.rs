@@ -16,18 +16,19 @@ impl PlayWorld {
                 hidden.insert(*uuid);
             }
         }
-        let online: Vec<(Uuid, [u8; 16], String)> = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
-            players
-                .iter()
-                .filter(|(u, _)| **u != *uuid)
-                .map(|(u, session)| {
-                    let mut bytes = [0u8; 16];
-                    bytes.copy_from_slice(u.as_bytes());
-                    (*u, bytes, session.username.clone())
-                })
-                .collect()
-        };
+        let online: Vec<(Uuid, [u8; 16], String)> = self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(
+                players
+                    .iter()
+                    .filter(|(u, _)| **u != *uuid)
+                    .map(|(u, session)| {
+                        let mut bytes = [0u8; 16];
+                        bytes.copy_from_slice(u.as_bytes());
+                        (*u, bytes, session.username.clone())
+                    }),
+            );
+            out
+        });
         if visible {
             online
                 .into_iter()
@@ -69,7 +70,7 @@ impl PlayWorld {
         };
         if let Some(target_uuid) = target_uuid {
             let (pvp, attack, attacker_dead) = {
-                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let players = self.players.lock_shard(uuid);
                 let pvp = self.rules_snapshot().pvp;
                 let attack = players
                     .get(uuid)
@@ -79,7 +80,7 @@ impl PlayWorld {
             };
             if pvp && !attacker_dead {
                 let (target_frames, death_event) = {
-                    let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut players = self.players.lock_shard(&target_uuid);
                     let Some(session) = players.get_mut(&target_uuid) else {
                         return Vec::new();
                     };
@@ -96,7 +97,7 @@ impl PlayWorld {
                 self.broadcast_except_in(uuid, None, &others);
                 self.apply_death_event(&target_uuid, death_event, &mut frames);
             }
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid)
                 && durability::wear_selected_tool(self.registry, session)
             {
@@ -121,7 +122,7 @@ impl PlayWorld {
             if let Some(record) = record {
                 let player = self.external_player(uuid);
                 let (weapon_item, weapon_count) = {
-                    let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                    let players = self.players.lock_shard(uuid);
                     players
                         .get(uuid)
                         .map(|session| {
@@ -159,7 +160,7 @@ impl PlayWorld {
             .and_then(|dim| self.natural_mobs.get(dim, entity_id));
         if let Some(mob) = mob {
             let attack = {
-                let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let players = self.players.lock_shard(uuid);
                 players
                     .get(uuid)
                     .map(|session| {
@@ -185,7 +186,7 @@ impl PlayWorld {
                         self.seed,
                     ) {
                         {
-                            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut players = self.players.lock_shard(uuid);
                             if let Some(session) = players.get_mut(uuid) {
                                 session.inventory.add_item(drop.item, drop.count);
                                 out.extend(Self::inventory_frames(&session.inventory));
@@ -206,7 +207,7 @@ impl PlayWorld {
                 }
             }
             {
-                let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+                let mut players = self.players.lock_shard(uuid);
                 if let Some(session) = players.get_mut(uuid)
                     && durability::wear_selected_tool(self.registry, session)
                 {
@@ -220,7 +221,7 @@ impl PlayWorld {
         }
         frames.extend(self.handle_npc_interact_for(uuid, entity_id, "attack"));
         {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid)
                 && entity_id > 0
                 && durability::wear_selected_tool(self.registry, session)
@@ -323,7 +324,7 @@ impl PlayWorld {
         let Some(index) = menu_slot_to_inventory(slot) else {
             return Vec::new();
         };
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -349,7 +350,7 @@ impl PlayWorld {
             return Vec::new();
         }
         let username = {
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             players
                 .get(uuid)
                 .map(|session| session.username.clone())
@@ -401,7 +402,7 @@ impl PlayWorld {
         };
         let spawn_y = self.spawn_y_in(&dimension, 8, 8);
         let (mode, username, respawn_dimension) = {
-            let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {
                 return Vec::new();
             };
@@ -446,7 +447,7 @@ impl PlayWorld {
     }
 
     pub(super) fn set_game_mode_for(&self, uuid: &Uuid, mode: GameMode) -> ReplyFrames {
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };

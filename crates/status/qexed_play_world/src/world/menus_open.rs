@@ -5,7 +5,7 @@ use super::*;
 impl PlayWorld {
     /// 打开末影箱窗口（窗口 29 / `generic_9x3`，读取玩家个人末影箱 27 格）。
     pub fn open_ender_chest_for(&self, uuid: &Uuid) -> ReplyFrames {
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         let Some(session) = players.get(uuid) else {
             return Vec::new();
         };
@@ -37,7 +37,7 @@ impl PlayWorld {
         {
             return Vec::new();
         }
-        let mut players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let mut players = self.players.lock_shard(uuid);
         let Some(session) = players.get_mut(uuid) else {
             return Vec::new();
         };
@@ -105,7 +105,7 @@ impl PlayWorld {
             .unwrap_or_else(|e| e.into_inner())
             .insert(*uuid, session.clone());
         let mut out = smithing::smithing_open_frames();
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         if let Some(player) = players.get(uuid) {
             out.push(smithing::smithing_content_frame(
                 &session,
@@ -139,7 +139,7 @@ impl PlayWorld {
             .unwrap_or_else(|e| e.into_inner())
             .insert(*uuid, session.clone());
         let mut out = grindstone::grindstone_open_frames();
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         if let Some(player) = players.get(uuid) {
             out.push(grindstone::grindstone_content_frame(
                 &session,
@@ -173,7 +173,7 @@ impl PlayWorld {
             .unwrap_or_else(|e| e.into_inner())
             .insert(*uuid, session.clone());
         let mut out = anvil::anvil_open_frames();
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         if let Some(player) = players.get(uuid) {
             out.push(anvil::anvil_content_frame(&session, &player.inventory));
         }
@@ -205,7 +205,7 @@ impl PlayWorld {
             .unwrap_or_else(|e| e.into_inner())
             .insert(*uuid, session.clone());
         let mut out = enchanting::enchanting_open_frames();
-        let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+        let players = self.players.lock_shard(uuid);
         if let Some(player) = players.get(uuid) {
             out.push(enchanting::enchanting_content_frame(
                 &session,
@@ -235,7 +235,7 @@ impl PlayWorld {
         let mut out = brewing::brewing_open_frames();
         if let Some(entity) = self.block_entity(&dimension, x, y, z) {
             let state = entity.brewing_state(self.registry);
-            let players = self.players.lock().unwrap_or_else(|e| e.into_inner());
+            let players = self.players.lock_shard(uuid);
             if let Some(player) = players.get(uuid) {
                 out.push(brewing::brewing_content_frame(&state, &player.inventory));
             }
@@ -274,9 +274,7 @@ impl PlayWorld {
         let mut out =
             containers::container_open_frames(containers::container_title(&entity), size);
         let inventory = self
-            .players
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .players.lock_shard(uuid)
             .get(uuid)
             .map(|session| session.inventory.clone());
         if let Some(inventory) = inventory {
