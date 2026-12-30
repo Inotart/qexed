@@ -19,7 +19,7 @@
 
 原 16,136 行单文件 `world.rs` 按职责与方法边界拆为 20 个 impl 分片与 6 个测试文件；所有 `PlayWorld` 方法在原文件顺序下原样迁移，仅将私有方法提升为 `pub(super)` 以便兄弟分片调用，对外可见性不变。
 
-- 构造/调度/访问器：`core.rs`、`admin.rs`
+- 构造/调度/访问器：`core.rs`、`admin.rs`；玩家会话 `PlayerTable` 按 UUID 映射到与 `TICK_BUCKETS` 对齐的 16 路 striped 锁，跨玩家遍历按固定分片序 `fold_shards`/`lock_all`，避免死锁环
 - 区块缓存与流送：`chunks.rs`、`streaming.rs`、`session.rs`
 - 世界 tick：`tick_living.rs`、`tick_environment.rs`、`status_effects.rs`
 - 方块/交互：`blocks.rs`、`breaking.rs`、`movement.rs`、`interact.rs`
