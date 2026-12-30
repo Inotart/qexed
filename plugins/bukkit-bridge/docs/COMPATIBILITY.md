@@ -71,3 +71,8 @@ cargo tree -p qexed_server
 - 单 jar 隔离：`VERIFIED=6`（`QexedJoinShield`、`database`、`no_advancement`、`nospawn`、`pyrpc`、`PlaceholderAPI`），`DEGRADED=3`（`Limiter`、`QexedZeroAuth`、`queue_bridge` 仅因隔离缺硬依赖 `pyrpc`/`database`），`INCOMPATIBLE=3`。
 - 12 jar 批量：联合 `VERIFIED=9/12`（`QexedZeroAuth`、`queue_bridge`、`sync` 在批量中成功启用，Describe + 最小 `PlayerJoin`/`Command` 事件批 `dispatch_ok=true`），高于 B1 门禁 ≥8/12。
 - 仍不兼容：`LuckPerms`（自定义 `luckperms-bukkit.jarinjar` 加载器与 bootstrap logger，需独立服务桥/等价实现）、`floodgate`（需 `net.minecraft.server.MinecraftServer` NMS 与 Guice 注入器，按 D1 明确拒绝 NMS）；真实 `qexed_play_world` 事件/动作双向接线已由 `qexed_bukkit_bridge` opt-in 进程插件提供（见其 README），B2/B3 仍待后续里程碑。
+
+### B2 ≥15/22 真实 jar 门禁基线（T3-3 前置）
+- `tests/b2_gate.rs` 只读复制 B2 22 个代表 jar 到临时目录；批量阶段与 B1 12 个基础 jar 同目录 stage，模拟 5 服真实部署与兄弟插件委派，**绝不写 5 服目录、绝不启停 5 服**。
+- 基线实测：`VERIFIED=0 DEGRADED=9 INCOMPATIBLE=13 COMBINED_VERIFIED=1/22`（仅 `navigation` 成功）；`MIN_VERIFIED=1` 仅作基线记录，T3-3 目标 ≥15/22 尚未开始补齐 API。
+- 高频缺口（按出现次数）：`com.qexed.database.api.DatabaseAPI`(13)、`com.qexed.pyrpc.api.EventCodec`(4)、`org.geysermc.cumulus.form.Form`(4)、`org.bukkit.inventory.Recipe`(4)、`PlayerToggleFlightEvent`/`EntitySpawnEvent`/`FoodLevelChangeEvent`/`PlayerItemConsumeEvent`、`net.kyori.adventure.text.event.HoverEventSource`/`TextReplacementConfig$Builder`/`format.TextColor`、`org.bukkit.entity.Projectile`、`org.bukkit.potion.PotionEffect`、`com.qexed.entitylevel.api.EntityLevelAPI`。
