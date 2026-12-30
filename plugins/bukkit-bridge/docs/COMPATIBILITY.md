@@ -1,6 +1,6 @@
 # T3-0/T3-1 Bukkit/Paper JVM 子进程桥 MVP：覆盖矩阵与不兼容清单
 
-> 状态：**T3-2/T3-3 API 补齐，B1 ≥8/12 与 B2 ≥15/22 真实 jar 门禁均已通过**（B1：隔离 VERIFIED=6、DEGRADED=3、联合 9/12；B2：隔离 VERIFIED=13、DEGRADED=9、INCOMPATIBLE=0、联合 15/22）。
+> 状态：**T3-2/T3-3/T3-4 API 补齐，B1 ≥8/12、B2 ≥15/22 与 B3 ≥14/23 真实 jar 门禁均已通过**（B1：联合 9/12；B2：联合 15/22；B3：联合 14/23，`INCOMPATIBLE=3`）。
 > 宿主已由 `crates/plugin/qexed_bukkit_bridge` opt-in 进程插件接入 `qexed.play.events` 并完成真实 JVM `dispatch` 端到端回合；B3 批次与 5 服全量切换未完成，**不声称解决完整 SI-1**；
 > 明确不做同进程 JNI、不兼容 NMS（`net.minecraft.*` / `org.bukkit.craftbukkit.*`）。
 > 设计基线：`.opencode/docs/t2-t3-plugin-runtime-plan.md` §3/§4.1–4.2、SI-1、`qexed_plugin::process` v1、`qexed_plugin_api::bridge`。
@@ -76,4 +76,10 @@ cargo tree -p qexed_server
 - `tests/b2_gate.rs` 只读复制 B2 22 个代表 jar 到临时目录；批量阶段与 B1 12 个基础 jar 同目录 stage，模拟 5 服真实部署与兄弟插件委派，**绝不写 5 服目录、绝不启停 5 服**。
 - 实测演进：基线 `COMBINED_VERIFIED=1/22` → 补齐跨插件 API 与 Bukkit/Adventure/Geyser 子集后 `VERIFIED=13 DEGRADED=9 INCOMPATIBLE=0 COMBINED_VERIFIED=15/22 ≥ 15`（`MIN_VERIFIED=15`）。DEGRADED 9 个均仅因隔离环境缺 `pyrpc`/`database`/`QexedChat`/`QexedCore`/`task` 等硬依赖，批量阶段已按兄弟插件委派解析。
 - 补齐范围：跨插件 `com.qexed.{database.api, pyrpc.api, entitylevel.api}`；Bukkit `Chunk`/`World.getLoadedChunks`/`Recipe`/`ItemStack`/`ItemMeta`/`Projectile`/`Item`/`Inventory`/`PotionEffect`/`Enchantment`/`Vector`/`HandlerList.unregisterAll(Plugin)`/`MemorySection` 配置重载与 14 个事件；Adventure `HoverEventSource`/`TextReplacementConfig`/`LegacyComponentSerializer`；Geyser Cumulus `Form`/`ModalForm`；GsonBuilder；并修复 `BridgeServer.unregisterPlugin` 对不可变集合调用 `removeIf` 的桥自身缺陷。
-- 仍待：B3 批次（23 插件/47 jar）、真实 5 服全量切换与 SI-1 解除，以及客户端实机验证（SI-2）。
+- 仍待：B3 批次已达标（见下）、真实 5 服全量切换与 SI-1 解除，以及客户端实机验证（SI-2）。
+
+### B3 ≥14/23 真实 jar 门禁已通过（T3-4 API 补齐后）
+- `tests/b3_gate.rs` 只读复制 B3 23 个代表 jar（含 `?` 占位对应的 `QexedElement-1.0.0.jar`、`npc` 与 `qexed-bossgame`），批量阶段与 B1+B2 共 34 个基础 jar 同目录 stage（模拟 5 服 57 插件部署），**绝不写 5 服目录、绝不启停 5 服**。
+- 实测演进：基线 `COMBINED_VERIFIED=3/23` → `VERIFIED=11 DEGRADED=9 INCOMPATIBLE=3 COMBINED_VERIFIED=14/23 ≥ 14`（`MIN_VERIFIED=14`）。DEGRADED 9 个均仅因隔离缺硬依赖，批量已解析。
+- 补齐范围：BossBar、Adventure `TextColor`、`Bukkit.getOnlinePlayers`/`NamespacedKey.fromString`/`ChatColor.translateAlternateColorCodes`/`JavaPlugin.saveResource`/`CommandSender.sendMessage(Component)`/`Plugin.getConfig`、`ConfigurationSection.getMapList`、Guava `HashMultimap`/`Multimap`/`CacheBuilder`、Log4j2 facade、`Sound`/`BlockFace`/`EquipmentSlot`/`BlockData`/`ArmorStand`/`Arrow`/`ProjectileSource`/`InventoryHolder`、Geyser Cumulus `SimpleFormResponse` 与 14 个 Bukkit/Paper 事件。
+- 剩余 3 个 INCOMPATIBLE（按 D1 边界）：`QexedElement`（`paper-plugin.yml` 专有 bootstrap，当前仅解析 `plugin.yml`）、`Dominion`（自定义 jar-in-jar 与跨插件加载器约束冲突 + NMS 分支）、`WorldEdit`（重度 Guava 内部 API 与 NMS 分支）。真实客户端行为与 5 服切换仍待实机验收，**不声称解决 SI-1**。
