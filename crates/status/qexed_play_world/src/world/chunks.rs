@@ -610,4 +610,47 @@ impl PlayWorld {
                 .sum()
         })
     }
+
+    /// 高速实体碰撞查询：完整区块命中走快路径；否则只解码目标高度段的稀疏切片，
+    /// 不构造 `ChunkData`、不写入主区块缓存、不入客户端流送队列。
+    /// 命中/停下后由正常区块流送按需补全完整区块。
+    pub fn collision_block(&self, dimension: &str, x: i32, y: i32, z: i32) -> Option<u32> {
+        let dim = dimension::normalize(dimension)?;
+        let cx = x.div_euclid(16);
+        let cz = z.div_euclid(16);
+        if let Some(chunk) = self.chunk_arc(&dim, cx, cz) {
+            return chunk.block(x.rem_euclid(16), y, z.rem_euclid(16));
+        }
+        let section_y = y >> 4;
+        let section = self.sparse_chunks.section(
+            &dim,
+            cx,
+            cz,
+            section_y,
+            || {
+                if let Some(save) = &self.save_dir {
+                    let region = qexed_world::region::region_path(
+                        &dimension::region_dir(save, &dim),
+                        cx,
+                        cz,
+                    );
+                    if let Ok(Some(bytes)) =
+                        qexed_world::region::read_chunk(&region, cx.rem_euclid(32), cz.rem_euclid(32))
+                    {
+                        return Some(bytes);
+                    }
+                }
+                if !dimension::is_vanilla(&dim) {
+                    return None;
+                }
+                self.core.generate_chunk_in(&dim, cx, cz).ok()
+            },
+            self.registry,
+        )?;
+        section.block(x.rem_euclid(16), y, z.rem_euclid(16))
+    }
+
+    pub fn sparse_chunk_count(&self) -> usize {
+        self.sparse_chunks.len()
+    }
 }

@@ -969,3 +969,66 @@ use super::tests_common::*;
         }
         assert!(world.fires.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn sparse_section_matches_full_chunk_data() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let registry = Registry::get();
+        let nbt = air_chunk_nbt(1, 2);
+        let full = ChunkData::from_nbt(&nbt, registry).unwrap();
+        let sparse = crate::nbt_chunk::SparseSection::from_slice(&nbt, 4, registry).unwrap();
+        assert_eq!(sparse.blocks.len(), crate::codec::SECTION_VOLUME);
+        for x in (0..16).step_by(5) {
+            for z in (0..16).step_by(5) {
+                for y in (64..80).step_by(4) {
+                    assert_eq!(
+                        sparse.block(x, y, z),
+                        full.block(x, y, z),
+                        "sparse mismatch at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_chunk_cache_stores_sections_without_loading_full_chunk() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let section = world.sparse_chunks.section(
+            OVERWORLD, 625, 625, 4,
+            || Some(air_chunk_nbt(625, 625)),
+            world.registry,
+        );
+        assert!(section.is_some(), "sparse cache should decode target section");
+        assert_eq!(section.unwrap().blocks.len(), crate::codec::SECTION_VOLUME);
+        assert!(world.chunk_arc(OVERWORLD, 625, 625).is_none());
+        assert_eq!(world.sparse_chunk_count(), 1);
+        // 同区块另一高度段命中同一份 NBT，不再重复加载。
+        let upper = world.sparse_chunks.section(
+            OVERWORLD, 625, 625, 5,
+            || panic!("NBT should be cached per chunk"),
+            world.registry,
+        );
+        assert!(upper.is_some());
+        assert_eq!(world.sparse_chunk_count(), 1);
+    }
+
+    #[test]
+    fn invisible_snowball_is_culled_but_visible_one_survives() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(723);
+        world.spawn_frames_for(&alice, "Alice");
+        world.launch_projectile(
+            &alice, OVERWORLD, "minecraft:snowball", 10000.5, 64.5, 10000.5, 0.0, 0.0,
+        );
+        assert_eq!(world.projectiles.snapshot().len(), 1);
+        assert!(world.tick_projectiles_for(&alice, 1).is_empty());
+        assert!(world.projectiles.snapshot().is_empty(), "invisible snowball should be culled");
+
+        world.launch_projectile(&alice, OVERWORLD, "minecraft:snowball", 9.5, 65.5, 9.5, 0.0, 0.0);
+        assert_eq!(world.projectiles.snapshot().len(), 1);
+        world.tick_projectiles_for(&alice, 2);
+        assert_eq!(world.projectiles.snapshot().len(), 1, "visible snowball should survive");
+    }

@@ -629,3 +629,81 @@ mod tests {
         assert!(chunk.heightmaps[1].iter().any(|&w| w != 0));
     }
 }
+
+/// 单个 16 层高度段的稀疏碰撞切片：仅解码目标高度段的方块调色板，
+/// 跳过完整 `ChunkData` 的 24 段方块/生物群系/高度图构造与 779 客户端编码。
+#[derive(Debug, Clone)]
+pub struct SparseSection {
+    pub section_y: i32,
+    /// 长度 `SECTION_VOLUME`，索引 `(y - section_y*16) * 256 + z*16 + x`。
+    pub blocks: Vec<u32>,
+}
+
+impl SparseSection {
+    pub fn from_slice(nbt_bytes: &[u8], section_y: i32, registry: &Registry) -> Result<Self, String> {
+        let (_, tag) = qexed_nbt::from_slice(nbt_bytes).map_err(|e| e.to_string())?;
+        let Tag::Compound(root) = tag else {
+            return Err("chunk NBT root is not a compound".into());
+        };
+        let mut blocks = vec![AIR_STATE_ID as u32; SECTION_VOLUME];
+        if let Some(Tag::List(_, sections)) = root.get("sections") {
+            for sec in sections.iter() {
+                let Tag::Compound(sm) = sec else { continue };
+                let sy = match sm.get("Y") {
+                    Some(Tag::Byte(v)) => *v as i32,
+                    Some(Tag::Int(v)) => *v,
+                    _ => continue,
+                };
+                if sy != section_y {
+                    continue;
+                }
+                if let Some(Tag::Compound(bs)) = sm.get("block_states") {
+                    let palette = match bs.get("palette") {
+                        Some(Tag::List(_, p)) => p,
+                        _ => return Err("missing block_states.palette".into()),
+                    };
+                    let mut p_ids = Vec::with_capacity(palette.len());
+                    for entry in palette.iter() {
+                        let name = palette_string(entry)
+                            .ok_or_else(|| "bad block state palette entry".to_string())?;
+                        let id = registry
+                            .block_state_id(&name)
+                            .ok_or_else(|| format!("unknown 26.4.1 block state {name}"))?;
+                        p_ids.push(id);
+                    }
+                    if p_ids.len() <= 1 {
+                        if let Some(&id) = p_ids.first() {
+                            blocks.fill(id);
+                        }
+                    } else if let Some(Tag::LongArray(words)) = bs.get("data") {
+                        let bits = ceil_log2(p_ids.len()).max(4);
+                        let per_long = 64 / bits;
+                        let mask = (1u64 << bits) - 1;
+                        let mut out = Vec::with_capacity(SECTION_VOLUME);
+                        for &word in words.iter() {
+                            let w = word as u64;
+                            for k in 0..per_long as usize {
+                                out.push(((w >> (k as u32 * bits)) & mask) as u32);
+                            }
+                        }
+                        for (i, &p) in out.iter().take(SECTION_VOLUME).enumerate() {
+                            if let Some(&global_id) = p_ids.get(p as usize) {
+                                blocks[i] = global_id;
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        Ok(Self { section_y, blocks })
+    }
+
+    #[inline]
+    pub fn block(&self, lx: i32, y: i32, lz: i32) -> Option<u32> {
+        let idx = (y.rem_euclid(16) as usize) * 256
+            + (lz.rem_euclid(16) as usize) * 16
+            + (lx.rem_euclid(16) as usize);
+        self.blocks.get(idx).copied()
+    }
+}

@@ -96,6 +96,7 @@ online_players: AtomicUsize::new(0),
             .map(|_| Mutex::new(HashMap::new()))
             .collect(),
             active_block_entity_chunks: Mutex::new(HashSet::new()),
+            sparse_chunks: sparse_cache::SparseChunkCache::default(),
             loading: Mutex::new(HashSet::new()),
             loading_cond: Condvar::new(),
             work: work.clone(),

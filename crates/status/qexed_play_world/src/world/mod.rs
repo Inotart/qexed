@@ -471,6 +471,8 @@ pub struct PlayWorld {
     chunks: Vec<Mutex<ChunkShard>>,
     /// 含至少一个方块实体的区块坐标索引（避免无方块实体时全量扫描 64 个分片）。
     active_block_entity_chunks: Mutex<HashSet<(String, i32, i32)>>,
+    /// 高速实体瞬态稀疏碰撞切片（不占完整区块缓存、不下发客户端帧）。
+    sparse_chunks: sparse_cache::SparseChunkCache,
     /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。
     loading: Mutex<HashSet<(String, (i32, i32))>>,
     loading_cond: Condvar,
@@ -696,6 +698,7 @@ mod crafting_flow;
 mod menus_open;
 mod streaming;
 mod session;
+mod sparse_cache;
 mod breaking;
 mod movement;
 mod interact;

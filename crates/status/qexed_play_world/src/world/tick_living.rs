@@ -426,12 +426,36 @@ impl PlayWorld {
         let mut broadcast = ReplyFrames::new();
         let mut player_hits: Vec<(Uuid, f32)> = Vec::new();
         for mut p in snapshots {
+            // 不可见非关键投掷物剔除：雪球/鸡蛋飞经未加载（未存档）区块且 64 格内无玩家可见时，
+            // 直接删除，避免为不可见区域生成完整区块、执行碰撞查询与广播实体帧。
+            if matches!(p.kind, ProjectileKind::Snowball | ProjectileKind::Egg) {
+                let pcx = p.x.floor() as i32;
+                let pcz = p.z.floor() as i32;
+                let loaded = self
+                    .chunk_arc(&p.dimension, pcx.div_euclid(16), pcz.div_euclid(16))
+                    .is_some();
+                if !loaded {
+                    let visible = self.players.fold_shards(false, |found, map| {
+                        found || map.values().any(|session| {
+                            session.dimension == p.dimension
+                                && (session.center.0 - pcx.div_euclid(16)).abs()
+                                    <= PLAYER_TRACKING_CHUNKS
+                                && (session.center.1 - pcz.div_euclid(16)).abs()
+                                    <= PLAYER_TRACKING_CHUNKS
+                        })
+                    });
+                    if !visible {
+                        self.projectiles.remove(&p.dimension, p.entity_id);
+                        continue;
+                    }
+                }
+            }
             let alive = p.step();
             let bx = p.x.floor() as i32;
             let by = p.y.floor() as i32;
             let bz = p.z.floor() as i32;
             let solid = self
-                .get_block_in(&p.dimension, bx, by, bz)
+                .collision_block(&p.dimension, bx, by, bz)
                 .and_then(|id| self.registry.block_state_name(id))
                 .is_some_and(|name| {
                     !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")

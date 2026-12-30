@@ -123,8 +123,14 @@ impl PlayWorld {
                 session.sent.extend(loaded);
             }
         }
+        let jump = (cx - session.center.0).abs().max((cz - session.center.1).abs());
         session.center = (cx, cz);
-        let still_needed: Vec<(i32, i32)> = if async_stream {
+        // 超高速位移（鞘翅/末影珍珠/超远传送，单 tick 跨 >2 区块）时只下发缓存中心与卸载帧，
+        // 不生成/编码瞬态区块帧；玩家减速稳定后再由正常视距流送补全完整区块。
+        let skip_stream = async_stream && jump > 2;
+        let still_needed: Vec<(i32, i32)> = if skip_stream {
+            Vec::new()
+        } else if async_stream {
             load
         } else {
             load.into_iter()
@@ -132,7 +138,9 @@ impl PlayWorld {
                 .collect()
         };
         drop(players);
-        self.enqueue_for(uuid, &dimension, &still_needed);
+        if !still_needed.is_empty() {
+            self.enqueue_for(uuid, &dimension, &still_needed);
+        }
         out
     }
 
