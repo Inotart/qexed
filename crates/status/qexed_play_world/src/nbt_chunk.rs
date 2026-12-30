@@ -590,46 +590,6 @@ fn parse_block_entities(tag: Option<&Tag>, chunk_x: i32, chunk_z: i32) -> Vec<Bl
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn void_chunk_is_all_air_with_zero_heightmaps_and_encodes_779() {
-        let registry = Registry::get();
-        let mut chunk = ChunkData::void(3, -4, registry);
-        assert_eq!((chunk.x, chunk.z), (3, -4));
-        assert!(!chunk.dirty);
-        assert_eq!(chunk.blocks.len(), CHUNK_VOLUME);
-        assert_eq!(chunk.biomes.len(), CHUNK_VOLUME);
-        assert!(chunk.blocks.iter().all(|&b| b == AIR_STATE_ID as u32));
-        let plains = registry.biome_id("minecraft:plains").unwrap_or(42);
-        assert!(chunk.biomes.iter().all(|&b| b == plains));
-        let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
-        let expected_len = 256_usize.div_ceil(64 / bits as usize);
-        for ordinal in [1usize, 4, 5] {
-            assert_eq!(chunk.heightmaps[ordinal].len(), expected_len);
-            assert!(chunk.heightmaps[ordinal].iter().all(|&w| w == 0));
-        }
-
-        // 779 载荷可生成；NBT 往返保持全空气。
-        let payload = chunk.level_chunk_with_light_payload();
-        assert!(!payload.is_empty());
-        let bytes = chunk.to_nbt_bytes(registry).expect("encode void NBT");
-        let parsed = ChunkData::from_nbt(&bytes, registry).expect("decode void NBT");
-        assert_eq!((parsed.x, parsed.z), (3, -4));
-        assert!(parsed.blocks.iter().all(|&b| b == AIR_STATE_ID as u32));
-        assert!(parsed.biomes.iter().all(|&b| b == plains));
-
-        // 插件编辑后重算高度图并标记 dirty。
-        let stone = registry.block_state_id("minecraft:stone").unwrap();
-        assert!(chunk.set_block(7, -52, 9, stone));
-        assert!(chunk.dirty);
-        assert_eq!(chunk.block(7, -52, 9), Some(stone));
-        assert!(chunk.heightmaps[1].iter().any(|&w| w != 0));
-    }
-}
-
 /// 单个 16 层高度段的稀疏碰撞切片：仅解码目标高度段的方块调色板，
 /// 跳过完整 `ChunkData` 的 24 段方块/生物群系/高度图构造与 779 客户端编码。
 #[derive(Debug, Clone)]
@@ -707,3 +667,44 @@ impl SparseSection {
         self.blocks.get(idx).copied()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn void_chunk_is_all_air_with_zero_heightmaps_and_encodes_779() {
+        let registry = Registry::get();
+        let mut chunk = ChunkData::void(3, -4, registry);
+        assert_eq!((chunk.x, chunk.z), (3, -4));
+        assert!(!chunk.dirty);
+        assert_eq!(chunk.blocks.len(), CHUNK_VOLUME);
+        assert_eq!(chunk.biomes.len(), CHUNK_VOLUME);
+        assert!(chunk.blocks.iter().all(|&b| b == AIR_STATE_ID as u32));
+        let plains = registry.biome_id("minecraft:plains").unwrap_or(42);
+        assert!(chunk.biomes.iter().all(|&b| b == plains));
+        let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
+        let expected_len = 256_usize.div_ceil(64 / bits as usize);
+        for ordinal in [1usize, 4, 5] {
+            assert_eq!(chunk.heightmaps[ordinal].len(), expected_len);
+            assert!(chunk.heightmaps[ordinal].iter().all(|&w| w == 0));
+        }
+
+        // 779 载荷可生成；NBT 往返保持全空气。
+        let payload = chunk.level_chunk_with_light_payload();
+        assert!(!payload.is_empty());
+        let bytes = chunk.to_nbt_bytes(registry).expect("encode void NBT");
+        let parsed = ChunkData::from_nbt(&bytes, registry).expect("decode void NBT");
+        assert_eq!((parsed.x, parsed.z), (3, -4));
+        assert!(parsed.blocks.iter().all(|&b| b == AIR_STATE_ID as u32));
+        assert!(parsed.biomes.iter().all(|&b| b == plains));
+
+        // 插件编辑后重算高度图并标记 dirty。
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        assert!(chunk.set_block(7, -52, 9, stone));
+        assert!(chunk.dirty);
+        assert_eq!(chunk.block(7, -52, 9), Some(stone));
+        assert!(chunk.heightmaps[1].iter().any(|&w| w != 0));
+    }
+}
+
