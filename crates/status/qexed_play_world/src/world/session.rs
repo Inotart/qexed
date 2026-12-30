@@ -462,6 +462,19 @@ impl PlayWorld {
         }
     }
 
+    /// 实体位置/状态广播：按驱动玩家的维度与 64 格追踪距离裁剪（原版 tracking range）。
+    pub(super) fn broadcast_near_actor(&self, actor: &Uuid, frames: &[(&'static str, Vec<u8>)]) {
+        let dim = self
+            .players
+            .lock_shard(actor)
+            .get(actor)
+            .map(|session| session.dimension.clone());
+        match dim {
+            Some(d) => self.broadcast_except_in(actor, Some(&d), frames),
+            None => self.broadcast_except(actor, frames),
+        }
+    }
+
     pub(super) fn broadcast_except(&self, actor: &Uuid, frames: &[(&'static str, Vec<u8>)]) {
         self.broadcast_except_in(actor, None, frames);
     }

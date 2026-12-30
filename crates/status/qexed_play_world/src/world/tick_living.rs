@@ -200,7 +200,7 @@ impl PlayWorld {
                 }
             }
         }
-        self.broadcast_except(actor, &broadcast);
+        self.broadcast_near_actor(actor, &broadcast);
         frames
     }
 
@@ -409,7 +409,7 @@ impl PlayWorld {
                 self.dropped_items.insert(drop);
             }
         }
-        self.broadcast_except(actor, &broadcast);
+        self.broadcast_near_actor(actor, &broadcast);
         frames
     }
 
@@ -573,7 +573,7 @@ impl PlayWorld {
             self.deliver_to_player(actor, &uuid, &sync, &mut frames);
             self.apply_death_event(&uuid, death, &mut frames);
         }
-        self.broadcast_except(actor, &broadcast);
+        self.broadcast_near_actor(actor, &broadcast);
         frames
     }
 
@@ -753,7 +753,7 @@ impl PlayWorld {
             self.deliver_to_player(actor, &uuid, &sync, &mut frames);
             self.apply_death_event(&uuid, death, &mut frames);
         }
-        self.broadcast_except(actor, &broadcast);
+        self.broadcast_near_actor(actor, &broadcast);
         frames
     }
 
@@ -884,7 +884,7 @@ impl PlayWorld {
                 self.xp_orbs.insert(orb);
             }
         }
-        self.broadcast_except(actor, &broadcast);
+        self.broadcast_near_actor(actor, &broadcast);
         frames
     }
 
@@ -1055,7 +1055,7 @@ impl PlayWorld {
             self.deliver_to_player(actor, &uuid, &sync, &mut frames);
             self.apply_death_event(&uuid, death, &mut frames);
         }
-        self.broadcast_except(actor, &broadcast);
+        self.broadcast_near_actor(actor, &broadcast);
         frames
     }
 
