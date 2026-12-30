@@ -23,7 +23,8 @@
 - 区块缓存与流送：`chunks.rs`、`streaming.rs`、`session.rs`；`prewarm_chunks_parallel` 支持并行预热缓存而不下发帧；移动卸载仅删客户端缓存帧，干净区块由周期性 `prune_dimension_chunks` 回收；`ChunkData` 的不可变 `biomes` 用 `Arc` 共享降低写时复制成本
 - 世界 tick：`tick_living.rs`、`tick_environment.rs`、`status_effects.rs`；活跃方块实体区块索引跳过无实体时的熔炉/酿造/漏斗全量扫描；随机刻与自然生成仅收集区块坐标不克隆 `Arc`；广播按 64 格 `PLAYER_TRACKING_CHUNKS` 兴趣裁剪
 - 方块高度图：`ChunkData::set_block` / `set_blocks` 只重算被编辑列的高度图（`recompute_heightmap_column`），避免每次编辑扫描 98,304 方块
-- 可观测与驱动 API：`natural_mob_snapshot`（自然生物快照）、`launch_projectile`（按物品名发射末影 Pearl/雪球等投掷物，命中走原版效果）、`prewarm_chunks_parallel`（并行预热缓存）
+- 可观测与驱动 API：`natural_mob_snapshot`（自然生物快照）、`launch_projectile`（按物品名发射末影 Pearl/雪球等投掷物，命中走原版效果）、`prewarm_chunks_parallel`（并行预热缓存）、`collision_block`（高速实体稀疏碰撞查询）
+- 稀疏碰撞切片：`nbt_chunk::SparseSection::from_slice` 只解码目标 16 层高度段（4,096 方块）；`world/sparse_cache.rs` TTL 5 秒 / 上限 2,048 区块缓存瞬态 NBT 与已解析段；超高速位移（单 tick 跨 >2 区块）跳过瞬态区块流送；不可见的雪球/鸡蛋直接剔除节省 CPU
 - 方块/交互：`blocks.rs`、`breaking.rs`、`movement.rs`、`interact.rs`
 - 菜单与合成：`crafting_flow.rs`、`menus_open.rs`、`menu_clicks_a.rs`、`menu_clicks_b.rs`
 - 战斗与插件桥：`combat.rs`、`external_actions.rs`、`external_meta.rs`、`external_commands.rs`
