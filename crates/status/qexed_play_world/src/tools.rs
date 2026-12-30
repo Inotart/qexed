@@ -1,6 +1,64 @@
-//! 手持工具与方块交互判定（水桶/岩浆桶、打火石）。
+//! 手持工具与方块交互判定（水桶/岩浆桶、打火石、朝向放置）。
 
 use crate::fluid::FluidKind;
+
+/// 按玩家朝向将 `facing` 属性应用到待放置的方块状态。
+/// 原版坐标约定：yaw=0 面向 +Z(south)，90 面向 -X(west)，180 面向 -Z(north)，270 面向 +X(east)。
+pub fn oriented_place_state(
+    registry: &crate::registry::Registry,
+    base_state_id: u32,
+    yaw_degrees: f32,
+    half_upper: bool,
+) -> u32 {
+    let Some(name) = registry.block_state_name(base_state_id) else {
+        return base_state_id;
+    };
+    let (base, props) = crate::redstone::parse_state_name(name);
+    if !props.contains_key("facing") {
+        return base_state_id;
+    }
+    let yaw = ((yaw_degrees % 360.0) + 360.0) % 360.0;
+    let player_facing = match yaw.round() as i32 {
+        0..=44 | 315..=360 => "south",
+        45..=134 => "west",
+        135..=224 => "north",
+        _ => "east",
+    };
+    // 门/熔炉/箱子/梯子等正面朝向玩家；中继器/比较器/活塞/楼梯朝向玩家视线方向。
+    let toward_player = base.ends_with("_door")
+        || matches!(
+            base,
+            "minecraft:furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:ladder"
+                | "minecraft:chest"
+                | "minecraft:trapped_chest"
+                | "minecraft:ender_chest"
+        );
+    let mut changes = vec![(
+        "facing",
+        if toward_player {
+            match player_facing {
+                "south" => "north",
+                "north" => "south",
+                "east" => "west",
+                _ => "east",
+            }
+        } else {
+            player_facing
+        },
+    )];
+    if half_upper && props.contains_key("half") {
+        changes.push(("half", "upper"));
+    }
+    if props.contains_key("hinge") {
+        // 默认右铰链，与原版一致；双门时由门对侧自动补齐。
+        changes.push(("hinge", "right"));
+    }
+    crate::redstone::state_id_with_props(registry, name, &changes).unwrap_or(base_state_id)
+}
+
 
 /// `minecraft:fire[age=0,...]`（全部朝向为 false 的初始状态）。
 pub const FIRE_STATE: &str =

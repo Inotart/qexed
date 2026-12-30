@@ -5,6 +5,117 @@ use crate::player::GameMode;
 use crate::weather::Weather;
 use crate::spawning;
 
+/// 控制台/无玩家会话时的命令坐标基准（世界出生点方块中心）。
+pub const CONSOLE_ORIGIN: (f64, f64, f64) = (8.5, 64.0, 8.5);
+
+/// 目标选择器类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// `@a`：所有在线玩家。
+    AllPlayers,
+    /// `@p`：距执行基准最近的在线玩家。
+    NearestPlayer,
+    /// `@s`：命令执行者自身（控制台无自身实体）。
+    SelfEntity,
+    /// `@e`：所有实体（在线玩家；`/kill @e` 同时清理自然生物）。
+    AllEntities,
+}
+
+/// 解析出来的目标选择器（含 `[distance=..10,type=player]` 等方括号参数）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetSelector {
+    pub kind: TargetKind,
+    /// 原始 `key=value` 参数，保留出现顺序。
+    pub args: Vec<(String, String)>,
+}
+
+/// 解析 `@a` / `@p` / `@s` / `@e` 及可选方括号参数；非选择器或非法选择器返回 `None`。
+pub fn parse_selector(raw: &str) -> Option<TargetSelector> {
+    let rest = raw.strip_prefix('@')?;
+    let (head, args) = match rest.find('[') {
+        Some(index) => {
+            if !rest.ends_with(']') {
+                return None;
+            }
+            let filter_str = &rest[index + 1..rest.len() - 1];
+            let mut parsed = Vec::new();
+            for part in filter_str.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                let (key, value) = part.split_once('=')?;
+                let key = key.trim();
+                let value = value.trim();
+                if key.is_empty() || value.is_empty() {
+                    return None;
+                }
+                parsed.push((key.to_ascii_lowercase(), value.to_ascii_lowercase()));
+            }
+            (&rest[..index], parsed)
+        }
+        None => (rest, Vec::new()),
+    };
+    let kind = match head {
+        "a" => TargetKind::AllPlayers,
+        "p" => TargetKind::NearestPlayer,
+        "s" => TargetKind::SelfEntity,
+        "e" => TargetKind::AllEntities,
+        _ => return None,
+    };
+    Some(TargetSelector { kind, args })
+}
+
+/// 解析单个坐标：支持 `~`、`~<offset>` 与绝对数字，基于 `origin` 换算。
+pub fn parse_coordinate(raw: &str, origin: f64) -> Option<f64> {
+    let raw = raw.trim();
+    let value = if let Some(offset) = raw.strip_prefix('~') {
+        origin + if offset.is_empty() { 0.0 } else { offset.parse::<f64>().ok()? }
+    } else {
+        raw.parse::<f64>().ok()?
+    };
+    value.is_finite().then_some(value)
+}
+
+/// 判断 token 是否为相对坐标（`~` 或 `~<offset>`）。
+pub fn is_relative_coordinate(raw: &str) -> bool {
+    raw.starts_with('~')
+}
+
+/// 把命令拆成 token，同时把 `[...]` 选择器参数内的空格并回同一 token。
+fn tokenize_command(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut depth = 0_usize;
+    let mut current = String::new();
+    for part in input.split_whitespace() {
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(part);
+        for ch in part.chars() {
+            match ch {
+                '[' => depth += 1,
+                ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if depth == 0 {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn validated_target_arg(raw: &str) -> Result<String, Command> {
+    if raw.starts_with('@') && parse_selector(raw).is_none() {
+        return Err(Command::Unknown(format!("未知目标选择器：{raw}")));
+    }
+    Ok(raw.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Help,
@@ -15,12 +126,15 @@ pub enum Command {
     Spawn,
     /// `None` 表示查询当前游戏模式。
     GameMode { mode: Option<GameMode> },
-    Teleport { x: f64, y: f64, z: f64 },
-    Give { item: String, count: i32 },
+    /// `target = None` 表示执行者自身；支持在线玩家名或 `@a`/`@p`/`@s`/`@e`。
+    Teleport { target: Option<String>, x: f64, y: f64, z: f64 },
+    /// `target = None` 表示执行者自身；支持在线玩家名或 `@a`/`@p`/`@s`/`@e`。
+    Give { target: Option<String>, item: String, count: i32 },
     TimeSet(i64),
     TimeAdd(i64),
     TimeQuery,
-    Kill,
+    /// `target = None` 表示执行者自身；支持在线玩家名或 `@a`/`@p`/`@s`/`@e`。
+    Kill { target: Option<String> },
     Clear,
     XpAdd(i32),
     XpSet(i32),
@@ -59,10 +173,18 @@ pub enum Command {
         kind: Weather,
         duration: Option<u64>,
     },
-    /// `/summon <mob> [x y z]`：生成原版生物。
+    /// `/summon <mob> [x y z]`：生成原版生物；`relative` 表示坐标含 `~` 相对偏移。
     Summon {
         name: String,
         position: Option<(f64, f64, f64)>,
+        relative: bool,
+    },
+    /// `/setblock <x> <y> <z> <block>`：设置方块（坐标支持 `~` 相对偏移）。
+    SetBlock {
+        x: f64,
+        y: f64,
+        z: f64,
+        block: String,
     },
     Unknown(String),
 }
@@ -206,6 +328,7 @@ const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec { name: "spawnpoint", args: true, subs: &[] },
     CommandSpec { name: "weather", args: true, subs: &[] },
     CommandSpec { name: "summon", args: true, subs: &[] },
+    CommandSpec { name: "setblock", args: true, subs: &[] },
 ];
 
 fn push_literal(nodes: &mut Vec<CommandNode>, name: &str, executable: bool) -> i32 {
@@ -317,6 +440,29 @@ fn enchantment_names() -> Vec<&'static str> {
         .collect()
 }
 
+const SELECTOR_SUGGESTIONS: &[&str] = &["@a", "@p", "@s", "@e"];
+const COORD_SUGGESTIONS: &[&str] = &["~", "~1", "~-1", "0", "64", "100"];
+
+fn collect_with_selectors(
+    candidates: &[&str],
+    token: &str,
+    players: &[String],
+) -> Vec<String> {
+    let player_refs: Vec<&str> = players.iter().map(String::as_str).collect();
+    let mut out = collect_matches(&player_refs, token);
+    for candidate in collect_matches(SELECTOR_SUGGESTIONS, token) {
+        if !out.iter().any(|v| v == &candidate) {
+            out.push(candidate);
+        }
+    }
+    for candidate in collect_matches(candidates, token) {
+        if !out.iter().any(|v| v == &candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
 fn option_candidates(
     completed: &[&str],
     token: &str,
@@ -373,13 +519,19 @@ fn option_candidates(
                 collect_matches(&["give", "clear"], token)
             } else if args.first() == Some(&"give") {
                 if current_arg == 1 {
+                    let mut out = collect_with_selectors(&[], token, players);
                     let names = crate::effects::EFFECT_NAMES.to_vec();
-                    collect_matches(&names, token)
+                    for candidate in collect_matches(&names, token) {
+                        if !out.iter().any(|v| v == &candidate) {
+                            out.push(candidate);
+                        }
+                    }
+                    out
                 } else {
                     collect_matches(&["30", "60", "180", "300"], token)
                 }
             } else if args.first() == Some(&"clear") && current_arg == 1 {
-                collect_matches(&player_refs, token)
+                collect_with_selectors(&[], token, players)
             } else {
                 Vec::new()
             }
@@ -390,7 +542,7 @@ fn option_candidates(
             } else if args.first() == Some(&"set") && current_arg == 1 {
                 collect_matches(&["10", "100", "1000"], token)
             } else if args.first() == Some(&"center") && (current_arg == 1 || current_arg == 2) {
-                collect_matches(&["0", "100", "-100"], token)
+                collect_matches(COORD_SUGGESTIONS, token)
             } else if args.first() == Some(&"damage") && current_arg == 1 {
                 collect_matches(&["0.2", "0.5", "1.0"], token)
             } else if args.first() == Some(&"warning") && current_arg == 1 {
@@ -455,13 +607,7 @@ fn option_candidates(
             let item_list = items();
             let item_refs: Vec<&str> = item_list.iter().map(String::as_str).collect();
             if current_arg == 0 {
-                let mut out = collect_matches(&player_refs, token);
-                for candidate in collect_matches(&item_refs, token) {
-                    if !out.iter().any(|v| v == &candidate) {
-                        out.push(candidate);
-                    }
-                }
-                out
+                collect_with_selectors(&item_refs, token, players)
             } else if current_arg == 1 {
                 collect_matches(&item_refs, token)
             } else {
@@ -475,7 +621,14 @@ fn option_candidates(
                 Vec::new()
             }
         }
-        "spawnpoint" | "tp" | "teleport" => collect_matches(&["0", "64", "100"], token),
+        "spawnpoint" | "tp" | "teleport" => {
+            if current_arg == 0 && matches!(cmd.as_str(), "tp" | "teleport") {
+                collect_with_selectors(COORD_SUGGESTIONS, token, players)
+            } else {
+                collect_matches(COORD_SUGGESTIONS, token)
+            }
+        }
+        "kill" => collect_with_selectors(&[], token, players),
         "weather" => {
             if current_arg == 0 {
                 collect_matches(&["clear", "rain", "thunder"], token)
@@ -488,7 +641,23 @@ fn option_candidates(
                 let names: Vec<&str> = spawning::MOB_NAME_IDS.iter().map(|(n, _)| *n).collect();
                 collect_matches(&names, token)
             } else {
-                collect_matches(&["0", "64", "100"], token)
+                collect_matches(COORD_SUGGESTIONS, token)
+            }
+        }
+        "setblock" => {
+            if current_arg < 3 {
+                collect_matches(COORD_SUGGESTIONS, token)
+            } else {
+                let registry = crate::registry::Registry::get();
+                let block_names: Vec<String> = (0..registry.block_state_count() as u32)
+                    .filter_map(|id| registry.block_state_name(id).map(str::to_string))
+                    .collect();
+                let refs: Vec<&str> = block_names.iter().map(String::as_str).collect();
+                if refs.is_empty() {
+                    collect_matches(&["stone", "air", "dirt"], token)
+                } else {
+                    collect_matches(&refs, token)
+                }
             }
         }
         _ => Vec::new(),
@@ -543,10 +712,10 @@ pub fn help_lines() -> Vec<String> {
         "/seed - 显示世界种子".to_string(),
         "/spawn - 回到世界出生点".to_string(),
         "/gamemode <survival|creative|adventure|spectator> 或 /gm".to_string(),
-        "/tp <x> <y> <z> 或 /teleport".to_string(),
-        "/give [player] <item> [count]".to_string(),
+        "/tp [target] <x> <y> <z> 或 /teleport（坐标支持 ~ ~ ~）".to_string(),
+        "/give [target] <item> [count]".to_string(),
         "/time set <day|noon|night|midnight|ticks> | add <n> | query".to_string(),
-        "/kill - 自杀".to_string(),
+        "/kill [target] - 自杀或击杀目标（支持 @a/@p/@s/@e）".to_string(),
         "/clear - 清空背包".to_string(),
         "/xp add <n> | set <level> | query".to_string(),
         "/dimension [overworld|nether|end] - 查看或切换维度".to_string(),
@@ -563,17 +732,25 @@ pub fn help_lines() -> Vec<String> {
         "/spawnpoint [x y z] - 设置个人重生点".to_string(),
         "/weather clear|rain|thunder [seconds] - 设置天气与持续时间".to_string(),
         "/summon <mob> [x y z] - 在原版主世界生成生物（支持 /summon zombie 等）".to_string(),
+        "/setblock <x> <y> <z> <block> - 设置方块（坐标支持 ~ ~ ~）".to_string(),
+        "目标参数支持 @a / @p / @s / @e 及 [distance=..r,type=player] 等选择器；坐标支持 ~ 与 ~1.5 相对偏移。".to_string(),
     ]
 }
 
+/// 按控制台基准 [`CONSOLE_ORIGIN`] 解析命令（与游戏内 `/` 共用同一解析逻辑）。
 pub fn parse(input: &str) -> Command {
+    parse_with_context(input, CONSOLE_ORIGIN)
+}
+
+/// 以 `origin` 为执行者当前位置解析命令：`~`、`~1.5`、`~-2` 等相对坐标在此换算为绝对值。
+pub fn parse_with_context(input: &str, origin: (f64, f64, f64)) -> Command {
     let trimmed = input.trim().trim_start_matches('/');
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let Some(&raw_name) = tokens.first() else {
+    let tokens = tokenize_command(trimmed);
+    let Some(raw_name) = tokens.first() else {
         return Command::Unknown(String::new());
     };
     let name = raw_name.to_ascii_lowercase();
-    let args = &tokens[1..];
+    let args: Vec<&str> = tokens.iter().skip(1).map(String::as_str).collect();
     match name.as_str() {
         "help" | "?" => Command::Help,
         "list" => Command::List,
@@ -586,53 +763,64 @@ pub fn parse(input: &str) -> Command {
             Command::GameMode { mode }
         }
         "tp" | "teleport" => {
-            let coords: Vec<f64> = args
-                .iter()
-                .filter_map(|raw| raw.parse::<f64>().ok())
-                .collect();
-            if coords.len() >= 3 {
-                let n = coords.len();
-                Command::Teleport {
-                    x: coords[n - 3],
-                    y: coords[n - 2],
-                    z: coords[n - 1],
-                }
-            } else {
-                Command::Unknown("用法：/tp <x> <y> <z>".to_string())
+            if args.len() < 3 {
+                return Command::Unknown("用法：/tp [target] <x> <y> <z>".to_string());
             }
+            let coord_start = args.len() - 3;
+            let (Some(x), Some(y), Some(z)) = (
+                parse_coordinate(args[coord_start], origin.0),
+                parse_coordinate(args[coord_start + 1], origin.1),
+                parse_coordinate(args[coord_start + 2], origin.2),
+            ) else {
+                return Command::Unknown("用法：/tp [target] <x> <y> <z>".to_string());
+            };
+            let target = match coord_start {
+                0 => None,
+                1 => match validated_target_arg(args[0]) {
+                    Ok(target) => Some(target),
+                    Err(unknown) => return unknown,
+                },
+                _ => return Command::Unknown("用法：/tp [target] <x> <y> <z>".to_string()),
+            };
+            Command::Teleport { target, x, y, z }
         }
         "give" => {
             let item = |raw: &str| raw.to_string();
             match args.len() {
-                0 => Command::Unknown("用法：/give <item> [count]".to_string()),
+                0 => Command::Unknown("用法：/give [target] <item> [count]".to_string()),
                 1 => Command::Give {
+                    target: None,
                     item: item(args[0]),
                     count: 1,
                 },
                 2 => match args[1].parse::<i32>() {
                     Ok(count) => Command::Give {
+                        target: None,
                         item: item(args[0]),
                         count: count.clamp(1, 6400),
                     },
-                    Err(_) => Command::Give {
-                        item: item(args[1]),
-                        count: 1,
+                    Err(_) => match validated_target_arg(args[0]) {
+                        Ok(target) => Command::Give {
+                            target: Some(target),
+                            item: item(args[1]),
+                            count: 1,
+                        },
+                        Err(unknown) => unknown,
                     },
                 },
                 _ => {
                     let count = args
-                        .last()
+                        .get(2)
                         .and_then(|raw| raw.parse::<i32>().ok())
                         .unwrap_or(1)
                         .clamp(1, 6400);
-                    let item_arg = if args.len() >= 3 && args[2] != count.to_string() {
-                        args[1]
-                    } else {
-                        args[1]
-                    };
-                    Command::Give {
-                        item: item(item_arg),
-                        count,
+                    match validated_target_arg(args[0]) {
+                        Ok(target) => Command::Give {
+                            target: Some(target),
+                            item: item(args[1]),
+                            count,
+                        },
+                        Err(unknown) => unknown,
                     }
                 }
             }
@@ -660,7 +848,15 @@ pub fn parse(input: &str) -> Command {
             Some("query") => Command::TimeQuery,
             _ => Command::TimeQuery,
         },
-        "kill" => Command::Kill,
+        "kill" => Command::Kill {
+            target: match args.first() {
+                None => None,
+                Some(raw) => match validated_target_arg(raw) {
+                    Ok(target) => Some(target),
+                    Err(unknown) => return unknown,
+                },
+            },
+        },
         "clear" => Command::Clear,
         "xp" | "experience" => match args.first().map(|s| s.to_ascii_lowercase()).as_deref() {
             Some("add") => match args.get(1).and_then(|raw| raw.parse::<i32>().ok()) {
@@ -745,13 +941,16 @@ pub fn parse(input: &str) -> Command {
                 if rest.is_empty() {
                     Command::Effect(EffectAction::Usage)
                 } else {
-                    // 若首参是效果名则目标为命令发送者；否则首参为目标玩家名。
+                    // 若首参是效果名则目标为命令发送者；否则首参为目标玩家名或选择器。
                     let (player, effect_raw, offset) = if crate::effects::effect_id(rest[0]).is_some() {
                         (None, rest[0], 0_usize)
                     } else if rest.len() >= 2 {
-                        (Some(rest[0].to_string()), rest[1], 1_usize)
+                        match validated_target_arg(rest[0]) {
+                            Ok(target) => (Some(target), rest[1], 1_usize),
+                            Err(unknown) => return unknown,
+                        }
                     } else {
-                        return Command::Unknown("用法：/effect give <effect> [seconds] [amplifier]".into());
+                        return Command::Unknown("用法：/effect give <target> <effect> [seconds] [amplifier]".into());
                     };
                     let seconds = rest
                         .get(1 + offset)
@@ -771,9 +970,13 @@ pub fn parse(input: &str) -> Command {
                     })
                 }
             }
-            Some("clear") => Command::Effect(EffectAction::Clear(
-                args.get(1).map(|raw| (*raw).to_string()),
-            )),
+            Some("clear") => match args.get(1) {
+                None => Command::Effect(EffectAction::Clear(None)),
+                Some(raw) => match validated_target_arg(raw) {
+                    Ok(target) => Command::Effect(EffectAction::Clear(Some(target))),
+                    Err(unknown) => unknown,
+                },
+            },
             _ => Command::Effect(EffectAction::Usage),
         },
         "enchant" => {
@@ -787,11 +990,14 @@ pub fn parse(input: &str) -> Command {
                             args.get(1).and_then(|raw| raw.parse::<i32>().ok()).unwrap_or(1).clamp(1, 255),
                         )
                     } else if let Some(second) = args.get(1) {
-                        (
-                            Some((*first).to_string()),
-                            (*second).to_string(),
-                            args.get(2).and_then(|raw| raw.parse::<i32>().ok()).unwrap_or(1).clamp(1, 255),
-                        )
+                        match validated_target_arg(first) {
+                            Ok(target) => (
+                                Some(target),
+                                (*second).to_string(),
+                                args.get(2).and_then(|raw| raw.parse::<i32>().ok()).unwrap_or(1).clamp(1, 255),
+                            ),
+                            Err(unknown) => return unknown,
+                        }
                     } else {
                         return Command::Unknown("用法：/enchant [player] <enchantment> [level]".into());
                     }
@@ -819,8 +1025,8 @@ pub fn parse(input: &str) -> Command {
                     None => WorldBorderAction::Usage,
                 },
                 Some("center") => match (
-                    args.get(1).and_then(|raw| raw.parse::<f64>().ok()),
-                    args.get(2).and_then(|raw| raw.parse::<f64>().ok()),
+                    args.get(1).and_then(|raw| parse_coordinate(raw, origin.0)),
+                    args.get(2).and_then(|raw| parse_coordinate(raw, origin.2)),
                 ) {
                     (Some(x), Some(z)) => WorldBorderAction::Center { x, z },
                     _ => WorldBorderAction::Usage,
@@ -851,11 +1057,11 @@ pub fn parse(input: &str) -> Command {
         "spawnpoint" => match args.len() {
             0 => Command::SpawnPoint { position: None },
             3 => match (
-                args[0].parse::<f64>(),
-                args[1].parse::<f64>(),
-                args[2].parse::<f64>(),
+                parse_coordinate(args[0], origin.0),
+                parse_coordinate(args[1], origin.1),
+                parse_coordinate(args[2], origin.2),
             ) {
-                (Ok(x), Ok(y), Ok(z)) => Command::SpawnPoint {
+                (Some(x), Some(y), Some(z)) => Command::SpawnPoint {
                     position: Some((x, y, z)),
                 },
                 _ => Command::Unknown("用法：/spawnpoint [x y z]".to_string()),
@@ -883,23 +1089,50 @@ pub fn parse(input: &str) -> Command {
             _ => Command::Unknown("用法：/weather clear|rain|thunder [seconds]".to_string()),
         },
         "summon" => {
-            let position = match args.len() {
-                1 => None,
-                4 => match (
-                    args[1].parse::<f64>(),
-                    args[2].parse::<f64>(),
-                    args[3].parse::<f64>(),
-                ) {
-                    (Ok(x), Ok(y), Ok(z)) if x.is_finite() && y.is_finite() && z.is_finite() => {
-                        Some((x, y, z))
+            let (position, relative) = match args.len() {
+                1 => (None, false),
+                4 => {
+                    let relative = args[1..4].iter().any(|raw| is_relative_coordinate(raw));
+                    match (
+                        parse_coordinate(args[1], origin.0),
+                        parse_coordinate(args[2], origin.1),
+                        parse_coordinate(args[3], origin.2),
+                    ) {
+                        (Some(x), Some(y), Some(z)) => (Some((x, y, z)), relative),
+                        _ => return Command::Unknown("用法：/summon <mob> [x y z]".to_string()),
                     }
-                    _ => return Command::Unknown("用法：/summon <mob> [x y z]".to_string()),
-                },
+                }
                 _ => return Command::Unknown("用法：/summon <mob> [x y z]".to_string()),
             };
             Command::Summon {
                 name: args[0].to_string(),
                 position,
+                relative,
+            }
+        }
+        "setblock" => {
+            if args.len() != 4 {
+                return Command::Unknown("用法：/setblock <x> <y> <z> <block>".to_string());
+            }
+            let parse_triple = |offset: usize| -> Option<(f64, f64, f64)> {
+                Some((
+                    parse_coordinate(args[offset], origin.0)?,
+                    parse_coordinate(args[offset + 1], origin.1)?,
+                    parse_coordinate(args[offset + 2], origin.2)?,
+                ))
+            };
+            let (position, block) = if let Some(pos) = parse_triple(0) {
+                (pos, args[3])
+            } else if let Some(pos) = parse_triple(1) {
+                (pos, args[0])
+            } else {
+                return Command::Unknown("用法：/setblock <x> <y> <z> <block>".to_string());
+            };
+            Command::SetBlock {
+                x: position.0,
+                y: position.1,
+                z: position.2,
+                block: block.to_string(),
             }
         }
         other => Command::Unknown(format!("未知命令：/{other}（输入 /help 查看帮助）")),
@@ -921,6 +1154,17 @@ pub fn validate_server_name(name: &str) -> Result<(), &'static str> {
 /// 规范化物品名：缺省补 `minecraft:` 前缀。
 pub fn normalize_item_name(raw: &str) -> String {
     let lowered = raw.trim().to_ascii_lowercase();
+    if lowered.contains(':') {
+        lowered
+    } else {
+        format!("minecraft:{lowered}")
+    }
+}
+
+/// 规范化方块名：缺省补 `minecraft:` 前缀，保留状态属性 `[...]`。
+pub fn normalize_block_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lowered = trimmed.to_ascii_lowercase();
     if lowered.contains(':') {
         lowered
     } else {
@@ -983,6 +1227,7 @@ mod tests {
         assert_eq!(
             parse("/tp 1 64 -3"),
             Command::Teleport {
+                target: None,
                 x: 1.0,
                 y: 64.0,
                 z: -3.0
@@ -991,6 +1236,7 @@ mod tests {
         assert_eq!(
             parse("/give stone 32"),
             Command::Give {
+                target: None,
                 item: "stone".into(),
                 count: 32
             }
@@ -998,6 +1244,7 @@ mod tests {
         assert_eq!(
             parse("/give QexedProbe minecraft:stone"),
             Command::Give {
+                target: Some("QexedProbe".into()),
                 item: "minecraft:stone".into(),
                 count: 1
             }
@@ -1006,7 +1253,7 @@ mod tests {
         assert_eq!(parse("/time add 100"), Command::TimeAdd(100));
         assert_eq!(parse("/xp add 10"), Command::XpAdd(10));
         assert_eq!(parse("/xp set 5"), Command::XpSet(5));
-        assert_eq!(parse("/kill"), Command::Kill);
+        assert_eq!(parse("/kill"), Command::Kill { target: None });
         assert_eq!(parse("/clear"), Command::Clear);
         assert_eq!(parse("/dimension"), Command::Dimension { dimension: None });
         assert_eq!(
@@ -1180,6 +1427,179 @@ mod tests {
             }
         );
         assert!(matches!(parse("/spawnpoint 1 2"), Command::Unknown(_)));
+    }
+
+    #[test]
+    fn relative_coordinates_resolve_like_vanilla() {
+        let origin = (10.5, 64.0, -3.25);
+        assert_eq!(
+            parse_with_context("/tp ~ ~ ~", origin),
+            Command::Teleport { target: None, x: 10.5, y: 64.0, z: -3.25 }
+        );
+        assert_eq!(
+            parse_with_context("/tp ~1.5 ~-0.5 ~-2", origin),
+            Command::Teleport { target: None, x: 12.0, y: 63.5, z: -5.25 }
+        );
+        assert_eq!(
+            parse_with_context("/teleport ~+4 ~2 ~0.25", origin),
+            Command::Teleport { target: None, x: 14.5, y: 66.0, z: -3.0 }
+        );
+        assert_eq!(
+            parse_with_context("/summon zombie ~ ~ ~", origin),
+            Command::Summon { name: "zombie".into(), position: Some((10.5, 64.0, -3.25)), relative: true }
+        );
+        assert_eq!(
+            parse_with_context("/summon zombie ~-3 ~2 ~+4", origin),
+            Command::Summon { name: "zombie".into(), position: Some((7.5, 66.0, 0.75)), relative: true }
+        );
+        assert_eq!(
+            parse("/summon zombie 8 64 8"),
+            Command::Summon { name: "zombie".into(), position: Some((8.0, 64.0, 8.0)), relative: false }
+        );
+        assert_eq!(
+            parse_with_context("/setblock ~ ~-1 ~ stone", origin),
+            Command::SetBlock { x: 10.5, y: 63.0, z: -3.25, block: "stone".into() }
+        );
+        assert_eq!(
+            parse_with_context("/spawnpoint ~ ~ ~", origin),
+            Command::SpawnPoint { position: Some((10.5, 64.0, -3.25)) }
+        );
+        assert_eq!(
+            parse_with_context("/worldborder center ~10 ~-5", origin),
+            Command::WorldBorder(WorldBorderAction::Center { x: 20.5, z: -8.25 })
+        );
+        // 控制台基准固定为世界出生点方块中心 (8.5, 64.0, 8.5)。
+        assert_eq!(
+            parse("/tp ~ ~ ~"),
+            Command::Teleport { target: None, x: 8.5, y: 64.0, z: 8.5 }
+        );
+        assert_eq!(
+            parse("/summon zombie ~1.5 ~ ~-2"),
+            Command::Summon { name: "zombie".into(), position: Some((10.0, 64.0, 6.5)), relative: true }
+        );
+        // 非法相对偏移与绝对坐标一致，必须报错而非静默忽略。
+        assert!(matches!(parse("/tp ~abc 64 8"), Command::Unknown(_)));
+        assert!(matches!(parse("/setblock ~ ~ ~"), Command::Unknown(_)));
+    }
+
+    #[test]
+    fn target_selectors_parse_like_vanilla() {
+        assert_eq!(
+            parse_selector("@a"),
+            Some(TargetSelector { kind: TargetKind::AllPlayers, args: vec![] })
+        );
+        assert_eq!(
+            parse_selector("@p"),
+            Some(TargetSelector { kind: TargetKind::NearestPlayer, args: vec![] })
+        );
+        assert_eq!(
+            parse_selector("@s"),
+            Some(TargetSelector { kind: TargetKind::SelfEntity, args: vec![] })
+        );
+        assert_eq!(
+            parse_selector("@e[type=minecraft:zombie]"),
+            Some(TargetSelector {
+                kind: TargetKind::AllEntities,
+                args: vec![("type".into(), "minecraft:zombie".into())],
+            })
+        );
+        assert_eq!(
+            parse_selector("@a[distance=..16, gamemode=creative]"),
+            Some(TargetSelector {
+                kind: TargetKind::AllPlayers,
+                args: vec![
+                    ("distance".into(), "..16".into()),
+                    ("gamemode".into(), "creative".into()),
+                ],
+            })
+        );
+        assert_eq!(parse_selector("@x"), None);
+        assert_eq!(parse_selector("@a[distance=..16"), None);
+        assert_eq!(parse_selector("@a[distance]"), None);
+
+        assert_eq!(
+            parse_with_context("/effect give @a strength 30 2", CONSOLE_ORIGIN),
+            Command::Effect(EffectAction::Give {
+                player: Some("@a".into()),
+                effect: "strength".into(),
+                seconds: 30,
+                amplifier: 2,
+            })
+        );
+        assert_eq!(
+            parse_with_context("/give @p stone 16", CONSOLE_ORIGIN),
+            Command::Give {
+                target: Some("@p".into()),
+                item: "stone".into(),
+                count: 16,
+            }
+        );
+        assert_eq!(
+            parse_with_context("/tp @a ~1.5 ~ ~-2", (10.5, 64.0, -3.25)),
+            Command::Teleport {
+                target: Some("@a".into()),
+                x: 12.0,
+                y: 64.0,
+                z: -5.25,
+            }
+        );
+        assert_eq!(
+            parse("/kill @e"),
+            Command::Kill { target: Some("@e".into()) }
+        );
+        assert!(matches!(parse("/kill @unknown"), Command::Unknown(_)));
+        assert!(matches!(parse("/give @a[bad] stone"), Command::Unknown(_)));
+    }
+
+    #[test]
+    fn console_and_ingame_share_the_same_parser() {
+        let commands = [
+            "help",
+            "/list",
+            "gamerule keepInventory true",
+            "time set day",
+            "weather rain 60",
+            "summon zombie 8 64 8",
+            "effect give @a strength 30 2",
+            "tp @p ~1.5 ~ ~-2",
+            "setblock ~ ~-1 ~ stone",
+            "give @s minecraft:stone 16",
+            "kill @e[type=minecraft:zombie]",
+        ];
+        for command in commands {
+            // 控制台入口 parse 与游戏内 parse_with_context 在相同基准下结果完全一致。
+            assert_eq!(parse(command), parse_with_context(command, CONSOLE_ORIGIN), "{command}");
+            assert_eq!(
+                parse(command),
+                parse_with_context(&format!("/{command}"), CONSOLE_ORIGIN),
+                "{command}"
+            );
+        }
+        // 带空格的选择器参数被合并为单一 token，两种入口解析结果一致。
+        let spaced = "/effect give @a[distance=..10, gamemode=survival] strength 10 1";
+        assert_eq!(
+            parse(spaced),
+            parse_with_context(spaced, CONSOLE_ORIGIN)
+        );
+        assert_eq!(
+            parse(spaced),
+            Command::Effect(EffectAction::Give {
+                player: Some("@a[distance=..10, gamemode=survival]".into()),
+                effect: "strength".into(),
+                seconds: 10,
+                amplifier: 1,
+            })
+        );
+        // 玩家位置不同时，只有相对坐标基准不同，其余命令结构一致。
+        let player_origin = (100.5, 70.0, -20.0);
+        assert_eq!(
+            parse_with_context("/tp ~ ~ ~", player_origin),
+            Command::Teleport { target: None, x: 100.5, y: 70.0, z: -20.0 }
+        );
+        assert_eq!(
+            parse_with_context("/gamerule keepInventory true", player_origin),
+            parse("/gamerule keepInventory true")
+        );
     }
 
     #[test]

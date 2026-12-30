@@ -33,6 +33,9 @@ pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
 pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
 pub const PACKET_LEVEL_EVENT: &str = "minecraft:level_event";
+pub const PACKET_SOUND: &str = "minecraft:sound";
+pub const PACKET_UPDATE_ATTRIBUTES: &str = "minecraft:update_attributes";
+pub const PACKET_ENTITY_EVENT: &str = "minecraft:entity_event";
 pub const PACKET_PLAYER_ABILITIES: &str = "minecraft:player_abilities";
 pub const PACKET_PLAYER_COMBAT_KILL: &str = "minecraft:player_combat_kill";
 pub const PACKET_PLAYER_INFO_UPDATE: &str = "minecraft:player_info_update";
@@ -136,18 +139,39 @@ pub fn keep_alive_payload(id: i64) -> Vec<u8> {
 
 /// 779 `ClientboundPlayerInfoUpdatePacket`：
 /// `ADD_PLAYER(1) | UPDATE_LISTED(8) | UPDATE_LATENCY(16)`，按官方 `Action` 序号写 1 字节固定位集。
-/// 用于把 keepalive 往返 RTT 回写给客户端，使 F3 / Tab 列表显示真实 ping。
-pub fn player_info_latency_payload(uuid: &[u8; 16], username: &str, latency_ms: i32) -> Vec<u8> {
+/// `properties` 必须携带正版会话的 `textures`（含 signature），否则客户端仅显示默认 Steve/Alex 材质。
+pub fn player_info_update_payload(
+    uuid: &[u8; 16],
+    username: &str,
+    properties: &[qexed_packet::net_types::ProfileProperty],
+    latency_ms: i32,
+) -> Vec<u8> {
     let mut out = Vec::new();
     // FriendlyByteBuf.writeFixedBitSet(Action.values().length=8) 写 1 字节，低位为 ordinal。
     out.push((1 << 0) | (1 << 3) | (1 << 4));
     write_varint(&mut out, 1); // entries
     out.extend_from_slice(uuid);
     write_string(&mut out, username); // ADD_PLAYER: PLAYER_NAME
-    write_varint(&mut out, 0); // ADD_PLAYER: GAME_PROFILE_PROPERTIES（空）
+    write_varint(&mut out, properties.len() as i32); // ADD_PLAYER: GAME_PROFILE_PROPERTIES
+    for property in properties {
+        write_string(&mut out, &property.name);
+        write_string(&mut out, &property.value);
+        match &property.signature {
+            Some(sig) => {
+                out.push(1);
+                write_string(&mut out, sig);
+            }
+            None => out.push(0),
+        }
+    }
     out.push(1); // UPDATE_LISTED: true
     write_varint(&mut out, latency_ms.max(0)); // UPDATE_LATENCY
     out
+}
+
+/// 无 GameProfile 属性时的 `PlayerInfoUpdate`（离线/测试玩家）。
+pub fn player_info_latency_payload(uuid: &[u8; 16], username: &str, latency_ms: i32) -> Vec<u8> {
+    player_info_update_payload(uuid, username, &[], latency_ms)
 }
 
 /// `BlockPos.asLong()`：`x << 38 | y << 0 | z << 12`（26+12+26 位打包）；委托 `qexed_packet` `Position::packed`。
@@ -571,6 +595,64 @@ pub fn level_event_payload(
     out
 }
 
+/// 779 `ClientboundSoundPacket`（26.4.1 官方字节码核对）：
+/// `Holder<SoundEvent>`(VarInt 0 + Identifier String + Optional<Float> fixedRange) +
+/// `SoundSource` VarInt + 3×i32(坐标×8) + volume f32 + pitch f32 + seed i64。
+/// 使用 direct holder 按资源名播放，不依赖客户端注册表 ID。
+pub fn sound_payload(
+    sound_name: &str,
+    fixed_range: Option<f32>,
+    source: i32,
+    position: (f64, f64, f64),
+    volume: f32,
+    pitch: f32,
+    seed: i64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    write_varint(&mut out, 0); // Holder.Kind.DIRECT
+    write_string(&mut out, sound_name);
+    match fixed_range {
+        Some(range) => {
+            out.push(1);
+            out.extend_from_slice(&range.to_bits().to_be_bytes());
+        }
+        None => out.push(0),
+    }
+    write_varint(&mut out, source);
+    for coord in [position.0, position.1, position.2] {
+        out.extend_from_slice(&((coord * 8.0) as i32).to_be_bytes());
+    }
+    out.extend_from_slice(&volume.to_bits().to_be_bytes());
+    out.extend_from_slice(&pitch.to_bits().to_be_bytes());
+    out.extend_from_slice(&seed.to_be_bytes());
+    out
+}
+
+/// 779 `ClientboundUpdateAttributesPacket`（26.4.1 官方字节码核对）：
+/// `VarInt entityId` + `VarInt count` + 每项 `AttributeSnapshot`
+/// （`Attribute` = `VarInt(registry_id+1)` + `f64 base` + `VarInt modifierCount`）。
+/// 26.4 attribute 注册表：`max_health=23`、`movement_speed=26`。
+pub fn update_attributes_payload(entity_id: i32, entries: &[(i32, f64)]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + entries.len() * 13);
+    write_varint(&mut out, entity_id);
+    write_varint(&mut out, entries.len() as i32);
+    for &(attr_id, base) in entries {
+        write_varint(&mut out, attr_id + 1); // Holder<Attribute> REGISTRY id
+        out.extend_from_slice(&base.to_be_bytes());
+        write_varint(&mut out, 0); // no modifiers
+    }
+    out
+}
+
+/// 779 `ClientboundEntityEventPacket`（26.4.1 官方字节码核对）：`i32 BE entityId` + `i8 eventId`。
+/// 原版 `EntityEvent`：`START_ATTACKING=4`、`STOP_ATTACKING=5`、`DEATH=3`。
+pub fn entity_event_payload(entity_id: i32, event_id: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    out.extend_from_slice(&entity_id.to_be_bytes());
+    out.push(event_id);
+    out
+}
+
 pub fn set_held_slot_payload(slot: u8) -> Vec<u8> {
     vec![slot]
 }
@@ -590,46 +672,9 @@ pub const COMPONENT_CUSTOM_MODEL_DATA: i32 = 17;
 /// 26.4.1 `DataComponentType`：`potion_contents` = 54。
 pub const COMPONENT_POTION_CONTENTS: i32 = 54;
 
-/// 经典附魔名 → 26.4.1 内置附魔注册表 ID（数据驱动附魔由服务端动态注册，此处仅映射常见内置项）。
+/// 26.4.1 `minecraft:enchantment` 注册表 ID（43 项内置附魔按资源名排序加载）。
 pub fn enchantment_registry_id(id: &str) -> i32 {
-    let name = id.trim().trim_start_matches("minecraft:");
-    match name {
-        "protection" => 0,
-        "fire_protection" => 1,
-        "feather_falling" => 2,
-        "blast_protection" => 3,
-        "projectile_protection" => 4,
-        "thorns" => 5,
-        "depth_strider" => 6,
-        "aqua_affinity" => 7,
-        "sharpness" => 8,
-        "smite" => 9,
-        "bane_of_arthropods" => 10,
-        "knockback" => 11,
-        "looting" => 12,
-        "sweeping_edge" => 13,
-        "fire_aspect" => 14,
-        "silk_touch" => 15,
-        "fortune" => 16,
-        "power" => 17,
-        "punch" => 18,
-        "flame" => 19,
-        "infinity" => 20,
-        "luck_of_the_sea" => 21,
-        "lure" => 22,
-        "loyalty" => 23,
-        "impaling" => 24,
-        "riptide" => 25,
-        "channeling" => 26,
-        "multishot" => 27,
-        "quick_charge" => 28,
-        "piercing" => 29,
-        "mending" => 30,
-        "vanishing" => 31,
-        "unbreaking" => 32,
-        "efficiency" => 33,
-        other => other.parse::<i32>().unwrap_or(0),
-    }
+    crate::enchantment::enchantment_registry_id(id).unwrap_or(0)
 }
 
 /// 按组件 ID 升序写 779 `DataComponentPatch`：added_count + removed_count + 各组件条目。
@@ -1679,7 +1724,7 @@ mod tests {
                 }
                 COMPONENT_ENCHANTMENTS => {
                     assert_eq!(read_varint(&bytes, &mut pos), Some(1));
-                    assert_eq!(read_varint(&bytes, &mut pos), Some(8)); // sharpness
+                    assert_eq!(read_varint(&bytes, &mut pos), Some(33)); // 26.4.1 sharpness registry id
                     assert_eq!(read_varint(&bytes, &mut pos), Some(5));
                 }
                 COMPONENT_CUSTOM_MODEL_DATA => {

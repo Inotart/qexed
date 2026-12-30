@@ -1,6 +1,7 @@
 //! 玩家动作、物品使用、桶/打火石与方块交互（`PlayWorld` 分片实现，零行为变更）。
 
 use super::*;
+use super::breaking::{dig_complete, tick_aligned_dig_duration};
 
 impl PlayWorld {
     /// `ServerboundPlayerActionPacket`：
@@ -21,13 +22,14 @@ impl PlayWorld {
         };
         let (x, y, z) = unpack_block_pos(packed);
         let now = Instant::now();
+        let effect_speed = self.mining_speed_multiplier(uuid);
         let mut out = ReplyFrames::new();
         let mut block_broadcast: ReplyFrames = Vec::new();
         let mut block_break_events: Vec<ExternalEvent> = Vec::new();
         let mut break_outcome: Option<BreakOutcome> = None;
         // 生存 START_DESTROY_BLOCK 需要在释放 players 锁后派发 MiningSpeed；
         // 收集查询并暂缓 PendingDig 计算，避免持锁跨进程调用。
-        let mut mining_request: Option<(ExternalEvent, u32, f32)> = None;
+        let mut mining_request: Option<(ExternalEvent, u32, f32, Option<f32>)> = None;
 
         let dimension: String;
         {
@@ -64,18 +66,32 @@ impl PlayWorld {
                                 let hardness = block_hardness(name);
                                 if hardness.is_finite() {
                                     if external_bridge::has_sink() {
+                                        let tool_speed = Some(
+                                            durability::dig_speed(
+                                                self.registry,
+                                                &session.inventory.selected_stack(),
+                                                name,
+                                            )
+                                            .unwrap_or(1.0)
+                                                * effect_speed,
+                                        );
                                         mining_request = Some((
                                             self.mining_speed_event(
                                                 uuid, session, x, y, z, prev, name, hardness,
                                             ),
                                             prev,
                                             hardness,
+                                            tool_speed,
                                         ));
                                     } else {
-                                        let speed = durability::dig_speed(
-                                            self.registry,
-                                            &session.inventory.selected_stack(),
-                                            name,
+                                        let speed = Some(
+                                            durability::dig_speed(
+                                                self.registry,
+                                                &session.inventory.selected_stack(),
+                                                name,
+                                            )
+                                            .unwrap_or(1.0)
+                                                * effect_speed,
                                         );
                                         self.apply_start_destroy(
                                             uuid,
@@ -85,7 +101,7 @@ impl PlayWorld {
                                             z,
                                             prev,
                                             now,
-                                            required_dig_duration(hardness, speed),
+                                            tick_aligned_dig_duration(hardness, speed, None),
                                             &mut out,
                                             &mut block_broadcast,
                                             &mut break_outcome,
@@ -168,7 +184,7 @@ impl PlayWorld {
                     } else if session.game_mode.is_survival_like() && !session.survival.dead {
                         let pending = session.pending_dig.take();
                         if let Some(dig) = pending
-                            && dig.position == (x, y, z) && dig.can_finish(now)
+                            && dig.position == (x, y, z) && dig_complete(&dig, now)
                                 && let Some(current) = self.get_block_in(&dimension, x, y, z)
                                     && current != AIR_STATE_ID as u32 && current == dig.state_id {
                                         let before = out.len();
@@ -210,18 +226,25 @@ impl PlayWorld {
                             PACKET_CONTAINER_SET_SLOT,
                             container_set_slot_payload(inventory_to_menu_slot(slot), &current),
                         ));
+                        // 原版朝向：yaw=0 面向 +Z，look = (-sin(yaw)*cos(pitch), -sin(pitch), cos(yaw)*cos(pitch))。
                         let yaw_rad = (session.yaw as f64).to_radians();
+                        let pitch_rad = (session.pitch as f64).to_radians();
+                        let look_x = -yaw_rad.sin() * pitch_rad.cos();
+                        let look_y = -pitch_rad.sin();
+                        let look_z = yaw_rad.cos() * pitch_rad.cos();
+                        let speed = 0.24; // 25 TPS 下约抛出 4 格，对齐原版手感
                         let entity_id = self.dropped_items.allocate_id();
                         let drop = drops::DroppedItem {
                             entity_id,
                             uuid: DropStore::stable_uuid(entity_id),
                             dimension: dimension.clone(),
                             stack: thrown,
-                            x: session.position.0 + yaw_rad.sin() * 0.6,
+                            x: session.position.0 + look_x * 0.6,
                             y: session.position.1 + 1.2,
-                            z: session.position.2 - yaw_rad.cos() * 0.6,
+                            z: session.position.2 + look_z * 0.6,
                             age_ticks: 0,
                             on_ground: false,
+                            motion: (look_x * speed, look_y * speed + 0.08, look_z * speed),
                         };
                         let spawn = drop.spawn_frames();
                         out.extend(spawn.iter().cloned());
@@ -232,9 +255,9 @@ impl PlayWorld {
                 _ => {}
             }
         }
-        // 锁外派发 MiningSpeed 并按结果落地 PendingDig；无结果时回退原硬度公式。
-        if let Some((event, prev_state, hardness)) = mining_request {
-            let speed = external_bridge::dispatch(event).into_iter().find_map(|action| {
+        // 锁外派发 MiningSpeed 并按结果落地 PendingDig；无结果时回退原版硬度公式。
+        if let Some((event, prev_state, hardness, tool_speed)) = mining_request {
+            let plugin_speed = external_bridge::dispatch(event).into_iter().find_map(|action| {
                 match action {
                     ExternalAction::MiningSpeedResult { speed }
                         if speed.is_finite() && speed > 0.0 =>
@@ -244,7 +267,7 @@ impl PlayWorld {
                     _ => None,
                 }
             });
-            let required = required_dig_duration(hardness, speed);
+            let required = tick_aligned_dig_duration(hardness, tool_speed, plugin_speed);
             let mut players = self.players.lock_shard(uuid);
             if let Some(session) = players.get_mut(uuid)
                 && session.game_mode.is_survival_like()
@@ -539,16 +562,10 @@ impl PlayWorld {
             ),
             Action::Collect(state, _) => (clicked, *state, false),
         };
-        self.set_block_in(dimension, pos.0, pos.1, pos.2, state_id)?;
         if ignited_tnt {
-            self.tnt_fuses
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    (dimension.to_string(), pos.0, pos.1, pos.2),
-                    explosions::FUSE_TICKS,
-                );
+            return Some(self.prime_tnt_for(uuid, dimension, pos.0, pos.1, pos.2));
         }
+        self.set_block_in(dimension, pos.0, pos.1, pos.2, state_id)?;
         let updated_stack = {
             let mut players = self.players.lock_shard(uuid);
             let session = players.get_mut(uuid)?;
@@ -608,11 +625,15 @@ impl PlayWorld {
         let Some(direction) = read_u8(payload, &mut idx) else {
             return Vec::new();
         };
-        for _ in 0..3 {
-            if read_f32_be(payload, &mut idx).is_none() {
-                return Vec::new();
-            }
-        }
+        let Some(_hit_x) = read_f32_be(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(hit_y) = read_f32_be(payload, &mut idx) else {
+            return Vec::new();
+        };
+        let Some(_hit_z) = read_f32_be(payload, &mut idx) else {
+            return Vec::new();
+        };
         if read_u8(payload, &mut idx).is_none() || read_u8(payload, &mut idx).is_none() {
             return Vec::new();
         }
@@ -742,6 +763,18 @@ impl PlayWorld {
             return redstone_frames;
         }
 
+        // 26.4.1 CakeBlock / CandleCakeBlock / CandleBlock 右键语义。
+        if let Some(frames) = self.handle_cake_or_candle_use_item_on(
+            uuid,
+            &dimension,
+            (x, y, z),
+            hit_y as f64,
+            sequence,
+            hand,
+        ) {
+            return frames;
+        }
+
         // 水桶/岩浆桶放置与收集、打火石点火。
         if let Some(frames) =
             self.apply_bucket_or_flint_for(uuid, &dimension, (x, y, z), (tx, ty, tz), sequence)
@@ -798,20 +831,46 @@ impl PlayWorld {
                     .item(stack.item)
                     .and_then(|info| u32::try_from(info.block_state_id).ok())
             };
-            if let Some(state_id) = state_id
-                && self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
+            if let Some(state_id) = state_id {
+                let yaw = session.yaw;
+                let oriented = tools::oriented_place_state(self.registry, state_id, yaw, false);
+                let is_door = self
+                    .registry
+                    .block_state_name(oriented)
+                    .is_some_and(|name| name.split('[').next().unwrap_or(name).ends_with("_door"));
+                let upper = is_door.then(|| {
+                    tools::oriented_place_state(self.registry, state_id, yaw, true)
+                });
+                let can_place_upper = upper.is_some()
+                    && self.get_block_in(&dimension, tx, ty + 1, tz) == Some(AIR_STATE_ID as u32)
+                    && self.player_can_place(&dimension, tx, ty + 1, tz);
+                if self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
                     && self
-                        .set_block_in(&dimension, tx, ty, tz, state_id)
+                        .set_block_in(&dimension, tx, ty, tz, oriented)
                         .is_some()
                 {
                     out.push((
                         PACKET_BLOCK_UPDATE,
-                        block_update_payload((tx, ty, tz), state_id),
+                        block_update_payload((tx, ty, tz), oriented),
                     ));
                     block_broadcast.push((
                         PACKET_BLOCK_UPDATE,
-                        block_update_payload((tx, ty, tz), state_id),
+                        block_update_payload((tx, ty, tz), oriented),
                     ));
+                    if let Some(upper_id) = upper.filter(|_| can_place_upper)
+                        && self
+                            .set_block_in(&dimension, tx, ty + 1, tz, upper_id)
+                            .is_some()
+                    {
+                        out.push((
+                            PACKET_BLOCK_UPDATE,
+                            block_update_payload((tx, ty + 1, tz), upper_id),
+                        ));
+                        block_broadcast.push((
+                            PACKET_BLOCK_UPDATE,
+                            block_update_payload((tx, ty + 1, tz), upper_id),
+                        ));
+                    }
                     if session.game_mode == GameMode::Survival {
                         session.inventory.consume_selected(1);
                         let current = session.inventory.selected_stack();
@@ -824,6 +883,7 @@ impl PlayWorld {
                         ));
                     }
                 }
+            }
         }
         out.push((
             PACKET_BLOCK_CHANGED_ACK,

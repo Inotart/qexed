@@ -1,7 +1,7 @@
 //! `minecraft:use_item_on`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `heldItem` 无法自动映射：container 内联结构
+//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,91 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::{Position, VarInt};
+use crate::net_extra::MdDynamic;
+use crate::net_md_generated::{MdN1033_position_ibi, MdSchema0009, MdSchema0010};
 
 versioned! {
-    // ── UseItemOn：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `heldItem` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── UseItemOn：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:use_item_on", stage = Play, direction = Serverbound)]
     pub struct UseItemOn {
-        payload: RestBuffer,
+        #[packet(version(end = "1.7.10"))]
+        location: Box<MdN1033_position_ibi>,
+        #[packet(version(end = "1.7.10"))]
+        direction: i8,
+        /// minecraft-data: `heldItem`；同一 wire 槽位的另一版本段声明（原名 `held_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(end = "1.7.10"))]
+        held_item_v2: MdDynamic<MdSchema0009>,
+        /// minecraft-data: `cursorX`
+        #[packet(version(end = "1.7.10"))]
+        cursor_x: i8,
+        /// minecraft-data: `cursorY`
+        #[packet(version(end = "1.7.10"))]
+        cursor_y: i8,
+        /// minecraft-data: `cursorZ`
+        #[packet(version(end = "1.7.10"))]
+        cursor_z: i8,
+        #[packet(version(start = "1.8.0", end = "1.13.2"))]
+        location: Position,
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        direction: i8,
+        /// minecraft-data: `heldItem`
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        held_item: MdDynamic<MdSchema0010>,
+        /// minecraft-data: `cursorX`
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        cursor_x: i8,
+        /// minecraft-data: `cursorY`
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        cursor_y: i8,
+        /// minecraft-data: `cursorZ`
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        cursor_z: i8,
+        #[packet(version(start = "1.9.0", end = "1.13.2"))]
+        direction: VarInt,
+        #[packet(version(start = "1.9.0"))]
+        hand: VarInt,
+        /// minecraft-data: `cursorX`
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        cursor_x: i8,
+        /// minecraft-data: `cursorY`
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        cursor_y: i8,
+        /// minecraft-data: `cursorZ`
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        cursor_z: i8,
+        /// minecraft-data: `cursorX`
+        #[packet(version(start = "1.11.0", end = "1.13.2"))]
+        cursor_x: f32,
+        /// minecraft-data: `cursorY`
+        #[packet(version(start = "1.11.0", end = "1.13.2"))]
+        cursor_y: f32,
+        /// minecraft-data: `cursorZ`
+        #[packet(version(start = "1.11.0", end = "1.13.2"))]
+        cursor_z: f32,
+        #[packet(version(start = "1.14.0"))]
+        location: Position,
+        #[packet(version(start = "1.14.0"))]
+        direction: VarInt,
+        /// minecraft-data: `cursorX`
+        #[packet(version(start = "1.14.0"))]
+        cursor_x: f32,
+        /// minecraft-data: `cursorY`
+        #[packet(version(start = "1.14.0"))]
+        cursor_y: f32,
+        /// minecraft-data: `cursorZ`
+        #[packet(version(start = "1.14.0"))]
+        cursor_z: f32,
+        /// minecraft-data: `insideBlock`
+        #[packet(version(start = "1.14.0"))]
+        inside_block: bool,
+        /// 同一 wire 槽位的另一版本段声明（原名 `sequence`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.19.0", end = "1.21.1"))]
+        sequence_v2: VarInt,
+        /// minecraft-data: `worldBorderHit`
+        #[packet(version(start = "1.21.2"))]
+        world_border_hit: bool,
+        #[packet(version(start = "1.21.2"))]
+        sequence: VarInt,
     }
 }

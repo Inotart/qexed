@@ -13,7 +13,7 @@
 //!    原生世界逻辑由内建 T0 插件 `qexed.play.26_4_1`（[`PlayWorldPlugin`]）注册；
 //!    未加载该插件时仅保留 `qexed_play` 最小 Play 基线）；
 //! 5. 若 `enable-rcon=true`（`rcon.password` 非空），启动 Source RCON 服务
-//!    （`list`/`version`/`plugins`/`tps` + 插件命令钩子）；
+//!    （`list`/`version`/`plugins`/`tps` + 原生 Play 世界命令 + 插件命令钩子）；
 //! 6. 监听就绪后输出 `Done (Xs)!`（`stack_ctl.py` 就绪判定），服务退出时
 //!    [`PluginManager::shutdown`] 逆序禁用/卸载插件并清理钩子。
 //!
@@ -166,6 +166,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         max_players: settings.max_players,
         plugins,
         started,
+        world: qexed_play_plugin::active_world(),
     });
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let console_task = console::spawn(command_handler.clone(), shutdown_tx.clone());

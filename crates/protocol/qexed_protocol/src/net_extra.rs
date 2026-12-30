@@ -232,16 +232,39 @@ pub struct WorldClockUpdate {
 }
 simple_struct_codec!(WorldClockUpdate { id: VarInt, total_ticks: VarLong, partial_tick: f32, rate: f32 });
 
-/// `minecraft:move_minecart_along_track` 步进：`{ position, velocity, yaw, pitch, weight }`。
+/// `minecraft:move_minecart_along_track` 步进（Wiki 26.3 / 26.4.1 官方布局）：
+/// `position: Vec3 (3×f64)` + `velocity: Vec3 (3×f64)` + `yaw: Angle (i8)` +
+/// `pitch: Angle (i8)` + `weight: f32`。
+///
+/// 26.3 Wiki 与 26.4.1 官方 `NewMinecartBehavior$MinecartStep.STREAM_CODEC` 一致；
+/// minecraft-data 的 `vec3f` + `f32` 角度为旧推导，已修正。
 #[derive(Debug, Default, PartialEq, Clone)]
 pub struct MinecartMoveStep {
-    pub position: Vec3f,
-    pub velocity: Vec3f,
-    pub yaw: f32,
-    pub pitch: f32,
+    pub position: Vec3f64,
+    pub velocity: Vec3f64,
+    pub yaw: i8,
+    pub pitch: i8,
     pub weight: f32,
 }
-simple_struct_codec!(MinecartMoveStep { position: Vec3f, velocity: Vec3f, yaw: f32, pitch: f32, weight: f32 });
+
+impl PacketCodec for MinecartMoveStep {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        self.position.serialize(w)?;
+        self.velocity.serialize(w)?;
+        self.yaw.serialize(w)?;
+        self.pitch.serialize(w)?;
+        self.weight.serialize(w)?;
+        Ok(())
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        self.position.deserialize(r)?;
+        self.velocity.deserialize(r)?;
+        self.yaw.deserialize(r)?;
+        self.pitch.deserialize(r)?;
+        self.weight.deserialize(r)?;
+        Ok(())
+    }
+}
 
 /// `minecraft:chunks_biomes` 条目：`{ position: PackedChunkPos, data: ByteArray }`。
 #[derive(Debug, Default, PartialEq, Clone)]
@@ -622,6 +645,499 @@ impl PacketCodec for LowPrecisionVector {
             }
         }
         self.0 = out;
+        Ok(())
+    }
+}
+
+// ───────────────────────────── 26.3 / 26.4 条件布局补充类型 ─────────────────────────────
+// 依据：本地 Wiki `Java Edition protocol/Packets`（26.3 / 协议 777）与官方 26.4.1
+// `joined-26.4.1.jar` 字节码（`VecDelta`、`PositionPath`、`PositionStep`）。
+
+/// `VecDelta` 的单个步进：`tick_offset: VarInt` + `delta: Vec3i16`（3×Short，12 位小数定点）。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct VecDeltaStep {
+    pub tick_offset: VarInt,
+    pub delta: Vec3i16,
+}
+
+/// 26.3（777..778）`ClientboundMoveEntityPacket` 的位置增量段：
+/// `properties: VarInt`（bit0 = On Ground，bits1+ = step count）+ 条件负载：
+/// - `step_count == 0`：`delta: Vec3i16`（3×Short）；
+/// - `step_count > 0`：`step_count` 个 `VecDeltaStep`（VarInt tick offset + 3×Short）。
+///
+/// 依据：Wiki 26.3/777 `move_entity_pos`、`move_entity_pos_rot`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct MoveEntityDelta {
+    pub on_ground: bool,
+    pub linear: Vec3i16,
+    pub steps: Vec<VecDeltaStep>,
+}
+
+impl MoveEntityDelta {
+    pub fn step_count(&self) -> i32 {
+        self.steps.len() as i32
+    }
+    fn properties(&self) -> i32 {
+        (self.step_count() << 1) | i32::from(self.on_ground)
+    }
+}
+
+fn read_move_delta_body(
+    r: &mut PacketReader,
+    step_count: i32,
+) -> Result<(Vec3i16, Vec<VecDeltaStep>), PacketError> {
+    if step_count <= 0 {
+        let mut linear = Vec3i16::default();
+        linear.deserialize(r)?;
+        return Ok((linear, Vec::new()));
+    }
+    let mut steps = Vec::with_capacity(step_count as usize);
+    for _ in 0..step_count {
+        let mut step = VecDeltaStep::default();
+        step.tick_offset.deserialize(r)?;
+        step.delta.deserialize(r)?;
+        steps.push(step);
+    }
+    Ok((Vec3i16::default(), steps))
+}
+
+impl PacketCodec for MoveEntityDelta {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        VarInt(self.properties()).serialize(w)?;
+        if self.steps.is_empty() {
+            self.linear.serialize(w)?;
+        } else {
+            for step in &self.steps {
+                step.tick_offset.serialize(w)?;
+                step.delta.serialize(w)?;
+            }
+        }
+        Ok(())
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let mut properties = VarInt::default();
+        properties.deserialize(r)?;
+        if properties.0 < 0 {
+            return Err(PacketError::NegativeLength {
+                name: "move entity delta properties",
+                value: properties.0,
+            });
+        }
+        let step_count = properties.0 >> 1;
+        let (linear, steps) = read_move_delta_body(r, step_count)?;
+        self.on_ground = properties.0 & 1 != 0;
+        self.linear = linear;
+        self.steps = steps;
+        Ok(())
+    }
+}
+
+/// 26.4.1（779）`VecDelta.read` 在 `step_count > 0` 时先读 `start_immediately: Boolean`：
+/// `properties: VarInt` + `start_immediately: Boolean`（仅 stepped）+ `step_count` 个 `VecDeltaStep`。
+/// 依据：官方 26.4.1 `net.minecraft.network.protocol.game.VecDelta.read/write`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct MoveEntityDelta779 {
+    pub on_ground: bool,
+    pub start_immediately: bool,
+    pub linear: Vec3i16,
+    pub steps: Vec<VecDeltaStep>,
+}
+
+impl PacketCodec for MoveEntityDelta779 {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        let properties = (self.steps.len() as i32) << 1 | i32::from(self.on_ground);
+        VarInt(properties).serialize(w)?;
+        if self.steps.is_empty() {
+            self.linear.serialize(w)?;
+        } else {
+            self.start_immediately.serialize(w)?;
+            for step in &self.steps {
+                step.tick_offset.serialize(w)?;
+                step.delta.serialize(w)?;
+            }
+        }
+        Ok(())
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let mut properties = VarInt::default();
+        properties.deserialize(r)?;
+        if properties.0 < 0 {
+            return Err(PacketError::NegativeLength {
+                name: "move entity delta properties",
+                value: properties.0,
+            });
+        }
+        let step_count = properties.0 >> 1;
+        self.on_ground = properties.0 & 1 != 0;
+        if step_count > 0 {
+            self.start_immediately.deserialize(r)?;
+        }
+        let (linear, steps) = read_move_delta_body(r, step_count)?;
+        self.linear = linear;
+        self.steps = steps;
+        Ok(())
+    }
+}
+
+/// 26.3（777..778）`PositionPath`：
+/// `path_type: VarInt`（0 = Linear，1 = Stepped）+ 条件负载：
+/// - Linear：`end_position: Vec3f64`（3×Double）；
+/// - Stepped：`steps: Vec<PositionStep>`（`VarInt` 计数 + 每项 `position: Vec3f64` + `tick_offset: VarInt`）。
+///
+/// 依据：Wiki 26.3/777 `entity_position_sync` 与「Position Step」类型定义。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct PositionPath {
+    pub path_type: VarInt,
+    pub linear: Vec3f64,
+    pub steps: Vec<PositionStep>,
+}
+
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct PositionStep {
+    pub position: Vec3f64,
+    pub tick_offset: VarInt,
+}
+
+impl PacketCodec for PositionStep {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        self.position.serialize(w)?;
+        self.tick_offset.serialize(w)?;
+        Ok(())
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        self.position.deserialize(r)?;
+        self.tick_offset.deserialize(r)?;
+        Ok(())
+    }
+}
+
+fn read_position_path(
+    r: &mut PacketReader,
+    start_immediately: bool,
+) -> Result<(VarInt, Vec3f64, Vec<PositionStep>, bool), PacketError> {
+    let mut path_type = VarInt::default();
+    path_type.deserialize(r)?;
+    match path_type.0 {
+        0 => {
+            let mut linear = Vec3f64::default();
+            linear.deserialize(r)?;
+            Ok((path_type, linear, Vec::new(), false))
+        }
+        1 => {
+            let mut count = VarInt::default();
+            count.deserialize(r)?;
+            if count.0 < 0 {
+                return Err(PacketError::NegativeLength {
+                    name: "position path steps",
+                    value: count.0,
+                });
+            }
+            let mut steps = Vec::with_capacity(count.0 as usize);
+            for _ in 0..count.0 {
+                let mut step = PositionStep::default();
+                step.deserialize(r)?;
+                steps.push(step);
+            }
+            let mut flag = false;
+            if start_immediately {
+                flag.deserialize(r)?;
+            }
+            Ok((path_type, Vec3f64::default(), steps, flag))
+        }
+        other => Err(PacketError::UnsupportedValue {
+            what: "position path type",
+            value: other,
+        }),
+    }
+}
+
+impl PacketCodec for PositionPath {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        self.path_type.serialize(w)?;
+        match self.path_type.0 {
+            0 => self.linear.serialize(w),
+            1 => {
+                VarInt(self.steps.len() as i32).serialize(w)?;
+                for step in &self.steps {
+                    step.serialize(w)?;
+                }
+                Ok(())
+            }
+            other => Err(PacketError::UnsupportedValue {
+                what: "position path type",
+                value: other,
+            }),
+        }
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let (path_type, linear, steps, _) = read_position_path(r, false)?;
+        self.path_type = path_type;
+        self.linear = linear;
+        self.steps = steps;
+        Ok(())
+    }
+}
+
+/// 26.4.1（779）`PositionPath$Stepped` 尾部额外追加 `start_immediately: Boolean`。
+/// 依据：官方 26.4.1 `PositionPath$Stepped.STREAM_CODEC`。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct PositionPath779 {
+    pub path_type: VarInt,
+    pub linear: Vec3f64,
+    pub steps: Vec<PositionStep>,
+    pub start_immediately: bool,
+}
+
+impl PacketCodec for PositionPath779 {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        self.path_type.serialize(w)?;
+        match self.path_type.0 {
+            0 => self.linear.serialize(w),
+            1 => {
+                VarInt(self.steps.len() as i32).serialize(w)?;
+                for step in &self.steps {
+                    step.serialize(w)?;
+                }
+                self.start_immediately.serialize(w)?;
+                Ok(())
+            }
+            other => Err(PacketError::UnsupportedValue {
+                what: "position path type",
+                value: other,
+            }),
+        }
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let (path_type, linear, steps, start_immediately) = read_position_path(r, true)?;
+        self.path_type = path_type;
+        self.linear = linear;
+        self.steps = steps;
+        self.start_immediately = start_immediately;
+        Ok(())
+    }
+}
+
+/// 26.3（777..778）`test_instance_block_status` 的可选尺寸：
+/// `has_size: Boolean` + 若为真 3×Double（Wiki 26.3：`Optional Double` ×3，条件由 Has Size 决定）。
+#[derive(Debug, Default, PartialEq, Clone)]
+pub struct OptionalVec3f64(pub Option<Vec3f64>);
+
+impl PacketCodec for OptionalVec3f64 {
+    fn serialize(&self, w: &mut PacketWriter) -> Result<(), PacketError> {
+        match &self.0 {
+            Some(v) => {
+                true.serialize(w)?;
+                v.serialize(w)
+            }
+            None => false.serialize(w),
+        }
+    }
+    fn deserialize(&mut self, r: &mut PacketReader) -> Result<(), PacketError> {
+        let mut has_size = false;
+        has_size.deserialize(r)?;
+        if has_size {
+            let mut v = Vec3f64::default();
+            v.deserialize(r)?;
+            self.0 = Some(v);
+        } else {
+            self.0 = None;
+        }
+        Ok(())
+    }
+}
+
+// ───────────────────────────── md 模式条件字段的上下文编解码 ─────────────────────────────
+//
+// `src/net_md_generated.rs` 由 `tools/md_codegen.py`（gen_packets.py 调用）从 minecraft-data
+// 的 `protocol.json` 类型表达式自动生成。md 的 `switch`（按前序字段条件选择分支）、
+// `count`（由前序字段给出数组长度）、`registryEntryHolder`、`entityMetadataLoop` 等结构
+// 需要携带前序字段的值作为上下文；以下类型提供统一的上下文载体。
+
+use std::collections::BTreeMap;
+pub use crate::md_dynamic::{MdDynamic, MdSchema, MdValue};
+
+/// 条件字段的运行时判别值：整数、布尔或字符串（mapper 映射名）。
+#[derive(Debug, Default, Clone, PartialEq)]
+pub enum MdCond {
+    #[default]
+    None,
+    Int(i64),
+    Bool(bool),
+    Str(String),
+}
+
+impl MdCond {
+    /// 归一化为 md `switch.fields` 的键字符串。
+    pub fn as_key(&self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Int(v) => v.to_string(),
+            Self::Bool(v) => v.to_string(),
+            Self::Str(v) => v.clone(),
+        }
+    }
+
+    /// 归一化为数组/字节缓冲的长度。
+    pub fn as_usize(&self) -> usize {
+        match self {
+            Self::Int(v) if *v >= 0 => *v as usize,
+            _ => 0,
+        }
+    }
+}
+
+macro_rules! md_cond_from_ref {
+    ($($ty:ty => $variant:ident),* $(,)?) => {
+        $(impl From<&$ty> for MdCond {
+            fn from(v: &$ty) -> Self {
+                Self::$variant(i64::from(*v))
+            }
+        })*
+    };
+}
+md_cond_from_ref! {
+    i8 => Int, u8 => Int, i16 => Int, u16 => Int, i32 => Int, u32 => Int, i64 => Int,
+}
+impl From<&u64> for MdCond {
+    fn from(v: &u64) -> Self {
+        Self::Int(*v as i64)
+    }
+}
+impl From<&VarInt> for MdCond {
+    fn from(v: &VarInt) -> Self {
+        Self::Int(i64::from(v.0))
+    }
+}
+impl From<&VarLong> for MdCond {
+    fn from(v: &VarLong) -> Self {
+        Self::Int(v.0)
+    }
+}
+impl From<&bool> for MdCond {
+    fn from(v: &bool) -> Self {
+        Self::Bool(*v)
+    }
+}
+impl From<&String> for MdCond {
+    fn from(v: &String) -> Self {
+        Self::Str(v.clone())
+    }
+}
+
+/// 按帧栈索引的条件环境：每层对应一个 md `container` 的字段集合，
+/// `compareTo` 支持同层字段名（`mode`）及 `../field` 逐级向上引用。
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MdCondEnv(pub Vec<BTreeMap<String, MdCond>>);
+
+impl MdCondEnv {
+    pub fn push(&self) -> Self {
+        let mut frames = self.0.clone();
+        frames.push(BTreeMap::new());
+        Self(frames)
+    }
+
+    pub fn with(&self, key: &str, cond: MdCond) -> Self {
+        let mut frames = self.0.clone();
+        if frames.is_empty() {
+            frames.push(BTreeMap::new());
+        }
+        frames.last_mut().unwrap().insert(key.to_string(), cond);
+        Self(frames)
+    }
+
+    pub fn get(&self, path: &str) -> MdCond {
+        let mut up = 0;
+        let mut rest = path;
+        while let Some(tail) = rest.strip_prefix("../") {
+            up += 1;
+            rest = tail;
+        }
+        let idx = self.0.len().saturating_sub(1 + up);
+        if let Some(c) = self.0.get(idx).and_then(|frame| frame.get(rest)) {
+            return c.clone();
+        }
+        // 同层未找到且无 `..` 时向外层逐级查找。
+        if up == 0 {
+            for frame in self.0.iter().rev() {
+                if let Some(c) = frame.get(rest) {
+                    return c.clone();
+                }
+            }
+        }
+        MdCond::None
+    }
+}
+
+/// 带条件上下文的 md 生成类型编解码接口。
+pub trait MdCodecCtx: Sized + Default {
+    fn serialize_ctx(&self, w: &mut PacketWriter, ctx: &MdCondEnv) -> Result<(), PacketError>;
+    fn deserialize_ctx(&mut self, r: &mut PacketReader, ctx: &MdCondEnv) -> Result<(), PacketError>;
+}
+
+impl<T: PacketCodec> MdCodecCtx for T {
+    fn serialize_ctx(&self, w: &mut PacketWriter, _ctx: &MdCondEnv) -> Result<(), PacketError> {
+        self.serialize(w)
+    }
+    fn deserialize_ctx(&mut self, r: &mut PacketReader, _ctx: &MdCondEnv) -> Result<(), PacketError> {
+        self.deserialize(r)
+    }
+}
+
+/// 元素需要条件上下文的数组（`switch` 分支内的嵌套数组使用）。
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MdCtxVec<T>(pub Vec<T>);
+
+impl<T: MdCodecCtx> MdCodecCtx for MdCtxVec<T> {
+    fn serialize_ctx(&self, w: &mut PacketWriter, ctx: &MdCondEnv) -> Result<(), PacketError> {
+        VarInt(self.0.len() as i32).serialize(w)?;
+        for item in &self.0 {
+            item.serialize_ctx(w, ctx)?;
+        }
+        Ok(())
+    }
+    fn deserialize_ctx(&mut self, r: &mut PacketReader, ctx: &MdCondEnv) -> Result<(), PacketError> {
+        let mut count = VarInt::default();
+        count.deserialize(r)?;
+        if count.0 < 0 {
+            return Err(PacketError::NegativeLength {
+                name: "md ctx vec",
+                value: count.0,
+            });
+        }
+        self.0.clear();
+        for _ in 0..count.0 {
+            let mut item = T::default();
+            item.deserialize_ctx(r, ctx)?;
+            self.0.push(item);
+        }
+        Ok(())
+    }
+}
+
+/// 内部值需要条件上下文的 `Option`（`switch` 分支内的嵌套 Option 使用）。
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct MdCtxOption<T>(pub Option<T>);
+
+impl<T: MdCodecCtx> MdCodecCtx for MdCtxOption<T> {
+    fn serialize_ctx(&self, w: &mut PacketWriter, ctx: &MdCondEnv) -> Result<(), PacketError> {
+        match &self.0 {
+            Some(v) => {
+                true.serialize(w)?;
+                v.serialize_ctx(w, ctx)
+            }
+            None => false.serialize(w),
+        }
+    }
+    fn deserialize_ctx(&mut self, r: &mut PacketReader, ctx: &MdCondEnv) -> Result<(), PacketError> {
+        let mut present = false;
+        present.deserialize(r)?;
+        if present {
+            let mut v = T::default();
+            v.deserialize_ctx(r, ctx)?;
+            self.0 = Some(v);
+        } else {
+            self.0 = None;
+        }
         Ok(())
     }
 }

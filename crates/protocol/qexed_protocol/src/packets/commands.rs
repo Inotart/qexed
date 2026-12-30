@@ -1,8 +1,8 @@
 //! `minecraft:commands`：Configuration、Play / Clientbound。
 //!
 //! 组合：
-//!   - Configuration / Clientbound：协议 778..779（26.4.0..26.4.1），tier = opaque；OPAQUE 原因：协议 778：26.4 新包（config/cb）：与 play commands 同一 command_node 结构（且 26.4 改了参数类型与 suggestionType 编码），无法自动映射；协议 778 补丁：26.4 新包（config/cb）：与 play commands 同一 command_node 结构（且 26.4 改了参数类型与 suggestionType 编码），无法自动映射
-//!   - Play / Clientbound：协议 393..779（1.13.0..26.4.1），tier = opaque；OPAQUE 原因：协议 393：字段 `nodes` 无法自动映射：container 内联结构；协议 778 补丁：26.4（ViaVersion Protocol26_3To26_4 :118-170）改参数类型编码（time flags/minimum、vec2/vec3 auto_center、loot_* 等 VarInt context、brigadier:string 改 stringType、suggestionType 改 VarInt 注册表 id）；command_node 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载
+//!   - Configuration / Clientbound：协议 778..779（26.4.0..26.4.1），tier = typed
+//!   - Play / Clientbound：协议 393..779（1.13.0..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -13,24 +13,49 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_md_generated::{MdN0019_command_node, MdN0040_command_node, MdN0061_command_node, MdN0081_command_node, MdN0101_command_node, MdN0122_command_node, MdP0018};
 
 versioned! {
-    // ── CommandsConfigurationClientbound：Configuration/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 778：26.4 新包（config/cb）：与 play commands 同一 command_node 结构（且 26.4 改了参数类型与 suggestionType 编码），无法自动映射；协议 778 补丁：26.4 新包（config/cb）：与 play commands 同一 command_node 结构（且 26.4 改了参数类型与 suggestionType 编码），无法自动映射
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── CommandsConfigurationClientbound：Configuration/Clientbound（tier = typed）──
     #[packet(name = "minecraft:commands", stage = Configuration, direction = Clientbound)]
     pub struct CommandsConfigurationClientbound {
-        payload: RestBuffer,
+        /// 26.4 新包（config/cb）：节点结构沿用 777 Wiki / md 26.1 command_node（**推导**；26.4 节点参数编码差异未逐项建模）
+        body: MdP0018,
     }
 
-    // ── CommandsPlayClientbound：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 393：字段 `nodes` 无法自动映射：container 内联结构；协议 778 补丁：26.4（ViaVersion Protocol26_3To26_4 :118-170）改参数类型编码（time flags/minimum、vec2/vec3 auto_center、loot_* 等 VarInt context、brigadier:string 改 stringType、suggestionType 改 VarInt 注册表 id）；command_node 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── CommandsPlayClientbound：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:commands", stage = Play, direction = Clientbound)]
     pub struct CommandsPlayClientbound {
-        payload: RestBuffer,
+        #[packet(version(end = "1.18.2"))]
+        nodes: Vec<Box<MdN0040_command_node>>,
+        /// minecraft-data: `rootIndex`
+        #[packet(version(end = "1.18.2"))]
+        root_index: VarInt,
+        #[packet(version(start = "1.19.0", end = "1.19.2"))]
+        nodes: Vec<Box<MdN0061_command_node>>,
+        /// minecraft-data: `rootIndex`
+        #[packet(version(start = "1.19.0", end = "1.19.2"))]
+        root_index: VarInt,
+        #[packet(version(start = "1.19.3", end = "1.19.3"))]
+        nodes: Vec<Box<MdN0081_command_node>>,
+        /// minecraft-data: `rootIndex`
+        #[packet(version(start = "1.19.3", end = "1.19.3"))]
+        root_index: VarInt,
+        #[packet(version(start = "1.19.4", end = "1.21.4"))]
+        nodes: Vec<Box<MdN0101_command_node>>,
+        /// minecraft-data: `rootIndex`
+        #[packet(version(start = "1.19.4", end = "1.21.4"))]
+        root_index: VarInt,
+        #[packet(version(start = "1.21.5", end = "1.21.5"))]
+        nodes: Vec<Box<MdN0122_command_node>>,
+        /// minecraft-data: `rootIndex`
+        #[packet(version(start = "1.21.5", end = "1.21.5"))]
+        root_index: VarInt,
+        #[packet(version(start = "1.21.6"))]
+        nodes: Vec<Box<MdN0019_command_node>>,
+        /// minecraft-data: `rootIndex`
+        #[packet(version(start = "1.21.6"))]
+        root_index: VarInt,
     }
 }

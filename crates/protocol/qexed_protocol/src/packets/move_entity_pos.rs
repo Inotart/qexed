@@ -13,6 +13,7 @@
 
 use qexed_packet::versioned;
 use qexed_packet::net_types::VarInt;
+use crate::net_extra::{MoveEntityDelta, MoveEntityDelta779};
 
 versioned! {
     // ── MoveEntityPos：Play/Clientbound（tier = typed）──
@@ -21,41 +22,47 @@ versioned! {
         /// minecraft-data: `entityId`
         #[packet(version(end = "1.7.10"))]
         entity_id: i32,
-        /// minecraft-data: `dX`
+        /// minecraft-data: `dX`；同一 wire 槽位的另一版本段声明（原名 `d_x`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(end = "1.7.10"))]
-        d_x: i8,
-        /// minecraft-data: `dY`
+        d_x_v2: i8,
+        /// minecraft-data: `dY`；同一 wire 槽位的另一版本段声明（原名 `d_y`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(end = "1.7.10"))]
-        d_y: i8,
-        /// minecraft-data: `dZ`
+        d_y_v2: i8,
+        /// minecraft-data: `dZ`；同一 wire 槽位的另一版本段声明（原名 `d_z`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(end = "1.7.10"))]
-        d_z: i8,
+        d_z_v2: i8,
         /// minecraft-data: `entityId`
         #[packet(version(start = "1.8.0"))]
         entity_id: VarInt,
-        /// minecraft-data: `dX`
+        /// minecraft-data: `dX`；同一 wire 槽位的另一版本段声明（原名 `d_x`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(start = "1.8.0", end = "1.8.9"))]
-        d_x: i8,
-        /// minecraft-data: `dY`
+        d_x_v3: i8,
+        /// minecraft-data: `dY`；同一 wire 槽位的另一版本段声明（原名 `d_y`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(start = "1.8.0", end = "1.8.9"))]
-        d_y: i8,
-        /// minecraft-data: `dZ`
+        d_y_v3: i8,
+        /// minecraft-data: `dZ`；同一 wire 槽位的另一版本段声明（原名 `d_z`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(start = "1.8.0", end = "1.8.9"))]
-        d_z: i8,
+        d_z_v3: i8,
         /// minecraft-data: `onGround`；同一 wire 槽位的另一版本段声明（原名 `on_ground`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
         #[packet(version(start = "1.8.0", end = "1.8.9"))]
         on_ground_v2: bool,
         /// minecraft-data: `dX`
-        #[packet(version(start = "1.9.0"))]
+        #[packet(version(start = "1.9.0", end = "26.2.0"))]
         d_x: i16,
         /// minecraft-data: `dY`
-        #[packet(version(start = "1.9.0"))]
+        #[packet(version(start = "1.9.0", end = "26.2.0"))]
         d_y: i16,
         /// minecraft-data: `dZ`
-        #[packet(version(start = "1.9.0"))]
+        #[packet(version(start = "1.9.0", end = "26.2.0"))]
         d_z: i16,
         /// minecraft-data: `onGround`
-        #[packet(version(start = "1.9.0"))]
+        #[packet(version(start = "1.9.0", end = "26.2.0"))]
         on_ground: bool,
+        /// 26.3 Wiki / 26.4.1 官方 VecDelta：properties VarInt（bit0=OnGround，bits1+=stepCount）+ 定点增量/步进数组
+        #[packet(version(start = "26.3.0", end = "26.4.0"))]
+        delta: MoveEntityDelta,
+        /// 26.3 Wiki / 26.4.1 官方 VecDelta：properties VarInt（bit0=OnGround，bits1+=stepCount）+ 定点增量/步进数组；同一 wire 槽位的另一版本段声明（原名 `delta`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "26.4.1"))]
+        delta_v2: MoveEntityDelta779,
     }
 }

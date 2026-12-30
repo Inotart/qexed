@@ -1,7 +1,7 @@
 //! `minecraft:scoreboard_team`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..47（1.7.2..1.8.9），tier = opaque；OPAQUE 原因：协议 4：字段 `name` 无法自动映射：switch 分支结构
+//!   - Play / Clientbound：协议 4..47（1.7.2..1.8.9），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -11,15 +11,17 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use crate::net_md_generated::{MdP0771, MdP0775};
 
 versioned! {
-    // ── ScoreboardTeam：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `name` 无法自动映射：switch 分支结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── ScoreboardTeam：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:scoreboard_team", stage = Play, direction = Clientbound)]
     pub struct ScoreboardTeam {
-        payload: RestBuffer,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(end = "1.7.10"))]
+        body: MdP0771,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.8.0"))]
+        body: MdP0775,
     }
 }

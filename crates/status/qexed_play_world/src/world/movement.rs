@@ -71,7 +71,8 @@ impl PlayWorld {
                     (rules.fall_damage, rules.damage_multiplier())
                 };
                 let climbing = self.player_on_ladder(&session.dimension, &session.position);
-                if climbing {
+                let in_water = self.player_in_water(&session.dimension, &session.position);
+                if climbing || in_water {
                     session.survival.fall_start_y = None;
                     session.survival.exhaust_for_move(
                         moved_horizontal + (y - prev_y).max(0.0),
@@ -112,6 +113,19 @@ impl PlayWorld {
             self.dispatch_block_step_for(uuid, &mut out);
         }
         out
+    }
+
+    /// 玩家脚部或眼睛所在方块是否为水（落水免摔落伤害、水下氧气判定）。
+    pub(super) fn player_in_water(&self, dimension: &str, position: &(f64, f64, f64)) -> bool {
+        let bx = position.0.floor() as i32;
+        let by = position.1.floor() as i32;
+        let bz = position.2.floor() as i32;
+        [(bx, by, bz), (bx, by + 1, bz)].iter().any(|(x, y, z)| {
+            self.get_block_cached(dimension, *x, *y, *z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .and_then(crate::fluid::fluid_at)
+                .is_some_and(|(kind, _)| kind == crate::fluid::FluidKind::Water)
+        })
     }
 
     /// 玩家是否附着梯子/藤蔓（用于攀爬免摔落伤害）。

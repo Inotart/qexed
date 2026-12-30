@@ -2,7 +2,7 @@
 //!
 //! 组合：
 //!   - Configuration / Clientbound：协议 771..779（1.21.6..26.4.1），tier = typed
-//!   - Play / Clientbound：协议 771..779（1.21.6..26.4.1），tier = opaque；OPAQUE 原因：协议 771：字段 `dialog` 无法自动映射：未知类型算子 `registryEntryHolder`
+//!   - Play / Clientbound：协议 771..779（1.21.6..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -13,7 +13,8 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::{AnyNbt, RestBuffer};
+use qexed_packet::net_types::AnyNbt;
+use crate::net_md_generated::MdH0863;
 
 versioned! {
     // ── ShowDialogConfigurationClientbound：Configuration/Clientbound（tier = typed）──
@@ -22,12 +23,9 @@ versioned! {
         dialog: AnyNbt,
     }
 
-    // ── ShowDialogPlayClientbound：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 771：字段 `dialog` 无法自动映射：未知类型算子 `registryEntryHolder`
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── ShowDialogPlayClientbound：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:show_dialog", stage = Play, direction = Clientbound)]
     pub struct ShowDialogPlayClientbound {
-        payload: RestBuffer,
+        dialog: MdH0863,
     }
 }

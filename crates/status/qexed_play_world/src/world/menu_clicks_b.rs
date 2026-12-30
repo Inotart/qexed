@@ -51,7 +51,7 @@ impl PlayWorld {
                 };
                 let stack = std::mem::replace(target, ItemStack::empty());
                 *target = quick_move_into(&mut player.inventory.slots, stack);
-                session.recompute();
+                session.on_input_changed();
             } else if let Some(index) = inv_index {
                 let stack = std::mem::replace(
                     &mut player.inventory.slots[index],
@@ -70,7 +70,7 @@ impl PlayWorld {
                     stack
                 };
                 player.inventory.slots[index] = leftover;
-                session.recompute();
+                session.on_input_changed();
             }
         } else {
         match slot {
@@ -80,7 +80,7 @@ impl PlayWorld {
                     &mut player.inventory.cursor,
                     button == 1,
                 );
-                session.recompute();
+                session.on_input_changed();
             }
             1 => {
                 let cursor = &player.inventory.cursor;
@@ -90,7 +90,7 @@ impl PlayWorld {
                         &mut player.inventory.cursor,
                         button == 1,
                     );
-                    session.recompute();
+                    session.on_input_changed();
                 }
             }
             _ => {
@@ -132,6 +132,10 @@ impl PlayWorld {
         let Some(session) = sessions.get_mut(uuid) else {
             return Vec::new();
         };
+        // 同一件物品在本次会话中已附魔过：拒绝重复点击选项。
+        if session.used {
+            return Vec::new();
+        }
         let Some(option) = session.options[index] else {
             return Vec::new();
         };
@@ -163,7 +167,7 @@ impl PlayWorld {
                 set_experience_payload(progress, level, total),
             ));
         }
-        session.recompute();
+        session.consume_option();
         let content_frame = enchanting::enchanting_content_frame(session, &player.inventory);
         let data_frames = enchanting::enchanting_data_frames(session);
         let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);

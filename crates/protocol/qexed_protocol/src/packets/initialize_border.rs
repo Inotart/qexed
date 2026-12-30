@@ -18,7 +18,9 @@ versioned! {
     // ── InitializeBorder：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:initialize_border", stage = Play, direction = Clientbound)]
     pub struct InitializeBorder {
+        /// 26.3 Wiki / 26.4.1 官方：newCenterX（Double）
         x: f64,
+        /// 26.3 Wiki / 26.4.1 官方：newCenterZ（Double）
         z: f64,
         /// minecraft-data: `oldDiameter`
         old_diameter: f64,
@@ -35,16 +37,28 @@ versioned! {
         /// minecraft-data: `warningTime`
         #[packet(version(end = "1.18.2"))]
         warning_time: VarInt,
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
         speed: VarInt,
         /// minecraft-data: `portalTeleportBoundary`
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
         portal_teleport_boundary: VarInt,
         /// minecraft-data: `warningBlocks`
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
         warning_blocks: VarInt,
         /// minecraft-data: `warningTime`
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
+        warning_time: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：lerpTime 为 VarLong（md 的 varint 为历史错误）
+        #[packet(version(start = "26.3.0"))]
+        speed: VarLong,
+        /// 26.3 Wiki / 26.4.1 官方：newAbsoluteMaxSize（VarInt）
+        #[packet(version(start = "26.3.0"))]
+        portal_teleport_boundary: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：warningBlocks（VarInt）
+        #[packet(version(start = "26.3.0"))]
+        warning_blocks: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：warningTime（VarInt）
+        #[packet(version(start = "26.3.0"))]
         warning_time: VarInt,
     }
 }

@@ -73,7 +73,7 @@ CHAR = {
     "Vec<SuggestionMatch>": 'vec![SuggestionMatch { match_text: "say".to_string(), tooltip: Some("提示".to_string()) }]',
     "Vec<SuggestionMatchNbt>": 'vec![SuggestionMatchNbt { match_text: "say".to_string(), tooltip: Some(Tag::Int(-3)) }]',
     "Vec<WorldClockUpdate>": "vec![WorldClockUpdate { id: VarInt(300), total_ticks: VarLong(-1234567890123), partial_tick: 1.5, rate: -0.25 }]",
-    "Vec<MinecartMoveStep>": "vec![MinecartMoveStep { position: Vec3f { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f { x: 0.5, y: 0.25, z: -0.75 }, yaw: 90.0, pitch: -15.5, weight: 2.0 }]",
+    "Vec<MinecartMoveStep>": "vec![MinecartMoveStep { position: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f64 { x: 0.5, y: 0.25, z: -0.75 }, yaw: -5i8, pitch: 12i8, weight: 2.0 }]",
     "Vec<ChunkBiomeEntry>": "vec![ChunkBiomeEntry { position: PackedChunkPos { z: -7, x: 9 }, data: ByteArray(vec![0x01, 0x02, 0x03]) }]",
     "Vec<LegacyStatEntry>": 'vec![LegacyStatEntry { name: "minecraft:jump".to_string(), value: VarInt(300) }]',
     "Vec<StatEntry>": "vec![StatEntry { category_id: VarInt(1), statistic_id: VarInt(300), value: VarInt(-7) }]",
@@ -86,7 +86,7 @@ CHAR = {
     "SuggestionMatch": 'SuggestionMatch { match_text: "say".to_string(), tooltip: Some("提示".to_string()) }',
     "SuggestionMatchNbt": 'SuggestionMatchNbt { match_text: "say".to_string(), tooltip: Some(Tag::String("提示".into())) }',
     "WorldClockUpdate": "WorldClockUpdate { id: VarInt(300), total_ticks: VarLong(-1234567890123), partial_tick: 1.5, rate: -0.25 }",
-    "MinecartMoveStep": "MinecartMoveStep { position: Vec3f { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f { x: 0.5, y: 0.25, z: -0.75 }, yaw: 90.0, pitch: -15.5, weight: 2.0 }",
+    "MinecartMoveStep": "MinecartMoveStep { position: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f64 { x: 0.5, y: 0.25, z: -0.75 }, yaw: -5i8, pitch: 12i8, weight: 2.0 }",
     "ChunkBiomeEntry": "ChunkBiomeEntry { position: PackedChunkPos { z: -7, x: 9 }, data: ByteArray(vec![0x01, 0x02, 0x03]) }",
     "RecipeBookSetting": "RecipeBookSetting { open: true, filtering: false }",
     "TestInstanceBlockData": 'TestInstanceBlockData { test: Some("qexed:test".to_string()), size: Vec3i { x: VarInt(1), y: VarInt(2), z: VarInt(3) }, rotation: VarInt(2), ignore_entities: true, status: VarInt(1), error_message: Some(Tag::String("err".into())) }',
@@ -126,6 +126,11 @@ CHAR = {
     "Vec<VarInt>": "vec![VarInt(300), VarInt(-1), VarInt(0)]",
     "Vec<Vec<u8>>": "vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]]",
     "Vec<i64>": "vec![-1i64, 123456789]",
+    "Vec<u8>": "vec![0xDEu8, 0xAD, 0xBE, 0xEF]",
+    "Vec<AnyNbt>": "vec![Tag::Int(-42)]",
+    "Vec<VarLong>": "vec![VarLong(-1234567890123)]",
+    "Option<Vec<u8>>": "Some(vec![0xDEu8, 0xAD, 0xBE, 0xEF])",
+    "u64": "4000000000u64",
     "Vec<uuid::Uuid>": (
         "vec![Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10), "
         "Uuid::from_u128(0xffffffffffffffffffffffffffffffff)]"
@@ -153,6 +158,26 @@ CHAR = {
     "Vec3i16": "Vec3i16 { x: -1, y: 2, z: -3 }",
     "PackedChunkPos": "PackedChunkPos { z: -7, x: 9 }",
     "Bitset": "Bitset::default()",
+    "LengthPrefixed<OptionalNbt, 65536>": "LengthPrefixed { value: OptionalNbt(Some(Tag::Int(-42))) }",
+    "MoveEntityDelta": (
+        "MoveEntityDelta { on_ground: true, linear: Vec3i16 { x: -1, y: 2, z: -3 }, "
+        "steps: vec![VecDeltaStep { tick_offset: VarInt(300), delta: Vec3i16 { x: 10, y: -20, z: 30 } }] }"
+    ),
+    "MoveEntityDelta779": (
+        "MoveEntityDelta779 { on_ground: true, start_immediately: true, "
+        "linear: Vec3i16 { x: -1, y: 2, z: -3 }, "
+        "steps: vec![VecDeltaStep { tick_offset: VarInt(300), delta: Vec3i16 { x: 10, y: -20, z: 30 } }] }"
+    ),
+    "PositionPath": (
+        "PositionPath { path_type: VarInt(1), linear: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, "
+        "steps: vec![PositionStep { position: Vec3f64 { x: 4.5, y: -5.5, z: 6.5 }, tick_offset: VarInt(300) }] }"
+    ),
+    "PositionPath779": (
+        "PositionPath779 { path_type: VarInt(1), linear: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, "
+        "steps: vec![PositionStep { position: Vec3f64 { x: 4.5, y: -5.5, z: 6.5 }, tick_offset: VarInt(300) }], "
+        "start_immediately: true }"
+    ),
+    "OptionalVec3f64": "OptionalVec3f64(Some(Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }))",
 }
 
 
@@ -177,18 +202,20 @@ HEADER = """//! 由 `tools/gen_codec_tests.py --apply` 生成，请勿手工编�
 use bytes::{Buf as _, Bytes, BytesMut};
 use qexed_nbt::Tag;
 use qexed_packet::net_types::{
-    AnyNbt, ByteArray, Bitset, Either, GameProfile, OptionalNbt, OptionalVarInt, Position,
-    ProfileProperty, RestBuffer, VarInt, VarLong,
+    AnyNbt, ByteArray, Bitset, Either, GameProfile, LengthPrefixed, OptionalNbt, OptionalVarInt,
+    Position, ProfileProperty, RestBuffer, VarInt, VarLong,
 };
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
+use qexed_protocol::net_md_generated::*;
 use qexed_protocol::net_extra::{
     ChatSignature, ChunkBiomeEntry, CompressedNbt, GameRule, GameRuleById, GameRuleByKey,
     GlobalPos, I8PrefixedVec, KnownPack, LegacyPosition, LegacySignature, LegacyStatEntry,
-    LegacyVerifyToken, LowPrecisionVector, MinecartMoveStep, PackedChunkPos, PositionIbi,
-    PositionIsi, RecipeBookSetting, RegistryDataEntry, ReportDetail, ServerLink,
+    LegacyVerifyToken, LowPrecisionVector, MinecartMoveStep, MoveEntityDelta, MoveEntityDelta779,
+    OptionalVec3f64, PackedChunkPos, PositionIbi, PositionIsi, PositionPath, PositionPath779,
+    PositionStep, RecipeBookSetting, RegistryDataEntry, ReportDetail, ServerLink,
     ShortByteArray, StatEntry, StringMap, SuggestionMatch, SuggestionMatchNbt, TagEntry,
     TagGroup, TestInstanceBlockData, Vec2f, Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
-    WorldClockUpdate, AddEntityObjectData,
+    VecDeltaStep, WorldClockUpdate, AddEntityObjectData,
 };
 use uuid::Uuid;
 
@@ -274,12 +301,25 @@ def distinct_layouts(gen, s, st, d):
 def char_expr(ty, warned):
     if ty in CHAR:
         return CHAR[ty]
+    # md_codegen 生成类型的容器包装（Vec<Md...> / Option<Md...>）：元素用自洽的 Default。
+    if ty.startswith("Vec<") and "Md" in ty:
+        return "vec![Default::default()]"
+    if ty.startswith("Option<") and "Md" in ty:
+        return "Some(Default::default())"
+    if ty.startswith("MdDynamic<"):
+        return "Default::default()"
+    if ty.startswith("Box<"):
+        return "Box::default()"
     warned.add(ty)
     return "Default::default()"
 
 
 def render(repo_root, data_dir, md_source):
     gen, structs_by_module, order, combo_struct = build_model(repo_root, data_dir, md_source)
+    # md_codegen 生成的条件分支类型统一用 Default::default()：所有条件字段与 switch 变体
+    # 保持自洽（None 分支），特征值/精确字段往返由 tests/opaque_typing.rs 等专用测试覆盖。
+    for md_ty in gen.mdgen.defs:
+        CHAR.setdefault(md_ty, "Default::default()")
     warned = set()
     lines = [HEADER]
     layout_count = 0

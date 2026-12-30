@@ -245,7 +245,7 @@ fn vanilla_chunks_support_break_and_place_blocks() {
         encode_packet(&mut wire, &use_item_on_frame(8, target_y - 1, 8, 1, 21));
         write.write_all(&wire).await.unwrap();
         write.flush().await.unwrap();
-        let (name, payload) = read_named_raw(&mut read).await;
+        let (name, payload) = read_next_non_sound(&mut read).await;
         assert_eq!(name, "minecraft:block_update");
         assert_eq!(
             &payload[..8],
@@ -254,7 +254,7 @@ fn vanilla_chunks_support_break_and_place_blocks() {
         let mut cursor = 8;
         let state = qexed_play_world::codec::read_varint(&payload, &mut cursor).unwrap();
         assert_eq!(state as u32, stone);
-        let (name, payload) = read_named_raw(&mut read).await;
+        let (name, payload) = read_next_non_sound(&mut read).await;
         assert_eq!(name, "minecraft:block_changed_ack");
         assert_eq!(payload, vec![21]);
         assert_eq!(world.get_block(8, target_y, 8), Some(stone));
@@ -264,14 +264,14 @@ fn vanilla_chunks_support_break_and_place_blocks() {
         encode_packet(&mut wire, &player_action_frame(0, 8, target_y, 8, 22));
         write.write_all(&wire).await.unwrap();
         write.flush().await.unwrap();
-        let (name, payload) = read_named_raw(&mut read).await;
+        let (name, payload) = read_next_non_sound(&mut read).await;
         assert_eq!(name, "minecraft:block_update");
         assert_eq!(
             &payload[..8],
             &pack_block_pos(8, target_y, 8).to_be_bytes()
         );
         assert_eq!(&payload[8..], &[0]);
-        let (name, payload) = read_named_raw(&mut read).await;
+        let (name, payload) = read_next_non_sound(&mut read).await;
         assert_eq!(name, "minecraft:block_changed_ack");
         assert_eq!(payload, vec![22]);
         assert_eq!(world.get_block(8, target_y, 8), Some(air));
@@ -355,6 +355,16 @@ async fn read_raw_frame(socket: &mut tokio::net::tcp::OwnedReadHalf) -> Vec<u8> 
     let mut buf = vec![0u8; len];
     socket.read_exact(&mut buf).await.expect("tcp read body");
     buf
+}
+
+/// 读取下一个非音效帧（原版音效由 hooks 层按动作异步追加，不参与方块协议顺序断言）。
+async fn read_next_non_sound(socket: &mut tokio::net::tcp::OwnedReadHalf) -> (String, Vec<u8>) {
+    loop {
+        let (name, payload) = read_named_raw(socket).await;
+        if name != "minecraft:sound" {
+            return (name, payload);
+        }
+    }
 }
 
 async fn read_named_raw(socket: &mut tokio::net::tcp::OwnedReadHalf) -> (String, Vec<u8>) {

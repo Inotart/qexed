@@ -160,9 +160,19 @@ impl PlayWorld {
             }
             SERVERBOUND_MOVE_PLAYER_ROT => self.handle_move_rot_for(uuid, payload),
             SERVERBOUND_MOVE_PLAYER_STATUS_ONLY => self.handle_move_status_for(uuid, payload),
-            SERVERBOUND_PLAYER_ACTION => self.handle_player_action_for(uuid, payload),
+            SERVERBOUND_PLAYER_ACTION => {
+                if payload.first().copied() == Some(5) {
+                    self.end_shield_use(uuid);
+                }
+                self.handle_player_action_for(uuid, payload)
+            }
             SERVERBOUND_USE_ITEM_ON => self.handle_use_item_on_for(uuid, payload),
-            SERVERBOUND_USE_ITEM => self.handle_use_item_for(uuid, payload),
+            SERVERBOUND_USE_ITEM => {
+                if payload.first().copied() == Some(0) && self.is_shield_equipped(uuid) {
+                    self.begin_shield_use(uuid);
+                }
+                self.handle_use_item_for(uuid, payload)
+            }
             SERVERBOUND_SET_CARRIED_ITEM => self.handle_set_carried_item_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLICK => self.handle_container_click_for(uuid, payload),
             SERVERBOUND_CONTAINER_CLOSE => self.handle_container_close_for(uuid, payload),
@@ -172,6 +182,9 @@ impl PlayWorld {
             SERVERBOUND_RENAME_ITEM => self.handle_rename_item_for(uuid, payload),
             SERVERBOUND_SIGN_UPDATE => self.handle_sign_update_for(uuid, payload),
             SERVERBOUND_SET_BEACON => self.handle_set_beacon_for(uuid, payload),
+            crate::crafting::SERVERBOUND_PLACE_RECIPE => {
+                self.handle_place_recipe_for(uuid, payload)
+            }
             SERVERBOUND_ATTACK => self.handle_attack_for(uuid, payload),
             SERVERBOUND_INTERACT => self.handle_interact_for(uuid, payload),
             SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
@@ -262,6 +275,7 @@ impl PlayWorld {
         };
         let mut frames = self.poll_ready_for(uuid);
         frames.extend(self.tick_furnaces_for_bucket(tick, Some(buckets.clone())));
+        frames.extend(self.furnace_menu_sync_frames(uuid));
         frames.extend(self.tick_hoppers_for_bucket(tick, Some(buckets.clone())));
         frames.extend(self.tick_brewing_for_bucket(tick, Some(buckets.clone())));
         frames.extend(self.tick_world_border_for(tick));
@@ -281,6 +295,7 @@ impl PlayWorld {
         }
         frames.extend(self.tick_random_ticks_for_bucket(uuid, tick, Some(buckets)));
         frames.extend(self.tick_effects_for(uuid, tick));
+        frames.extend(self.tick_air_for(uuid, tick));
         if tick.is_multiple_of(20) {
             self.flush_dirty_chunks();
         }
@@ -403,7 +418,6 @@ impl PlayWorld {
             }
         frames
     }
-
     /// 玩家退出：保存玩家数据与脏区块，并清理会话与广播队列。
     pub fn on_exit(&self, uuid: &Uuid) {
         let v4_leave = self.external_player(uuid);
@@ -480,6 +494,96 @@ impl PlayWorld {
         match dim {
             Some(d) => self.broadcast_except_in(actor, Some(&d), frames),
             None => self.broadcast_except(actor, frames),
+        }
+    }
+
+    /// 经验球动画只投递给唯一拾取者及其周围 r=4 格内的同维度玩家；
+    /// 其他玩家既不能拾取也无需接收 add_entity/teleport_entity/remove_entities 帧。
+    pub(super) fn broadcast_orb_frames(
+        &self,
+        claimant: &Uuid,
+        dimension: &str,
+        exclude: Option<&Uuid>,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        const VIEW_RADIUS_SQ: f64 = 16.0;
+        let center = self
+            .players
+            .lock_shard(claimant)
+            .get(claimant)
+            .filter(|s| s.dimension == dimension)
+            .map(|s| (s.position.0, s.position.2));
+        let Some((cx, cz)) = center else {
+            return;
+        };
+        let viewers: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, map| {
+            out.extend(
+                map.iter()
+                    .filter(|(id, s)| {
+                        exclude.is_none_or(|ex| *id != ex)
+                            && s.dimension == dimension
+                            && (s.position.0 - cx).powi(2) + (s.position.2 - cz).powi(2)
+                                <= VIEW_RADIUS_SQ
+                    })
+                    .map(|(id, _)| *id),
+            );
+            out
+        });
+        if viewers.is_empty() {
+            return;
+        }
+        let mut broadcasts = self
+            .broadcasts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for target in viewers {
+            broadcasts
+                .entry(target)
+                .or_default()
+                .push_back(frames.to_vec());
+        }
+    }
+
+    /// 按实体所在坐标与 64 格追踪距离广播（而非按驱动 tick 的玩家位置），
+    /// 确保真正看得见该实体的客户端持续收到位置与朝向更新。
+    pub(super) fn broadcast_near_position(
+        &self,
+        actor: &Uuid,
+        dimension: &str,
+        x: f64,
+        z: f64,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let cx = x.floor() as i32;
+        let cz = z.floor() as i32;
+        let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, map| {
+            out.extend(
+                map.iter()
+                    .filter(|(id, s)| {
+                        **id != *actor
+                            && s.dimension == dimension
+                            && (s.center.0 - cx.div_euclid(16)).abs() <= PLAYER_TRACKING_CHUNKS
+                            && (s.center.1 - cz.div_euclid(16)).abs() <= PLAYER_TRACKING_CHUNKS
+                    })
+                    .map(|(id, _)| *id),
+            );
+            out
+        });
+        if targets.is_empty() {
+            return;
+        }
+        let mut broadcasts = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
+        for target in targets {
+            broadcasts
+                .entry(target)
+                .or_default()
+                .push_back(frames.to_vec());
         }
     }
 

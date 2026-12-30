@@ -706,6 +706,8 @@ impl PendingDig {
 #[derive(Debug, Clone)]
 pub struct PlayerSession {
     pub username: String,
+    /// 正版会话的 GameProfile 属性（含 `textures` 皮肤签名），随 Tab 列表与玩家实体同步。
+    pub profile_properties: Vec<qexed_packet::net_types::ProfileProperty>,
     /// 当前维度键（默认 `minecraft:overworld`）。
     pub dimension: String,
     pub center: (i32, i32),
@@ -739,6 +741,7 @@ impl PlayerSession {
         let survival = SurvivalState::full();
         Self {
             username: username.to_string(),
+            profile_properties: Vec::new(),
             dimension: crate::dimension::OVERWORLD.to_string(),
             center: (0, 0),
             sent: std::collections::HashSet::new(),

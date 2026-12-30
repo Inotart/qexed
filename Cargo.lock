@@ -1504,6 +1504,7 @@ dependencies = [
 name = "qexed_server"
 version = "0.0.1"
 dependencies = [
+ "bytes",
  "log",
  "qexed_auth",
  "qexed_bukkit_host",
@@ -1514,6 +1515,7 @@ dependencies = [
  "qexed_packet",
  "qexed_play",
  "qexed_play_plugin",
+ "qexed_play_world",
  "qexed_plugin",
  "qexed_plugin_example",
  "qexed_properties",

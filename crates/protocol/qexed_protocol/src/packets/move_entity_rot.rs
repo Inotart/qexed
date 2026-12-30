@@ -28,12 +28,18 @@ versioned! {
         /// minecraft-data: `entityId`
         #[packet(version(start = "1.8.0"))]
         entity_id: VarInt,
-        #[packet(version(start = "1.8.0"))]
+        #[packet(version(start = "1.8.0", end = "26.2.0"))]
         yaw: i8,
-        #[packet(version(start = "1.8.0"))]
+        #[packet(version(start = "1.8.0", end = "26.2.0"))]
         pitch: i8,
         /// minecraft-data: `onGround`
         #[packet(version(start = "1.8.0"))]
         on_ground: bool,
+        /// 26.3 Wiki / 26.4.1 官方：yRot（Angle/Byte）
+        #[packet(version(start = "26.3.0"))]
+        yaw: i8,
+        /// 26.3 Wiki / 26.4.1 官方：xRot（Angle/Byte）
+        #[packet(version(start = "26.3.0"))]
+        pitch: i8,
     }
 }

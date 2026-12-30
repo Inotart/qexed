@@ -13,7 +13,7 @@
 //!
 //! 未加载本插件时服务端仅保留 `qexed_play` 最小 Play 基线（54 协议矩阵零变化）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -141,6 +141,22 @@ impl LoginHooks for WorldLoginGate {
     }
 }
 
+/// 当前已注册且未卸载的 `PlayWorld` 句柄（供服务端 RCON / stdin 控制台与游戏内 `/`
+/// 共用同一命令解析与世界状态）。
+static ACTIVE_WORLD: OnceLock<Mutex<Option<Arc<PlayWorld>>>> = OnceLock::new();
+
+fn active_world_slot() -> &'static Mutex<Option<Arc<PlayWorld>>> {
+    ACTIVE_WORLD.get_or_init(|| Mutex::new(None))
+}
+
+/// 返回已启用的 `PlayWorldPlugin` 所持有的世界句柄；插件未加载或已卸载时为 `None`。
+pub fn active_world() -> Option<Arc<PlayWorld>> {
+    active_world_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 /// 26.4.1（协议 779）Play 世界逻辑插件。
 pub struct PlayWorldPlugin {
     /// 插件注册后取得的 SDK 句柄（用于活动状态观测）。
@@ -221,9 +237,22 @@ impl Plugin for PlayWorldPlugin {
         let cleanup_registry = registry.clone();
         let cleanup_core = core.clone();
         let cleanup_id = id;
+        let cleanup_world = world.clone();
+        *active_world_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(world.clone());
         ctx.on_cleanup(move || {
             cleanup_registry.remove_plugin(&cleanup_id);
             cleanup_core.reset_primary_protocol(&cleanup_id);
+            let mut active = active_world_slot()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &cleanup_world))
+            {
+                *active = None;
+            }
         });
 
         self.core = Some(core);

@@ -1,8 +1,45 @@
 //! 天气/火焰/自然生成/掉落/投射物/经验球/TNT/生物 AI tick（`PlayWorld` 分片实现，零行为变更）。
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use super::*;
+use super::combat::{
+    DAMAGE_TYPE_ARROW, DAMAGE_TYPE_EXPLOSION, DAMAGE_TYPE_MOB_ATTACK, DAMAGE_TYPE_MOB_PROJECTILE,
+    DAMAGE_TYPE_PLAYER_EXPLOSION, ENTITY_EVENT_START_ATTACKING, ENTITY_EVENT_STOP_ATTACKING,
+    PACKET_DAMAGE_EVENT, damage_event_payload,
+};
+
+/// 生物挥臂动画状态：`(world_addr, entity_id) -> START_ATTACKING tick`。
+/// 原版 `EntityEvent.START_ATTACKING=4` / `STOP_ATTACKING=5`，挥臂约 5 tick（0.25 秒）。
+static ATTACKING_MOBS: Mutex<BTreeMap<(usize, i32), u64>> = Mutex::new(BTreeMap::new());
+pub const MOB_ATTACK_ANIM_TICKS: u64 = 5;
+
+/// 引燃 TNT 实体：`(world_addr, entity_id) -> PrimedTntEntity`。
+/// 与原版 `PrimedTnt` 一致：fuse 从 80 每 tick 递减，客户端按 DATA_FUSE_ID 闪烁膨胀。
+#[derive(Debug, Clone)]
+struct PrimedTntEntity {
+    dimension: String,
+    x: i32,
+    y: i32,
+    z: i32,
+    fuse: u64,
+}
+
+static PRIMED_TNT_ENTITIES: Mutex<BTreeMap<(usize, i32), PrimedTntEntity>> =
+    Mutex::new(BTreeMap::new());
+static PRIMED_TNT_NEXT_ID: AtomicI32 = AtomicI32::new(0x7800_0000);
+
+/// 原版会禁用盾牌的近战生物（斧类/重击：vindicator、piglin brute、warden、zombie 系）。
+pub fn mob_attack_disables_shield(entity_type: i32) -> bool {
+    matches!(
+        entity_type,
+        39 | 69 | 105 | 146 | 148 | spawning::ENTITY_ZOMBIE
+    )
+}
 
 impl PlayWorld {
+
     pub(super) fn weather_event_frames(events: &[i32]) -> ReplyFrames {
         events
             .iter()
@@ -312,44 +349,77 @@ impl PlayWorld {
         if snapshots.is_empty() {
             return Vec::new();
         }
+        // 按整数格建立玩家位置索引，避免每个掉落物都遍历全部玩家分片（O(掉落物 × 玩家)）。
+        let mut player_cells: std::collections::HashMap<(String, i32, i32), Vec<(Uuid, f64, f64, f64)>> =
+            std::collections::HashMap::new();
+        self.players.fold_shards((), |_, players| {
+            for (id, session) in players.iter() {
+                if session.survival.dead {
+                    continue;
+                }
+                let cx = session.position.0.floor() as i32;
+                let cz = session.position.2.floor() as i32;
+                player_cells
+                    .entry((session.dimension.clone(), cx, cz))
+                    .or_default()
+                    .push((*id, session.position.0, session.position.1, session.position.2));
+            }
+        });
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
         for mut drop in snapshots {
             drop.age_ticks = drop.age_ticks.saturating_add(1);
-            let bx = drop.x.floor() as i32;
-            let bz = drop.z.floor() as i32;
+            // 水平抛射：按初速度推进，受空气阻力衰减，撞到固体则停止。
+            let solid_at = |world: &Self, x: f64, y: i32, z: f64| -> bool {
+                world
+                    .get_block_in(&drop.dimension, x.floor() as i32, y, z.floor() as i32)
+                    .and_then(|id| world.registry.block_state_name(id))
+                    .is_some_and(|name| {
+                        !matches!(
+                            name.split('[').next().unwrap_or(name),
+                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                        ) && crate::fluid::fluid_at(name).is_none()
+                    })
+            };
+            let before = (drop.x, drop.y, drop.z, drop.on_ground);
+            if !drop.on_ground && (drop.motion.0.abs() > 0.001 || drop.motion.2.abs() > 0.001) {
+                let nx = drop.x + drop.motion.0;
+                let nz = drop.z + drop.motion.2;
+                if !solid_at(self, nx, drop.y.floor() as i32, nz) {
+                    drop.x = nx;
+                    drop.z = nz;
+                } else {
+                    drop.motion.0 = 0.0;
+                    drop.motion.2 = 0.0;
+                }
+                drop.motion.0 *= 0.90;
+                drop.motion.2 *= 0.90;
+                if drop.motion.0.abs() < 0.005 {
+                    drop.motion.0 = 0.0;
+                }
+                if drop.motion.2.abs() < 0.005 {
+                    drop.motion.2 = 0.0;
+                }
+            }
             let below_y = drop.y.floor() as i32 - 1;
-            let solid = self
-                .get_block_in(&drop.dimension, bx, below_y, bz)
-                .and_then(|id| self.registry.block_state_name(id))
-                .is_some_and(|name| {
-                    !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
-                        && crate::fluid::fluid_at(name).is_none()
-                });
+            let solid = solid_at(self, drop.x, below_y, drop.z);
             if solid {
                 let rest_y = below_y as f64 + 1.5;
                 if (drop.y - rest_y).abs() > 0.001 {
                     drop.y = rest_y;
-                    drop.on_ground = true;
-                    let tp = (
-                        PACKET_TELEPORT_ENTITY,
-                        teleport_entity_payload(
-                            drop.entity_id,
-                            drop.x,
-                            drop.y,
-                            drop.z,
-                            0.0,
-                            0.0,
-                            true,
-                        ),
-                    );
-                    frames.push(tp.clone());
-                    broadcast.push(tp);
-                } else {
-                    drop.on_ground = true;
                 }
+                drop.on_ground = true;
+                drop.motion = (0.0, 0.0, 0.0);
             } else {
-                drop.y -= drops::GRAVITY_PER_TICK;
+                drop.motion.1 = (drop.motion.1 - drops::GRAVITY_PER_TICK).max(-0.6);
+                drop.y += drop.motion.1;
+                drop.on_ground = false;
+            }
+            let changed = (drop.x - before.0).abs() > 0.001
+                || (drop.y - before.1).abs() > 0.001
+                || (drop.z - before.2).abs() > 0.001
+                || (drop.on_ground && !before.3);
+            if changed {
                 let tp = (
                     PACKET_TELEPORT_ENTITY,
                     teleport_entity_payload(
@@ -359,44 +429,51 @@ impl PlayWorld {
                         drop.z,
                         0.0,
                         0.0,
-                        false,
+                        drop.on_ground,
                     ),
                 );
                 frames.push(tp.clone());
                 broadcast.push(tp);
             }
             let picker = if drop.age_ticks >= drops::PICKUP_DELAY_TICKS {
-                self.players
-                    .fold_shards(None::<(f64, f64, Uuid)>, |best, players| {
-                        let candidate = players
-                            .iter()
-                            .filter(|(_, session)| {
-                                session.dimension == drop.dimension && !session.survival.dead
-                            })
-                            .map(|(id, session)| {
-                                let dx = session.position.0 - drop.x;
-                                let dz = session.position.2 - drop.z;
-                                (dx * dx + dz * dz, (session.position.1 - drop.y).abs(), *id)
-                            })
-                            .filter(|(d2, dy, _)| {
-                                *d2 <= drops::PICKUP_RADIUS.powi(2) && *dy <= 2.0
-                            })
-                            .min_by(|a, b| a.0.total_cmp(&b.0));
-                        match (best, candidate) {
-                            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-                            (a, b) => a.or(b),
+                let bx = drop.x.floor() as i32;
+                let bz = drop.z.floor() as i32;
+                let radius_sq = drops::PICKUP_RADIUS * drops::PICKUP_RADIUS;
+                let mut best: Option<(f64, Uuid)> = None;
+                for cx in (bx - 1)..=(bx + 1) {
+                    for cz in (bz - 1)..=(bz + 1) {
+                        let Some(candidates) =
+                            player_cells.get(&(drop.dimension.clone(), cx, cz))
+                        else {
+                            continue;
+                        };
+                        for (id, px, py, pz) in candidates {
+                            let dx = *px - drop.x;
+                            let dz = *pz - drop.z;
+                            let d2 = dx * dx + dz * dz;
+                            if d2 <= radius_sq
+                                && (*py - drop.y).abs() <= 2.0
+                                && best.is_none_or(|(best_d2, _)| d2 < best_d2)
+                            {
+                                best = Some((d2, *id));
+                            }
                         }
-                    })
-                    .map(|(_, _, id)| id)
+                    }
+                }
+                best.map(|(_, id)| id)
             } else {
                 None
             };
             if let Some(picker_uuid) = picker {
                 self.dropped_items.remove(&drop.dimension, drop.entity_id);
-                let mut players = self.players.lock_shard(&picker_uuid);
-                if let Some(session) = players.get_mut(&picker_uuid) {
-                    session.inventory.add_item(drop.stack.item, drop.stack.count);
-                    let inv = Self::inventory_frames(&session.inventory);
+                let inv = {
+                    let mut players = self.players.lock_shard(&picker_uuid);
+                    players.get_mut(&picker_uuid).map(|session| {
+                        session.inventory.add_stack(drop.stack.clone());
+                        Self::inventory_frames(&session.inventory)
+                    })
+                };
+                if let Some(inv) = inv {
                     self.deliver_to_player(actor, &picker_uuid, &inv, &mut frames);
                 }
                 let rem = vec![(
@@ -424,7 +501,15 @@ impl PlayWorld {
         }
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
-        let mut player_hits: Vec<(Uuid, f32)> = Vec::new();
+        struct ProjectilePlayerHit {
+            uuid: Uuid,
+            damage: f32,
+            position: (f64, f64, f64),
+            damage_type: i32,
+            cause_id: i32,
+            direct_id: i32,
+        }
+        let mut player_hits: Vec<ProjectilePlayerHit> = Vec::new();
         for mut p in snapshots {
             // 不可见非关键投掷物剔除：雪球/鸡蛋飞经未加载（未存档）区块且 64 格内无玩家可见时，
             // 直接删除，避免为不可见区域生成完整区块、执行碰撞查询与广播实体帧。
@@ -519,6 +604,25 @@ impl PlayWorld {
                 if let Some(mut mob) = hit_mob {
                     let damage = p.kind.damage();
                     if damage > 0.0 {
+                        // 原版 ClientboundDamageEventPacket：投射物命中生物触发红闪与受伤音效。
+                        let damage_type = if p.kind == ProjectileKind::Arrow {
+                            DAMAGE_TYPE_ARROW
+                        } else {
+                            DAMAGE_TYPE_MOB_PROJECTILE
+                        };
+                        let cause_id = self.player_entity_id(&p.owner);
+                        let hit_event = (
+                            PACKET_DAMAGE_EVENT,
+                            damage_event_payload(
+                                mob.entity_id,
+                                damage_type,
+                                cause_id,
+                                p.entity_id,
+                                Some((p.x, p.y, p.z)),
+                            ),
+                        );
+                        frames.push(hit_event.clone());
+                        broadcast.push(hit_event);
                         mob.health -= damage;
                         if mob.health <= 0.0 {
                             self.natural_mobs.remove(&mob.dimension, mob.entity_id);
@@ -565,7 +669,18 @@ impl PlayWorld {
                     }
                 }
                 if let Some(target_uuid) = hit_player {
-                    player_hits.push((target_uuid, p.kind.damage()));
+                    player_hits.push(ProjectilePlayerHit {
+                        uuid: target_uuid,
+                        damage: p.kind.damage(),
+                        position: (p.x, p.y, p.z),
+                        damage_type: if p.kind == ProjectileKind::Arrow {
+                            DAMAGE_TYPE_ARROW
+                        } else {
+                            DAMAGE_TYPE_MOB_PROJECTILE
+                        },
+                        cause_id: self.player_entity_id(&p.owner),
+                        direct_id: p.entity_id,
+                    });
                 }
             } else {
                 self.projectiles.insert(p.clone());
@@ -577,25 +692,22 @@ impl PlayWorld {
                 broadcast.push(tp);
             }
         }
-        for (uuid, damage) in player_hits {
-            let (sync, death) = {
-                let mut players = self.players.lock_shard(&uuid);
-                let Some(session) = players.get_mut(&uuid) else {
-                    continue;
-                };
-                if session.survival.dead {
-                    continue;
-                }
-                session.survival.damage(damage);
-                self.prepare_survival_sync(&uuid, session)
-            };
-            let mut others = sync.clone();
-            others.retain(|(name, _)| {
-                *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
-            });
-            self.broadcast_except(&uuid, &others);
-            self.deliver_to_player(actor, &uuid, &sync, &mut frames);
-            self.apply_death_event(&uuid, death, &mut frames);
+        for hit in player_hits {
+            // 非穿透投射物可被正面盾牌完全格挡；否则发 damage_event 触发红闪/受伤音效。
+            let (actor_frames, broadcast_frames, death) = self.resolve_player_hit(
+                actor,
+                &hit.uuid,
+                hit.damage,
+                Some(hit.position),
+                hit.damage_type,
+                hit.cause_id,
+                hit.direct_id,
+                false,
+                tick,
+            );
+            frames.extend(actor_frames);
+            self.broadcast_except(&hit.uuid, &broadcast_frames);
+            self.apply_death_event(&hit.uuid, death, &mut frames);
         }
         self.broadcast_near_actor(actor, &broadcast);
         frames
@@ -616,6 +728,13 @@ impl PlayWorld {
             return;
         }
         let entity_id = self.xp_orbs.allocate_id();
+        // 大服（>32 在线）死亡经验球归属唯一拾取者：其他人无法拾取，
+        // 只给拾取者及其 r=4 格内玩家播放吸取动画，避免 O(N) 实体帧风暴。
+        let claimant = (self.online_players.load(Ordering::Relaxed) > 32
+            && self.players.lock_shard(actor).get(actor).is_some_and(|s| {
+                !s.survival.dead && s.dimension == dimension
+            }))
+        .then_some(*actor);
         let orb = orbs::XpOrb {
             entity_id,
             uuid: OrbStore::stable_uuid(entity_id),
@@ -625,11 +744,292 @@ impl PlayWorld {
             y: y + 0.8,
             z: z + 0.5,
             age_ticks: 0,
+            claimant,
         };
         let spawn = orb.spawn_frames();
         self.xp_orbs.insert(orb);
+        if let Some(claimer) = claimant {
+            if claimer == *actor {
+                out.extend(spawn.iter().cloned());
+            }
+            self.broadcast_orb_frames(&claimer, dimension, (claimer == *actor).then_some(actor), &spawn);
+        } else {
+            out.extend(spawn.iter().cloned());
+            self.broadcast_except_in(actor, Some(dimension), &spawn);
+        }
+    }
+
+    /// 原版 `TntBlock.prime`：TNT 方块立即变为空气并生成 `minecraft:primed_tnt` 实体，
+    /// fuse=80 tick（4 秒）。客户端凭 `add_entity` + `set_entity_data(DATA_FUSE_ID)` 播放闪烁膨胀。
+    /// 主会话在 `interact.rs::apply_bucket_or_flint_for` 中接线此方法。
+    pub fn prime_tnt_for(
+        &self,
+        actor: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> ReplyFrames {
+        let air = u32::from(AIR_STATE_ID);
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return Vec::new();
+        };
+        if self
+            .registry
+            .block_state_name(state)
+            .is_none_or(|name| !name.starts_with("minecraft:tnt["))
+        {
+            return Vec::new();
+        }
+        if self.set_block_in(dimension, x, y, z, air).is_none() {
+            return Vec::new();
+        }
+        self.tnt_fuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(dimension.to_string(), x, y, z));
+        let entity_id = PRIMED_TNT_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        PRIMED_TNT_ENTITIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (self.world_addr(), entity_id),
+                PrimedTntEntity {
+                    dimension: dimension.to_string(),
+                    x,
+                    y,
+                    z,
+                    fuse: explosions::FUSE_TICKS,
+                },
+            );
+        let mut out = vec![(PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), air))];
+        let spawn = explosions::primed_tnt_spawn_frames(
+            entity_id,
+            x,
+            y,
+            z,
+            explosions::FUSE_TICKS as u32,
+        );
         out.extend(spawn.iter().cloned());
+        // 原版 TntBlock.useItemOn：生存模式打火石消耗 1 点耐久。
+        {
+            let mut players = self.players.lock_shard(actor);
+            if let Some(session) = players.get_mut(actor)
+                && session.game_mode == GameMode::Survival
+                && self
+                    .registry
+                    .item(session.inventory.selected_stack().item)
+                    .is_some_and(|info| info.name == "minecraft:flint_and_steel")
+                && durability::wear_selected_tool(self.registry, session)
+            {
+                out.push((
+                    PACKET_CONTAINER_SET_SLOT,
+                    container_set_slot_payload(
+                        inventory_to_menu_slot(session.inventory.selected_index()),
+                        &session.inventory.selected_stack(),
+                    ),
+                ));
+            }
+        }
+        self.broadcast_except_in(actor, Some(dimension), &[out[0].clone()]);
         self.broadcast_except_in(actor, Some(dimension), &spawn);
+        out
+    }
+
+    /// 推进引燃 TNT 实体：每 tick 递减 fuse 并同步 `set_entity_data`（客户端闪烁/膨胀），
+    /// fuse 归零时发送 `explode` + 音效、移除实体并结算方块/生物/玩家伤害。
+    fn tick_primed_tnt_entities_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        let mut guard = PRIMED_TNT_ENTITIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let addr = self.world_addr();
+        let mut due: Vec<(i32, PrimedTntEntity)> = Vec::new();
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        let keys: Vec<(usize, i32)> = guard.keys().copied().collect();
+        for key in keys {
+            if key.0 != addr {
+                continue;
+            }
+            let Some(entity) = guard.get_mut(&key) else {
+                continue;
+            };
+            entity.fuse = entity.fuse.saturating_sub(1);
+            if entity.fuse == 0 {
+                if let Some(removed) = guard.remove(&key) {
+                    due.push((key.1, removed));
+                }
+            } else {
+                let frame = (
+                    PACKET_SET_ENTITY_DATA,
+                    explosions::primed_tnt_data_payload(key.1, entity.fuse as u32),
+                );
+                frames.push(frame.clone());
+                broadcast.push(frame);
+            }
+        }
+        drop(guard);
+        for (entity_id, entity) in due {
+            let remove = vec![(
+                PACKET_REMOVE_ENTITIES,
+                remove_entities_payload(&[entity_id]),
+            )];
+            frames.extend(remove.iter().cloned());
+            broadcast.extend(remove);
+            let (own, near) = self.detonate_explosion_at(
+                actor,
+                &entity.dimension,
+                entity.x,
+                entity.y,
+                entity.z,
+                tick,
+            );
+            frames.extend(own);
+            broadcast.extend(near);
+        }
+        self.broadcast_near_actor(actor, &broadcast);
+        frames
+    }
+
+    /// 结算一次 TNT 爆炸：破坏球形半径内非抗性方块、伤害生物与玩家。
+    /// 返回 `(actor_frames, broadcast_frames)`；其中玩家伤害经盾牌判定并带 damage_event。
+    fn detonate_explosion_at(
+        &self,
+        actor: &Uuid,
+        dim: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        tick: u64,
+    ) -> (ReplyFrames, ReplyFrames) {
+        let mut frames = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        let air = u32::from(AIR_STATE_ID);
+        if self.set_block_in(dim, x, y, z, air).is_some() {
+            let f = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), air));
+            frames.push(f.clone());
+            broadcast.push(f);
+        }
+        let mut destroyed = 0;
+        for (dx, dy, dz) in explosions::blast_offsets(explosions::EXPLOSION_RADIUS) {
+            if dx == 0 && dy == 0 && dz == 0 {
+                continue;
+            }
+            let (bx, by, bz) = (x + dx, y + dy, z + dz);
+            if !self.player_can_break(dim, bx, by, bz) {
+                continue;
+            }
+            let Some(state) = self.get_block_in(dim, bx, by, bz) else {
+                continue;
+            };
+            if explosions::is_blast_resistant(self.registry, state) {
+                continue;
+            }
+            let dist = (dx * dx + dy * dy + dz * dz) as f64;
+            // 距中心太近或抗性方块保留一定概率（简单确定性遮蔽）。
+            if explosions::explosion_damage(dist.sqrt(), explosions::EXPLOSION_RADIUS) <= 0.0 {
+                continue;
+            }
+            if self.set_block_in(dim, bx, by, bz, air).is_some() {
+                destroyed += 1;
+                let f = (PACKET_BLOCK_UPDATE, block_update_payload((bx, by, bz), air));
+                frames.push(f.clone());
+                broadcast.push(f);
+            }
+        }
+        for mut mob in self.natural_mobs.snapshot_all() {
+            if mob.dimension != dim {
+                continue;
+            }
+            let dist = ((mob.x - x as f64).powi(2)
+                + (mob.y - y as f64).powi(2)
+                + (mob.z - z as f64).powi(2))
+            .sqrt();
+            let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
+            if dmg <= 0.0 {
+                continue;
+            }
+            let hit_event = (
+                PACKET_DAMAGE_EVENT,
+                damage_event_payload(
+                    mob.entity_id,
+                    DAMAGE_TYPE_EXPLOSION,
+                    -1,
+                    -1,
+                    Some((x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5)),
+                ),
+            );
+            frames.push(hit_event.clone());
+            broadcast.push(hit_event);
+            mob.health -= dmg;
+            if mob.health <= 0.0 {
+                self.natural_mobs.remove(&mob.dimension, mob.entity_id);
+                let rem = vec![(
+                    PACKET_REMOVE_ENTITIES,
+                    remove_entities_payload(&[mob.entity_id]),
+                )];
+                frames.extend(rem.iter().cloned());
+                broadcast.extend(rem);
+                if let Some((drop, xp)) =
+                    spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
+                {
+                    self.spawn_xp_orb_for(actor, dim, mob.x, mob.y, mob.z, xp, &mut frames);
+                    let mut players = self.players.lock_shard(actor);
+                    if let Some(session) = players.get_mut(actor) {
+                        session.inventory.add_item(drop.item, drop.count);
+                    }
+                }
+            } else {
+                self.natural_mobs.insert(mob.clone());
+                let hp = (
+                    PACKET_SET_ENTITY_DATA,
+                    entity_health_payload(mob.entity_id, mob.health),
+                );
+                frames.push(hp.clone());
+                broadcast.push(hp);
+            }
+        }
+        let player_damage: Vec<(Uuid, f32)> = self.players.fold_shards(
+            Vec::new(),
+            |mut out, players| {
+                for (id, session) in players.iter() {
+                    if session.dimension != dim || session.survival.dead {
+                        continue;
+                    }
+                    let dist = ((session.position.0 - x as f64).powi(2)
+                        + (session.position.1 - y as f64).powi(2)
+                        + (session.position.2 - z as f64).powi(2))
+                    .sqrt();
+                    let dmg =
+                        explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
+                    if dmg > 0.0 {
+                        out.push((*id, dmg));
+                    }
+                }
+                out
+            },
+        );
+        let center = (x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5);
+        for (uuid, damage) in player_damage {
+            let (actor_frames, damage_broadcast, death) = self.resolve_player_hit(
+                actor,
+                &uuid,
+                damage,
+                Some(center),
+                DAMAGE_TYPE_PLAYER_EXPLOSION,
+                -1,
+                -1,
+                false,
+                tick,
+            );
+            frames.extend(actor_frames);
+            broadcast.extend(damage_broadcast);
+            self.apply_death_event(&uuid, death, &mut frames);
+        }
+        let visual = explosions::explosion_visual_frames_with_count(x, y, z, destroyed);
+        frames.extend(visual.iter().cloned());
+        broadcast.extend(visual);
+        (frames, broadcast)
     }
 
     /// 推进 TNT 引信并在到期时按球形半径破坏方块、伤害生物与玩家。
@@ -637,6 +1037,7 @@ impl PlayWorld {
         if self.last_tnt_tick.swap(tick, Ordering::Relaxed) == tick {
             return Vec::new();
         }
+        let mut frames = self.tick_primed_tnt_entities_for(actor, tick);
         let pending: Vec<((String, i32, i32, i32), bool)> = {
             let mut fuses = self
                 .tnt_fuses
@@ -656,126 +1057,16 @@ impl PlayWorld {
                 .collect()
         };
         if pending.is_empty() {
-            return Vec::new();
+            return frames;
         }
-        let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
-        let mut player_damage: Vec<(Uuid, f32)> = Vec::new();
         for ((dim, x, y, z), detonate) in pending {
             if !detonate {
                 continue;
             }
-            let air = u32::from(AIR_STATE_ID);
-            if self.set_block_in(&dim, x, y, z, air).is_some() {
-                let f = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), air));
-                frames.push(f.clone());
-                broadcast.push(f);
-            }
-            for (dx, dy, dz) in explosions::blast_offsets(explosions::EXPLOSION_RADIUS) {
-                if dx == 0 && dy == 0 && dz == 0 {
-                    continue;
-                }
-                let (bx, by, bz) = (x + dx, y + dy, z + dz);
-                if !self.player_can_break(&dim, bx, by, bz) {
-                    continue;
-                }
-                let Some(state) = self.get_block_in(&dim, bx, by, bz) else {
-                    continue;
-                };
-                if explosions::is_blast_resistant(self.registry, state) {
-                    continue;
-                }
-                let dist = (dx * dx + dy * dy + dz * dz) as f64;
-                // 距中心太近或抗性方块保留一定概率（简单确定性遮蔽）。
-                if explosions::explosion_damage(
-                    dist.sqrt(),
-                    explosions::EXPLOSION_RADIUS,
-                ) <= 0.0
-                {
-                    continue;
-                }
-                if self.set_block_in(&dim, bx, by, bz, air).is_some() {
-                    let f = (PACKET_BLOCK_UPDATE, block_update_payload((bx, by, bz), air));
-                    frames.push(f.clone());
-                    broadcast.push(f);
-                }
-            }
-            for mut mob in self.natural_mobs.snapshot_all() {
-                if mob.dimension != dim {
-                    continue;
-                }
-                let dist = ((mob.x - x as f64).powi(2)
-                    + (mob.y - y as f64).powi(2)
-                    + (mob.z - z as f64).powi(2))
-                .sqrt();
-                let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
-                if dmg <= 0.0 {
-                    continue;
-                }
-                mob.health -= dmg;
-                if mob.health <= 0.0 {
-                    self.natural_mobs.remove(&mob.dimension, mob.entity_id);
-                    let rem = vec![(
-                        PACKET_REMOVE_ENTITIES,
-                        remove_entities_payload(&[mob.entity_id]),
-                    )];
-                    frames.extend(rem.iter().cloned());
-                    broadcast.extend(rem);
-                    if let Some((drop, xp)) =
-                        spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
-                    {
-                        self.spawn_xp_orb_for(actor, &dim, mob.x, mob.y, mob.z, xp, &mut frames);
-                        let mut players = self.players.lock_shard(actor);
-                        if let Some(session) = players.get_mut(actor) {
-                            session.inventory.add_item(drop.item, drop.count);
-                        }
-                    }
-                } else {
-                    self.natural_mobs.insert(mob.clone());
-                    let hp = (
-                        PACKET_SET_ENTITY_DATA,
-                        entity_health_payload(mob.entity_id, mob.health),
-                    );
-                    frames.push(hp.clone());
-                    broadcast.push(hp);
-                }
-            }
-            player_damage = self.players.fold_shards(player_damage, |mut out, players| {
-                for (id, session) in players.iter() {
-                    if session.dimension != dim || session.survival.dead {
-                        continue;
-                    }
-                    let dist = ((session.position.0 - x as f64).powi(2)
-                        + (session.position.1 - y as f64).powi(2)
-                        + (session.position.2 - z as f64).powi(2))
-                    .sqrt();
-                    let dmg = explosions::explosion_damage(dist, explosions::EXPLOSION_RADIUS + 1.0);
-                    if dmg > 0.0 {
-                        out.push((*id, dmg));
-                    }
-                }
-                out
-            });
-        }
-        for (uuid, damage) in player_damage {
-            let (sync, death) = {
-                let mut players = self.players.lock_shard(&uuid);
-                let Some(session) = players.get_mut(&uuid) else {
-                    continue;
-                };
-                if session.survival.dead {
-                    continue;
-                }
-                session.survival.damage(damage);
-                self.prepare_survival_sync(&uuid, session)
-            };
-            let mut others = sync.clone();
-            others.retain(|(name, _)| {
-                *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
-            });
-            self.broadcast_except(&uuid, &others);
-            self.deliver_to_player(actor, &uuid, &sync, &mut frames);
-            self.apply_death_event(&uuid, death, &mut frames);
+            let (own, near) = self.detonate_explosion_at(actor, &dim, x, y, z, tick);
+            frames.extend(own);
+            broadcast.extend(near);
         }
         self.broadcast_near_actor(actor, &broadcast);
         frames
@@ -793,6 +1084,7 @@ impl PlayWorld {
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
         for mut orb in snapshots {
+            let claimed = orb.claimant;
             orb.age_ticks = orb.age_ticks.saturating_add(1);
             let bx = orb.x.floor() as i32;
             let bz = orb.z.floor() as i32;
@@ -812,8 +1104,14 @@ impl PlayWorld {
                         PACKET_TELEPORT_ENTITY,
                         teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, true),
                     );
-                    frames.push(tp.clone());
-                    broadcast.push(tp);
+                    if claimed.is_none() || claimed == Some(*actor) {
+                        frames.push(tp.clone());
+                    }
+                    if let Some(claimer) = claimed {
+                        self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &[tp]);
+                    } else {
+                        broadcast.push(tp);
+                    }
                 }
             } else {
                 orb.y -= orbs::GRAVITY_PER_TICK;
@@ -821,10 +1119,18 @@ impl PlayWorld {
                     PACKET_TELEPORT_ENTITY,
                     teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, false),
                 );
-                frames.push(tp.clone());
-                broadcast.push(tp);
+                if claimed.is_none() || claimed == Some(*actor) {
+                    frames.push(tp.clone());
+                }
+                if let Some(claimer) = claimed {
+                    self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &[tp]);
+                } else {
+                    broadcast.push(tp);
+                }
             }
-            let owner = if orb.age_ticks >= orbs::PICKUP_DELAY_TICKS {
+            let owner = if let Some(claimer) = claimed {
+                (orb.age_ticks >= orbs::PICKUP_DELAY_TICKS).then_some(claimer)
+            } else if orb.age_ticks >= orbs::PICKUP_DELAY_TICKS {
                 self.players
                     .fold_shards(None::<(f64, f64, Uuid)>, |best, players| {
                         let candidate = players
@@ -850,19 +1156,24 @@ impl PlayWorld {
             };
             if let Some(picker) = owner {
                 self.xp_orbs.remove(&orb.dimension, orb.entity_id);
-                let mut players = self.players.lock_shard(&picker);
-                if let Some(session) = players.get_mut(&picker) {
-                    let total = xp_total_for_level_progress(session.xp_level, session.xp_progress)
-                        + orb.amount;
-                    let (progress, level, total) = xp_state_for_total(total);
-                    session.xp_progress = progress;
-                    session.xp_level = level;
-                    session.xp_total = total;
-                    session.last_xp_sent = (progress, level, total);
-                    let xp = (
-                        PACKET_SET_EXPERIENCE,
-                        set_experience_payload(progress, level, total),
-                    );
+                // 先在玩家分片锁内更新经验，释放锁后再 deliver_to_player（避免重入同一分片自死锁）。
+                let xp = {
+                    let mut players = self.players.lock_shard(&picker);
+                    players.get_mut(&picker).map(|session| {
+                        let total = xp_total_for_level_progress(session.xp_level, session.xp_progress)
+                            + orb.amount;
+                        let (progress, level, total) = xp_state_for_total(total);
+                        session.xp_progress = progress;
+                        session.xp_level = level;
+                        session.xp_total = total;
+                        session.last_xp_sent = (progress, level, total);
+                        (
+                            PACKET_SET_EXPERIENCE,
+                            set_experience_payload(progress, level, total),
+                        )
+                    })
+                };
+                if let Some(xp) = xp {
                     frames.push(xp.clone());
                     self.deliver_to_player(actor, &picker, &vec![xp], &mut frames);
                 }
@@ -871,11 +1182,22 @@ impl PlayWorld {
                     remove_entities_payload(&[orb.entity_id]),
                 )];
                 frames.extend(rem.iter().cloned());
-                broadcast.extend(rem);
+                if let Some(claimer) = claimed {
+                    self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &rem);
+                } else {
+                    broadcast.extend(rem);
+                }
             } else {
                 // 3 格内吸附靠近玩家。
                 {
-                    if let Some((dx, dz)) = self.players.fold_shards(None, |found, players| {
+                    let attract = if let Some(claimer) = claimed {
+                        self.players
+                            .lock_shard(&claimer)
+                            .get(&claimer)
+                            .filter(|s| s.dimension == orb.dimension && !s.survival.dead)
+                            .map(|s| (s.position.0 - orb.x, s.position.2 - orb.z))
+                    } else {
+                        self.players.fold_shards(None, |found, players| {
                         found.or_else(|| {
                             players
                                 .values()
@@ -885,7 +1207,9 @@ impl PlayWorld {
                                     dx * dx + dz * dz <= orbs::ATTRACT_RADIUS.powi(2)
                                 })
                         })
-                    }) {
+                    })
+                    };
+                    if let Some((dx, dz)) = attract {
                         let dist = dx.hypot(dz).max(0.001);
                         orb.x += dx * 0.08 / dist;
                         orb.z += dz * 0.08 / dist;
@@ -901,8 +1225,14 @@ impl PlayWorld {
                                 true,
                             ),
                         );
-                        frames.push(tp.clone());
-                        broadcast.push(tp);
+                        if claimed.is_none() || claimed == Some(*actor) {
+                            frames.push(tp.clone());
+                        }
+                        if let Some(claimer) = claimed {
+                            self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &[tp]);
+                        } else {
+                            broadcast.push(tp);
+                        }
                     }
                 }
                 self.xp_orbs.insert(orb);
@@ -919,9 +1249,6 @@ impl PlayWorld {
         tick: u64,
         buckets: Option<Vec<usize>>,
     ) -> ReplyFrames {
-        if !tick.is_multiple_of(20) {
-            return Vec::new();
-        }
         let bucket_list = buckets.unwrap_or_else(|| (0..TICK_BUCKETS).collect());
         let (daytime, do_daylight_cycle, raining) = {
             let rules = self.rules_snapshot();
@@ -934,7 +1261,44 @@ impl PlayWorld {
         };
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
-        let mut player_damage: Vec<(Uuid, f32)> = Vec::new();
+        struct MobPlayerHit {
+            uuid: Uuid,
+            damage: f32,
+            origin: (f64, f64, f64),
+            disabling_axe: bool,
+        }
+        let mut player_hits: Vec<MobPlayerHit> = Vec::new();
+        // 原版 EntityEvent.STOP_ATTACKING(5)：不足 5 tick 的挥臂结束后复位客户端攻击姿态。
+        {
+            let mut attacking = ATTACKING_MOBS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let addr = self.world_addr();
+            let alive_ids: std::collections::HashSet<i32> = self
+                .natural_mobs
+                .snapshot_all()
+                .into_iter()
+                .map(|mob| mob.entity_id)
+                .collect();
+            let due: Vec<(usize, i32)> = attacking
+                .iter()
+                .filter(|((world_addr, entity_id), started)| {
+                    *world_addr == addr
+                        && (tick.saturating_sub(**started) >= MOB_ATTACK_ANIM_TICKS
+                            || !alive_ids.contains(entity_id))
+                })
+                .map(|(key, _)| *key)
+                .collect();
+            for key in due {
+                attacking.remove(&key);
+                let stop = (
+                    PACKET_ENTITY_EVENT,
+                    entity_event_payload(key.1, ENTITY_EVENT_STOP_ATTACKING),
+                );
+                frames.push(stop.clone());
+                broadcast.push(stop);
+            }
+        }
         for bucket in bucket_list {
             if !self.natural_mobs.claim_ai_tick(bucket, tick) {
                 continue;
@@ -943,6 +1307,7 @@ impl PlayWorld {
                 let mut remove = false;
                 // 白天露天灼烧（下雨与关闭昼夜循环时豁免）。
                 if mob.hostile
+                    && tick.is_multiple_of(20)
                     && spawning::burns_in_daylight(mob.entity_type)
                     && daytime
                     && do_daylight_cycle
@@ -980,6 +1345,7 @@ impl PlayWorld {
                 };
                 let (nx, nz, yaw, attack) = spawning::ai_step(&mob, tick, self.seed, target);
                 if attack
+                    && tick.is_multiple_of(20)
                     && let Some((uuid, ..)) = {
                         self.players
                             .fold_shards(None::<(f64, Uuid)>, |best, players| {
@@ -1002,26 +1368,68 @@ impl PlayWorld {
                             })
                             .map(|(_, id)| (id, (), ()))
                     } {
-                        player_damage.push((uuid, spawning::mob_attack_damage(mob.entity_type)));
+                        let resist = self.incoming_damage_multiplier(&uuid);
+                        player_hits.push(MobPlayerHit {
+                            uuid,
+                            damage: spawning::mob_attack_damage(mob.entity_type) * resist,
+                            origin: (mob.x, mob.y + 0.9, mob.z),
+                            disabling_axe: mob_attack_disables_shield(mob.entity_type),
+                        });
+                        // 原版 EntityEvent.START_ATTACKING(4)：客户端播放怪物挥臂攻击动画。
+                        let swing = (
+                            PACKET_ENTITY_EVENT,
+                            entity_event_payload(mob.entity_id, ENTITY_EVENT_START_ATTACKING),
+                        );
+                        frames.push(swing.clone());
+                        broadcast.push(swing);
+                        ATTACKING_MOBS
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert((self.world_addr(), mob.entity_id), tick);
                     }
-                let bx = nx.floor() as i32;
-                let bz = nz.floor() as i32;
+                // 生物碰撞体高 2 格：逐轴移动并阻挡穿墙，允许沿墙滑行。
+                let solid_at = |world: &Self, x: f64, y: i32, z: f64| -> bool {
+                    world
+                        .get_block_in(&mob.dimension, x.floor() as i32, y, z.floor() as i32)
+                        .and_then(|id| world.registry.block_state_name(id))
+                        .is_some_and(|name| {
+                            !matches!(
+                                name.split('[').next().unwrap_or(name),
+                                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                            ) && crate::fluid::fluid_at(name).is_none()
+                        })
+                };
                 let by = mob.y.floor() as i32;
-                let moved = (nx - mob.x).abs() > 0.001 || (nz - mob.z).abs() > 0.001;
-                if moved
-                    && self.player_can_place(&mob.dimension, bx, by, bz)
-                    && self
-                        .get_block_in(&mob.dimension, bx, by, bz)
-                        .and_then(|id| self.registry.block_state_name(id))
-                        .is_some_and(|name| crate::fluid::fluid_at(name).is_none())
-                    && self.get_block_in(&mob.dimension, bx, by - 1, bz).is_some_and(|id| {
-                        self.registry
-                            .block_state_name(id)
-                            .is_some_and(|name| !crate::fluid::fluid_at(name).is_some())
-                    })
-                {
-                    mob.x = nx;
-                    mob.z = nz;
+                let can_stand = |world: &Self, x: f64, z: f64| {
+                    !solid_at(world, x, by, z) && !solid_at(world, x, by + 1, z)
+                };
+                let mut new_x = mob.x;
+                let mut new_z = mob.z;
+                if can_stand(self, nx, new_z) && self.player_can_place(&mob.dimension, nx.floor() as i32, by, new_z.floor() as i32) {
+                    new_x = nx;
+                }
+                if can_stand(self, new_x, nz) && self.player_can_place(&mob.dimension, new_x.floor() as i32, by, nz.floor() as i32) {
+                    new_z = nz;
+                }
+                // 重力与落地：脚下无支撑时下落，落到固体顶面停住。
+                let ground_below = solid_at(self, new_x, by - 1, new_z);
+                let mut new_y = mob.y;
+                if ground_below {
+                    let rest = (by - 1) as f64 + 1.0;
+                    if new_y > rest {
+                        new_y = rest;
+                    }
+                } else {
+                    new_y -= 0.08;
+                }
+                let moved = (new_x - mob.x).abs() > 0.001
+                    || (new_y - mob.y).abs() > 0.001
+                    || (new_z - mob.z).abs() > 0.001;
+                let turned = (yaw - mob.yaw).abs() > 1.0;
+                if moved || turned {
+                    mob.x = new_x;
+                    mob.y = new_y;
+                    mob.z = new_z;
                     mob.yaw = yaw;
                     let tp = (
                         PACKET_TELEPORT_ENTITY,
@@ -1035,8 +1443,22 @@ impl PlayWorld {
                             true,
                         ),
                     );
-                    frames.push(tp.clone());
-                    broadcast.push(tp);
+                    // 仅当驱动 tick 的玩家确实在实体追踪范围内时回传帧，避免给未知实体发更新。
+                    let actor_tracks = self
+                        .players
+                        .lock_shard(actor)
+                        .get(actor)
+                        .is_some_and(|s| {
+                            s.dimension == mob.dimension
+                                && (s.center.0 - (mob.x.floor() as i32).div_euclid(16)).abs()
+                                    <= PLAYER_TRACKING_CHUNKS
+                                && (s.center.1 - (mob.z.floor() as i32).div_euclid(16)).abs()
+                                    <= PLAYER_TRACKING_CHUNKS
+                        });
+                    if actor_tracks {
+                        frames.push(tp.clone());
+                    }
+                    self.broadcast_near_position(actor, &mob.dimension, mob.x, mob.z, &[tp]);
                 }
                 if remove {
                     self.natural_mobs.remove(&mob.dimension, mob.entity_id);
@@ -1059,25 +1481,21 @@ impl PlayWorld {
                 }
             }
         }
-        for (uuid, damage) in player_damage {
-            let (sync, death) = {
-                let mut players = self.players.lock_shard(&uuid);
-                let Some(session) = players.get_mut(&uuid) else {
-                    continue;
-                };
-                if session.survival.dead {
-                    continue;
-                }
-                session.survival.damage(damage);
-                self.prepare_survival_sync(&uuid, session)
-            };
-            let mut others = sync.clone();
-            others.retain(|(name, _)| {
-                *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
-            });
-            self.broadcast_except(&uuid, &others);
-            self.deliver_to_player(actor, &uuid, &sync, &mut frames);
-            self.apply_death_event(&uuid, death, &mut frames);
+        for hit in player_hits {
+            let (actor_frames, damage_broadcast, death) = self.resolve_player_hit(
+                actor,
+                &hit.uuid,
+                hit.damage,
+                Some(hit.origin),
+                DAMAGE_TYPE_MOB_ATTACK,
+                -1,
+                -1,
+                hit.disabling_axe,
+                tick,
+            );
+            frames.extend(actor_frames);
+            self.broadcast_except(&hit.uuid, &damage_broadcast);
+            self.apply_death_event(&hit.uuid, death, &mut frames);
         }
         self.broadcast_near_actor(actor, &broadcast);
         frames

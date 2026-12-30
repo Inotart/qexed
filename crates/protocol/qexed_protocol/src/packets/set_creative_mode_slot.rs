@@ -1,7 +1,7 @@
 //! `minecraft:set_creative_mode_slot`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `item` 无法自动映射：container 内联结构
+//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,33 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use crate::net_extra::MdDynamic;
+use crate::net_md_generated::{MdN0143_slot, MdN0146_slot, MdN0149_slot, MdN0152_slot, MdN0785_untrustedslot, MdSchema0013, MdSchema0387, MdSchema0388, MdSchema0389, MdSchema0390};
 
 versioned! {
-    // ── SetCreativeModeSlot：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `item` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SetCreativeModeSlot：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:set_creative_mode_slot", stage = Play, direction = Serverbound)]
     pub struct SetCreativeModeSlot {
-        payload: RestBuffer,
+        slot: i16,
+        #[packet(version(end = "1.7.10"))]
+        item: Box<MdN0143_slot>,
+        #[packet(version(start = "1.8.0", end = "1.12.2"))]
+        item: Box<MdN0146_slot>,
+        #[packet(version(start = "1.13.0", end = "1.13.1"))]
+        item: Box<MdN0149_slot>,
+        #[packet(version(start = "1.13.2", end = "1.20.1"))]
+        item: Box<MdN0152_slot>,
+        #[packet(version(start = "1.20.2", end = "1.20.4"))]
+        item: MdDynamic<MdSchema0013>,
+        #[packet(version(start = "1.20.5", end = "1.20.6"))]
+        item: MdDynamic<MdSchema0387>,
+        #[packet(version(start = "1.21.0", end = "1.21.1"))]
+        item: MdDynamic<MdSchema0388>,
+        #[packet(version(start = "1.21.2", end = "1.21.3"))]
+        item: MdDynamic<MdSchema0389>,
+        #[packet(version(start = "1.21.4", end = "1.21.4"))]
+        item: MdDynamic<MdSchema0390>,
+        #[packet(version(start = "1.21.5"))]
+        item: Box<MdN0785_untrustedslot>,
     }
 }

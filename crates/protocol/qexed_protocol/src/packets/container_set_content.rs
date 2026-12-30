@@ -1,7 +1,7 @@
 //! `minecraft:container_set_content`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `items` 无法自动映射：container 内联结构
+//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,93 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_extra::MdDynamic;
+use crate::net_md_generated::{MdSchema0009, MdSchema0010, MdSchema0011, MdSchema0012, MdSchema0013, MdSchema0014, MdSchema0015, MdSchema0016, MdSchema0017, MdSchema0018, MdSchema0019, MdSchema0020, MdSchema0021, MdSchema0022, MdSchema0023, MdSchema0024, MdSchema0025, MdSchema0026, MdSchema0027, MdSchema0028, MdSchema0029, MdSchema0030, MdSchema0031, MdSchema0032, MdSchema0033};
 
 versioned! {
-    // ── ContainerSetContent：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `items` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── ContainerSetContent：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:container_set_content", stage = Play, direction = Clientbound)]
     pub struct ContainerSetContent {
-        payload: RestBuffer,
+        /// minecraft-data: `windowId`
+        #[packet(version(end = "1.20.4"))]
+        window_id: u8,
+        #[packet(version(end = "1.7.10"))]
+        items: Vec<MdDynamic<MdSchema0009>>,
+        #[packet(version(start = "1.8.0", end = "1.12.2"))]
+        items: Vec<MdDynamic<MdSchema0010>>,
+        #[packet(version(start = "1.13.0", end = "1.13.1"))]
+        items: Vec<MdDynamic<MdSchema0011>>,
+        #[packet(version(start = "1.13.2", end = "1.17.0"))]
+        items: Vec<MdDynamic<MdSchema0012>>,
+        /// minecraft-data: `stateId`；同一 wire 槽位的另一版本段声明（原名 `state_id`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.17.1", end = "1.20.4"))]
+        state_id_v2: VarInt,
+        #[packet(version(start = "1.17.1", end = "1.20.1"))]
+        items: Vec<MdDynamic<MdSchema0012>>,
+        /// minecraft-data: `carriedItem`
+        #[packet(version(start = "1.17.1", end = "1.20.1"))]
+        carried_item: MdDynamic<MdSchema0012>,
+        #[packet(version(start = "1.20.2", end = "1.20.4"))]
+        items: Vec<MdDynamic<MdSchema0013>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.20.2", end = "1.20.4"))]
+        carried_item_v2: MdDynamic<MdSchema0013>,
+        /// minecraft-data: `windowId`
+        #[packet(version(start = "1.20.5"))]
+        window_id: VarInt,
+        /// minecraft-data: `stateId`
+        #[packet(version(start = "1.20.5"))]
+        state_id: VarInt,
+        #[packet(version(start = "1.20.5", end = "1.20.6"))]
+        items: Vec<MdDynamic<MdSchema0014>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.20.5", end = "1.20.6"))]
+        carried_item_v3: MdDynamic<MdSchema0015>,
+        #[packet(version(start = "1.21.0", end = "1.21.1"))]
+        items: Vec<MdDynamic<MdSchema0016>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.0", end = "1.21.1"))]
+        carried_item_v4: MdDynamic<MdSchema0017>,
+        #[packet(version(start = "1.21.2", end = "1.21.3"))]
+        items: Vec<MdDynamic<MdSchema0018>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.2", end = "1.21.3"))]
+        carried_item_v5: MdDynamic<MdSchema0019>,
+        #[packet(version(start = "1.21.4", end = "1.21.4"))]
+        items: Vec<MdDynamic<MdSchema0020>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.4", end = "1.21.4"))]
+        carried_item_v6: MdDynamic<MdSchema0021>,
+        #[packet(version(start = "1.21.5", end = "1.21.5"))]
+        items: Vec<MdDynamic<MdSchema0022>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.5", end = "1.21.5"))]
+        carried_item_v7: MdDynamic<MdSchema0023>,
+        #[packet(version(start = "1.21.6", end = "1.21.6"))]
+        items: Vec<MdDynamic<MdSchema0024>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.6", end = "1.21.6"))]
+        carried_item_v8: MdDynamic<MdSchema0025>,
+        #[packet(version(start = "1.21.7", end = "1.21.8"))]
+        items: Vec<MdDynamic<MdSchema0026>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.7", end = "1.21.8"))]
+        carried_item_v9: MdDynamic<MdSchema0027>,
+        #[packet(version(start = "1.21.9", end = "1.21.10"))]
+        items: Vec<MdDynamic<MdSchema0028>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.9", end = "1.21.10"))]
+        carried_item_v10: MdDynamic<MdSchema0029>,
+        #[packet(version(start = "1.21.11", end = "1.21.11"))]
+        items: Vec<MdDynamic<MdSchema0030>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.11", end = "1.21.11"))]
+        carried_item_v11: MdDynamic<MdSchema0031>,
+        #[packet(version(start = "26.1.0"))]
+        items: Vec<MdDynamic<MdSchema0032>>,
+        /// minecraft-data: `carriedItem`；同一 wire 槽位的另一版本段声明（原名 `carried_item`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "26.1.0"))]
+        carried_item_v12: MdDynamic<MdSchema0033>,
     }
 }

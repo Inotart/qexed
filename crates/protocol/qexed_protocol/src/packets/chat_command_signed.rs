@@ -1,7 +1,7 @@
 //! `minecraft:chat_command_signed`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 766..779（1.20.5..26.4.1），tier = opaque；OPAQUE 原因：协议 766：字段 `argumentSignatures` 无法自动映射：container 内联结构
+//!   - Play / Serverbound：协议 766..779（1.20.5..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,28 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_md_generated::MdS0012;
 
 versioned! {
-    // ── ChatCommandSigned：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 766：字段 `argumentSignatures` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── ChatCommandSigned：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:chat_command_signed", stage = Play, direction = Serverbound)]
     pub struct ChatCommandSigned {
-        payload: RestBuffer,
+        command: String,
+        timestamp: i64,
+        salt: i64,
+        /// minecraft-data: `argumentSignatures`
+        argument_signatures: Vec<MdS0012>,
+        /// minecraft-data: `messageCount`
+        message_count: VarInt,
+        acknowledged: Vec<u8>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `checksum`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.5", end = "1.21.10"))]
+        checksum_v2: u8,
+        /// 同一 wire 槽位的另一版本段声明（原名 `checksum`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.21.11", end = "1.21.11"))]
+        checksum_v3: i8,
+        #[packet(version(start = "26.1.0"))]
+        checksum: u8,
     }
 }

@@ -1,7 +1,7 @@
 //! `minecraft:edit_book`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 393..779（1.13.0..26.4.1），tier = opaque；OPAQUE 原因：协议 393：字段 `new_book` 无法自动映射：container 内联结构
+//!   - Play / Serverbound：协议 393..779（1.13.0..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,32 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_extra::MdDynamic;
+use crate::net_md_generated::{MdSchema0011, MdSchema0012};
 
 versioned! {
-    // ── EditBook：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 393：字段 `new_book` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── EditBook：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:edit_book", stage = Play, direction = Serverbound)]
     pub struct EditBook {
-        payload: RestBuffer,
+        /// 同一 wire 槽位的另一版本段声明（原名 `new_book`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(end = "1.13.1"))]
+        new_book_v2: MdDynamic<MdSchema0011>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `signing`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(end = "1.13.1"))]
+        signing_v2: bool,
+        /// 同一 wire 槽位的另一版本段声明（原名 `hand`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.13.1", end = "1.13.1"))]
+        hand_v2: VarInt,
+        #[packet(version(start = "1.13.2", end = "1.17.0"))]
+        new_book: MdDynamic<MdSchema0012>,
+        #[packet(version(start = "1.13.2", end = "1.17.0"))]
+        signing: bool,
+        #[packet(version(start = "1.13.2"))]
+        hand: VarInt,
+        #[packet(version(start = "1.17.1"))]
+        pages: Vec<String>,
+        #[packet(version(start = "1.17.1"))]
+        title: Option<String>,
     }
 }

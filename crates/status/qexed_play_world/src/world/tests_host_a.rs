@@ -1081,3 +1081,280 @@ use super::tests_common::*;
         );
     }
 
+    #[test]
+    fn water_source_flows_down_and_sideways_on_any_tick() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(701);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let stone = r.block_state_id("minecraft:stone").unwrap();
+        let water0 = r.block_state_id("minecraft:water[level=0]").unwrap();
+        let water1 = r.block_state_id("minecraft:water[level=1]").unwrap();
+        let water2 = r.block_state_id("minecraft:water[level=2]").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        for x in 4..=16 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        // 非 5 倍数 tick 放置：原版水每 5 tick 推进，队列必须保留到 tick=5。
+        world.set_block_in(OVERWORLD, 8, 70, 8, water0);
+        for tick in 1..=4 {
+            assert!(world.tick_fluids_for(&alice, tick).is_empty());
+            assert_eq!(world.get_block_in(OVERWORLD, 8, 69, 8), Some(air));
+        }
+        let tick5 = world.tick_fluids_for(&alice, 5);
+        assert_eq!(
+            tick5,
+            vec![(PACKET_BLOCK_UPDATE, block_update_payload((8, 69, 8), water1))]
+        );
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 70, 8), Some(water0));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 69, 8), Some(water1));
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 70, 8), Some(air));
+
+        let mut flow_frames = tick5.clone();
+        // 下落柱每格 level=1（原版 getFlowing(8)），不随距离递增至 7 而断流。
+        for tick in 10..=35 {
+            flow_frames.extend(world.tick_fluids_for(&alice, tick));
+        }
+        for y in 64..=69 {
+            assert_eq!(world.get_block_in(OVERWORLD, 8, y, 8), Some(water1));
+        }
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 63, 8), Some(stone));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 62, 8), Some(air));
+
+        // 落到固体底面后按 level+1 水平扩散，并下发精确 block_update 字节。
+        flow_frames.extend(world.tick_fluids_for(&alice, 40));
+        for pos in [(9, 64, 8), (7, 64, 8), (8, 64, 9), (8, 64, 7)] {
+            assert_eq!(world.get_block_in(OVERWORLD, pos.0, pos.1, pos.2), Some(water2));
+            assert!(flow_frames.contains(&(
+                PACKET_BLOCK_UPDATE,
+                block_update_payload(pos, water2)
+            )));
+        }
+        // on_tick_for 接线验证：新放置的水源在 5 倍数 tick 投递精确 block_update 帧给客户端。
+        world.set_block_in(OVERWORLD, 12, 66, 8, water0);
+        let tick45 = world.on_tick_for(&alice, 45);
+        assert!(tick45.contains(&(
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((12, 65, 8), water1)
+        )));
+
+        // 移除源后逐格消散为空气。
+        world.set_block_in(OVERWORLD, 8, 70, 8, air);
+        world.set_block_in(OVERWORLD, 12, 66, 8, air);
+        for tick in 46..=200 {
+            world.tick_fluids_for(&alice, tick);
+        }
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 69, 8), Some(air));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 64, 8), Some(air));
+    }
+
+    #[test]
+    fn fluid_horizontal_limits_and_tick_intervals_match_vanilla() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let r = Registry::get();
+        let stone = r.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(703);
+        world.spawn_frames_for(&alice, "Alice");
+        for x in 4..=16 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 64, z, stone);
+            }
+        }
+        let water_level = |level: u8| r.block_state_id(&format!("minecraft:water[level={level}]")).unwrap();
+        world.set_block_in(OVERWORLD, 8, 65, 8, water_level(0));
+        for tick in 1..=4 {
+            assert!(world.tick_fluids_for(&alice, tick).is_empty());
+        }
+        let first = world.tick_fluids_for(&alice, 5);
+        assert_eq!(first.len(), 4);
+        for pos in [(9, 65, 8), (7, 65, 8), (8, 65, 9), (8, 65, 7)] {
+            assert_eq!(world.get_block_in(OVERWORLD, pos.0, pos.1, pos.2), Some(water_level(1)));
+            assert!(first.contains(&(PACKET_BLOCK_UPDATE, block_update_payload(pos, water_level(1)))));
+        }
+        for tick in (10..=35).step_by(5) {
+            world.tick_fluids_for(&alice, tick);
+        }
+        // 源向每侧最多水平流 7 格（level=1..7）。
+        for (dx, level) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7)] {
+            assert_eq!(world.get_block_in(OVERWORLD, 8 + dx, 65, 8), Some(water_level(level)));
+        }
+        assert_eq!(world.get_block_in(OVERWORLD, 16, 65, 8), Some(air));
+        assert_eq!(world.get_block_in(OVERWORLD, 0, 65, 8), Some(air));
+
+        // 熔岩每 20 tick 推进一次，水平最多 3 格。
+        let lava_world = test_world(Menus::default());
+        let bob = Uuid::from_u128(704);
+        lava_world.spawn_frames_for(&bob, "Bob");
+        for x in 4..=16 {
+            for z in 4..=12 {
+                lava_world.set_block_in(OVERWORLD, x, 64, z, stone);
+            }
+        }
+        let lava_level = |level: u8| r.block_state_id(&format!("minecraft:lava[level={level}]")).unwrap();
+        lava_world.set_block_in(OVERWORLD, 8, 65, 8, lava_level(0));
+        for tick in 5..=15 {
+            assert!(lava_world.tick_fluids_for(&bob, tick).is_empty());
+            assert_eq!(lava_world.get_block_in(OVERWORLD, 9, 65, 8), Some(air));
+        }
+        let lava_first = lava_world.tick_fluids_for(&bob, 20);
+        assert_eq!(lava_first.len(), 4);
+        for pos in [(9, 65, 8), (7, 65, 8), (8, 65, 9), (8, 65, 7)] {
+            assert_eq!(lava_world.get_block_in(OVERWORLD, pos.0, pos.1, pos.2), Some(lava_level(1)));
+            assert!(lava_first.contains(&(PACKET_BLOCK_UPDATE, block_update_payload(pos, lava_level(1)))));
+        }
+        for tick in (40..=80).step_by(20) {
+            lava_world.tick_fluids_for(&bob, tick);
+        }
+        assert_eq!(lava_world.get_block_in(OVERWORLD, 11, 65, 8), Some(lava_level(3)));
+        assert_eq!(lava_world.get_block_in(OVERWORLD, 12, 65, 8), Some(air));
+    }
+
+    #[test]
+    fn water_lava_contact_produces_obsidian_and_cobblestone() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let r = Registry::get();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(705);
+        world.spawn_frames_for(&alice, "Alice");
+        let stone = r.block_state_id("minecraft:stone").unwrap();
+        let obsidian = r.block_state_id("minecraft:obsidian").unwrap();
+        let cobblestone = r.block_state_id("minecraft:cobblestone").unwrap();
+        let water0 = r.block_state_id("minecraft:water[level=0]").unwrap();
+        let lava0 = r.block_state_id("minecraft:lava[level=0]").unwrap();
+        let lava1 = r.block_state_id("minecraft:lava[level=1]").unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone);
+        world.set_block_in(OVERWORLD, 9, 64, 8, stone);
+
+        // 水源 + 熔岩源 → 黑曜石（按队列顺序，熔岩格或水格转为黑曜石）。
+        world.set_block_in(OVERWORLD, 8, 65, 8, water0);
+        world.set_block_in(OVERWORLD, 9, 65, 8, lava0);
+        let frames = world.tick_fluids_for(&alice, 5);
+        let obsidian_pos = if world.get_block_in(OVERWORLD, 9, 65, 8) == Some(obsidian) {
+            (9, 65, 8)
+        } else {
+            assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(obsidian));
+            (8, 65, 8)
+        };
+        assert!(frames.contains(&(
+            PACKET_BLOCK_UPDATE,
+            block_update_payload(obsidian_pos, obsidian)
+        )));
+
+        // 水源 + 流动熔岩 → 圆石（熔岩必须由上方熔岩源持续支撑，符合原版流体状态）。
+        let cobble_world = test_world(Menus::default());
+        let bob = Uuid::from_u128(706);
+        cobble_world.spawn_frames_for(&bob, "Bob");
+        for x in 7..=12 {
+            for z in 7..=9 {
+                cobble_world.set_block_in(OVERWORLD, x, 64, z, stone);
+            }
+        }
+        cobble_world.set_block_in(OVERWORLD, 9, 66, 8, lava0);
+        for tick in 1..=20 {
+            cobble_world.tick_fluids_for(&bob, tick);
+        }
+        assert_eq!(cobble_world.get_block_in(OVERWORLD, 9, 65, 8), Some(lava1));
+        cobble_world.set_block_in(OVERWORLD, 8, 65, 8, water0);
+        let cobble_frames = cobble_world.tick_fluids_for(&bob, 25);
+        let cobble_at_8 = cobble_world.get_block_in(OVERWORLD, 8, 65, 8) == Some(cobblestone);
+        let cobble_at_9 = cobble_world.get_block_in(OVERWORLD, 9, 65, 8) == Some(cobblestone);
+        assert!(cobble_at_8 || cobble_at_9);
+        let cobble_pos = if cobble_at_9 { (9, 65, 8) } else { (8, 65, 8) };
+        assert!(cobble_frames.contains(&(
+            PACKET_BLOCK_UPDATE,
+            block_update_payload(cobble_pos, cobblestone)
+        )));
+    }
+
+    #[test]
+    fn underwater_air_drains_recovers_and_drowns() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(702);
+        world.spawn_frames_for(&alice, "Alice");
+        let water0 = Registry::get().block_state_id("minecraft:water[level=0]").unwrap();
+        let stone = Registry::get().block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone);
+        world.set_block_in(OVERWORLD, 8, 65, 8, water0);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (8.5, 64.0, 8.5); // 眼睛高度 1.62 → 眼方块 y=65
+        }
+        assert!(world.is_underwater(&alice));
+        assert_eq!(world.player_air(&alice), 300);
+
+        // 779 无 minecraft:set_air 包；气泡条由 set_entity_data index=1 (INT/VarInt) 驱动。
+        let entity_id = world.player_entity_id(&alice);
+        assert_eq!(entity_id, 1);
+        assert_eq!(
+            tick_environment::entity_air_payload(entity_id, 300),
+            vec![0x01, 0x01, 0x01, 0xAC, 0x02, 0xFF]
+        );
+        assert_eq!(
+            tick_environment::entity_air_payload(entity_id, 299),
+            vec![0x01, 0x01, 0x01, 0xAB, 0x02, 0xFF]
+        );
+        assert_eq!(
+            tick_environment::entity_air_payload(entity_id, 0),
+            vec![0x01, 0x01, 0x01, 0x00, 0xFF]
+        );
+        assert_eq!(
+            world.air_sync_frame(&alice),
+            vec![(PACKET_SET_ENTITY_DATA, tick_environment::entity_air_payload(1, 300))]
+        );
+
+        let first = world.tick_air_for(&alice, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, PACKET_SET_ENTITY_DATA);
+        assert_eq!(first[0].1, vec![0x01, 0x01, 0x01, 0xAB, 0x02, 0xFF]);
+        assert_eq!(world.player_air(&alice), 299);
+
+        // 水下每 tick -1；第 300 tick 归零（300 tick = 15 秒 @20 TPS）。
+        for tick in 2..=299 {
+            world.tick_air_for(&alice, tick);
+        }
+        assert_eq!(world.player_air(&alice), 1);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+        world.tick_air_for(&alice, 300);
+        assert_eq!(world.player_air(&alice), 0);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+
+        // 氧气归零后每 20 tick 溺水伤害 2 点；第 318 tick 不伤害，第 319 tick 扣 2。
+        for tick in 301..=318 {
+            world.tick_air_for(&alice, tick);
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+        world.tick_air_for(&alice, 319);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 18.0);
+        for tick in 320..=339 {
+            world.tick_air_for(&alice, tick);
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 16.0);
+
+        // 离开水面后每 tick +4 恢复，最多 300（15 个气泡，75 tick = 3.75 秒回满）。
+        {
+            let mut players = world.players.lock_shard(&alice);
+            players.get_mut(&alice).unwrap().position = (8.5, 70.0, 8.5);
+        }
+        assert!(!world.is_underwater(&alice));
+        let recovered = world.tick_air_for(&alice, 341);
+        assert_eq!(world.player_air(&alice), 4);
+        assert_eq!(recovered[0].1, vec![0x01, 0x01, 0x01, 0x04, 0xFF]);
+        world.tick_air_for(&alice, 342);
+        assert_eq!(world.player_air(&alice), 8);
+        for tick in 343..=416 {
+            world.tick_air_for(&alice, tick);
+        }
+        assert_eq!(world.player_air(&alice), 300);
+    }
+

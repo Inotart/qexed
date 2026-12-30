@@ -69,9 +69,9 @@ impl NaturalMob {
                     self.x,
                     self.y,
                     self.z,
-                    0.0,
                     self.yaw,
                     self.pitch,
+                    self.yaw,
                 ),
             ),
             (
@@ -388,12 +388,12 @@ pub fn ai_step(
             let dx = tx - mob.x;
             let dz = tz - mob.z;
             let dist = dx.hypot(dz);
-            let yaw = dx.atan2(-dz).to_degrees() as f32;
+            let yaw = (-dx).atan2(dz).to_degrees() as f32;
             if dist <= 1.8 && (ty - mob.y).abs() < 2.0 {
                 return (mob.x, mob.z, yaw, true);
             }
             if dist > 0.001 {
-                let step = 0.6_f64.min(dist - 0.8_f64.max(0.0));
+                let step = 0.12_f64.min(dist - 0.8_f64.max(0.0));
                 if step > 0.0 {
                     return (mob.x + dx / dist * step, mob.z + dz / dist * step, yaw, false);
                 }
@@ -404,8 +404,8 @@ pub fn ai_step(
     if roll < 300 {
         let angle = (roll as f64 / 1000.0) * std::f64::consts::TAU;
         let yaw = angle.to_degrees() as f32;
-        let nx = mob.x + angle.sin() * 0.5;
-        let nz = mob.z - angle.cos() * 0.5;
+        let nx = mob.x + angle.sin() * 0.06;
+        let nz = mob.z - angle.cos() * 0.06;
         return (nx, nz, yaw, false);
     }
     (mob.x, mob.z, mob.yaw, false)

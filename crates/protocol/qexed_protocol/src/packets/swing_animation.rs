@@ -12,18 +12,19 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::{RestBuffer, VarInt};
+use qexed_packet::net_types::VarInt;
 
 versioned! {
     // ── SwingAnimation：Play/Clientbound（tier = typed）──
-    // 注意：本 struct 含 OPAQUE 尾字段 `animation`（RestBuffer 原样承载）；其余字段为强类型。
     #[packet(name = "minecraft:swing_animation", stage = Play, direction = Clientbound)]
     pub struct SwingAnimation {
-        /// 26.3 新包（取代 clientbound 的 animate/swing 语义）。NeoForge 26.3 javadoc ClientboundSwingAnimationPacket(int entityId, InteractionHand hand, SwingAnimation animation)；entityId = VarInt
+        /// 26.3 Wiki / 26.4.1 官方：entityId（VarInt）
         entity_id: VarInt,
-        /// InteractionHand = VarInt（与 26.1 `swing` 的 `hand: VarInt` 同编码）
+        /// 26.3 Wiki / 26.4.1 官方：InteractionHand（VarInt Enum）
         hand: VarInt,
-        /// OPAQUE 尾字段：SwingAnimation{type, duration}（NeoForge 26.3 javadoc SwingAnimation record）的 wire 编码未经确认，整段尾字节原样保存
-        animation: RestBuffer,
+        /// 26.3 Wiki / 26.4.1 官方：SwingAnimationType（VarInt Enum）
+        animation_type: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：duration（VarInt）
+        duration: VarInt,
     }
 }

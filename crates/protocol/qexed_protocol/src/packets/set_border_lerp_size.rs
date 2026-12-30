@@ -24,7 +24,10 @@ versioned! {
         new_diameter: f64,
         #[packet(version(end = "1.18.2"))]
         speed: VarLong,
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
         speed: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：lerpTime 为 VarLong（md 的 varint 为历史错误）
+        #[packet(version(start = "26.3.0"))]
+        speed: VarLong,
     }
 }

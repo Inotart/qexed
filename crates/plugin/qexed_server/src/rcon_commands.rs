@@ -1,10 +1,14 @@
-//! RCON 命令分发：内置 `list` / `version` / `plugins` / `tps`，其余交给插件命令钩子
-//! （[`CoreSdk::invoke_server_command`]）。
+//! RCON 命令分发：内置 `list` / `version` / `plugins` / `tps`，原生 Play 世界命令
+//! （经 `qexed_play_world::commands::parse` 识别）交由 `PlayWorld::execute_console_command`，
+//! 其余交给插件命令钩子（[`CoreSdk::invoke_server_command`]）。
+//!
+//! `console.rs` 与 RCON 共用同一个 [`RconHandler`] 实现，因此 stdin 控制台行为完全一致。
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use qexed_kernel::KernelShared;
+use qexed_play_world::{PlayWorld, commands};
 use qexed_plugin::HookRegistry;
 use qexed_rcon::RconHandler;
 use qexed_sdk_core::CoreSdk;
@@ -34,6 +38,8 @@ pub struct RconContext {
     pub plugins: Vec<PluginEntry>,
     /// 服务启动时间（`tps` 计算）。
     pub started: Instant,
+    /// 原生 Play 世界句柄（与游戏内 `/` 共用同一命令解析与执行）。
+    pub world: Option<Arc<PlayWorld>>,
 }
 
 impl RconContext {
@@ -110,6 +116,12 @@ impl RconContext {
             "plugins" => self.plugins_text(),
             "tps" => self.tps_text(),
             other => {
+                if let Some(world) = &self.world
+                    && qexed_play_world::supports_native_world(self.core.primary_protocol())
+                    && !matches!(commands::parse(command), commands::Command::Unknown(_))
+                {
+                    return world.execute_console_command(command).join("\n");
+                }
                 if let Some(output) = self.core.invoke_server_command(other, &args) {
                     return output;
                 }
@@ -172,6 +184,7 @@ mod tests {
                 },
             ],
             started: Instant::now(),
+            world: None,
         }
         .tap_register(role)
     }
@@ -238,6 +251,191 @@ mod tests {
         assert_eq!(
             ctx.dispatch("list"),
             "There are 0 of a max of 200 players online:"
+        );
+    }
+
+    fn move_player_frame(x: f64, y: f64, z: f64) -> bytes::BytesMut {
+        use qexed_play_world::codec::{SERVERBOUND_MOVE_PLAYER_POS, write_varint};
+        let mut frame = Vec::new();
+        write_varint(&mut frame, SERVERBOUND_MOVE_PLAYER_POS);
+        frame.extend_from_slice(&x.to_be_bytes());
+        frame.extend_from_slice(&y.to_be_bytes());
+        frame.extend_from_slice(&z.to_be_bytes());
+        frame.push(1);
+        bytes::BytesMut::from(&frame[..])
+    }
+
+    fn chat_command_frame(command: &str) -> bytes::BytesMut {
+        use qexed_play_world::codec::{SERVERBOUND_CHAT_COMMAND, write_varint};
+        let mut frame = Vec::new();
+        write_varint(&mut frame, SERVERBOUND_CHAT_COMMAND);
+        write_varint(&mut frame, command.len() as i32);
+        frame.extend_from_slice(command.as_bytes());
+        bytes::BytesMut::from(&frame[..])
+    }
+
+    fn clear_creative_slot_frame(slot: i16) -> bytes::BytesMut {
+        use qexed_play_world::codec::{SERVERBOUND_SET_CREATIVE_MODE_SLOT, write_varint};
+        let mut frame = Vec::new();
+        write_varint(&mut frame, SERVERBOUND_SET_CREATIVE_MODE_SLOT);
+        frame.extend_from_slice(&slot.to_be_bytes());
+        write_varint(&mut frame, 0); // count=0 表示空栈
+        bytes::BytesMut::from(&frame[..])
+    }
+
+    fn setup_world_with_player() -> (std::sync::Arc<PlayWorld>, uuid::Uuid) {
+        use qexed_kernel::{ChunkSource, EngineMode, PluginId};
+
+        /// 最小全空气 779 区块 NBT（无 `sections` 条目），避免依赖测试专用构造入口。
+        fn air_chunk_nbt(x: i32, z: i32) -> Vec<u8> {
+            let mut out = vec![0x0a, 0x00, 0x00]; // TAG_Compound + 空根名
+            out.extend_from_slice(&[0x03, 0x00, 0x04]);
+            out.extend_from_slice(b"xPos");
+            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&[0x03, 0x00, 0x04]);
+            out.extend_from_slice(b"zPos");
+            out.extend_from_slice(&z.to_be_bytes());
+            out.extend_from_slice(&[0x09, 0x00, 0x08]);
+            out.extend_from_slice(b"sections");
+            out.push(0x0a); // 元素类型 TAG_Compound
+            out.extend_from_slice(&0_i32.to_be_bytes()); // 长度 0
+            out.push(0x00); // TAG_End
+            out
+        }
+
+        struct AirChunkSource;
+        impl ChunkSource for AirChunkSource {
+            fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
+                Ok(air_chunk_nbt(x, z))
+            }
+        }
+
+        let core = CoreSdk::new();
+        core.install_chunk(
+            &PluginId::new("test.air_chunk"),
+            Arc::new(AirChunkSource),
+            EngineMode::Compatibility,
+        );
+        let world = PlayWorld::with_view_radius(core, 0);
+        let alice = uuid::Uuid::from_u128(901);
+        world.spawn_frames_for(&alice, "Alice");
+        world.set_operator_for(Some(alice), "Alice", true);
+        world.handle_inbound_for(&alice, &move_player_frame(8.5, 64.0, 8.5));
+        world.handle_inbound_for(&alice, &clear_creative_slot_frame(36));
+        (world, alice)
+    }
+
+    fn world_state(world: &PlayWorld, alice: &uuid::Uuid) -> String {
+        let session = world.session_snapshot(alice).expect("Alice session");
+        let inventory: Vec<(u32, i32)> = session
+            .inventory
+            .slots
+            .iter()
+            .map(|slot| (slot.item, slot.count))
+            .collect();
+        format!(
+            "effects={:?}|mobs={:?}|inventory={inventory:?}|blocks={:?}",
+            world.effect_snapshot(alice),
+            world.natural_mob_snapshot(),
+            [
+                (8_i32, 63_i32, 8_i32),
+                (13_i32, 63_i32, 8_i32),
+                (13_i32, 64_i32, 8_i32),
+                (8_i32, 65_i32, 8_i32),
+            ]
+            .map(|(x, y, z)| world.get_block(x, y, z))
+        )
+    }
+
+    #[test]
+    fn console_commands_match_in_game_slash_world_state_and_relative_origin() {
+        let (rcon_world, alice) = setup_world_with_player();
+        let (ingame_world, ingame_alice) = setup_world_with_player();
+        let ctx = RconContext {
+            core: CoreSdk::new(),
+            hooks: HookRegistry::new(EventBus::new()),
+            shared: Arc::new(KernelShared::new(".")),
+            max_players: 200,
+            plugins: Vec::new(),
+            started: Instant::now(),
+            world: Some(rcon_world.clone()),
+        };
+
+        let commands = [
+            "/summon zombie ~ ~1 ~",
+            "/effect give @a resistance 10 0",
+            "/tp @a ~5 ~ ~",
+            "/setblock ~ ~-1 ~ stone",
+            "/give @a diamond 3",
+            "/kill @e[type=zombie]",
+        ];
+        for command in commands {
+            let response = ctx.dispatch(command);
+            assert!(!response.starts_with("Unknown command"), "{command}: {response}");
+            assert!(
+                !response.contains("方块坐标无效"),
+                "{command}: {response}"
+            );
+            if command.starts_with("/give") {
+                assert!(response.contains("已给予"), "{command}: {response}");
+            }
+            // 游戏内 `/` 的相对坐标基准是执行者位置；重置到与控制台相同的
+            // CONSOLE_ORIGIN 后再执行，即可逐条比对相同基准下的世界状态。
+            ingame_world.handle_inbound_for(&ingame_alice, &move_player_frame(8.5, 64.0, 8.5));
+            ingame_world.handle_inbound_for(&ingame_alice, &chat_command_frame(command));
+            assert_eq!(
+                world_state(&rcon_world, &alice),
+                world_state(&ingame_world, &ingame_alice),
+                "world state diverged after `{command}`"
+            );
+            if command == "/tp @a ~5 ~ ~" {
+                assert_eq!(
+                    rcon_world.session_snapshot(&alice).unwrap().position,
+                    ingame_world.session_snapshot(&ingame_alice).unwrap().position,
+                    "`/tp @a ~5 ~ ~` must match in-game relative conversion"
+                );
+            }
+        }
+
+        // 相对坐标换算基准与游戏内 `/` 相同（CONSOLE_ORIGIN），且最终状态可观测。
+        assert_eq!(
+            rcon_world.session_snapshot(&alice).unwrap().position,
+            (13.5, 64.0, 8.5)
+        );
+        assert_eq!(
+            ingame_world.session_snapshot(&ingame_alice).unwrap().position,
+            (8.5, 64.0, 8.5)
+        );
+        assert!(rcon_world.natural_mob_snapshot().is_empty());
+        let resistance = qexed_play_world::effects::effect_id("resistance").unwrap();
+        assert_eq!(
+            rcon_world.effect_snapshot(&alice),
+            vec![qexed_play_world::effects::ActiveEffect {
+                effect_id: resistance,
+                amplifier: 0,
+                remaining_ticks: 200,
+            }]
+        );
+        let stone = rcon_world.registry().block_state_id("minecraft:stone");
+        assert_eq!(rcon_world.get_block(8, 63, 8), stone);
+        let diamond = rcon_world.registry().item_id("minecraft:diamond").unwrap();
+        assert!(
+            rcon_world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .any(|slot| slot.item == diamond && slot.count == 3),
+            "diamond={diamond}, inventory={:?}",
+            rcon_world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .filter(|slot| slot.item == diamond)
+                .collect::<Vec<_>>()
         );
     }
 }

@@ -13,7 +13,7 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::Position;
+use qexed_packet::net_types::{Position, VarInt};
 use crate::net_extra::{LegacyPosition, PositionIsi};
 
 versioned! {
@@ -65,6 +65,7 @@ versioned! {
         text3: String,
         #[packet(version(start = "1.8.0", end = "1.13.2"))]
         text4: String,
+        /// 26.3 Wiki / 26.4.1 官方：BlockPos
         #[packet(version(start = "1.14.0"))]
         location: Position,
         #[packet(version(start = "1.14.0", end = "1.19.4"))]
@@ -76,15 +77,22 @@ versioned! {
         #[packet(version(start = "1.14.0", end = "1.19.4"))]
         text4: String,
         /// minecraft-data: `isFrontText`
-        #[packet(version(start = "1.20.0"))]
+        #[packet(version(start = "1.20.0", end = "26.2.0"))]
         is_front_text: bool,
+        /// 26.3 Wiki / 26.4.1 官方：Line 1（String(384)）
         #[packet(version(start = "1.20.0"))]
         text1: String,
+        /// 26.3 Wiki / 26.4.1 官方：Line 2（String(384)）
         #[packet(version(start = "1.20.0"))]
         text2: String,
+        /// 26.3 Wiki / 26.4.1 官方：Line 3（String(384)）
         #[packet(version(start = "1.20.0"))]
         text3: String,
+        /// 26.3 Wiki / 26.4.1 官方：Line 4（String(384)）
         #[packet(version(start = "1.20.0"))]
         text4: String,
+        /// 26.3 Wiki / 26.4.1 官方 SignTextSlot：0=BACK、1=FRONT（VarInt Enum，在 4 行文本之后）
+        #[packet(version(start = "26.3.0"))]
+        text_slot: VarInt,
     }
 }

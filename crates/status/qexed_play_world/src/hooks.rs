@@ -10,7 +10,7 @@ use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
 
 use crate::codec::{
-    keep_alive_payload, player_info_latency_payload, read_i64_be, split_inbound,
+    keep_alive_payload, player_info_update_payload, read_i64_be, split_inbound,
     PACKET_KEEP_ALIVE, PACKET_PLAYER_INFO_UPDATE, SERVERBOUND_KEEP_ALIVE,
 };
 use crate::world::{PlayWorld, ReplyFrames};
@@ -67,6 +67,8 @@ pub fn supports_native_world(protocol: i32) -> bool {
 pub struct PlayWorldHooks {
     world: std::sync::Arc<PlayWorld>,
     keep_alive: Arc<KeepAliveState>,
+    /// 上次下发给客户端的移动速度倍率（状态效果变化时增量同步 attributes）。
+    last_speed_multiplier: Arc<Mutex<HashMap<uuid::Uuid, f32>>>,
 }
 
 impl PlayWorldHooks {
@@ -74,6 +76,7 @@ impl PlayWorldHooks {
         Self {
             world,
             keep_alive: Arc::new(KeepAliveState::default()),
+            last_speed_multiplier: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -95,9 +98,17 @@ impl PlayHooks for PlayWorldHooks {
         baseline: &mut Vec<(&'static str, Vec<u8>)>,
     ) {
         if supports_native_world(protocol) {
+            baseline.extend(self.world.air_sync_frame(&profile.uuid));
+            // 26.4.1 (779) 配方书新增 `recipe_book_add` 专属布局；旧协议经转译投影不兼容，仅 779 发送。
+            if protocol == 779 {
+                baseline.extend(crate::crafting::declare_recipes_frames());
+            }
             baseline.extend(
-                self.world
-                    .spawn_frames_for(&profile.uuid, &profile.username),
+                self.world.spawn_frames_with_properties_for(
+                    &profile.uuid,
+                    &profile.username,
+                    &profile.properties,
+                ),
             );
         }
     }
@@ -117,6 +128,34 @@ impl PlayHooks for PlayWorldHooks {
             return Vec::new();
         }
         let mut out = self.world.on_tick_for(&profile.uuid, tick);
+        // 背景音乐：每 3600 tick 播放一首原版主世界曲目（Source=MUSIC）。
+        let pos = self
+            .world
+            .session_snapshot(&profile.uuid)
+            .map(|s| s.position)
+            .unwrap_or((8.5, 64.0, 8.5));
+        let seed = profile.uuid.as_u128() as i64;
+        if let Some(bgm) = crate::sound::tick_bgm(tick, pos, seed) {
+            out.push(bgm);
+        }
+        // 速度/缓慢药水：变化时才发 update_attributes（26.4 movement_speed=26，基础 0.1）。
+        let mult = self.world.movement_speed_multiplier(&profile.uuid);
+        let mut last = self
+            .last_speed_multiplier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = last.get(&profile.uuid).copied();
+        if prev != Some(mult) {
+            last.insert(profile.uuid, mult);
+            drop(last);
+            out.push((
+                crate::codec::PACKET_UPDATE_ATTRIBUTES,
+                crate::codec::update_attributes_payload(
+                    self.world.player_entity_id(&profile.uuid),
+                    &[(26, 0.1 * f64::from(mult))],
+                ),
+            ));
+        }
         // 40ms/tick：进服 5s 后首次 keepalive，之后每 15s 一次，用于存活检测与 ping 测量。
         if tick == 125 || (tick > 125 && (tick - 125).is_multiple_of(375)) {
             let id = self.keep_alive.begin();
@@ -135,19 +174,34 @@ impl PlayHooks for PlayWorldHooks {
             return Vec::new();
         }
         let mut out = self.world.handle_inbound_for(&profile.uuid, frame);
-        if let Some((id, payload)) = split_inbound(frame)
-            && id == SERVERBOUND_KEEP_ALIVE {
+        if let Some((id, payload)) = split_inbound(frame) {
+            if id == SERVERBOUND_KEEP_ALIVE {
                 let mut pos = 0;
                 if let Some(ack_id) = read_i64_be(payload, &mut pos)
-                    && let Some(rtt) = self.keep_alive.ack(ack_id) {
-                        let mut uuid = [0_u8; 16];
-                        uuid.copy_from_slice(profile.uuid.as_bytes());
-                        out.push((
-                            PACKET_PLAYER_INFO_UPDATE,
-                            player_info_latency_payload(&uuid, &profile.username, rtt),
-                        ));
-                    }
+                    && let Some(rtt) = self.keep_alive.ack(ack_id)
+                {
+                    let mut uuid = [0_u8; 16];
+                    uuid.copy_from_slice(profile.uuid.as_bytes());
+                    out.push((
+                        PACKET_PLAYER_INFO_UPDATE,
+                        player_info_update_payload(&uuid, &profile.username, &profile.properties, rtt),
+                    ));
+                }
             }
+            let sound_pos = self
+                .world
+                .session_snapshot(&profile.uuid)
+                .map(|s| s.position)
+                .unwrap_or((8.5, 64.0, 8.5));
+            if let Some(sfx) = crate::sound::inbound_sound(
+                id,
+                payload,
+                sound_pos,
+                profile.uuid.as_u128() as i64,
+            ) {
+                out.push(sfx);
+            }
+        }
         out
     }
 
@@ -170,7 +224,7 @@ mod tests {
     #[test]
     fn player_info_latency_payload_matches_official_action_order() {
         let uuid = [0x11_u8; 16];
-        let payload = player_info_latency_payload(&uuid, "QexedProbe", 42);
+        let payload = crate::codec::player_info_latency_payload(&uuid, "QexedProbe", 42);
         let mut pos = 0;
         assert_eq!(payload[pos], 25); // writeFixedBitSet(8) -> 1 byte
         pos += 1;

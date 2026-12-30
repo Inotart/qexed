@@ -15,6 +15,7 @@ qexed_hand.workspace = true
 qexed_kernel.workspace = true
 qexed_log.workspace = true
 qexed_play_plugin.workspace = true
+qexed_play_world.workspace = true
 qexed_plugin.workspace = true
 qexed_plugin_example.workspace = true
 qexed_properties.workspace = true
@@ -26,6 +27,7 @@ log.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+bytes.workspace = true
 qexed_login.workspace = true
 qexed_packet.workspace = true
 qexed_play.workspace = true
