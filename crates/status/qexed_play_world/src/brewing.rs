@@ -366,11 +366,11 @@ pub fn potion_effects(potion: &str) -> &'static [PotionEffect] {
     const HARMING: &[PotionEffect] = &[PotionEffect { effect: "instant_damage", amplifier: 0, duration_ticks: 1 }];
     const STRONG_HARMING: &[PotionEffect] = &[PotionEffect { effect: "instant_damage", amplifier: 1, duration_ticks: 1 }];
     const POISON: &[PotionEffect] = &[PotionEffect { effect: "poison", amplifier: 0, duration_ticks: 900 }];
-    const LONG_POISON: &[PotionEffect] = &[PotionEffect { effect: "poison", amplifier: 0, duration_ticks: 2400 }];
-    const STRONG_POISON: &[PotionEffect] = &[PotionEffect { effect: "poison", amplifier: 1, duration_ticks: 450 }];
+    const LONG_POISON: &[PotionEffect] = &[PotionEffect { effect: "poison", amplifier: 0, duration_ticks: 1800 }];
+    const STRONG_POISON: &[PotionEffect] = &[PotionEffect { effect: "poison", amplifier: 1, duration_ticks: 420 }];
     const REGENERATION: &[PotionEffect] = &[PotionEffect { effect: "regeneration", amplifier: 0, duration_ticks: 900 }];
-    const LONG_REGENERATION: &[PotionEffect] = &[PotionEffect { effect: "regeneration", amplifier: 0, duration_ticks: 2400 }];
-    const STRONG_REGENERATION: &[PotionEffect] = &[PotionEffect { effect: "regeneration", amplifier: 1, duration_ticks: 450 }];
+    const LONG_REGENERATION: &[PotionEffect] = &[PotionEffect { effect: "regeneration", amplifier: 0, duration_ticks: 1800 }];
+    const STRONG_REGENERATION: &[PotionEffect] = &[PotionEffect { effect: "regeneration", amplifier: 1, duration_ticks: 440 }];
     const STRENGTH: &[PotionEffect] = &[PotionEffect { effect: "strength", amplifier: 0, duration_ticks: 3600 }];
     const LONG_STRENGTH: &[PotionEffect] = &[PotionEffect { effect: "strength", amplifier: 0, duration_ticks: 9600 }];
     const STRONG_STRENGTH: &[PotionEffect] = &[PotionEffect { effect: "strength", amplifier: 1, duration_ticks: 1800 }];
@@ -641,5 +641,19 @@ mod effect_tests {
         assert_eq!(potion_effects("strong_harming")[0].amplifier, 1);
         assert_eq!(potion_effects("turtle_master").len(), 2);
         assert!(potion_effects("water").is_empty());
+    }
+
+    #[test]
+    fn je_potion_durations_match_wiki_tables() {
+        // Wiki Potion#Usage（Java Edition）：延长型 1:30 = 1800 tick（BE 为 2400）；
+        // 再生 II 0:22 = 440 tick、中毒 II 0:21 = 420 tick。
+        assert_eq!(potion_effects("long_regeneration")[0].duration_ticks, 1800);
+        assert_eq!(potion_effects("long_poison")[0].duration_ticks, 1800);
+        assert_eq!(potion_effects("strong_regeneration")[0].duration_ticks, 440);
+        assert_eq!(potion_effects("strong_poison")[0].duration_ticks, 420);
+        assert_eq!(potion_effects("regeneration")[0].duration_ticks, 900);
+        assert_eq!(potion_effects("poison")[0].duration_ticks, 900);
+        assert_eq!(potion_effects("strong_regeneration")[0].amplifier, 1);
+        assert_eq!(potion_effects("strong_poison")[0].amplifier, 1);
     }
 }

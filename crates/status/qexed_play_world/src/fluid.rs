@@ -27,11 +27,33 @@ impl FluidKind {
         }
     }
 
+    /// 26.4.1 / Wiki `Fluid#Spread`：下界熔岩水平 7 格、30 tick/次；
+    /// 主世界熔岩保持 3 格、20 tick/次（与现有原版回归一致）；水 7 格、5 tick/次。
+    pub fn tick_interval_for_dimension(self, dimension: &str) -> u64 {
+        match self {
+            Self::Water => 5,
+            Self::Lava if Self::is_nether(dimension) => 30,
+            Self::Lava => 20,
+        }
+    }
+
     pub fn max_horizontal_level(self) -> u8 {
         match self {
             Self::Water => 7,
             Self::Lava => 3,
         }
+    }
+
+    pub fn max_horizontal_level_for_dimension(self, dimension: &str) -> u8 {
+        match self {
+            Self::Water => 7,
+            Self::Lava if Self::is_nether(dimension) => 7,
+            Self::Lava => 3,
+        }
+    }
+
+    pub fn is_nether(dimension: &str) -> bool {
+        matches!(dimension, "minecraft:the_nether" | "the_nether")
     }
 }
 
@@ -57,10 +79,96 @@ pub fn is_water_state(state_name: &str) -> bool {
     base == "minecraft:water" || props.get("waterlogged") == Some(&"true")
 }
 
-/// 是否可被流体替换（空气或同类流动方块；源方块不可替换）。
+/// 流体可替换的非完整方块（Wiki `Fluid#Properties` 与 26.4.1 `BlockBehaviour.replaceable`）：
+/// 火把、铁轨、红石粉、花、作物、草、地毯、床、梯子、蜘蛛网、门/活板门等均被水流冲走。
+pub fn is_replaceable_non_full_block(base: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "minecraft:torch",
+        "minecraft:wall_torch",
+        "minecraft:soul_torch",
+        "minecraft:soul_wall_torch",
+        "minecraft:redstone_wire",
+        "minecraft:rail",
+        "minecraft:powered_rail",
+        "minecraft:detector_rail",
+        "minecraft:activator_rail",
+        "minecraft:poppy",
+        "minecraft:dandelion",
+        "minecraft:blue_orchid",
+        "minecraft:allium",
+        "minecraft:azure_bluet",
+        "minecraft:red_tulip",
+        "minecraft:orange_tulip",
+        "minecraft:white_tulip",
+        "minecraft:pink_tulip",
+        "minecraft:oxeye_daisy",
+        "minecraft:cornflower",
+        "minecraft:lily_of_the_valley",
+        "minecraft:wither_rose",
+        "minecraft:sunflower",
+        "minecraft:lilac",
+        "minecraft:rose_bush",
+        "minecraft:peony",
+        "minecraft:grass",
+        "minecraft:tall_grass",
+        "minecraft:fern",
+        "minecraft:large_fern",
+        "minecraft:dead_bush",
+        "minecraft:seagrass",
+        "minecraft:tall_seagrass",
+        "minecraft:wheat",
+        "minecraft:carrots",
+        "minecraft:potatoes",
+        "minecraft:beetroots",
+        "minecraft:melon_stem",
+        "minecraft:pumpkin_stem",
+        "minecraft:torchflower",
+        "minecraft:torchflower_crop",
+        "minecraft:pitcher_crop",
+        "minecraft:cobweb",
+        "minecraft:ladder",
+        "minecraft:vine",
+        "minecraft:tripwire",
+        "minecraft:tripwire_hook",
+        "minecraft:sugar_cane",
+        "minecraft:bamboo",
+        "minecraft:bamboo_sapling",
+        "minecraft:fire",
+        "minecraft:soul_fire",
+        "minecraft:snow",
+        "minecraft:item_frame",
+        "minecraft:glow_item_frame",
+        "minecraft:nether_sprouts",
+        "minecraft:crimson_roots",
+        "minecraft:warped_roots",
+        "minecraft:crimson_fungus",
+        "minecraft:warped_fungus",
+        "minecraft:azalea",
+        "minecraft:flowering_azalea",
+        "minecraft:short_grass",
+        "minecraft:brown_mushroom",
+        "minecraft:red_mushroom",
+        "minecraft:crimson_sapling",
+        "minecraft:warped_sapling",
+        "minecraft:mangrove_propagule",
+    ];
+    EXACT.contains(&base)
+        || base.ends_with("_carpet")
+        || base.ends_with("_bed")
+        || base.ends_with("_torch")
+        || base.ends_with("_rail")
+        || base.ends_with("_stem")
+        || base.ends_with("_sapling")
+        || base.ends_with("_fungus")
+        || base.ends_with("_roots")
+}
+
+/// 是否可被流体替换（空气、非完整可冲走方块或同类流动方块；源方块不可替换）。
 pub fn is_replaceable(state_name: &str, kind: FluidKind) -> bool {
-    match state_name {
+    let (base, _) = crate::redstone::parse_state_name(state_name);
+    match base {
         "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" => true,
+        _ if is_replaceable_non_full_block(base) => true,
         _ => fluid_at(state_name).is_some_and(|(other, level)| {
             other == kind && level > 0
         }),
@@ -134,6 +242,29 @@ pub fn has_flow_support_from_above(
     has_flow_support(kind, level, neighbors)
 }
 
+/// 上游水源（Wiki `Fluid#Self-generation`：JE 要求相邻水平面至少两个水源 level=0）。
+fn is_upstream_stream(kind: FluidKind, name: &str) -> bool {
+    fluid_at(name).is_some_and(|(other, level)| other == kind && level == 0)
+}
+
+/// 原版 `Fluid#Self-generation of water and lava sources`（JE）：
+/// 至少两股同高度/上方水流从水平不同方向汇入同一格，且下方为非可替换方块时生成水源。
+pub fn should_form_source_from_neighbors(
+    kind: FluidKind,
+    horizontal_same: &[&str],
+    horizontal_above: &[&str],
+) -> bool {
+    if kind != FluidKind::Water {
+        return false;
+    }
+    let streams = horizontal_same
+        .iter()
+        .chain(horizontal_above.iter())
+        .filter(|name| is_upstream_stream(kind, name))
+        .count();
+    streams >= 2
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +315,55 @@ mod tests {
             1,
             Some("minecraft:air"),
             &[(1, "minecraft:air")]
+        ));
+    }
+
+    #[test]
+    fn je_replaceable_non_full_blocks_and_nether_lava_rules() {
+        for block in [
+            "minecraft:oak_torch",
+            "minecraft:rail",
+            "minecraft:redstone_wire",
+            "minecraft:poppy",
+            "minecraft:wheat",
+            "minecraft:white_carpet",
+            "minecraft:oak_bed[occupied=false,facing=north,part=foot]",
+        ] {
+            assert!(
+                is_replaceable(block, FluidKind::Water),
+                "{block} 应可被水流替换"
+            );
+        }
+        assert!(!is_replaceable("minecraft:stone", FluidKind::Water));
+        assert!(!is_replaceable("minecraft:water[level=0]", FluidKind::Water));
+        assert_eq!(FluidKind::Lava.tick_interval_for_dimension("minecraft:the_nether"), 30);
+        assert_eq!(FluidKind::Lava.max_horizontal_level_for_dimension("minecraft:the_nether"), 7);
+        assert_eq!(FluidKind::Lava.tick_interval_for_dimension("minecraft:overworld"), 20);
+        assert_eq!(FluidKind::Lava.max_horizontal_level_for_dimension("minecraft:overworld"), 3);
+        assert_eq!(FluidKind::Water.tick_interval_for_dimension("minecraft:the_nether"), 5);
+    }
+
+    #[test]
+    fn water_source_forms_from_two_adjacent_sources() {
+        assert!(should_form_source_from_neighbors(
+            FluidKind::Water,
+            &["minecraft:water[level=0]", "minecraft:water[level=0]", "minecraft:air", "minecraft:air"],
+            &["minecraft:air", "minecraft:air", "minecraft:air", "minecraft:air"]
+        ));
+        assert!(should_form_source_from_neighbors(
+            FluidKind::Water,
+            &["minecraft:water[level=0]", "minecraft:air", "minecraft:air", "minecraft:air"],
+            &["minecraft:air", "minecraft:water[level=0]", "minecraft:air", "minecraft:air"]
+        ));
+        assert!(!should_form_source_from_neighbors(
+            FluidKind::Water,
+            &["minecraft:water[level=1]", "minecraft:water[level=1]", "minecraft:air", "minecraft:air"],
+            &["minecraft:air", "minecraft:air", "minecraft:air", "minecraft:air"]
+        ));
+        assert!(!should_form_source_from_neighbors(
+            FluidKind::Lava,
+            &["minecraft:lava[level=0]", "minecraft:lava[level=0]", "minecraft:air", "minecraft:air"],
+            &["minecraft:air", "minecraft:air", "minecraft:air", "minecraft:air"]
         ));
     }
 }

@@ -1358,3 +1358,539 @@ use super::tests_common::*;
         assert_eq!(world.player_air(&alice), 300);
     }
 
+    #[test]
+    fn je_strength_weakness_resistance_and_exemptions() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(811);
+        let bob = Uuid::from_u128(812);
+        let op = Uuid::from_u128(813);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        world.spawn_frames_for(&op, "Op");
+        assert!(world.set_operator_for(Some(op), "Op", true));
+        {
+            let mut players = world.players.lock_shard(&bob);
+            players.get_mut(&bob).unwrap().game_mode = GameMode::Survival;
+        }
+        let r = Registry::get();
+        let iron_sword = ItemStack::new(r.item_id("minecraft:iron_sword").unwrap(), 1);
+        let sword_base = durability::attack_damage(&iron_sword, world.registry());
+        assert!((sword_base - 7.0).abs() < 1e-6);
+
+        // Wiki Strength：JE 每级 +3 HP；铁剑 7 HP → Strength I=10、II=13。
+        world.apply_effect(&alice, effects::effect_id("strength").unwrap(), 0, 200);
+        assert_eq!(world.attack_damage_bonus(&alice), 3.0);
+        assert!((sword_base + world.attack_damage_bonus(&alice) - 10.0).abs() < 1e-6);
+        world.apply_effect(&alice, effects::effect_id("strength").unwrap(), 1, 200);
+        assert_eq!(world.attack_damage_bonus(&alice), 6.0);
+        assert!((sword_base + world.attack_damage_bonus(&alice) - 13.0).abs() < 1e-6);
+        world.clear_effects(&alice);
+
+        // Wiki Weakness：JE 每级 −4 HP；铁剑 7→3 HP，空手 1−4=−3 → 钳制为 0（不命中/不击退）。
+        world.apply_effect(&alice, effects::effect_id("weakness").unwrap(), 0, 200);
+        assert_eq!(world.attack_damage_bonus(&alice), -4.0);
+        assert!((sword_base + world.attack_damage_bonus(&alice) - 3.0).abs() < 1e-6);
+        assert!((1.0 + world.attack_damage_bonus(&alice)).max(0.0) == 0.0);
+        world.clear_effects(&alice);
+
+        // Wiki Resistance：线性 20%×级，V 级完全免疫非豁免伤害。
+        let resistance = effects::effect_id("resistance").unwrap();
+        for (amplifier, expected_multiplier) in [(0, 0.8), (1, 0.6), (2, 0.4), (3, 0.2), (4, 0.0)] {
+            world.apply_effect(&bob, resistance, amplifier, 200);
+            assert!((world.incoming_damage_multiplier(&bob) - expected_multiplier).abs() < 1e-6);
+        }
+        let frames = world.resolve_player_hit(
+            &alice,
+            &bob,
+            10.0 * world.incoming_damage_multiplier(&bob),
+            Some((8.5, 64.0, 8.5)),
+            combat::DAMAGE_TYPE_PLAYER_ATTACK,
+            1,
+            1,
+            false,
+            1,
+        );
+        assert!(
+            frames
+                .0
+                .iter()
+                .all(|(name, _)| *name != PACKET_SET_HEALTH),
+            "Resistance V 对 10 HP 伤害应完全免疫"
+        );
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 20.0);
+
+        // Resistance I：10 HP 伤害经 0.8 减免后 8 HP → 20→12。
+        world.clear_effects(&bob);
+        world.apply_effect(&bob, resistance, 0, 200);
+        world.resolve_player_hit(
+            &alice,
+            &bob,
+            10.0 * world.incoming_damage_multiplier(&bob),
+            Some((8.5, 64.0, 8.5)),
+            combat::DAMAGE_TYPE_PLAYER_ATTACK,
+            1,
+            1,
+            false,
+            2,
+        );
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 12.0);
+        let bob_health_frames: Vec<Vec<u8>> = world
+            .broadcasts
+            .lock()
+            .unwrap()
+            .get(&bob)
+            .map(|queue| {
+                queue
+                    .iter()
+                    .flatten()
+                    .filter(|(name, _)| *name == PACKET_SET_HEALTH)
+                    .map(|(_, payload)| payload.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            bob_health_frames.contains(&set_health_payload_values(12.0, 20, 5.0)),
+            "Resistance I 精确 8 HP 减免须下发 set_health"
+        );
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 12.0);
+
+        // 豁免：Resistance V 无法阻止 /kill 与虚空伤害。
+        world.apply_effect(&bob, resistance, 4, 200);
+        world.execute_command_for(&op, "kill Bob");
+        assert!(world.session_snapshot(&bob).unwrap().survival.dead);
+        {
+            let mut players = world.players.lock_shard(&bob);
+            let session = players.get_mut(&bob).unwrap();
+            session.survival.reset();
+            session.death_notified = false;
+            session.last_health_sent = session.survival.snapshot();
+        }
+        for tick in 3..=12 {
+            world.on_tick_for(&bob, tick);
+        }
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 20.0);
+        {
+            let mut players = world.players.lock_shard(&bob);
+            players.get_mut(&bob).unwrap().position = (8.5, crate::codec::MIN_Y as f64 - 80.0, 8.5);
+        }
+        for tick in 13..=22 {
+            world.on_tick_for(&bob, tick);
+        }
+        assert!(
+            world.session_snapshot(&bob).unwrap().survival.health < 20.0,
+            "虚空伤害必须豁免 Resistance V"
+        );
+    }
+
+    #[test]
+    fn je_effect_stacking_periodic_timing_and_absorption_pool() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(821);
+        world.spawn_frames_for(&alice, "Alice");
+        let regen = effects::effect_id("regeneration").unwrap();
+        let absorption = effects::effect_id("absorption").unwrap();
+
+        // 叠加：高等级不被低等级降级；同等级仅长持续覆盖短持续。
+        world.apply_effect_at(&alice, regen, 1, 450, 0);
+        let downgrade = world.apply_effect_at(&alice, regen, 0, 900, 0);
+        assert!(downgrade.is_empty());
+        assert_eq!(world.effect_snapshot(&alice)[0].amplifier, 1);
+        assert_eq!(world.effect_snapshot(&alice)[0].remaining_ticks, 450);
+        let extended = world.apply_effect_at(&alice, regen, 1, 900, 0);
+        assert_eq!(extended.len(), 1);
+        assert_eq!(world.effect_snapshot(&alice)[0].remaining_ticks, 900);
+        world.clear_effects(&alice);
+
+        // 周期自施加时刻起算：tick=7 施加 Regeneration I（50 tick/HP）→ 首次治疗 tick=57。
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.set_health(2.0);
+            session.last_health_sent = session.survival.snapshot();
+        }
+        world.apply_effect_at(&alice, regen, 0, 900, 7);
+        let mut heals = 0;
+        for tick in 8..=906 {
+            let frames = world.tick_effects_for(&alice, tick);
+            if frames
+                .iter()
+                .any(|(name, _)| *name == PACKET_SET_HEALTH)
+            {
+                heals += 1;
+                if heals == 1 {
+                    assert_eq!(tick, 57, "首次再生必须精确在施加后 50 tick");
+                }
+            }
+        }
+        assert_eq!(heals, 17, "900 tick 内每 50 tick 触发一次，共 17 次精确治疗");
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 19.0);
+        world.clear_effects(&alice);
+
+        // 吸收池：每级 +4 HP 临时黄色生命，先于生命承伤、不可自然回复、到期消失。
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.set_health(20.0);
+            session.last_health_sent = session.survival.snapshot();
+        }
+        world.apply_effect_at(&alice, absorption, 0, 2400, 0);
+        assert_eq!(world.absorption_amount(&alice), 4.0);
+        world.tick_effects_for(&alice, 1);
+        assert_eq!(world.absorption_amount(&alice), 4.0);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            players.get_mut(&alice).unwrap().survival.damage(3.0);
+        }
+        world.tick_effects_for(&alice, 2);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+        assert_eq!(world.absorption_amount(&alice), 1.0);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            players.get_mut(&alice).unwrap().survival.damage(2.0);
+        }
+        world.tick_effects_for(&alice, 3);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 19.0);
+        assert_eq!(world.absorption_amount(&alice), 0.0);
+        let mut expired = ReplyFrames::new();
+        for tick in 4..=2400 {
+            expired = world.tick_effects_for(&alice, tick);
+        }
+        assert!(expired.iter().any(|(name, payload)| {
+            *name == PACKET_REMOVE_MOB_EFFECT
+                && payload == &remove_mob_effect_payload(world.player_entity_id(&alice), absorption)
+        }));
+        assert_eq!(world.absorption_amount(&alice), 0.0);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 19.0);
+    }
+
+    #[test]
+    fn je_potion_drink_returns_glass_bottle() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(831);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let potion_id = r.item_id("minecraft:potion").unwrap();
+        let bottle_id = r.item_id("minecraft:glass_bottle").unwrap();
+        let mut potion = ItemStack::new(potion_id, 1);
+        potion.potion = Some("swiftness".to_string());
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.food = 10;
+            for slot in session.inventory.slots.iter_mut().skip(1) {
+                *slot = ItemStack::empty();
+            }
+            session.inventory.slots[0] = potion;
+            session.inventory.selected = 0;
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 0));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(
+            snapshot.inventory.slots[0].is_empty(),
+            "slot0={:?} slot1={:?}",
+            snapshot.inventory.slots[0],
+            snapshot.inventory.slots[1]
+        );
+        assert_eq!(
+            snapshot
+                .inventory
+                .slots
+                .iter()
+                .filter(|stack| stack.item == bottle_id)
+                .map(|stack| stack.count)
+                .sum::<i32>(),
+            1,
+            "Wiki Potion#Usage：饮用后返还 1 个 minecraft:glass_bottle"
+        );
+        assert!(world
+            .effect_snapshot(&alice)
+            .iter()
+            .any(|e| e.effect_id == effects::effect_id("speed").unwrap()));
+
+        // 背包满时返还空瓶改为在脚边生成 minecraft:item 实体，选中格仍为空。
+        let mut another = ItemStack::new(potion_id, 1);
+        another.potion = Some("swiftness".to_string());
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            for slot in session.inventory.slots.iter_mut().skip(1) {
+                *slot = ItemStack::new(r.item_id("minecraft:stone").unwrap(), 64);
+            }
+            session.inventory.slots[0] = another;
+        }
+        let drops_before = world.dropped_items.snapshot().len();
+        world.handle_inbound_for(&alice, &use_item(0, 1));
+        assert!(world.session_snapshot(&alice).unwrap().inventory.slots[0].is_empty());
+        assert_eq!(world.dropped_items.snapshot().len(), drops_before + 1);
+        assert!(world
+            .dropped_items
+            .snapshot()
+            .iter()
+            .any(|drop| drop.stack.item == bottle_id));
+    }
+
+    #[test]
+    fn je_fluid_source_convergence_replaceable_and_nether_lava() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(841);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let stone = r.block_state_id("minecraft:stone").unwrap();
+        let water = |level: u8| r.block_state_id(&format!("minecraft:water[level={level}]")).unwrap();
+        let torch = r.block_state_id("minecraft:torch").unwrap();
+        for x in 4..=16 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 64, z, stone);
+            }
+        }
+        // 两股独立水源从左右汇入 (9,65,6)：tick=5 形成双向 level=1，下一流体周期 tick=10 形成 water[level=0]。
+        world.set_block_in(OVERWORLD, 8, 65, 6, water(0));
+        world.set_block_in(OVERWORLD, 10, 65, 6, water(0));
+        world.on_tick_for(&alice, 5);
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 6), Some(water(1)));
+        let tick10 = world.on_tick_for(&alice, 10);
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 6), Some(water(0)));
+        assert!(tick10.contains(&(
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((9, 65, 6), water(0))
+        )));
+
+        // 水流替换火把等非完整方块。
+        world.set_block_in(OVERWORLD, 8, 65, 8, water(0));
+        world.set_block_in(OVERWORLD, 9, 65, 8, torch);
+        let frames = world.tick_fluids_for(&alice, 15);
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 8), Some(water(1)));
+        assert!(frames.contains(&(
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((9, 65, 8), water(1))
+        )));
+
+        // 下界熔岩：水平 7 格、30 tick/次（level=1..7）。
+        let nether = "minecraft:the_nether";
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let data = ChunkData::from_nbt(&air_chunk_nbt(cx, cz), world.registry()).unwrap();
+                world.insert_chunk(nether, cx, cz, data);
+            }
+        }
+        let lava = |level: u8| r.block_state_id(&format!("minecraft:lava[level={level}]")).unwrap();
+        for x in 4..=16 {
+            for z in 4..=12 {
+                world.set_block_in(nether, x, 64, z, stone);
+            }
+        }
+        world.set_block_in(nether, 8, 65, 8, lava(0));
+        world.on_tick_for(&alice, 30);
+        for dx in 1..=7 {
+            assert_eq!(
+                world.get_block_in(nether, 8 + dx, 65, 8),
+                Some(lava(dx as u8)),
+                "下界熔岩水平距离 {dx} 应为 level={dx}"
+            );
+        }
+        assert_eq!(world.get_block_in(nether, 16, 65, 8), Some(AIR_STATE_ID as u32));
+    }
+
+    #[test]
+    fn je_food_32_tick_eating_honey_clears_poison_and_full_hunger() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(851);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let beef = r.item_id("minecraft:beef").unwrap();
+        let honey = r.item_id("minecraft:honey_bottle").unwrap();
+        let bottle = r.item_id("minecraft:glass_bottle").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.food = 10;
+            session.survival.saturation = 0.0;
+            session.inventory.slots[0] = ItemStack::new(beef, 2);
+            session.inventory.selected = 0;
+        }
+        world.tick_effects_for(&alice, 1);
+        world.handle_inbound_for(&alice, &use_item(0, 0));
+        assert_eq!(world.eating_complete_at(&alice), Some(33));
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().inventory.slots[0].count,
+            2,
+            "普通食物不能瞬间消耗"
+        );
+        for tick in 2..=32 {
+            world.tick_effects_for(&alice, tick);
+        }
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.slots[0].count, 2);
+        assert_eq!(snapshot.survival.food, 10);
+        let frames = world.tick_effects_for(&alice, 33);
+        assert_eq!(world.eating_complete_at(&alice), None);
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.slots[0].count, 1);
+        assert_eq!(snapshot.survival.food, 13);
+        assert!((snapshot.survival.saturation - 1.8).abs() < 1e-6);
+        assert!(frames.iter().any(|(name, payload)| {
+            *name == PACKET_SET_HEALTH
+                && payload == &set_health_payload_values(20.0, 13, 1.8)
+        }));
+        assert!(frames.iter().any(|(name, _)| *name == crate::codec::PACKET_SOUND));
+
+        // 饥饿 20/20 不可食用普通食物。
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.survival.food = 20;
+            session.survival.saturation = 5.0;
+            session.last_health_sent = session.survival.snapshot();
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 1));
+        for tick in 34..=65 {
+            world.tick_effects_for(&alice, tick);
+        }
+        assert_eq!(
+            world.session_snapshot(&alice).unwrap().inventory.slots[0].count,
+            1,
+            "满饥饿时生牛肉不可食"
+        );
+
+        // 蜂蜜瓶 40 tick、满饥饿仍可食、返还玻璃瓶并清除 poison。
+        let poison = effects::effect_id("poison").unwrap();
+        world.apply_effect(&alice, poison, 0, 1000);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            for slot in session.inventory.slots.iter_mut().skip(1) {
+                *slot = ItemStack::empty();
+            }
+            session.inventory.slots[0] = ItemStack::new(honey, 1);
+            session.inventory.selected = 0;
+        }
+        world.handle_inbound_for(&alice, &use_item(0, 2));
+        assert_eq!(world.eating_complete_at(&alice), Some(105));
+        for tick in 66..=104 {
+            world.tick_effects_for(&alice, tick);
+        }
+        assert!(world.eating_complete_at(&alice).is_some());
+        world.tick_effects_for(&alice, 105);
+        assert!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .any(|stack| stack.item == bottle),
+            "蜂蜜瓶饮用后返还空玻璃瓶"
+        );
+        assert!(!world.has_effect(&alice, poison), "蜂蜜瓶清除 poison");
+    }
+
+    #[test]
+    fn je_drop_pickup_delays_despawn_and_merge() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(861);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let stone = r.block_state_id("minecraft:stone").unwrap();
+        let item = r.item_id("minecraft:apple").unwrap();
+        world.set_block_in(OVERWORLD, 8, 63, 8, stone);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.clear();
+            session.position = (8.5, 64.0, 8.5);
+        }
+        let new_drop = |entity_id: i32, x: f64, count: i32, age_ticks: u64| drops::DroppedItem {
+            entity_id,
+            uuid: DropStore::stable_uuid(entity_id),
+            dimension: OVERWORLD.to_string(),
+            stack: ItemStack::new(item, count),
+            x,
+            y: 64.5,
+            z: 8.5,
+            age_ticks,
+            on_ground: true,
+            motion: (0.0, 0.0, 0.0),
+        };
+
+        // 自然掉落：第 9 tick 不可拾取，第 10 tick 拾取入背包并广播 remove_entities。
+        let natural = new_drop(world.dropped_items.allocate_id(), 8.5, 1, 0);
+        world.dropped_items.insert(natural.clone());
+        for tick in 1..=9 {
+            let frames = world.tick_dropped_items_for(&alice, tick);
+            assert!(frames.iter().all(|(name, _)| *name != PACKET_REMOVE_ENTITIES));
+            assert_eq!(world.dropped_items.snapshot().len(), 1);
+        }
+        let picked = world.tick_dropped_items_for(&alice, 10);
+        assert!(picked.iter().any(|(name, payload)| {
+            *name == PACKET_REMOVE_ENTITIES
+                && payload == &remove_entities_payload(&[natural.entity_id])
+        }));
+        assert!(world.dropped_items.snapshot().is_empty());
+        assert!(world
+            .session_snapshot(&alice)
+            .unwrap()
+            .inventory
+            .slots
+            .iter()
+            .any(|stack| stack.item == item));
+
+        // 玩家抛出：第 39 tick 不可拾取，第 40 tick 才可拾取。
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.clear();
+        }
+        let thrown = new_drop(world.dropped_items.allocate_id(), 8.5, 1, 0);
+        world.dropped_items.insert_thrown(thrown.clone());
+        for tick in 11..=50 {
+            let frames = world.tick_dropped_items_for(&alice, tick);
+            if tick < 50 {
+                assert_eq!(world.dropped_items.snapshot().len(), 1, "tick {tick} 不应拾取抛出物");
+            } else {
+                assert_eq!(tick, 50);
+                assert!(frames.iter().any(|(name, payload)| {
+                    *name == PACKET_REMOVE_ENTITIES
+                        && payload == &remove_entities_payload(&[thrown.entity_id])
+                }));
+            }
+        }
+        // 11..=50 共 40 tick：age=40 时（原版抛出冷却 40 tick）精确拾取。
+        assert!(world.dropped_items.snapshot().is_empty());
+
+        // 6000 tick 后消失并广播 remove_entities（age=5999 → 下一 tick 达 6000）。
+        let far = new_drop(world.dropped_items.allocate_id(), 30.5, 1, 5999);
+        world.dropped_items.insert(far.clone());
+        let despawn = world.tick_dropped_items_for(&alice, 51);
+        assert!(despawn.iter().any(|(name, payload)| {
+            *name == PACKET_REMOVE_ENTITIES
+                && payload == &remove_entities_payload(&[far.entity_id])
+        }));
+
+        // 同类可堆叠掉落物在 0.5×0.25×0.5 盒内每 40 tick 合并为一个实体，大堆叠吸收小堆叠。
+        let big = new_drop(world.dropped_items.allocate_id(), 30.5, 5, 0);
+        let small = new_drop(world.dropped_items.allocate_id(), 30.7, 3, 0);
+        world.dropped_items.insert(big.clone());
+        world.dropped_items.insert(small.clone());
+        let merged = world.tick_dropped_items_for(&alice, 80);
+        let survivors = world.dropped_items.snapshot();
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].entity_id, big.entity_id);
+        assert_eq!(survivors[0].stack.count, 8);
+        assert!(merged.iter().any(|(name, payload)| {
+            *name == PACKET_REMOVE_ENTITIES
+                && payload == &remove_entities_payload(&[small.entity_id])
+        }));
+        assert!(merged.iter().any(|(name, payload)| {
+            *name == PACKET_SET_ENTITY_DATA
+                && payload == &crate::codec::entity_item_payload(big.entity_id, &survivors[0].stack)
+        }));
+    }
+

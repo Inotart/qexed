@@ -2,6 +2,136 @@
 
 use super::*;
 
+/// 26.4.1 `Block.isExceptionForConnection`：树叶、屏障、南瓜、雕刻南瓜、南瓜灯、西瓜、潜影盒。
+fn is_connection_exception(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    short.ends_with("_leaves")
+        || short.ends_with("_shulker_box")
+        || matches!(
+            short,
+            "barrier"
+                | "carved_pumpkin"
+                | "jack_o_lantern"
+                | "melon"
+                | "pumpkin"
+                | "shulker_box"
+        )
+}
+
+/// 26.4.1 `BlockTags.WALL_POST_OVERRIDE`（官方 jar tags）+ Wiki 红石线覆盖：
+/// 火把、绊线、告示牌、旗帜、压力板、仙人掌花、蘑菇、红石线。
+fn is_wall_post_override(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    matches!(
+        short,
+        "torch"
+            | "soul_torch"
+            | "redstone_torch"
+            | "copper_torch"
+            | "tripwire"
+            | "tripwire_hook"
+            | "cactus_flower"
+            | "brown_mushroom"
+            | "red_mushroom"
+            | "redstone_wire"
+    ) || short.ends_with("_sign")
+        || short.ends_with("_hanging_sign")
+        || short.ends_with("_banner")
+        || short.ends_with("_pressure_plate")
+}
+
+fn is_wall(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    short == "wall" || short.ends_with("_wall")
+}
+
+fn is_fence(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    short == "fence" || short.ends_with("_fence")
+}
+
+/// 26.4.1 `BlockTags.WOODEN_FENCES`：除下界砖栅栏外的所有栅栏。
+fn is_wooden_fence(base: &str) -> bool {
+    is_fence(base) && base != "minecraft:nether_brick_fence"
+}
+
+fn is_fence_gate(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    short.ends_with("_fence_gate")
+}
+
+/// 26.4.1 `IronBarsBlock` 子类：铁栏杆、铜栏杆、玻璃板与所有染色玻璃板。
+fn is_bar_or_pane(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    short == "iron_bars"
+        || short == "glass_pane"
+        || short.ends_with("_bars")
+        || short.ends_with("_glass_pane")
+}
+
+fn opposite_dir(dir: &str) -> &'static str {
+    match dir {
+        "north" => "south",
+        "south" => "north",
+        "east" => "west",
+        _ => "east",
+    }
+}
+
+fn dir_axis(dir: &str) -> &'static str {
+    match dir {
+        "north" | "south" => "z",
+        _ => "x",
+    }
+}
+
+/// 26.4.1 `FenceGateBlock.connectsToDirection(state, direction)`：
+/// `gate.facing.getAxis() == direction.getClockWise().getAxis()`。
+fn fence_gate_connects(gate_props: &std::collections::HashMap<&str, &str>, dir_to_gate: &str) -> bool {
+    let Some(facing) = gate_props.get("facing").copied() else {
+        return false;
+    };
+    let dir_from_gate = opposite_dir(dir_to_gate);
+    let clockwise = tools::horizontal_clockwise(dir_from_gate);
+    dir_axis(facing) == dir_axis(clockwise)
+}
+
+/// 26.4.1 `WallBlock.connectsTo`：相邻墙、完整固体、铁栏杆/玻璃板、连通的栅栏门；
+/// **不包含栅栏、花、火把、铁轨、地毯等非完整方块**。
+fn wall_connects_to(
+    nb_base: &str,
+    nb_props: &std::collections::HashMap<&str, &str>,
+    dir_to_nb: &str,
+) -> bool {
+    is_wall(nb_base)
+        || tools::is_full_cube_block(nb_base)
+        || is_connection_exception(nb_base)
+        || is_bar_or_pane(nb_base)
+        || (is_fence_gate(nb_base) && fence_gate_connects(nb_props, dir_to_nb))
+}
+
+/// 26.4.1 `FenceBlock.connectsTo`：完整固体、同类木栅栏/同类下界砖栅栏、连通的栅栏门；
+/// 木栅栏与下界砖栅栏互不连接。
+fn fence_connects_to(
+    this_base: &str,
+    nb_base: &str,
+    nb_props: &std::collections::HashMap<&str, &str>,
+    dir_to_nb: &str,
+) -> bool {
+    tools::is_full_cube_block(nb_base)
+        || is_connection_exception(nb_base)
+        || (is_fence(nb_base) && is_wooden_fence(this_base) == is_wooden_fence(nb_base))
+        || (is_fence_gate(nb_base) && fence_gate_connects(nb_props, dir_to_nb))
+}
+
+/// 26.4.1 `IronBarsBlock.attachsTo`：同类玻璃板/染色玻璃板/铁栏杆、完整固体、墙。
+fn pane_connects_to(nb_base: &str) -> bool {
+    is_bar_or_pane(nb_base)
+        || tools::is_full_cube_block(nb_base)
+        || is_connection_exception(nb_base)
+        || is_wall(nb_base)
+}
+
 impl PlayWorld {
     pub fn center(&self) -> (i32, i32) {
         self.center_for(&Uuid::nil())
@@ -504,6 +634,45 @@ impl PlayWorld {
         let prev = self.set_block_in_inner(dimension, x, y, z, state_id, true);
         if prev.is_some() {
             self.refresh_shape_neighbors(dimension, x, y, z);
+            // 26.4.1 `DoorBlock` / `DoublePlantBlock.preventDropFromBottomPart`：
+            // 门为双格方块，破坏任一半格时另一半格一并变为空气（仅下半格掉落门物品）。
+            if let Some(prev_name) = prev.and_then(|id| self.registry.block_state_name(id))
+                && let Some(lower_half_broken) = tools::door_companion_half(prev_name)
+                && !self
+                    .registry
+                    .block_state_name(state_id)
+                    .and_then(tools::door_companion_half)
+                    .is_some()
+            {
+                let companion_y = if lower_half_broken { y + 1 } else { y - 1 };
+                let expected_half = if lower_half_broken { "upper" } else { "lower" };
+                if let Some(companion_id) = self.get_block_in(dimension, x, companion_y, z)
+                    && self
+                        .registry
+                        .block_state_name(companion_id)
+                        .is_some_and(|name| {
+                            let (base, props) = redstone::parse_state_name(name);
+                            base.ends_with("_door") && props.get("half") == Some(&expected_half)
+                        })
+                    && self
+                        .set_block_in_inner(
+                            dimension,
+                            x,
+                            companion_y,
+                            z,
+                            AIR_STATE_ID as u32,
+                            false,
+                        )
+                        .is_some()
+                {
+                    self.refresh_shape_neighbors(dimension, x, companion_y, z);
+                    let frame = (
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload((x, companion_y, z), AIR_STATE_ID as u32),
+                    );
+                    self.broadcast_except_in(&Uuid::nil(), Some(dimension), &[frame]);
+                }
+            }
         }
         prev
     }
@@ -632,75 +801,89 @@ impl PlayWorld {
             ("east", 1, 0, 0),
             ("west", -1, 0, 0),
         ];
-        let is_wall = base == "minecraft:wall" || base.ends_with("_wall");
-        let is_fence = base == "minecraft:fence" || base.ends_with("_fence");
-        let is_pane = base == "minecraft:glass_pane"
-            || base.ends_with("_glass_pane")
-            || base == "minecraft:iron_bars";
+        let wall_self = is_wall(base);
+        let fence_self = is_fence(base);
+        let pane_self = is_bar_or_pane(base);
         // 26.4.1 红石粉连接属性由 wire_state_from_getter 按 getConnectingSide 精确重算，
         // 此处不可用 is_solid 近似覆盖，否则同层固体邻居会使 side↔up 无限震荡。
         if base == "minecraft:redstone_wire" {
             return None;
         }
-        if !is_wall && !is_fence && !is_pane {
+        if !wall_self && !fence_self && !pane_self {
             return None;
         }
-        let neighbor_base = |dim: &str, nx: i32, ny: i32, nz: i32| -> String {
+        let neighbor_state = |dim: &str, nx: i32, ny: i32, nz: i32| -> String {
             self.get_block_in(dim, nx, ny, nz)
                 .and_then(|id| self.registry.block_state_name(id))
-                .map(|n| redstone::parse_state_name(n).0.to_string())
+                .map(str::to_string)
                 .unwrap_or_default()
         };
-        let is_solid = |nb: &str| -> bool {
-            !nb.is_empty()
-                && !matches!(
-                    nb,
-                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                )
-                && fluid::fluid_at(nb).is_none()
-                && !(nb.ends_with("_wall")
-                    || nb.ends_with("_fence")
-                    || nb.ends_with("_glass_pane")
-                    || nb == "minecraft:iron_bars"
-                    || nb == "minecraft:redstone_wire"
-                    || nb.ends_with("_door")
-                    || nb.ends_with("_trapdoor")
-                    || nb.ends_with("_button"))
+        let above_name = if wall_self {
+            neighbor_state(dimension, x, y + 1, z)
+        } else {
+            String::new()
         };
+        let (above_base, _) = redstone::parse_state_name(&above_name);
         let mut changes: Vec<(&str, &str)> = Vec::new();
-        for (key, dx, _, dz) in dirs {
-            let nb = neighbor_base(dimension, x + dx, y, z + dz);
-            let value = if is_wall {
-                if nb == "minecraft:wall" || nb.ends_with("_wall") {
+        let mut wall_sides: [&str; 4] = ["none", "none", "none", "none"];
+        for (index, (key, dx, _, dz)) in dirs.iter().enumerate() {
+            let nb_name = neighbor_state(dimension, x + dx, y, z + dz);
+            let (nb_base, nb_props) = redstone::parse_state_name(&nb_name);
+            let dir_to_nb = match *key {
+                "north" => "north",
+                "south" => "south",
+                "east" => "east",
+                _ => "west",
+            };
+            let value = if wall_self {
+                if is_wall(nb_base) {
                     "tall"
-                } else if is_solid(&nb) {
-                    "low"
+                } else if wall_connects_to(nb_base, &nb_props, dir_to_nb) {
+                    if is_bar_or_pane(nb_base) && !tools::is_full_cube_block(above_base) {
+                        "tall"
+                    } else {
+                        "low"
+                    }
                 } else {
                     "none"
                 }
-            } else if base == "minecraft:redstone_wire" {
-                if nb == "minecraft:redstone_wire" {
-                    "side"
-                } else if is_solid(&nb) {
-                    "up"
+            } else if fence_self {
+                if fence_connects_to(base, nb_base, &nb_props, dir_to_nb) {
+                    "true"
                 } else {
-                    "none"
+                    "false"
                 }
-            } else if nb == base
-                || (is_fence && (nb == "minecraft:fence" || nb.ends_with("_fence")))
-                || is_solid(&nb)
-            {
+            } else if pane_connects_to(nb_base) {
                 "true"
             } else {
                 "false"
             };
-            if props.contains_key(key) {
+            if wall_self {
+                wall_sides[index] = value;
+            }
+            if props.contains_key(*key) {
                 changes.push((key, value));
             }
         }
-        if is_wall {
-            let above = neighbor_base(dimension, x, y + 1, z);
-            let up = above == "minecraft:wall" || above.ends_with("_wall");
+        if wall_self {
+            // 26.4.1 `WallBlock.shouldRaisePost`：上方墙中心柱、角落/死胡同柱形侧边、
+            // 或上方 WALL_POST_OVERRIDE（旗帜/压力板/火把/告示牌/红石线）覆盖时 up=true。
+            let (above_base, above_props) = redstone::parse_state_name(&above_name);
+            let above_wall_post = is_wall(above_base) && above_props.get("up") == Some(&"true");
+            let north_none = wall_sides[0] == "none";
+            let south_none = wall_sides[1] == "none";
+            let east_none = wall_sides[2] == "none";
+            let west_none = wall_sides[3] == "none";
+            let post_like = (north_none && south_none && east_none && west_none)
+                || (north_none != south_none)
+                || (east_none != west_none);
+            let straight_tall = (wall_sides[0] == "tall" && wall_sides[1] == "tall")
+                || (wall_sides[2] == "tall" && wall_sides[3] == "tall");
+            let up = above_wall_post
+                || post_like
+                || (!straight_tall
+                    && (is_wall_post_override(above_base)
+                        || tools::is_full_cube_block(above_base)));
             if props.contains_key("up") {
                 changes.push(("up", if up { "true" } else { "false" }));
             }

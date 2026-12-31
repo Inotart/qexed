@@ -4,6 +4,8 @@
 
 use super::*;
 use crate::player::MAX_FOOD;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// 26.4.1 状态效果注册表 ID（与 `effects::EFFECT_NAMES` 下标一致）。
 /// 部分 ID 预留给后续移动/伤害/挖掘路径接线。
@@ -44,15 +46,49 @@ const VANILLA_MAX_HEALTH_CAP: f32 = 1024.0;
 
 /// 原版周期效果的 tick 间隔表（下标 = amplifier；超出表长按最后一项）。
 /// 与原版 `MobEffect.applyEffectTick` 一致：再生 50/25/12/6/3/1，
-/// 中毒 25/12/6/3/1，凋零 40/20/10/5/2/1。
+/// 中毒 25/12/6/3/1，凋零 40/20/10/5/2/1（amplifier 0..=31）。
 fn vanilla_periodic_interval(effect_id: u32, amplifier: i32) -> Option<i32> {
-    let amp = amplifier.max(0) as usize;
+    let amp = amplifier.clamp(0, 31) as usize;
     match effect_id {
         mob_effect::REGENERATION => Some([50, 25, 12, 6, 3, 1][amp.min(5)]),
         mob_effect::POISON => Some([25, 12, 6, 3, 1][amp.min(4)]),
         mob_effect::WITHER => Some([40, 20, 10, 5, 2, 1][amp.min(5)]),
         _ => None,
     }
+}
+
+/// 吸收池服务器侧状态（按 `(PlayWorld 实例地址, UUID)` 隔离，避免改动 `player.rs`）。
+/// 原版 `Absorption`：每级 +4 HP 临时黄色生命，先于常规生命承伤、不可自然回复、到期消失。
+#[derive(Debug, Clone, Copy)]
+struct AbsorptionState {
+    pool: f32,
+    last_health: f32,
+}
+
+const SIDE_STATE_SHARDS: usize = 16;
+
+static ABSORPTION_POOLS: OnceLock<[Mutex<HashMap<(usize, Uuid), AbsorptionState>>; SIDE_STATE_SHARDS]> =
+    OnceLock::new();
+/// 吸收池活跃计数：热路径无吸收效果时免锁跳过。
+static ABSORPTION_ACTIVE: OnceLock<[AtomicU64; SIDE_STATE_SHARDS]> = OnceLock::new();
+/// 每个活跃周期效果下次触发的 tick（自施加时刻起算，而非全局 tick 相位）。
+static EFFECT_PERIODIC_NEXT: OnceLock<[Mutex<HashMap<(usize, Uuid, u32), u64>>; SIDE_STATE_SHARDS]> =
+    OnceLock::new();
+
+fn side_shard(uuid: &Uuid) -> usize {
+    uuid.as_u128() as usize % SIDE_STATE_SHARDS
+}
+
+fn absorption_map(uuid: &Uuid) -> &'static Mutex<HashMap<(usize, Uuid), AbsorptionState>> {
+    &ABSORPTION_POOLS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))[side_shard(uuid)]
+}
+
+fn absorption_active(uuid: &Uuid) -> &'static AtomicU64 {
+    &ABSORPTION_ACTIVE.get_or_init(|| std::array::from_fn(|_| AtomicU64::new(0)))[side_shard(uuid)]
+}
+
+fn periodic_next_map(uuid: &Uuid) -> &'static Mutex<HashMap<(usize, Uuid, u32), u64>> {
+    &EFFECT_PERIODIC_NEXT.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))[side_shard(uuid)]
 }
 
 /// 原版瞬间治疗 `4 × 2^amplifier`、瞬间伤害 `6 × 2^amplifier`（amplifier 0..=31）。
@@ -127,15 +163,134 @@ impl PlayWorld {
         multiplier
     }
 
-    /// 受到伤害乘数：resistance 每级 ×0.8。
+    /// 受到伤害乘数：原版抗性「每级减免 20%，线性叠加」，V 级完全免疫。
+    /// 饥饿、虚空与 `/kill` 伤害不经过本函数，因此天然豁免抗性。
     pub fn incoming_damage_multiplier(&self, uuid: &Uuid) -> f32 {
-        0.8_f32.powi(self.effect_level(uuid, mob_effect::RESISTANCE))
+        (1.0 - 0.2 * self.effect_level(uuid, mob_effect::RESISTANCE) as f32).clamp(0.0, 1.0)
     }
 
-    /// 攻击伤害加值：strength / weakness 每级 ±0.5（与仓库 `session.attack_damage` 模型一致）。
+    /// 攻击伤害加值：JE 力量 `+3 HP × level`、虚弱 `-4 HP × level`；
+    /// 最终伤害由战斗结算钳制为 ≥0（≤0 时不造成伤害与击退）。
     pub fn attack_damage_bonus(&self, uuid: &Uuid) -> f32 {
-        0.5 * self.effect_level(uuid, mob_effect::STRENGTH) as f32
-            - 0.5 * self.effect_level(uuid, mob_effect::WEAKNESS) as f32
+        3.0 * self.effect_level(uuid, mob_effect::STRENGTH) as f32
+            - 4.0 * self.effect_level(uuid, mob_effect::WEAKNESS) as f32
+    }
+
+    /// 移除指定效果并返回 `remove_mob_effect` 帧（用于蜂蜜瓶清除中毒）。
+    pub fn remove_effect(&self, uuid: &Uuid, effect_id: u32) -> ReplyFrames {
+        let removed = self
+            .player_effects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(uuid)
+            .is_some_and(|set| set.remove(effect_id));
+        if !removed {
+            return Vec::new();
+        }
+        periodic_next_map(uuid)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(self.world_addr(), *uuid, effect_id));
+        if effect_id == mob_effect::ABSORPTION {
+            return self.clear_absorption(uuid);
+        }
+        vec![(
+            PACKET_REMOVE_MOB_EFFECT,
+            remove_mob_effect_payload(self.player_entity_id(uuid), effect_id),
+        )]
+    }
+
+    /// 当前吸收池剩余临时生命值（HP）。
+    pub fn absorption_amount(&self, uuid: &Uuid) -> f32 {
+        let key = (self.world_addr(), *uuid);
+        absorption_map(uuid)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map_or(0.0, |state| state.pool)
+    }
+
+    pub(super) fn current_effect_tick(&self) -> u64 {
+        self.world_tick.load(Ordering::Relaxed)
+    }
+
+    /// 把吸收池变更同步给客户端（当前 779 `set_health` 线格式不含吸收字段，
+    /// 仅维持服务器侧承伤语义与 `update_mob_effect` 图标）。
+    fn absorption_sync_frame(&self, uuid: &Uuid) -> ReplyFrames {
+        let mut players = self.players.lock_shard(uuid);
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if session.survival.dead {
+            return Vec::new();
+        }
+        let (health, food, saturation) = session.survival.snapshot();
+        if session.health_changed() {
+            session.last_health_sent = (health, food, saturation);
+            vec![(
+                PACKET_SET_HEALTH,
+                set_health_payload_values(health, food, saturation),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 将本 tick 内常规生命受到的伤害优先从吸收池扣除。
+    /// 吸收池不可自然回复，仅在生命下降时消耗；效果到期或清空时池归零。
+    /// 热路径先检查吸收池侧表：无吸收效果时一次分片读即可返回，不额外抢玩家分片锁。
+    fn reconcile_absorption(&self, uuid: &Uuid) -> ReplyFrames {
+        if absorption_active(uuid).load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let key = (self.world_addr(), *uuid);
+        let mut pools = absorption_map(uuid).lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = pools.get_mut(&key) else {
+            return Vec::new();
+        };
+        let mut players = self.players.lock_shard(uuid);
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        let health = session.survival.health;
+        let mut restored_health = None;
+        if state.pool > 0.0 && health < state.last_health - f32::EPSILON {
+            let damage = (state.last_health - health).min(state.pool);
+            state.pool -= damage;
+            let restored = (health + damage).min(session.survival.max_health);
+            state.last_health = restored;
+            session.survival.set_health(restored);
+            restored_health = Some(restored);
+        } else {
+            state.last_health = health;
+        }
+        drop(pools);
+        if restored_health.is_none() || session.survival.dead {
+            return Vec::new();
+        }
+        let (health, food, saturation) = session.survival.snapshot();
+        if session.health_changed() {
+            session.last_health_sent = (health, food, saturation);
+            vec![(
+                PACKET_SET_HEALTH,
+                set_health_payload_values(health, food, saturation),
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn clear_absorption(&self, uuid: &Uuid) -> ReplyFrames {
+        let key = (self.world_addr(), *uuid);
+        if absorption_map(uuid)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+            .is_some()
+        {
+            absorption_active(uuid).fetch_sub(1, Ordering::Relaxed);
+        }
+        self.absorption_sync_frame(uuid)
     }
 
     /// `health_boost` 提供的额外最大生命值。
@@ -152,11 +307,14 @@ impl PlayWorld {
             .map(|effect| effect.amplifier.max(0))
     }
 
+    /// 兼容宿主 `session.attack_damage` 模型（v4 插件/外部桥读取的旧 0.5×级 表达式）；
+    /// 真实战斗伤害由 [`Self::attack_damage_bonus`] 的 JE 值经 `combat.rs` 计算。
     fn recompute_attack_damage(&self, uuid: &Uuid) {
-        let bonus = self.attack_damage_bonus(uuid);
+        let strength = self.effect_level(uuid, mob_effect::STRENGTH) as f32;
+        let weakness = self.effect_level(uuid, mob_effect::WEAKNESS) as f32;
         let mut players = self.players.lock_shard(uuid);
         if let Some(session) = players.get_mut(uuid) {
-            session.attack_damage = (1.0 + bonus).max(0.5);
+            session.attack_damage = (1.0 + 0.5 * strength - 0.5 * weakness).max(0.5);
         }
     }
 
@@ -219,13 +377,28 @@ impl PlayWorld {
         amplifier: i32,
         duration_ticks: i32,
     ) -> ReplyFrames {
+        let tick = self.current_effect_tick();
+        self.apply_effect_at(uuid, effect_id, amplifier, duration_ticks, tick)
+    }
+
+    /// 以显式世界 tick 施加效果：周期效果首次触发自施加时刻起算。
+    /// 叠加遵循 JE 规则：更高等级覆盖低等级；同等级仅更长持续覆盖短持续。
+    pub fn apply_effect_at(
+        &self,
+        uuid: &Uuid,
+        effect_id: u32,
+        amplifier: i32,
+        duration_ticks: i32,
+        tick: u64,
+    ) -> ReplyFrames {
         if effects::effect_name(effect_id).is_none() || duration_ticks <= 0 {
             return Vec::new();
         }
+        let amp = amplifier.clamp(0, 31);
         let mut out = ReplyFrames::new();
         match effect_id {
             mob_effect::INSTANT_HEALTH | mob_effect::INSTANT_DAMAGE => {
-                let delta = vanilla_instant_amount(effect_id, amplifier);
+                let delta = vanilla_instant_amount(effect_id, amp);
                 let mut players = self.players.lock_shard(uuid);
                 let Some(session) = players.get_mut(uuid) else {
                     return Vec::new();
@@ -245,7 +418,7 @@ impl PlayWorld {
             }
             mob_effect::SATURATION => {
                 // 原版：立即 +level 饥饿、+2×level 饱和；之后每 tick 固定 +1 饥饿、+2 饱和。
-                let level = amplifier.max(0) + 1;
+                let level = amp + 1;
                 self.apply_saturation(uuid, level, 2.0 * level as f32, &mut out);
             }
             _ => {}
@@ -257,11 +430,15 @@ impl PlayWorld {
                 .player_effects
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let Some(applied) =
-                map.entry(*uuid)
-                    .or_default()
-                    .apply(effect_id, amplifier, duration_ticks)
-            else {
+            let set = map.entry(*uuid).or_default();
+            if let Some(existing) = set.get(effect_id)
+                && (existing.amplifier > amp
+                    || (existing.amplifier == amp && existing.remaining_ticks > duration_ticks))
+            {
+                // JE 效果叠加：低等级不可降级已有高等级；同等级短持续不可覆盖长持续。
+                return Vec::new();
+            }
+            let Some(applied) = set.apply(effect_id, amp, duration_ticks) else {
                 return Vec::new();
             };
             out.push((
@@ -275,6 +452,36 @@ impl PlayWorld {
                 ),
             ));
         }
+        if let Some(interval) = vanilla_periodic_interval(effect_id, amp) {
+            periodic_next_map(uuid)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((self.world_addr(), *uuid, effect_id), tick + interval as u64);
+        }
+        if effect_id == mob_effect::ABSORPTION {
+            let pool = 4.0 * (amp + 1) as f32;
+            let health = self
+                .players
+                .lock_shard(uuid)
+                .get(uuid)
+                .map(|session| session.survival.health)
+                .unwrap_or(0.0);
+            let inserted = absorption_map(uuid)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    (self.world_addr(), *uuid),
+                    AbsorptionState {
+                        pool,
+                        last_health: health,
+                    },
+                )
+                .is_none();
+            if inserted {
+                absorption_active(uuid).fetch_add(1, Ordering::Relaxed);
+            }
+            out.extend(self.absorption_sync_frame(uuid));
+        }
         if effect_id == mob_effect::HEALTH_BOOST {
             out.extend(self.sync_health_boost(uuid, previous_bonus));
         }
@@ -287,6 +494,7 @@ impl PlayWorld {
     /// 清除玩家全部状态效果并返回移除帧。
     pub fn clear_effects(&self, uuid: &Uuid) -> ReplyFrames {
         let previous_bonus = self.health_boost_bonus(uuid);
+        let had_absorption = self.absorption_amount(uuid) > 0.0;
         let ids = self
             .player_effects
             .lock()
@@ -299,7 +507,8 @@ impl PlayWorld {
         }
         let entity_id = self.player_entity_id(uuid);
         let mut out: ReplyFrames = ids
-            .into_iter()
+            .iter()
+            .copied()
             .map(|id| {
                 (
                     PACKET_REMOVE_MOB_EFFECT,
@@ -307,6 +516,15 @@ impl PlayWorld {
                 )
             })
             .collect();
+        {
+            let mut next = periodic_next_map(uuid).lock().unwrap_or_else(|e| e.into_inner());
+            for id in &ids {
+                next.remove(&(self.world_addr(), *uuid, *id));
+            }
+        }
+        if had_absorption || ids.contains(&mob_effect::ABSORPTION) {
+            out.extend(self.clear_absorption(uuid));
+        }
         if previous_bonus > 0.0 {
             out.extend(self.sync_health_boost(uuid, previous_bonus));
         }
@@ -316,13 +534,16 @@ impl PlayWorld {
 
     /// 每 tick 递减状态效果持续时间，到期发出 `remove_mob_effect`，并处理周期作用。
     pub fn tick_effects_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        self.world_tick.store(tick, Ordering::Relaxed);
+        let mut out = self.reconcile_absorption(uuid);
+        out.extend(self.tick_food_eating_for(uuid, tick));
         let (expired, periodic, previous_bonus) = {
             let mut map = self
                 .player_effects
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let Some(set) = map.get_mut(uuid) else {
-                return Vec::new();
+                return out;
             };
             let previous_bonus = set.get(mob_effect::HEALTH_BOOST).map_or(0.0, |effect| {
                 HEALTH_PER_LEVEL * (effect.amplifier.max(0) + 1) as f32
@@ -343,18 +564,23 @@ impl PlayWorld {
             (expired, periodic, previous_bonus)
         };
         let entity_id = self.player_entity_id(uuid);
-        let mut out: ReplyFrames = expired
-            .iter()
-            .copied()
-            .map(|id| {
-                (
-                    PACKET_REMOVE_MOB_EFFECT,
-                    remove_mob_effect_payload(entity_id, id),
-                )
-            })
-            .collect();
+        out.extend(expired.iter().copied().map(|id| {
+            (
+                PACKET_REMOVE_MOB_EFFECT,
+                remove_mob_effect_payload(entity_id, id),
+            )
+        }));
+        if !expired.is_empty() {
+            let mut next = periodic_next_map(uuid).lock().unwrap_or_else(|e| e.into_inner());
+            for id in &expired {
+                next.remove(&(self.world_addr(), *uuid, *id));
+            }
+        }
         if expired.contains(&mob_effect::HEALTH_BOOST) {
             out.extend(self.sync_health_boost(uuid, previous_bonus));
+        }
+        if expired.contains(&mob_effect::ABSORPTION) {
+            out.extend(self.clear_absorption(uuid));
         }
         if expired
             .iter()
@@ -380,9 +606,28 @@ impl PlayWorld {
                 }
                 _ => {}
             }
-            if let Some(interval) = vanilla_periodic_interval(effect.effect_id, effect.amplifier)
-                && !tick.is_multiple_of(interval as u64)
-            {
+            let Some(interval) = vanilla_periodic_interval(effect.effect_id, effect.amplifier)
+            else {
+                continue;
+            };
+            let key = (self.world_addr(), *uuid, effect.effect_id);
+            let due = {
+                let mut next = periodic_next_map(uuid).lock().unwrap_or_else(|e| e.into_inner());
+                match next.get_mut(&key) {
+                    Some(next_at) => {
+                        let due = tick >= *next_at;
+                        if due {
+                            *next_at = tick + interval as u64;
+                        }
+                        due
+                    }
+                    None => {
+                        next.insert(key, tick + interval as u64);
+                        tick.is_multiple_of(interval as u64)
+                    }
+                }
+            };
+            if !due {
                 continue;
             }
             let mut players = self.players.lock_shard(uuid);
@@ -607,19 +852,19 @@ mod tests {
         world.apply_effect(&alice, mob_effect::MINING_FATIGUE, 1, 100);
         assert!((world.mining_speed_multiplier(&alice) - 0.108).abs() < 1e-6);
 
-        // Resistance I/II = 0.8/0.64。
-        world.apply_effect(&alice, mob_effect::RESISTANCE, 0, 100);
-        assert!((world.incoming_damage_multiplier(&alice) - 0.8).abs() < 1e-6);
-        world.apply_effect(&alice, mob_effect::RESISTANCE, 1, 100);
-        assert!((world.incoming_damage_multiplier(&alice) - 0.64).abs() < 1e-6);
+        // Resistance I..V：JE 线性 1 − 0.2×level，V 级完全免疫。
+        for (amplifier, expected) in [(0, 0.8), (1, 0.6), (2, 0.4), (3, 0.2), (4, 0.0)] {
+            world.apply_effect(&alice, mob_effect::RESISTANCE, amplifier, 100);
+            assert!((world.incoming_damage_multiplier(&alice) - expected).abs() < 1e-6);
+        }
 
-        // 仓库攻击模型：Strength / Weakness 每级 ±0.5，session.attack_damage 精确同步。
+        // JE 战斗伤害：Strength +3×级、Weakness −4×级；session.attack_damage 保持宿主旧模型。
         world.apply_effect(&alice, mob_effect::STRENGTH, 1, 100);
         assert_eq!(world.effect_level(&alice, mob_effect::STRENGTH), 2);
-        assert_eq!(world.attack_damage_bonus(&alice), 1.0);
+        assert_eq!(world.attack_damage_bonus(&alice), 6.0);
         assert_eq!(world.session_snapshot(&alice).unwrap().attack_damage, 2.0);
         world.apply_effect(&alice, mob_effect::WEAKNESS, 0, 100);
-        assert_eq!(world.attack_damage_bonus(&alice), 0.5);
+        assert_eq!(world.attack_damage_bonus(&alice), 2.0);
         assert_eq!(world.session_snapshot(&alice).unwrap().attack_damage, 1.5);
 
         let cleared = world.clear_effects(&alice);
@@ -719,7 +964,7 @@ mod tests {
             session.survival.set_health(10.0);
             session.last_health_sent = session.survival.snapshot();
         }
-        world.apply_effect(&alice, mob_effect::REGENERATION, 0, 100);
+        world.apply_effect_at(&alice, mob_effect::REGENERATION, 0, 100, 0);
         for tick in 1..=49 {
             assert!(
                 frames_named(&world.tick_effects_for(&alice, tick), PACKET_SET_HEALTH).is_empty()
@@ -734,8 +979,13 @@ mod tests {
             frames_named(&regen_tick, PACKET_SET_HEALTH),
             vec![health_bytes(11.0, 20, 5.0).as_slice()]
         );
-        // Regeneration II：原版每 25 tick 回复 1 HP。
-        world.apply_effect(&alice, mob_effect::REGENERATION, 1, 50);
+        // Regeneration II：高等级覆盖低等级，原版每 25 tick 回复 1 HP（自施加时刻起算）。
+        world.apply_effect_at(&alice, mob_effect::REGENERATION, 1, 50, 50);
+        for tick in 51..=74 {
+            assert!(
+                frames_named(&world.tick_effects_for(&alice, tick), PACKET_SET_HEALTH).is_empty()
+            );
+        }
         let regen_ii = world.tick_effects_for(&alice, 75);
         assert_eq!(
             frames_named(&regen_ii, PACKET_SET_HEALTH),
@@ -752,7 +1002,7 @@ mod tests {
             session.survival.set_health(2.0);
             session.last_health_sent = session.survival.snapshot();
         }
-        world.apply_effect(&bob, mob_effect::POISON, 0, 100);
+        world.apply_effect_at(&bob, mob_effect::POISON, 0, 100, 0);
         for tick in 1..=24 {
             world.tick_effects_for(&bob, tick);
             assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 2.0);
@@ -766,28 +1016,29 @@ mod tests {
         assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 1.0);
         assert!(!world.session_snapshot(&bob).unwrap().survival.dead);
 
-        // Wither I：原版每 40 tick 扣 1 HP，且可致死。
+        // Wither I：原版每 40 tick 扣 1 HP，且可致死；自 tick=50 施加 → 首次 tick=90。
+        world.clear_effects(&bob);
         {
             let mut players = world.players.lock_shard(&bob);
             let session = players.get_mut(&bob).unwrap();
             session.survival.set_health(2.0);
             session.last_health_sent = session.survival.snapshot();
         }
-        world.apply_effect(&bob, mob_effect::WITHER, 0, 80);
-        for tick in 26..=39 {
+        world.apply_effect_at(&bob, mob_effect::WITHER, 0, 81, 50);
+        for tick in 51..=89 {
             world.tick_effects_for(&bob, tick);
             assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 2.0);
         }
-        let wither_first = world.tick_effects_for(&bob, 40);
+        let wither_first = world.tick_effects_for(&bob, 90);
         assert_eq!(
             frames_named(&wither_first, PACKET_SET_HEALTH),
             vec![health_bytes(1.0, 20, 5.0).as_slice()]
         );
-        for tick in 41..=79 {
+        for tick in 91..=129 {
             world.tick_effects_for(&bob, tick);
             assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 1.0);
         }
-        let wither_second = world.tick_effects_for(&bob, 80);
+        let wither_second = world.tick_effects_for(&bob, 130);
         assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 0.0);
         assert!(world.session_snapshot(&bob).unwrap().survival.dead);
         assert!(!frames_named(&wither_second, PACKET_SET_HEALTH).is_empty());

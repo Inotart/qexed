@@ -1,9 +1,107 @@
-//! 玩家动作、物品使用、桶/打火石与方块交互（`PlayWorld` 分片实现，零行为变更）。
+//! 玩家动作、物品使用、桶/打火石与方块交互（`PlayWorld` 分片实现）。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use super::*;
 use super::breaking::{dig_complete, tick_aligned_dig_duration};
 
+/// 原版按住右键进食计时：单玩家进度按 `(world 地址, UUID)` 隔离。
+#[derive(Debug, Clone)]
+struct EatingState {
+    item_name: String,
+    complete_at_tick: u64,
+}
+
+const EATING_SHARDS: usize = 16;
+
+static EATING_STATES: OnceLock<[Mutex<HashMap<(usize, Uuid), EatingState>>; EATING_SHARDS]> =
+    OnceLock::new();
+/// 进食活跃计数：无进食时热路径免锁跳过。
+static EATING_ACTIVE: OnceLock<[AtomicU64; EATING_SHARDS]> = OnceLock::new();
+
+fn eating_shard(uuid: &Uuid) -> usize {
+    uuid.as_u128() as usize % EATING_SHARDS
+}
+
+fn eating_states(uuid: &Uuid) -> &'static Mutex<HashMap<(usize, Uuid), EatingState>> {
+    &EATING_STATES.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))[eating_shard(uuid)]
+}
+
+fn eating_active(uuid: &Uuid) -> &'static AtomicU64 {
+    &EATING_ACTIVE.get_or_init(|| std::array::from_fn(|_| AtomicU64::new(0)))[eating_shard(uuid)]
+}
+
 impl PlayWorld {
+    #[cfg(test)]
+    pub(super) fn eating_complete_at(&self, uuid: &Uuid) -> Option<u64> {
+        eating_states(uuid)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(self.world_addr(), *uuid))
+            .map(|state| state.complete_at_tick)
+    }
+}
+
+/// 饮用返还空瓶：优先叠加/放入非选中槽；背包无空位时返回 false（改由实体掉落）。
+fn add_returned_container_item(inventory: &mut Inventory, item_id: u32, selected: usize) -> bool {
+    let max_stack = 64;
+    for slot in 0..inventory.slots.len() {
+        if slot == selected {
+            continue;
+        }
+        let stack = inventory.get(slot);
+        if stack.item == item_id && stack.count > 0 && stack.count < max_stack {
+            let mut merged = stack;
+            merged.count += 1;
+            inventory.set(slot, merged);
+            return true;
+        }
+    }
+    for slot in 0..inventory.slots.len() {
+        if slot == selected {
+            continue;
+        }
+        if inventory.get(slot).is_empty() {
+            inventory.set(slot, ItemStack::new(item_id, 1));
+            return true;
+        }
+    }
+    false
+}
+
+impl PlayWorld {
+    /// 背包满时把返还的空瓶作为 `minecraft:item` 实体掉在玩家脚边（原版满背包行为）。
+    /// 调用方负责在释放玩家分片锁后广播 `broadcast`。
+    fn spawn_returned_container_drop(
+        &self,
+        dimension: &str,
+        position: (f64, f64, f64),
+        item_id: u32,
+        out: &mut ReplyFrames,
+        broadcast: &mut ReplyFrames,
+    ) {
+        let entity_id = self.dropped_items.allocate_id();
+        let drop = drops::DroppedItem {
+            entity_id,
+            uuid: DropStore::stable_uuid(entity_id),
+            dimension: dimension.to_string(),
+            stack: ItemStack::new(item_id, 1),
+            x: position.0,
+            y: position.1 + 1.2,
+            z: position.2,
+            age_ticks: 0,
+            on_ground: false,
+            motion: (0.0, 0.05, 0.0),
+        };
+        let spawn = drop.spawn_frames();
+        out.extend(spawn.iter().cloned());
+        broadcast.extend(spawn);
+        self.dropped_items.insert(drop);
+    }
+
     /// `ServerboundPlayerActionPacket`：
     /// `action:VarInt + pos:i64 + direction:u8 + sequence:VarInt`。
     pub(super) fn handle_player_action_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
@@ -249,7 +347,7 @@ impl PlayWorld {
                         let spawn = drop.spawn_frames();
                         out.extend(spawn.iter().cloned());
                         block_broadcast.extend(spawn);
-                        self.dropped_items.insert(drop);
+                        self.dropped_items.insert_thrown(drop);
                     }
                 }
                 _ => {}
@@ -318,6 +416,7 @@ impl PlayWorld {
             return Vec::new();
         }
         let mut out = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
         let mut potion_effects: Vec<(u32, i32, i32)> = Vec::new();
         let mut clear_effects = false;
         {
@@ -350,6 +449,18 @@ impl PlayWorld {
                     updated = ItemStack::empty();
                 }
                 session.inventory.set(slot_index, updated);
+                // Wiki Potion#Usage：饮用后返还空玻璃瓶（优先非选中槽，背包满则掉落实体）。
+                if let Some(bottle) = self.registry.item_id("minecraft:glass_bottle")
+                    && !add_returned_container_item(&mut session.inventory, bottle, slot_index)
+                {
+                    self.spawn_returned_container_drop(
+                        &session.dimension,
+                        session.position,
+                        bottle,
+                        &mut out,
+                        &mut broadcast,
+                    );
+                }
                 out.push((
                     PACKET_BLOCK_CHANGED_ACK,
                     block_changed_ack_payload(sequence),
@@ -382,38 +493,38 @@ impl PlayWorld {
                     ));
                     out.extend(Self::inventory_frames(&session.inventory));
                     clear_effects = true;
-                } else {
-                if session.survival.food < crate::player::MAX_FOOD
-                    && let Some((nutrition, saturation)) = food::food_properties(item.name)
+                } else if (session.survival.food < crate::player::MAX_FOOD
+                    || food::is_always_edible(item.name))
+                    && food::food_properties(item.name).is_some()
                 {
-                    let mut updated = stack;
-                    updated.count -= 1;
-                    if updated.count <= 0 {
-                        updated = ItemStack::empty();
+                    // Wiki Food#Consumption time：按住右键 32 tick（干海带 16 / 蜂蜜瓶 40）才消耗。
+                    // 兼容说明：从未推进过世界 tick 的旧宿主测试夹具直接结算，进入 tick 循环后严格按原版计时。
+                    let now_tick = self.current_effect_tick();
+                    let complete_at_tick = if now_tick == 0 {
+                        0
+                    } else {
+                        now_tick + food::eat_ticks(item.name)
+                    };
+                    let inserted = eating_states(uuid)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            (self.world_addr(), *uuid),
+                            EatingState {
+                                item_name: item.name.to_string(),
+                                complete_at_tick,
+                            },
+                        )
+                        .is_none();
+                    if inserted {
+                        eating_active(uuid).fetch_add(1, Ordering::Relaxed);
                     }
-                    session.inventory.set(slot_index, updated);
-                    session.survival.food =
-                        (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
-                    session.survival.saturation = (session.survival.saturation + saturation)
-                        .clamp(0.0, session.survival.food as f32);
                     out.push((
                         PACKET_BLOCK_CHANGED_ACK,
                         block_changed_ack_payload(sequence),
                     ));
-                    out.extend(Self::inventory_frames(&session.inventory));
-                    let (sync, _) = self.prepare_survival_sync(uuid, session);
-                    out.extend(sync);
-                    for effect in food::food_effects(item.name) {
-                        if let Some(effect_id) = effects::effect_id(effect.effect) {
-                            potion_effects.push((
-                                effect_id,
-                                effect.amplifier,
-                                effect.duration_ticks,
-                            ));
-                        }
-                    }
                 }
-                }
+                // 满饥饿且非特殊食物：不可食用，不消耗物品也不产生回复帧。
             }
         }
         // 弓/弩/雪球/鸡蛋/末影珍珠：按客户端 yaw/pitch 发射投射物。
@@ -470,6 +581,19 @@ impl PlayWorld {
             out.extend(spawn);
             self.broadcast_except(uuid, &broadcast);
             return out;
+        }
+        if !broadcast.is_empty() {
+            self.broadcast_except(uuid, &broadcast);
+        }
+        // 兼容从未推进世界 tick 的旧宿主夹具：立刻完成本次进食结算。
+        if eating_active(uuid).load(Ordering::Relaxed) > 0
+            && eating_states(uuid)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(self.world_addr(), *uuid))
+                .is_some_and(|state| state.complete_at_tick == 0)
+        {
+            out.extend(self.tick_food_eating_for(uuid, 0));
         }
         if clear_effects {
             out.extend(self.clear_effects(uuid));
@@ -625,13 +749,13 @@ impl PlayWorld {
         let Some(direction) = read_u8(payload, &mut idx) else {
             return Vec::new();
         };
-        let Some(_hit_x) = read_f32_be(payload, &mut idx) else {
+        let Some(hit_x) = read_f32_be(payload, &mut idx) else {
             return Vec::new();
         };
         let Some(hit_y) = read_f32_be(payload, &mut idx) else {
             return Vec::new();
         };
-        let Some(_hit_z) = read_f32_be(payload, &mut idx) else {
+        let Some(hit_z) = read_f32_be(payload, &mut idx) else {
             return Vec::new();
         };
         if read_u8(payload, &mut idx).is_none() || read_u8(payload, &mut idx).is_none() {
@@ -833,18 +957,39 @@ impl PlayWorld {
             };
             if let Some(state_id) = state_id {
                 let yaw = session.yaw;
-                let oriented = tools::oriented_place_state(self.registry, state_id, yaw, false);
                 let is_door = self
                     .registry
-                    .block_state_name(oriented)
+                    .block_state_name(state_id)
                     .is_some_and(|name| name.split('[').next().unwrap_or(name).ends_with("_door"));
-                let upper = is_door.then(|| {
-                    tools::oriented_place_state(self.registry, state_id, yaw, true)
-                });
+                let door_states = if is_door {
+                    let getter = |gx: i32, gy: i32, gz: i32| -> Option<String> {
+                        self.get_block_in(&dimension, gx, gy, gz)
+                            .and_then(|id| self.registry.block_state_name(id))
+                            .map(str::to_string)
+                    };
+                    tools::door_place_states(
+                        self.registry,
+                        state_id,
+                        yaw,
+                        (tx, ty, tz),
+                        x as f64 + hit_x as f64,
+                        z as f64 + hit_z as f64,
+                        getter,
+                    )
+                } else {
+                    None
+                };
+                let oriented = match door_states {
+                    Some((lower, _)) => lower,
+                    None if is_door => state_id, // 支撑/空间不合格：禁止放置
+                    None => tools::oriented_place_state(self.registry, state_id, yaw, false),
+                };
+                let upper = door_states.map(|(_, upper)| upper);
                 let can_place_upper = upper.is_some()
                     && self.get_block_in(&dimension, tx, ty + 1, tz) == Some(AIR_STATE_ID as u32)
                     && self.player_can_place(&dimension, tx, ty + 1, tz);
-                if self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
+                if (!is_door || door_states.is_some())
+                    && self.get_block_in(&dimension, tx, ty, tz) == Some(AIR_STATE_ID as u32)
                     && self
                         .set_block_in(&dimension, tx, ty, tz, oriented)
                         .is_some()
@@ -911,6 +1056,135 @@ impl PlayWorld {
                 });
                 out.extend(self.apply_external_actions(uuid, actions));
             }
+        out
+    }
+
+    /// 进食计时到期时消耗 1 个食物并结算饥饿/饱和/食物效果与容器同步。
+    /// 由 `status_effects.rs::tick_effects_for` 每 tick 驱动。
+    pub(super) fn tick_food_eating_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        if eating_active(uuid).load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let pending = {
+            let mut states = eating_states(uuid).lock().unwrap_or_else(|e| e.into_inner());
+            let key = (self.world_addr(), *uuid);
+            if states
+                .get(&key)
+                .is_some_and(|state| tick >= state.complete_at_tick)
+            {
+                eating_active(uuid).fetch_sub(1, Ordering::Relaxed);
+                states.remove(&key)
+            } else {
+                None
+            }
+        };
+        let Some(pending) = pending else {
+            return Vec::new();
+        };
+        let Some((nutrition, saturation)) = food::food_properties(&pending.item_name) else {
+            return Vec::new();
+        };
+        let mut out = ReplyFrames::new();
+        let mut broadcast = ReplyFrames::new();
+        let mut food_effects: Vec<(u32, i32, i32)> = Vec::new();
+        let mut clear_poison = false;
+        let mut chorus_position = None;
+        let mut returned_bottle_drop = None;
+        {
+            let mut players = self.players.lock_shard(uuid);
+            let Some(session) = players.get_mut(uuid) else {
+                return Vec::new();
+            };
+            if session.survival.dead {
+                return Vec::new();
+            }
+            let slot = session.inventory.selected_index();
+            let stack = session.inventory.get(slot);
+            if stack.is_empty()
+                || self
+                    .registry
+                    .item(stack.item)
+                    .is_none_or(|info| info.name != pending.item_name)
+            {
+                return Vec::new();
+            }
+            let mut updated = stack;
+            updated.count -= 1;
+            if updated.count <= 0 {
+                updated = ItemStack::empty();
+            }
+            session.inventory.set(slot, updated);
+            // 蜂蜜瓶饮用后返还空玻璃瓶，并清除 poison。
+            if pending.item_name == "minecraft:honey_bottle"
+                && let Some(bottle) = self.registry.item_id("minecraft:glass_bottle")
+            {
+                if !add_returned_container_item(&mut session.inventory, bottle, slot) {
+                    returned_bottle_drop = Some((session.dimension.clone(), session.position, bottle));
+                }
+                clear_poison = true;
+            }
+            session.survival.food =
+                (session.survival.food + nutrition).min(crate::player::MAX_FOOD);
+            session.survival.saturation = (session.survival.saturation + saturation)
+                .clamp(0.0, session.survival.food as f32);
+            out.extend(Self::inventory_frames(&session.inventory));
+            let (sync, _) = self.prepare_survival_sync(uuid, session);
+            out.extend(sync);
+            if pending.item_name == "minecraft:chorus_fruit" {
+                chorus_position = Some(session.position);
+            }
+            for effect in food::food_effects(&pending.item_name) {
+                if let Some(effect_id) = effects::effect_id(effect.effect) {
+                    food_effects.push((effect_id, effect.amplifier, effect.duration_ticks));
+                }
+            }
+        }
+        if let Some((dim, position, bottle)) = returned_bottle_drop {
+            self.spawn_returned_container_drop(&dim, position, bottle, &mut out, &mut broadcast);
+            self.broadcast_except(uuid, &broadcast);
+        }
+        if clear_poison {
+            out.extend(self.remove_effect(uuid, effects::effect_id("poison").unwrap_or(18)));
+        }
+        for (effect_id, amplifier, duration) in food_effects {
+            out.extend(self.apply_effect(uuid, effect_id, amplifier, duration));
+        }
+        if let Some((px, py, pz)) = chorus_position {
+            // 紫颂果随机短距传送（wiki Food#Effects）：有界候选，优先落在固体支撑的安全空格。
+            let (tx, ty, tz) = (px.floor() as i32, py.floor() as i32, pz.floor() as i32);
+            let dim = self.dimension_of(uuid).unwrap_or_else(|| OVERWORLD.to_string());
+            let seed = (tick as i64)
+                ^ ((tx as i64).wrapping_mul(0x9E37_79B9))
+                ^ ((tz as i64).wrapping_mul(0xBF58_476D));
+            for offset in 0..16 {
+                let dx = ((seed.wrapping_mul(offset + 1).rotate_left(13)) % 9) as i32 - 4;
+                let dz = ((seed.wrapping_mul(offset + 7).rotate_left(19)) % 9) as i32 - 4;
+                let (nx, nz) = (tx + dx, tz + dz);
+                let support = self
+                    .get_block_in(&dim, nx, ty - 1, nz)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(|name| {
+                        name.split('[').next().unwrap_or(name) != "minecraft:air"
+                            && fluid::fluid_at(name).is_none()
+                    });
+                let head = self
+                    .get_block_in(&dim, nx, ty, nz)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(|name| matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"));
+                if support && head {
+                    out.extend(self.teleport_for(uuid, nx as f64 + 0.5, ty as f64, nz as f64 + 0.5));
+                    break;
+                }
+            }
+        }
+        out.push(crate::sound::sound_frame(
+            "minecraft:entity.player.eat",
+            crate::sound::SOURCE_PLAYER,
+            self.players.lock_shard(uuid).get(uuid).map_or((0.0, 0.0, 0.0), |s| s.position),
+            0.5,
+            1.0,
+            tick as i64,
+        ));
         out
     }
 

@@ -377,9 +377,15 @@ use super::tests_common::*;
             r.block_state_name(world.get_block(8, 64, 8).unwrap()),
             Some("minecraft:stone_button[face=floor,facing=north,powered=true]")
         );
-        for tick in 1..=10 {
+        // 26.4.1 `Blocks.STONE_BUTTON`：20 tick（1s）后释放，第 10 tick 仍按下。
+        for tick in 1..=19 {
             world.on_tick_for(&alice, tick);
         }
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 64, 8).unwrap()),
+            Some("minecraft:stone_button[face=floor,facing=north,powered=true]")
+        );
+        world.on_tick_for(&alice, 20);
         assert_eq!(
             r.block_state_name(world.get_block(8, 64, 8).unwrap()),
             Some("minecraft:stone_button[face=floor,facing=north,powered=false]")
@@ -1249,5 +1255,390 @@ use super::tests_common::*;
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn vanilla_button_press_duration_stone_vs_wooden() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(650);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+        let name_at = |x: i32| {
+            r.block_state_name(world.get_block(x, 64, 8).unwrap())
+                .unwrap()
+                .to_string()
+        };
+
+        let buttons = [
+            (8, "minecraft:stone_button[face=floor,facing=north,powered=false]", 20),
+            (10, "minecraft:polished_blackstone_button[face=floor,facing=north,powered=false]", 20),
+            (12, "minecraft:oak_button[face=floor,facing=north,powered=false]", 30),
+            (14, "minecraft:spruce_button[face=floor,facing=north,powered=false]", 30),
+        ];
+        for (index, (x, base, _)) in buttons.iter().enumerate() {
+            world.set_block(*x, 64, 8, state(base));
+            let reply = world.handle_inbound_for(&alice, &use_item_on(0, (*x, 64, 8), 1, index as i32 + 1));
+            assert_eq!(frame_count(&reply, PACKET_BLOCK_CHANGED_ACK), 1);
+            assert!(name_at(*x).ends_with("powered=true]"), "pressed: {}", name_at(*x));
+        }
+        // 26.4.1 ButtonBlock.ticksToStayPressed：石质 20 tick，木质 30 tick。
+        for tick in 1..=19 {
+            world.on_tick_for(&alice, tick);
+        }
+        for &(x, _, release_tick) in &buttons {
+            assert_eq!(release_tick, if x < 11 { 20 } else { 30 });
+            assert!(
+                name_at(x).ends_with("powered=true]"),
+                "tick 19 button at {x} must still be pressed: {}",
+                name_at(x)
+            );
+        }
+        world.on_tick_for(&alice, 20);
+        assert_eq!(name_at(8), "minecraft:stone_button[face=floor,facing=north,powered=false]");
+        assert_eq!(
+            name_at(10),
+            "minecraft:polished_blackstone_button[face=floor,facing=north,powered=false]"
+        );
+        assert!(name_at(12).ends_with("powered=true]"));
+        assert!(name_at(14).ends_with("powered=true]"));
+        for tick in 21..=29 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert!(name_at(12).ends_with("powered=true]"));
+        assert!(name_at(14).ends_with("powered=true]"));
+        world.on_tick_for(&alice, 30);
+        assert_eq!(name_at(12), "minecraft:oak_button[face=floor,facing=north,powered=false]");
+        assert_eq!(
+            name_at(14),
+            "minecraft:spruce_button[face=floor,facing=north,powered=false]"
+        );
+
+        // 相对按下时刻计时：tick=35 按下石按钮 → tick=54 仍按下，tick=55 释放。
+        world.on_tick_for(&alice, 35);
+        world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 10));
+        for tick in 36..=54 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert!(name_at(8).ends_with("powered=true]"));
+        world.on_tick_for(&alice, 55);
+        assert!(name_at(8).ends_with("powered=false]"));
+    }
+
+    #[test]
+    fn repeater_locks_only_from_output_facing_side_diode() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(651);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+        let props_at = |x: i32, y: i32, z: i32| -> HashMap<&'static str, String> {
+            let id = world.get_block(x, y, z).unwrap();
+            let (_, props) = redstone::parse_state_name(r.block_state_name(id).unwrap());
+            props.into_iter().map(|(k, v)| (k, v.to_string())).collect()
+        };
+
+        world.set_block(9, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=false]"));
+        world.set_block(10, 64, 8, state("minecraft:repeater[delay=1,facing=east,locked=false,powered=false]"));
+        // 侧向二极管由 (10,64,6) 红石块稳定供电，输出朝向本中继器（facing=south）→ 锁定。
+        world.set_block(10, 64, 6, state("minecraft:redstone_block"));
+        world.set_block(10, 64, 7, state("minecraft:comparator[facing=south,mode=compare,powered=true]"));
+        world.on_tick_for(&alice, 1);
+        assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("true"));
+
+        // 点亮后输入：锁定态保持 powered=false，且不随延迟到期变化。
+        world.handle_inbound_for(&alice, &use_item_on(0, (9, 64, 8), 1, 1));
+        assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("true"));
+        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
+        for tick in 2..=6 {
+            world.on_tick_for(&alice, tick);
+            assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
+        }
+
+        // 侧向二极管输出背离本中继器（facing=north）→ 不锁定。
+        world.set_block(10, 64, 7, state("minecraft:comparator[facing=north,mode=compare,powered=true]"));
+        world.on_tick_for(&alice, 7);
+        assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("false"));
+        world.on_tick_for(&alice, 8);
+        world.on_tick_for(&alice, 9);
+        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("true"));
+
+        // 输出中的侧向中继器（facing=south）同样可锁定，并冻结当前 powered=true。
+        world.set_block(
+            10,
+            64,
+            7,
+            state("minecraft:repeater[delay=1,facing=south,locked=false,powered=true]"),
+        );
+        world.on_tick_for(&alice, 10);
+        assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("true"));
+        world.handle_inbound_for(&alice, &use_item_on(0, (9, 64, 8), 1, 2));
+        for tick in 11..=14 {
+            world.on_tick_for(&alice, tick);
+            assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("true"));
+        }
+        // 侧向二极管熄灭 → locked 清除，后输入复位生效。
+        world.set_block(
+            10,
+            64,
+            7,
+            state("minecraft:repeater[delay=1,facing=south,locked=false,powered=false]"),
+        );
+        world.on_tick_for(&alice, 15);
+        assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("false"));
+        world.on_tick_for(&alice, 16);
+        world.on_tick_for(&alice, 17);
+        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
+    }
+
+    #[test]
+    fn wall_fence_pane_connections_follow_vanilla_full_cube_predicate() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(652);
+        world.spawn_frames_for(&alice, "Alice");
+        let r = Registry::get();
+        for cx in 2..=3 {
+            let data = ChunkData::from_nbt(&air_chunk_nbt(cx, 0), r).unwrap();
+            world.insert_chunk(OVERWORLD, cx, 0, data);
+        }
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+        let props_at = |x: i32, y: i32, z: i32| -> HashMap<&'static str, String> {
+            let id = world.get_block(x, y, z).unwrap();
+            let (_, props) = redstone::parse_state_name(r.block_state_name(id).unwrap());
+            props.into_iter().map(|(k, v)| (k, v.to_string())).collect()
+        };
+        let empty_wall = "minecraft:cobblestone_wall[east=none,north=none,south=none,up=false,waterlogged=false,west=none]";
+        let wall_up = empty_wall.replace("up=false", "up=true");
+        let empty_fence = "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]";
+        let empty_pane = "minecraft:glass_pane[east=false,north=false,south=false,waterlogged=false,west=false]";
+        let empty_bars = "minecraft:iron_bars[east=false,north=false,south=false,waterlogged=false,west=false]";
+        let empty_wire = "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]";
+        let empty_nether_fence = "minecraft:nether_brick_fence[east=false,north=false,south=false,waterlogged=false,west=false]";
+        let empty_spruce_fence = "minecraft:spruce_fence[east=false,north=false,south=false,waterlogged=false,west=false]";
+        let empty_white_pane = "minecraft:white_stained_glass_pane[east=false,north=false,south=false,waterlogged=false,west=false]";
+        let straight_rail = "minecraft:rail[shape=north_south,waterlogged=false]";
+        let bottom_stairs = "minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]";
+        let bottom_slab = "minecraft:oak_slab[type=bottom,waterlogged=false]";
+
+        // 完整固体判定：花/火把/铁轨/地毯/床/楼梯/台阶/墙/栅栏均非完整方块。
+        for non_full in [
+            "minecraft:poppy",
+            "minecraft:torch",
+            straight_rail,
+            "minecraft:white_carpet",
+            "minecraft:white_bed[facing=north,occupied=false,part=foot]",
+            bottom_stairs,
+            bottom_slab,
+            empty_wall,
+            empty_fence,
+            empty_pane,
+            empty_wire,
+        ] {
+            assert!(!tools::is_full_cube_block(non_full), "non-full: {non_full}");
+        }
+        for full in [
+            "minecraft:stone",
+            "minecraft:glass",
+            "minecraft:oak_planks",
+            "minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]",
+        ] {
+            assert!(tools::is_full_cube_block(full), "full: {full}");
+        }
+
+        // 栅栏：连接完整固体与同类木栅栏，不连花/火把/铁轨/地毯/楼梯/台阶/墙/下界砖栅栏。
+        world.set_block(20, 64, 8, state(empty_fence));
+        for (nb, expected) in [
+            ("minecraft:stone", "true"),
+            ("minecraft:poppy", "false"),
+            ("minecraft:torch", "false"),
+            (straight_rail, "false"),
+            ("minecraft:white_carpet", "false"),
+            (bottom_stairs, "false"),
+            (bottom_slab, "false"),
+            (empty_wall, "false"),
+            (empty_spruce_fence, "true"),
+            (empty_nether_fence, "false"),
+            ("minecraft:oak_fence_gate[facing=north,in_wall=false,open=false,powered=false]", "true"),
+        ] {
+            world.set_block(21, 64, 8, state(nb));
+            assert_eq!(
+                props_at(20, 64, 8).get("east").map(String::as_str),
+                Some(expected),
+                "oak_fence east with {nb}"
+            );
+        }
+        // 下界砖栅栏只与下界砖栅栏相连，不与木栅栏相连。
+        world.set_block(22, 64, 8, state(empty_nether_fence));
+        world.set_block(23, 64, 8, state(empty_nether_fence));
+        assert_eq!(props_at(22, 64, 8).get("east").map(String::as_str), Some("true"));
+        world.set_block(23, 64, 8, state(empty_fence));
+        assert_eq!(props_at(22, 64, 8).get("east").map(String::as_str), Some("false"));
+
+        // 玻璃板/铁栏杆：连接同类玻璃板/染色玻璃板/铁栏杆/完整固体/墙，不连栅栏。
+        world.set_block(30, 64, 8, state(empty_pane));
+        for (nb, expected) in [
+            (empty_bars, "true"),
+            (empty_white_pane, "true"),
+            ("minecraft:stone", "true"),
+            (empty_wall, "true"),
+            (empty_fence, "false"),
+            ("minecraft:poppy", "false"),
+            ("minecraft:torch", "false"),
+        ] {
+            world.set_block(31, 64, 8, state(nb));
+            assert_eq!(
+                props_at(30, 64, 8).get("east").map(String::as_str),
+                Some(expected),
+                "glass_pane east with {nb}"
+            );
+        }
+        world.set_block(32, 64, 8, state(empty_bars));
+        world.set_block(33, 64, 8, state(empty_pane));
+        assert_eq!(props_at(32, 64, 8).get("east").map(String::as_str), Some("true"));
+
+        // 墙：相邻墙 tall，完整固体 low，铁栏杆 tall，栅栏/花/火把/铁轨 none。
+        world.set_block(8, 64, 8, state(empty_wall));
+        for (nb, expected) in [
+            (empty_fence, "none"),
+            ("minecraft:poppy", "none"),
+            ("minecraft:torch", "none"),
+            (straight_rail, "none"),
+            ("minecraft:white_carpet", "none"),
+            (bottom_stairs, "none"),
+            ("minecraft:stone", "low"),
+            (empty_wall, "tall"),
+            (empty_bars, "tall"),
+        ] {
+            world.set_block(9, 64, 8, state(nb));
+            assert_eq!(
+                props_at(8, 64, 8).get("east").map(String::as_str),
+                Some(expected),
+                "wall east with {nb}"
+            );
+        }
+        // 直线墙（东西 tall、南北 none）默认无中心柱；改为东西 low 后上方覆盖物使 up=true。
+        world.set_block(7, 64, 8, state(empty_wall));
+        world.set_block(9, 64, 8, state(empty_wall));
+        assert_eq!(props_at(8, 64, 8).get("east").map(String::as_str), Some("tall"));
+        assert_eq!(props_at(8, 64, 8).get("west").map(String::as_str), Some("tall"));
+        assert_eq!(props_at(8, 64, 8).get("up").map(String::as_str), Some("false"));
+        world.set_block(7, 64, 8, state("minecraft:stone"));
+        world.set_block(9, 64, 8, state("minecraft:stone"));
+        assert_eq!(props_at(8, 64, 8).get("east").map(String::as_str), Some("low"));
+        assert_eq!(props_at(8, 64, 8).get("west").map(String::as_str), Some("low"));
+        assert_eq!(props_at(8, 64, 8).get("up").map(String::as_str), Some("false"));
+        for above in [
+            "minecraft:stone_pressure_plate[powered=false]",
+            "minecraft:torch",
+            empty_wire,
+            "minecraft:white_wall_banner[facing=north]",
+            "minecraft:oak_sign[rotation=0,waterlogged=false]",
+            wall_up.as_str(),
+        ] {
+            world.set_block(8, 65, 8, state(above));
+            assert_eq!(
+                props_at(8, 64, 8).get("up").map(String::as_str),
+                Some("true"),
+                "wall up with above {above}"
+            );
+            world.set_block(8, 65, 8, u32::from(AIR_STATE_ID));
+            assert_eq!(props_at(8, 64, 8).get("up").map(String::as_str), Some("false"));
+        }
+
+        // 红石粉连接仍由 wire_state_from_getter 独占，recomputed_connection_state 不得覆盖。
+        let wire = state(empty_wire);
+        world.set_block(40, 64, 8, wire);
+        world.set_block(41, 64, 8, state("minecraft:stone"));
+        for tick in 1..=6 {
+            world.on_tick_for(&alice, tick);
+        }
+        assert_eq!(
+            r.block_state_name(world.get_block(40, 64, 8).unwrap()),
+            Some(empty_wire)
+        );
+        world.set_block(41, 65, 8, wire);
+        world.set_block(40, 64, 8, state("minecraft:stone"));
+        world.set_block(40, 64, 8, wire);
+        world.on_tick_for(&alice, 7);
+        let wire_name = r.block_state_name(world.get_block(40, 64, 8).unwrap()).unwrap();
+        assert!(wire_name.contains("east=up"), "wire climbs onto upper wire: {wire_name}");
+    }
+
+    #[test]
+    fn door_placement_support_facing_hinge_and_companion_break() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known block state");
+        let air = u32::from(AIR_STATE_ID);
+        let getter = |x: i32, y: i32, z: i32| -> Option<String> {
+            world
+                .get_block_in(OVERWORLD, x, y, z)
+                .and_then(|id| r.block_state_name(id))
+                .map(str::to_string)
+        };
+        let door = state("minecraft:oak_door[facing=north,half=lower,hinge=right,open=false,powered=false]");
+
+        // 下方空气：拒绝放置（26.4.1 DoorBlock.canSurvive）。
+        assert_eq!(tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.2, 8.5, getter), None);
+        world.set_block(8, 63, 8, state("minecraft:stone"));
+        // yaw=180 → 玩家朝向 north，门朝向 south；无相邻固体/门时按瞄准点平分决定铰链。
+        let (lower, upper) = tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.2, 8.5, getter)
+            .expect("supported door places both halves");
+        let lower_name = r.block_state_name(lower).unwrap();
+        let upper_name = r.block_state_name(upper).unwrap();
+        assert_eq!(
+            lower_name,
+            "minecraft:oak_door[facing=south,half=lower,hinge=left,open=false,powered=false]"
+        );
+        assert_eq!(
+            upper_name,
+            "minecraft:oak_door[facing=south,half=upper,hinge=left,open=false,powered=false]"
+        );
+        // 瞄准点偏另一侧 → 铰链 right。
+        let (lower_right, upper_right) =
+            tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.8, 8.5, getter).unwrap();
+        let (_, lower_props) = redstone::parse_state_name(r.block_state_name(lower_right).unwrap());
+        let (_, upper_props) = redstone::parse_state_name(r.block_state_name(upper_right).unwrap());
+        assert_eq!(lower_props.get("hinge"), Some(&"right"));
+        assert_eq!(upper_props.get("hinge"), Some(&"right"));
+
+        // 相邻完整固体面数较多一侧为铰链：玩家朝 north 时 cw=east → 东侧固体得 right。
+        world.set_block(9, 64, 8, state("minecraft:stone"));
+        let (solid_lower, _) = tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.2, 8.5, getter).unwrap();
+        let (_, props) = redstone::parse_state_name(r.block_state_name(solid_lower).unwrap());
+        assert_eq!(props.get("hinge"), Some(&"right"));
+        world.set_block(9, 64, 8, air);
+        world.set_block(7, 64, 8, state("minecraft:stone"));
+        let (solid_lower, _) = tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.8, 8.5, getter).unwrap();
+        let (_, props) = redstone::parse_state_name(r.block_state_name(solid_lower).unwrap());
+        assert_eq!(props.get("hinge"), Some(&"left"));
+        world.set_block(7, 64, 8, air);
+
+        // 双门：相邻同类门把手相接、铰链相对。
+        world.set_block(8, 63, 8, state("minecraft:stone"));
+        world.set_block(9, 63, 8, state("minecraft:stone"));
+        let (first_lower, first_upper) =
+            tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.2, 8.5, getter).unwrap();
+        world.set_block(8, 64, 8, first_lower);
+        world.set_block(8, 65, 8, first_upper);
+        let (second_lower, second_upper) =
+            tools::door_place_states(r, door, 180.0, (9, 64, 8), 9.5, 8.5, getter).unwrap();
+        let (_, first_props) = redstone::parse_state_name(r.block_state_name(first_lower).unwrap());
+        let (_, second_props) = redstone::parse_state_name(r.block_state_name(second_lower).unwrap());
+        assert_eq!(first_props.get("hinge"), Some(&"left"));
+        assert_eq!(second_props.get("hinge"), Some(&"right"));
+        world.set_block(9, 64, 8, second_lower);
+        world.set_block(9, 65, 8, second_upper);
+
+        // 破坏上半格连带移除下半格；破坏下半格连带移除上半格。
+        world.set_block(8, 65, 8, air);
+        assert_eq!(world.get_block(8, 64, 8), Some(air));
+        assert_eq!(world.get_block(9, 64, 8), Some(second_lower));
+        world.set_block(9, 64, 8, air);
+        assert_eq!(world.get_block(9, 65, 8), Some(air));
     }
 

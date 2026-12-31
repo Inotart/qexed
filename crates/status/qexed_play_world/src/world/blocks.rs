@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// 26.4.1 `ButtonBlock.ticksToStayPressed`（`Blocks` 静态注册常量）：
+/// 石按钮与抛光黑石按钮使用 `BlockSetType.STONE` 的 20 tick（1 秒）；
+/// 其余木质/竹质/绯红/诡异按钮均为 30 tick（1.5 秒）。
+pub(super) fn button_press_ticks(base: &str) -> u64 {
+    match base {
+        "minecraft:stone_button" | "minecraft:polished_blackstone_button" => 20,
+        _ if base.ends_with("_button") => 30,
+        _ => 20,
+    }
+}
+
 impl PlayWorld {
     /// 安装宿主玩法钩子（供后续 `ExternalEvent::CraftingRecipe/CraftItem/FurnaceTick` 桥接）。
     pub fn install_gameplay_hooks(&self, hooks: GameplayHooks) {
@@ -609,10 +620,13 @@ impl PlayWorld {
         } else if base.ends_with("_button") {
             let pressed = redstone::set_bool_prop(self.registry, name, "powered", true);
             if pressed.is_some() {
+                // 26.4.1 `Blocks` / `ButtonBlock`：石质与抛光黑石按钮 20 tick（1s），
+                // 木质/竹/下界木按钮 30 tick（1.5s）后自动复位。
+                let release_ticks = button_press_ticks(base);
                 self.button_releases
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push((tick + 10, dimension.to_string(), x, y, z));
+                    .push((tick + release_ticks, dimension.to_string(), x, y, z));
             }
             pressed
         } else if redstone::is_repeater(base) {

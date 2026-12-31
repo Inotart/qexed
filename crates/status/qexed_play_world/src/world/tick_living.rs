@@ -30,6 +30,9 @@ static PRIMED_TNT_ENTITIES: Mutex<BTreeMap<(usize, i32), PrimedTntEntity>> =
     Mutex::new(BTreeMap::new());
 static PRIMED_TNT_NEXT_ID: AtomicI32 = AtomicI32::new(0x7800_0000);
 
+/// 流体汇合生源/下界熔岩规则最近推进的世界 tick（每 tick 至多一次）。
+static LAST_FLUID_CONVERSION_TICK: AtomicU64 = AtomicU64::new(0);
+
 /// 原版会禁用盾牌的近战生物（斧类/重击：vindicator、piglin brute、warden、zombie 系）。
 pub fn mob_attack_disables_shield(entity_type: i32) -> bool {
     matches!(
@@ -340,14 +343,255 @@ impl PlayWorld {
         frames
     }
 
-    /// 推进物理掉落物实体：重力下落与冷却后玩家拾取。
-    pub fn tick_dropped_items_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
-        if self.last_drop_tick.swap(tick, Ordering::Relaxed) == tick {
+    /// 流体汇合生源与下界熔岩水平扩散（Wiki `Fluid#Self-generation` / `Fluid#Spread`）：
+    /// 每 tick 有界扫描至多 512 个排队流体位置，避免 O(N²) 或随玩家数增长。
+    pub(super) fn tick_fluid_source_conversion_for(
+        &self,
+        actor: &Uuid,
+        tick: u64,
+    ) -> ReplyFrames {
+        if !tick.is_multiple_of(fluid::FluidKind::Water.tick_interval())
+            || LAST_FLUID_CONVERSION_TICK.swap(tick, Ordering::Relaxed) == tick
+        {
             return Vec::new();
         }
-        let snapshots = self.dropped_items.snapshot();
-        if snapshots.is_empty() {
+        let batch: Vec<(String, i32, i32, i32)> = {
+            let queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
+            queue.iter().take(512).cloned().collect()
+        };
+        if batch.is_empty() {
             return Vec::new();
+        }
+        let mut frames = ReplyFrames::new();
+        let mut out: std::collections::HashMap<String, ReplyFrames> = std::collections::HashMap::new();
+        let name_at = |world: &Self, dim: &str, x: i32, y: i32, z: i32| -> String {
+            world
+                .get_block_in(dim, x, y, z)
+                .and_then(|id| world.registry.block_state_name(id))
+                .unwrap_or("minecraft:air")
+                .to_string()
+        };
+        for (dim, x, y, z) in batch {
+            let current = name_at(self, &dim, x, y, z);
+            let Some((kind, level)) = fluid::fluid_at(&current) else {
+                continue;
+            };
+            // 两股及以上同高度/上方水流汇入且下方不可替换 → 生成 water[level=0]。
+            if kind == fluid::FluidKind::Water
+                && fluid::is_replaceable(&current, kind)
+                && !fluid::is_replaceable(&name_at(self, &dim, x, y - 1, z), kind)
+            {
+                let offsets = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+                let same: Vec<String> = offsets
+                    .iter()
+                    .map(|(dx, dz)| name_at(self, &dim, x + dx, y, z + dz))
+                    .collect();
+                let above: Vec<String> = offsets
+                    .iter()
+                    .map(|(dx, dz)| name_at(self, &dim, x + dx, y + 1, z + dz))
+                    .collect();
+                if fluid::should_form_source_from_neighbors(
+                    kind,
+                    &same.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &above.iter().map(String::as_str).collect::<Vec<_>>(),
+                ) && let Some(source) = fluid::fluid_state_id(self.registry, kind, 0)
+                    && source != self.get_block_in(&dim, x, y, z).unwrap_or(0)
+                    && self.set_block_in(&dim, x, y, z, source).is_some()
+                {
+                    let frame = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), source));
+                    out.entry(dim.clone()).or_default().push(frame);
+                    self.enqueue_fluid(&dim, x, y, z);
+                }
+            }
+            // 下界熔岩：30 tick 节奏、水平 7 格（level=1..7）。
+            if kind == fluid::FluidKind::Lava
+                && fluid::FluidKind::is_nether(&dim)
+                && level == 0
+                && tick.is_multiple_of(fluid::FluidKind::Lava.tick_interval_for_dimension(&dim))
+            {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    for next_level in 1..=fluid::FluidKind::Lava
+                        .max_horizontal_level_for_dimension(&dim)
+                    {
+                        let (tx, ty, tz) = (
+                            x + dx * next_level as i32,
+                            y,
+                            z + dz * next_level as i32,
+                        );
+                        let target = name_at(self, &dim, tx, ty, tz);
+                        if !fluid::is_replaceable(&target, fluid::FluidKind::Lava) {
+                            break;
+                        }
+                        let Some(state) =
+                            fluid::fluid_state_id(self.registry, fluid::FluidKind::Lava, next_level)
+                        else {
+                            break;
+                        };
+                        if self.set_block_in(&dim, tx, ty, tz, state).is_some() {
+                            out.entry(dim.clone()).or_default().push((
+                                PACKET_BLOCK_UPDATE,
+                                block_update_payload((tx, ty, tz), state),
+                            ));
+                            self.enqueue_fluid(&dim, tx, ty, tz);
+                        }
+                    }
+                }
+            }
+        }
+        for (dimension, dim_frames) in out {
+            self.deliver_frames_in_dimension(actor, &dimension, &dim_frames, &mut frames);
+        }
+        frames
+    }
+
+    /// 有界合并同类可堆叠掉落物：按 0.5×0.25×0.5 空间单元建索引，仅检查 27 个相邻桶，
+    /// 避免 O(N²) 全表遍历；原版每 40 tick 尝试一次，大堆叠吸收小堆叠且不超 64。
+    fn merge_dropped_items(
+        survivors: &mut Vec<(drops::DroppedItem, drops::DropMeta)>,
+        frames: &mut ReplyFrames,
+        broadcast: &mut ReplyFrames,
+    ) {
+        let mut cells: std::collections::HashMap<(String, i32, i32, i32), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (index, (drop, _)) in survivors.iter().enumerate() {
+            cells.entry(drops::DroppedItem::merge_cell(drop)).or_default().push(index);
+        }
+        let mut dead = vec![false; survivors.len()];
+        for i in 0..survivors.len() {
+            if dead[i] {
+                continue;
+            }
+            let (cell_dim, cx, cy, cz) = drops::DroppedItem::merge_cell(&survivors[i].0);
+            let mut merged_into: Option<usize> = None;
+            'neighbors: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let Some(bucket) = cells.get(&(cell_dim.clone(), cx + dx, cy + dy, cz + dz))
+                        else {
+                            continue;
+                        };
+                        for &j in bucket {
+                            if j == i || dead[j] {
+                                continue;
+                            }
+                            let (a, _) = &survivors[i];
+                            let (b, _) = &survivors[j];
+                            if a.stack.item != b.stack.item
+                                || a.stack.potion != b.stack.potion
+                                || a.stack.count.saturating_add(b.stack.count)
+                                    > drops::MAX_STACK_COUNT
+                                || !drops::DroppedItem::within_merge_box(a, b)
+                            {
+                                continue;
+                            }
+                            let target = if a.stack.count >= b.stack.count { i } else { j };
+                            let source = if target == i { j } else { i };
+                            let target_count = survivors[target].0.stack.count;
+                            let source_count = survivors[source].0.stack.count;
+                            survivors[target].0.stack.count = target_count + source_count;
+                            survivors[target].0.age_ticks =
+                                survivors[target].0.age_ticks.min(survivors[source].0.age_ticks);
+                            dead[source] = true;
+                            let rem = vec![(
+                                PACKET_REMOVE_ENTITIES,
+                                remove_entities_payload(&[survivors[source].0.entity_id]),
+                            )];
+                            frames.extend(rem.iter().cloned());
+                            broadcast.extend(rem);
+                            let data = (
+                                PACKET_SET_ENTITY_DATA,
+                                crate::codec::entity_item_payload(
+                                    survivors[target].0.entity_id,
+                                    &survivors[target].0.stack,
+                                ),
+                            );
+                            frames.push(data.clone());
+                            broadcast.push(data);
+                            merged_into = Some(target);
+                            break 'neighbors;
+                        }
+                    }
+                }
+            }
+            if merged_into == Some(i) && !dead[i] {
+                // 合并后重新评估当前目标是否还能吸收相邻堆叠（有界，最多 MAX_STACK_COUNT 轮）。
+                let mut guard = 0;
+                while guard < drops::MAX_STACK_COUNT {
+                    guard += 1;
+                    let target = i;
+                    let (cell_dim, cx, cy, cz) = drops::DroppedItem::merge_cell(&survivors[target].0);
+                    let mut next_source = None;
+                    'scan: for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                let Some(bucket) =
+                                    cells.get(&(cell_dim.clone(), cx + dx, cy + dy, cz + dz))
+                                else {
+                                    continue;
+                                };
+                                for &j in bucket {
+                                    if j == target || dead[j] {
+                                        continue;
+                                    }
+                                    let (a, _) = &survivors[target];
+                                    let (b, _) = &survivors[j];
+                                    if a.stack.item == b.stack.item
+                                        && a.stack.potion == b.stack.potion
+                                        && a.stack.count + b.stack.count <= drops::MAX_STACK_COUNT
+                                        && drops::DroppedItem::within_merge_box(a, b)
+                                    {
+                                        next_source = Some(j);
+                                        break 'scan;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let Some(source) = next_source else {
+                        break;
+                    };
+                    let target_count = survivors[target].0.stack.count;
+                    let source_count = survivors[source].0.stack.count;
+                    survivors[target].0.stack.count = target_count + source_count;
+                    survivors[target].0.age_ticks =
+                        survivors[target].0.age_ticks.min(survivors[source].0.age_ticks);
+                    dead[source] = true;
+                    let rem = vec![(
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[survivors[source].0.entity_id]),
+                    )];
+                    frames.extend(rem.iter().cloned());
+                    broadcast.extend(rem);
+                    let data = (
+                        PACKET_SET_ENTITY_DATA,
+                        crate::codec::entity_item_payload(
+                            survivors[target].0.entity_id,
+                            &survivors[target].0.stack,
+                        ),
+                    );
+                    frames.push(data.clone());
+                    broadcast.push(data);
+                }
+            }
+        }
+        let mut index = 0;
+        survivors.retain(|_| {
+            let keep = !dead[index];
+            index += 1;
+            keep
+        });
+    }
+
+    /// 推进物理掉落物实体：重力下落、原版拾取冷却（自然 10 / 抛出 40 tick）、
+    /// 6000 tick 后广播 `remove_entities` 消失、每 40 tick 有界合并同类可堆叠物品。
+    pub fn tick_dropped_items_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        let mut frames = self.tick_fluid_source_conversion_for(actor, tick);
+        if self.last_drop_tick.swap(tick, Ordering::Relaxed) == tick {
+            return frames;
+        }
+        let entries = self.dropped_items.snapshot_with_meta();
+        if entries.is_empty() {
+            return frames;
         }
         // 按整数格建立玩家位置索引，避免每个掉落物都遍历全部玩家分片（O(掉落物 × 玩家)）。
         let mut player_cells: std::collections::HashMap<(String, i32, i32), Vec<(Uuid, f64, f64, f64)>> =
@@ -365,10 +609,22 @@ impl PlayWorld {
                     .push((*id, session.position.0, session.position.1, session.position.2));
             }
         });
-        let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
-        for mut drop in snapshots {
+        let mut survivors: Vec<(drops::DroppedItem, drops::DropMeta)> = Vec::with_capacity(entries.len());
+        for (mut drop, meta) in entries {
             drop.age_ticks = drop.age_ticks.saturating_add(1);
+            // 原版 6000 tick 后消失，或掉出世界最低点 -64 立即消失。
+            if drop.age_ticks >= drops::DESPAWN_TICKS
+                || drop.y < crate::codec::MIN_Y as f64 - 64.0
+            {
+                let rem = vec![(
+                    PACKET_REMOVE_ENTITIES,
+                    remove_entities_payload(&[drop.entity_id]),
+                )];
+                frames.extend(rem.iter().cloned());
+                broadcast.extend(rem);
+                continue;
+            }
             // 水平抛射：按初速度推进，受空气阻力衰减，撞到固体则停止。
             let solid_at = |world: &Self, x: f64, y: i32, z: f64| -> bool {
                 world
@@ -435,7 +691,7 @@ impl PlayWorld {
                 frames.push(tp.clone());
                 broadcast.push(tp);
             }
-            let picker = if drop.age_ticks >= drops::PICKUP_DELAY_TICKS {
+            let picker = if drop.age_ticks >= meta.pickup_delay_ticks {
                 let bx = drop.x.floor() as i32;
                 let bz = drop.z.floor() as i32;
                 let radius_sq = drops::PICKUP_RADIUS * drops::PICKUP_RADIUS;
@@ -465,7 +721,6 @@ impl PlayWorld {
                 None
             };
             if let Some(picker_uuid) = picker {
-                self.dropped_items.remove(&drop.dimension, drop.entity_id);
                 let inv = {
                     let mut players = self.players.lock_shard(&picker_uuid);
                     players.get_mut(&picker_uuid).map(|session| {
@@ -483,9 +738,13 @@ impl PlayWorld {
                 frames.extend(rem.iter().cloned());
                 broadcast.extend(rem);
             } else {
-                self.dropped_items.insert(drop);
+                survivors.push((drop, meta));
             }
         }
+        if tick.is_multiple_of(drops::MERGE_INTERVAL_TICKS) && survivors.len() > 1 {
+            Self::merge_dropped_items(&mut survivors, &mut frames, &mut broadcast);
+        }
+        self.dropped_items.replace_all(survivors);
         self.broadcast_near_actor(actor, &broadcast);
         frames
     }
