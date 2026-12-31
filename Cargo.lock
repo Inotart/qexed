@@ -1069,6 +1069,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_block"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
 name = "qexed_bukkit_bridge"
 version = "0.0.1"
 dependencies = [

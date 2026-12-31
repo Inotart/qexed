@@ -1,0 +1,340 @@
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::Path;
+
+use flate2::read::GzDecoder;
+use qexed_block::behavior::redstone::{ButtonState, redstone_signal_for_state};
+use qexed_block::generated::states::verify_all_typed_states;
+use qexed_block::{
+    AIR, BIOME_COUNT, BLOCK_COUNT, BlockEntityKind, BlockKind, BlockMeta, BlockState, BreakInfo,
+    CollisionKind, Facing, ITEM_COUNT, Prop, STATE_COUNT, STATE_NAMES, ToolKind, ToolTier, Value,
+    WireSide, break_info, drop_for_state, meta,
+};
+
+fn workspace_root() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent().unwrap()
+        .parent().unwrap()
+        .parent().unwrap()
+        .to_path_buf()
+}
+
+fn registry_text() -> String {
+    let path = workspace_root().join("crates/status/qexed_play_world/data/779/registry_779.gz");
+    let mut s = String::new();
+    GzDecoder::new(std::fs::File::open(path).expect("registry_779.gz"))
+        .read_to_string(&mut s)
+        .expect("read registry_779.gz");
+    s
+}
+
+fn registry_sections() -> (Vec<(u32, String)>, HashMap<String, u32>) {
+    let text = registry_text();
+    let mut section = "";
+    let mut states = Vec::new();
+    let mut items = HashMap::new();
+    for line in text.lines() {
+        if let Some(s) = line.strip_prefix('#') {
+            section = s;
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        match section {
+            "block_states" => states.push((cols[0].parse().unwrap(), cols[1].to_string())),
+            "items" => {
+                items.insert(cols[1].to_string(), cols[0].parse().unwrap());
+            }
+            _ => {}
+        }
+    }
+    (states, items)
+}
+
+fn parse_state_name(name: &str) -> (&str, HashMap<&str, &str>) {
+    if let Some((base, rest)) = name.split_once('[') {
+        let props = rest
+            .trim_end_matches(']')
+            .split(',')
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap();
+                (k, v)
+            })
+            .collect();
+        (base, props)
+    } else {
+        (name, HashMap::new())
+    }
+}
+
+fn state_by_name(states: &[(u32, String)]) -> HashMap<&str, u32> {
+    states.iter().map(|(id, n)| (n.as_str(), *id)).collect()
+}
+
+#[test]
+fn registry_779_full_state_roundtrip_identity() {
+    let (states, _) = registry_sections();
+    assert_eq!(states.len(), STATE_COUNT);
+    assert_eq!(BLOCK_COUNT, 1311);
+    assert_eq!(ITEM_COUNT, 1686);
+    assert_eq!(BIOME_COUNT, 68);
+    assert_eq!(AIR, BlockKind::Air);
+    assert_eq!(BlockState::AIR.to_id(), 0);
+    let mut seen_blocks = HashSet::new();
+    for (id, name) in &states {
+        let s = BlockState::from_id(*id);
+        assert_eq!(s.to_id(), *id, "raw roundtrip for {name}");
+        assert_eq!(STATE_NAMES[*id as usize], *name, "state name for {id}");
+        let kind = BlockKind::from_state_id(*id);
+        assert_eq!(kind.as_str(), parse_state_name(name).0.strip_prefix("minecraft:").unwrap());
+        let first = kind.first_state_id();
+        assert!(first <= *id && *id < first + kind.state_count() as u32);
+        seen_blocks.insert(kind);
+    }
+    assert_eq!(seen_blocks.len(), BLOCK_COUNT);
+}
+
+#[test]
+fn typed_state_structs_roundtrip_all_registry_states() {
+    let (states, _) = registry_sections();
+    let stateless_bases: HashSet<&str> = states
+        .iter()
+        .filter(|(_, n)| !n.contains('['))
+        .map(|(_, n)| n.split('[').next().unwrap())
+        .collect();
+    let stateful_count = states
+        .iter()
+        .filter(|(_, n)| !stateless_bases.contains(n.split('[').next().unwrap()))
+        .count();
+    let checked = verify_all_typed_states().expect("every typed state struct roundtrips");
+    assert_eq!(checked as usize, stateful_count);
+    assert!(checked > 37_000);
+}
+
+#[test]
+fn with_prop_matches_official_state_name_change() {
+    let (states, _) = registry_sections();
+    let by_name = state_by_name(&states);
+    let test_props = [
+        (Prop::Facing, "facing"),
+        (Prop::Waterlogged, "waterlogged"),
+        (Prop::Power, "power"),
+        (Prop::North, "north"),
+        (Prop::East, "east"),
+        (Prop::South, "south"),
+        (Prop::West, "west"),
+        (Prop::Lit, "lit"),
+        (Prop::Powered, "powered"),
+        (Prop::Open, "open"),
+        (Prop::Half, "half"),
+        (Prop::Hinge, "hinge"),
+        (Prop::Delay, "delay"),
+        (Prop::Shape, "shape"),
+        (Prop::Type, "type"),
+    ];
+    let mut checked = 0usize;
+    for (id, name) in &states {
+        let (base, props) = parse_state_name(name);
+        for (prop, key) in test_props {
+            let Some(cur) = props.get(key) else { continue };
+            let new_vals = match key {
+                "facing" => ["north", "east", "south", "west", "up", "down"].as_slice(),
+                "waterlogged" | "lit" | "powered" | "open" => ["false", "true"].as_slice(),
+                "power" => ["0", "1", "7", "15"].as_slice(),
+                "north" | "east" | "south" | "west" => {
+                    if base.contains("redstone_wire") {
+                        ["none", "side", "up"].as_slice()
+                    } else if cur.contains("low") || cur.contains("tall") {
+                        ["none", "low", "tall", "side", "up"].as_slice()
+                    } else {
+                        ["none", "side", "up"].as_slice()
+                    }
+                }
+                "half" => ["bottom", "top", "lower", "upper"].as_slice(),
+                "hinge" => ["left", "right"].as_slice(),
+                "delay" => ["1", "2", "3", "4"].as_slice(),
+                "shape" => ["straight", "inner_left", "inner_right"].as_slice(),
+                "type" => ["bottom", "top", "double"].as_slice(),
+                _ => unreachable!(),
+            };
+            for new_val in new_vals {
+                if *new_val == *cur {
+                    continue;
+                }
+                let mut expected_props: Vec<(&str, &str)> = props
+                    .iter()
+                    .filter(|(k, _)| **k != key)
+                    .map(|(k, v)| (*k, *v))
+                    .collect();
+                expected_props.push((key, new_val));
+                expected_props.sort_unstable();
+                let expected = format!("{base}[{}]",
+                    expected_props.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(","));
+                let Some(&expected_id) = by_name.get(expected.as_str()) else { continue };
+                let value = match *new_val {
+                    "false" => Value::False,
+                    "true" => Value::True,
+                    "north" => Value::North,
+                    "east" => Value::East,
+                    "south" => Value::South,
+                    "west" => Value::West,
+                    "up" => Value::Up,
+                    "down" => Value::Down,
+                    "none" => Value::None,
+                    "side" => Value::Side,
+                    "low" => Value::Low,
+                    "tall" => Value::Tall,
+                    "bottom" => Value::Bottom,
+                    "top" => Value::Top,
+                    "lower" => Value::Lower,
+                    "upper" => Value::Upper,
+                    "left" => Value::Left,
+                    "right" => Value::Right,
+                    "straight" => Value::Straight,
+                    "inner_left" => Value::InnerLeft,
+                    "inner_right" => Value::InnerRight,
+                    "double" => Value::Double,
+                    other => qexed_block::generated::int_to_value(other.parse::<u8>().expect("numeric value")),
+                };
+                let got = BlockState(*id).with(prop, value).to_id();
+                assert_eq!(got, expected_id, "state {name} with {key}={new_val} -> {}", STATE_NAMES[got as usize]);
+                assert_eq!(BlockState(got).get(prop), Some(value));
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100_000, "expected broad property coverage, got {checked}");
+}
+
+#[test]
+fn hot_path_setters_and_typed_states_match_official() {
+    let (states, _) = registry_sections();
+    let by_name = state_by_name(&states);
+    let wire = by_name["minecraft:redstone_wire[east=none,north=side,power=3,south=up,west=none]"];
+    let s = BlockState(wire)
+        .with_north(qexed_block::WallConnection::Up)
+        .with_power(15);
+    assert_eq!(STATE_NAMES[s.to_id() as usize],
+        "minecraft:redstone_wire[east=none,north=up,power=15,south=up,west=none]");
+    let typed = qexed_block::RedstoneWireState::from_id(wire)
+        .with_north(WireSide::Up)
+        .with_power(15);
+    assert_eq!(typed.to_id(), s.to_id());
+    assert_eq!(redstone_signal_for_state(s, Some(Facing::North)), Some(15));
+    assert_eq!(redstone_signal_for_state(s, Some(Facing::Up)), Some(0));
+
+    let door = by_name["minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]"];
+    let door_open = BlockState(door).with_open(true).with_hinge(qexed_block::Hinge::Right);
+    assert_eq!(STATE_NAMES[door_open.to_id() as usize],
+        "minecraft:oak_door[facing=north,half=lower,hinge=right,open=true,powered=false]");
+    let door_typed = qexed_block::generated::DoorState::from_id(door)
+        .with_open(true)
+        .with_hinge(qexed_block::Hinge::Right);
+    assert_eq!(door_typed.to_id(), door_open.to_id());
+
+    let button = by_name["minecraft:stone_button[face=floor,facing=north,powered=false]"];
+    let button_on = ButtonState::from_id(button).with_powered(true);
+    assert_eq!(STATE_NAMES[button_on.to_id() as usize],
+        "minecraft:stone_button[face=floor,facing=north,powered=true]");
+    assert_eq!(redstone_signal_for_state(BlockState(button_on.to_id()), None), Some(15));
+
+    let repeater = by_name["minecraft:repeater[delay=1,facing=north,locked=false,powered=true]"];
+    let delayed = qexed_block::generated::RepeaterState::from_id(repeater)
+        .with_delay(qexed_block::Delay::D4);
+    assert_eq!(STATE_NAMES[delayed.to_id() as usize],
+        "minecraft:repeater[delay=4,facing=north,locked=false,powered=true]");
+    assert_eq!(redstone_signal_for_state(BlockState(delayed.to_id()), Some(Facing::North)), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(delayed.to_id()), Some(Facing::South)), Some(0));
+
+    let comparator = by_name["minecraft:comparator[facing=north,mode=compare,powered=true]"];
+    let sub = qexed_block::generated::ComparatorState::from_id(comparator)
+        .with_mode(qexed_block::generated::ComparatorMode::Subtract);
+    assert_eq!(STATE_NAMES[sub.to_id() as usize],
+        "minecraft:comparator[facing=north,mode=subtract,powered=true]");
+
+    let wall = by_name["minecraft:cobblestone_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]"];
+    let wall_wl = BlockState(wall).with_waterlogged(true);
+    assert_eq!(STATE_NAMES[wall_wl.to_id() as usize],
+        "minecraft:cobblestone_wall[east=none,north=none,south=none,up=true,waterlogged=true,west=none]");
+}
+
+#[test]
+fn meta_and_break_info_match_official_samples() {
+    let (states, items) = registry_sections();
+    let by_name = state_by_name(&states);
+    let item = |name: &str| items[name];
+
+    let stone = by_name["minecraft:stone"];
+    let m: BlockMeta = meta(stone);
+    let b: BreakInfo = break_info(stone);
+    assert_eq!((m.hardness, m.blast_resistance), (1.5, 6.0));
+    assert_eq!(m.tool, ToolKind::Pickaxe);
+    assert_eq!(m.min_tier, ToolTier::Wooden);
+    assert_eq!(m.collision, CollisionKind::FullCube);
+    assert!(m.solid && m.redstone_conductor && !m.replaceable && !m.waterloggable);
+    assert_eq!(m.block_entity, None);
+    assert_eq!(m.light_emission, 0);
+    assert!(b.requires_correct_tool);
+    assert_eq!(b.drop.item, Some(item("minecraft:cobblestone")));
+    assert_eq!(b.drop.silk_touch_item, Some(item("minecraft:stone")));
+    assert_eq!(drop_for_state(stone), m.drop);
+    assert_eq!(b.dig_ticks(4.0), 11);
+
+    let door_lo = by_name["minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]"];
+    let door_hi = by_name["minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]"];
+    let md = meta(door_lo);
+    assert_eq!((md.hardness, md.blast_resistance), (3.0, 3.0));
+    assert_eq!(md.tool, ToolKind::Axe);
+    assert_eq!(md.collision, CollisionKind::Door);
+    assert_eq!(md.block_entity, None);
+    assert_eq!(break_info(door_lo).drop.item, Some(item("minecraft:oak_door")));
+    assert_eq!(break_info(door_hi).drop.item, None);
+    assert_eq!(meta(by_name["minecraft:oak_door[facing=north,half=lower,hinge=left,open=true,powered=false]"]).collision,
+        CollisionKind::Empty);
+
+    let wire = by_name["minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]"];
+    let mw = meta(wire);
+    assert_eq!((mw.hardness, mw.blast_resistance), (0.0, 0.0));
+    assert_eq!(mw.tool, ToolKind::None);
+    assert_eq!(mw.collision, CollisionKind::Empty);
+    assert!(!mw.solid && !mw.redstone_conductor);
+    assert_eq!(break_info(wire).drop.item, Some(item("minecraft:redstone")));
+
+    let furnace_off = by_name["minecraft:furnace[facing=north,lit=false]"];
+    let furnace_on = by_name["minecraft:furnace[facing=north,lit=true]"];
+    let mf = meta(furnace_on);
+    assert_eq!((mf.hardness, mf.blast_resistance), (3.5, 3.5));
+    assert_eq!(mf.tool, ToolKind::Pickaxe);
+    assert_eq!(mf.block_entity, Some(BlockEntityKind::Furnace));
+    assert_eq!(mf.light_emission, 13);
+    assert_eq!(meta(furnace_off).light_emission, 0);
+    assert_eq!(break_info(furnace_on).drop.item, Some(item("minecraft:furnace")));
+
+    let cake = by_name["minecraft:cake[bites=0]"];
+    let mc = meta(cake);
+    assert_eq!((mc.hardness, mc.blast_resistance), (0.5, 0.5));
+    assert_eq!(mc.collision, CollisionKind::Cake);
+    assert!(mc.solid);
+    assert!(break_info(cake).drop.is_empty());
+
+    let button = by_name["minecraft:stone_button[face=floor,facing=north,powered=false]"];
+    let mb = meta(button);
+    assert_eq!((mb.hardness, mb.blast_resistance), (0.5, 0.5));
+    assert_eq!(mb.collision, CollisionKind::Button);
+    assert!(!mb.solid && !mb.redstone_conductor);
+    assert_eq!(break_info(button).drop.item, Some(item("minecraft:stone_button")));
+
+    let wall = by_name["minecraft:cobblestone_wall[east=none,north=none,south=none,up=true,waterlogged=false,west=none]"];
+    let mwall = meta(wall);
+    assert_eq!((mwall.hardness, mwall.blast_resistance), (2.0, 6.0));
+    assert_eq!(mwall.tool, ToolKind::Pickaxe);
+    assert!(break_info(wall).requires_correct_tool);
+    assert_eq!(mwall.collision, CollisionKind::Wall);
+    assert!(!mwall.redstone_conductor);
+    assert!(mwall.waterloggable);
+    assert_eq!(break_info(wall).drop.item, Some(item("minecraft:cobblestone_wall")));
+
+    assert!(meta(by_name["minecraft:bedrock"]).hardness.is_infinite());
+    assert_eq!(meta(by_name["minecraft:glowstone"]).light_emission, 15);
+    assert_eq!(meta(by_name["minecraft:chest[facing=north,type=single,waterlogged=true]"]).block_entity,
+        Some(BlockEntityKind::Chest));
+}
