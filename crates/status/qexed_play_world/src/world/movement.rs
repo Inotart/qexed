@@ -183,7 +183,10 @@ impl PlayWorld {
         let bx = position.0.floor() as i32;
         let by = position.1.floor() as i32;
         let bz = position.2.floor() as i32;
-        [(bx, by, bz), (bx, by + 1, bz)].iter().any(|(x, y, z)| {
+        // 极端 f64 坐标经 `as i32` 饱和后 `by + 1` 会溢出，用饱和加法。
+        [(bx, by, bz), (bx, by.saturating_add(1), bz)]
+            .iter()
+            .any(|(x, y, z)| {
             self.get_block_cached(dimension, *x, *y, *z)
                 .and_then(|id| self.registry.block_state_name(id))
                 .and_then(crate::fluid::fluid_at)
@@ -204,9 +207,14 @@ impl PlayWorld {
                     base == "minecraft:ladder" || base == "minecraft:vine"
                 })
         };
+        // 恶意/极端坐标经 `as i32` 饱和为 i32::MAX/MIN 后，直接 `+1` 会在 debug 下溢出 panic；
+        // 用饱和加法保证任意 f64 包输入都安全。
         [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
             .iter()
-            .any(|(dx, dz)| check(bx + dx, by, bz + dz) || check(bx + dx, by + 1, bz + dz))
+            .any(|(dx, dz)| {
+                let (x, z) = (bx.saturating_add(*dx), bz.saturating_add(*dz));
+                check(x, by, z) || check(x, by.saturating_add(1), z)
+            })
     }
 
     /// 脚下方块位置变化时派发 `BlockStep`（对齐 v4 `stepped_plugin_block`）。

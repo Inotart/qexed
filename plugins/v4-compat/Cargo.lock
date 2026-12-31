@@ -2576,7 +2576,7 @@ dependencies = [
 name = "qexed_auth"
 version = "0.0.1"
 dependencies = [
- "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "hmac",
  "md-5",
  "pkcs8",

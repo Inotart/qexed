@@ -1,0 +1,35 @@
+fuzz_handle_inbound: panic at iter 4727, input saved to crashes/fuzz_handle_inbound.7.4727.hex
+fuzz_handle_inbound: panic at iter 6824, input saved to crashes/fuzz_handle_inbound.7.6824.hex
+fuzz_handle_inbound: panic at iter 10904, input saved to crashes/fuzz_handle_inbound.7.10904.hex
+fuzz_handle_inbound: panic at iter 13627, input saved to crashes/fuzz_handle_inbound.7.13627.hex
+fuzz_handle_inbound: panic at iter 16070, input saved to crashes/fuzz_handle_inbound.7.16070.hex
+fuzz_handle_inbound: panic at iter 17635, input saved to crashes/fuzz_handle_inbound.7.17635.hex
+fuzz_handle_inbound: panic at iter 21299, input saved to crashes/fuzz_handle_inbound.7.21299.hex
+fuzz_handle_inbound: panic at iter 22060, input saved to crashes/fuzz_handle_inbound.7.22060.hex
+fuzz_handle_inbound: panic at iter 22872, input saved to crashes/fuzz_handle_inbound.7.22872.hex
+fuzz_handle_inbound: panic at iter 28602, input saved to crashes/fuzz_handle_inbound.7.28602.hex
+fuzz_handle_inbound: panic at iter 30482, input saved to crashes/fuzz_handle_inbound.7.30482.hex
+fuzz_handle_inbound: panic at iter 35034, input saved to crashes/fuzz_handle_inbound.7.35034.hex
+fuzz_handle_inbound: panic at iter 36042, input saved to crashes/fuzz_handle_inbound.7.36042.hex
+fuzz_handle_inbound: panic at iter 39828, input saved to crashes/fuzz_handle_inbound.7.39828.hex
+fuzz_handle_inbound: panic at iter 42703, input saved to crashes/fuzz_handle_inbound.7.42703.hex
+fuzz_handle_inbound: panic at iter 43921, input saved to crashes/fuzz_handle_inbound.7.43921.hex
+fuzz_handle_inbound: panic at iter 44353, input saved to crashes/fuzz_handle_inbound.7.44353.hex
+fuzz_handle_inbound: panic at iter 48199, input saved to crashes/fuzz_handle_inbound.7.48199.hex
+fuzz_handle_inbound: panic at iter 48578, input saved to crashes/fuzz_handle_inbound.7.48578.hex
+fuzz_handle_inbound: panic at iter 52149, input saved to crashes/fuzz_handle_inbound.7.52149.hex
+fuzz_handle_inbound: panic at iter 52837, input saved to crashes/fuzz_handle_inbound.7.52837.hex
+fuzz_handle_inbound: panic at iter 53669, input saved to crashes/fuzz_handle_inbound.7.53669.hex
+fuzz_handle_inbound: panic at iter 57630, input saved to crashes/fuzz_handle_inbound.7.57630.hex
+fuzz_handle_inbound: panic at iter 60403, input saved to crashes/fuzz_handle_inbound.7.60403.hex
+fuzz_handle_inbound: 61326 iters, 24 panics
+target=fuzz_handle_inbound seed=7 total: 61326 iters in 60.0019587s, 24 panics
+fuzz_handle_inbound: 64516 iters, 0 panics
+target=fuzz_handle_inbound seed=7 total: 64516 iters in 60.0016582s, 0 panics
+fuzz_varint: 1800000 iters, 0 panics
+fuzz_split_inbound: 932572 iters, 0 panics
+fuzz_nbt: 0 iters, 0 panics
+fuzz_outbound_roundtrip: 0 iters, 0 panics
+fuzz_handle_inbound: 0 iters, 0 panics
+fuzz_translate: 0 iters, 0 panics
+target=all seed=42 total: 2732572 iters in 120.0361724s, 0 panics
