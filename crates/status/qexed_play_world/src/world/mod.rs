@@ -4,10 +4,11 @@
 //! 出生区块与已缓存区块同步下发以避免入服等待；其余区块由后台工作线程异步生成
 //! 并经 [`PlayWorld::poll_ready_for`] 按玩家批量下发，移动/交互不阻塞在地形生成上。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 #[cfg(test)]
 use std::sync::LockResult;
 use std::time::{Duration, Instant};
@@ -130,6 +131,147 @@ fn uuid_tick_bucket(uuid: &Uuid) -> usize {
 fn region_tick_bucket(dimension: &str, cx: i32, cz: i32) -> usize {
     let coord = region::RegionCoord::of(dimension, cx, cz);
     (region::hash_coord(&coord.dimension, coord.rx, coord.rz) as usize) % TICK_BUCKETS
+}
+
+/// 每 tick 一次的观众倒排索引：按玩家中心 `(dimension, cx, cz)` 向 9×9 区块展开，
+/// 把实体位置广播的「逐桶 16 分片全表扫描」变为 O(1) 切片查询。
+/// `(start, end)` 指向 `viewers` 平面数组；追加顺序与原 `fold_shards` 一致（分片升序 +
+/// 分片内 HashMap 迭代序），因此每个目标的帧内容与顺序完全不变。
+struct ViewerIndex {
+    by_dimension: HashMap<String, HashMap<(i32, i32), Vec<Uuid>>>,
+}
+
+impl ViewerIndex {
+    fn build(world: &PlayWorld) -> Self {
+        let mut by_dimension: HashMap<String, HashMap<(i32, i32), Vec<Uuid>>> = HashMap::new();
+        world.players.fold_shards((), |_, map| {
+            for (id, session) in map.iter() {
+                let dim_map = by_dimension
+                    .entry(session.dimension.clone())
+                    .or_default();
+                let (pcx, pcz) = session.center;
+                for cx in (pcx - PLAYER_TRACKING_CHUNKS)..=(pcx + PLAYER_TRACKING_CHUNKS) {
+                    for cz in (pcz - PLAYER_TRACKING_CHUNKS)..=(pcz + PLAYER_TRACKING_CHUNKS) {
+                        dim_map.entry((cx, cz)).or_default().push(*id);
+                    }
+                }
+            }
+        });
+        Self { by_dimension }
+    }
+
+    /// 返回同维度、位于实体区块 4 区块追踪盒内的观众，并排除 `actor`。
+    fn viewers_for(&self, dimension: &str, bcx: i32, bcz: i32, actor: &Uuid) -> Cow<'_, [Uuid]> {
+        let Some(list) = self
+            .by_dimension
+            .get(dimension)
+            .and_then(|map| map.get(&(bcx, bcz)))
+        else {
+            return Cow::Borrowed(&[]);
+        };
+        match list.iter().position(|&id| id == *actor) {
+            None => Cow::Borrowed(list.as_slice()),
+            Some(pos) => {
+                let mut out = Vec::with_capacity(list.len() - 1);
+                out.extend_from_slice(&list[..pos]);
+                out.extend_from_slice(&list[pos + 1..]);
+                Cow::Owned(out)
+            }
+        }
+    }
+}
+
+/// 每 tick 共享只读状态：观众倒排索引 + 投射物跨桶击杀去重集合。
+struct TickState {
+    viewers: ViewerIndex,
+    killed_mobs: Mutex<HashSet<i32>>,
+}
+
+struct TickStateSlot {
+    tick: u64,
+    state: Arc<TickState>,
+}
+
+/// `world_addr -> 最近 tick 的只读共享状态`，由每 tick 首个需要广播的 worker 构建一次；
+/// 后续 worker 仅 `Arc::clone`，不引入全局写锁争用；世界 Drop 时清理以防地址复用残留。
+static TICK_STATES: std::sync::OnceLock<Mutex<HashMap<usize, TickStateSlot>>> =
+    std::sync::OnceLock::new();
+
+fn tick_states() -> &'static Mutex<HashMap<usize, TickStateSlot>> {
+    TICK_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tick_state(world: &PlayWorld, tick: u64) -> Arc<TickState> {
+    let addr = world.world_addr();
+    {
+        let guard = tick_states().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.get(&addr) && slot.tick == tick {
+            return Arc::clone(&slot.state);
+        }
+    }
+    // 索引构建需 16 路 players 分片锁，必须在 TICK_STATES 锁外执行，避免锁序反转。
+    let state = Arc::new(TickState {
+        viewers: ViewerIndex::build(world),
+        killed_mobs: Mutex::new(HashSet::new()),
+    });
+    let mut guard = tick_states().lock().unwrap_or_else(|e| e.into_inner());
+    match guard.get(&addr) {
+        Some(slot) if slot.tick == tick => Arc::clone(&slot.state),
+        _ => {
+            guard.insert(
+                addr,
+                TickStateSlot {
+                    tick,
+                    state: Arc::clone(&state),
+                },
+            );
+            state
+        }
+    }
+}
+
+/// 投射物按区域桶独立去重的最近推进 tick：`(world_addr, bucket) -> tick`。
+/// 绝大多数 `on_tick_for` 调用只读命中，使用 `RwLock` 读锁共享，避免单写锁争用。
+static LAST_PROJECTILE_BUCKET_TICK: std::sync::OnceLock<RwLock<HashMap<(usize, usize), u64>>> =
+    std::sync::OnceLock::new();
+
+fn last_projectile_bucket_tick() -> &'static RwLock<HashMap<(usize, usize), u64>> {
+    LAST_PROJECTILE_BUCKET_TICK.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn claim_projectile_buckets(
+    world: &PlayWorld,
+    tick: u64,
+    buckets: Option<Vec<usize>>,
+) -> Vec<usize> {
+    let buckets = buckets.unwrap_or_else(|| (0..TICK_BUCKETS).collect());
+    let addr = world.world_addr();
+    {
+        let guard = last_projectile_bucket_tick()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if buckets.iter().all(|bucket| guard.get(&(addr, *bucket)) == Some(&tick)) {
+            return Vec::new();
+        }
+    }
+    let mut claimed = Vec::new();
+    {
+        let mut guard = last_projectile_bucket_tick()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for bucket in buckets {
+            let entry = guard.entry((addr, bucket)).or_insert(u64::MAX);
+            if *entry == tick {
+                continue;
+            }
+            *entry = tick;
+            claimed.push(bucket);
+        }
+    }
+    if !claimed.is_empty() {
+        world.last_projectile_tick.store(tick, Ordering::Relaxed);
+    }
+    claimed
 }
 
 /// 共享广播批次：同一批帧扇出给 N 个目标时仅克隆 N 个 `Arc` 指针，
@@ -257,8 +399,12 @@ impl BroadcastQueues {
         }
         let seq = next_broadcast_seq();
         let batch = Arc::new(frames);
+        // 同一批帧对同一目标只入队一次（观众索引/扇出调用方可能含重复 UUID）。
+        let mut seen = std::collections::HashSet::with_capacity(targets.len());
         for &target in targets {
-            self.enqueue_shared(target, seq, Arc::clone(&batch));
+            if seen.insert(target) {
+                self.enqueue_shared(target, seq, Arc::clone(&batch));
+            }
         }
     }
 
@@ -909,6 +1055,13 @@ fn level_name_from_properties(root: &Path) -> Option<String> {
 
 impl Drop for PlayWorld {
     fn drop(&mut self) {
+        let addr = self as *const Self as usize;
+        if let Ok(mut states) = tick_states().lock() {
+            states.remove(&addr);
+        }
+        if let Ok(mut ticks) = last_projectile_bucket_tick().write() {
+            ticks.retain(|&(world_addr, _), _| world_addr != addr);
+        }
         // 最后一个 Arc 释放时确保标脏区块全部落盘（兼容原同步持久化语义）。
         self.flush_dirty_chunks();
     }
