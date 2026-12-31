@@ -338,3 +338,22 @@ fn meta_and_break_info_match_official_samples() {
     assert_eq!(meta(by_name["minecraft:chest[facing=north,type=single,waterlogged=true]"]).block_entity,
         Some(BlockEntityKind::Chest));
 }
+
+#[test]
+fn redstone_dispatch_covers_all_buttons_without_string_matching() {
+    let buttons = qexed_block::generated::TAG_BUTTONS;
+    assert_eq!(buttons.len(), 15);
+    let mut checked = 0usize;
+    for kind_id in buttons {
+        let kind = BlockKind::from_state_id(qexed_block::generated::BLOCK_FIRST_STATE[kind_id as usize]);
+        assert!(qexed_block::generated::is_buttons(kind));
+        let first = kind.first_state_id();
+        for id in first..first + kind.state_count() as u32 {
+            let s = BlockState(id);
+            let powered = matches!(s.get(Prop::Powered), Some(Value::True));
+            assert_eq!(redstone_signal_for_state(s, Some(Facing::North)), Some(if powered { 15 } else { 0 }));
+            checked += 1;
+        }
+    }
+    assert!(checked >= buttons.len() * 6);
+}

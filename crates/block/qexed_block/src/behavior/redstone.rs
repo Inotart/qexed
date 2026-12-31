@@ -2,6 +2,7 @@
 //! hand-written behaviour are fully decoupled.
 
 pub use crate::generated::states::{BlockState, ComparatorState, LeverState, RedstoneWireState, RepeaterState};
+use crate::generated::is_buttons;
 use crate::generated::{ComparatorMode, Facing, WireSide};
 use crate::traits::{RedstoneSignal, UpdateFlags};
 
@@ -66,7 +67,10 @@ impl<T: RedstoneSignal + crate::generated::StateView> RedstoneSignal for WireSig
     }
 }
 
-/// Convenience: dispatch on the raw state's block kind for the five redstone families.
+/// Dispatch on the raw state's block kind for the five redstone families.
+/// Button detection uses the generated `buttons` tag (`const fn` binary search over
+/// `u16` block kind IDs), never string suffix matching.
+#[inline]
 pub fn redstone_signal_for_state(state: BlockState, side: Option<Facing>) -> Option<u8> {
     use crate::generated::BlockKind;
     match state.kind() {
@@ -74,7 +78,7 @@ pub fn redstone_signal_for_state(state: BlockState, side: Option<Facing>) -> Opt
         BlockKind::Repeater => Some(RepeaterState::from_id(state.to_id()).emitted_signal(side)),
         BlockKind::Comparator => Some(ComparatorState::from_id(state.to_id()).emitted_signal(side)),
         BlockKind::Lever => Some(LeverState::from_id(state.to_id()).emitted_signal(side)),
-        k if k.as_str().ends_with("_button") => Some(ButtonState::from_id(state.to_id()).emitted_signal(side)),
+        k if is_buttons(k) => Some(ButtonState::from_id(state.to_id()).emitted_signal(side)),
         _ => None,
     }
 }
