@@ -355,9 +355,15 @@ impl PlayWorld {
             }
             let self_frames = self.player_spawn_entity_frames(uuid);
             if !self_frames.is_empty() {
-                // 走 16 路分片 + Arc 共享批次，避免入服互见帧在 compat 全局锁上积压。
-                self.broadcasts
-                    .broadcast_to_targets(&targets, self_frames);
+                // 入服互见大扇出：在入队处按目标分摊物化，避免 ~500K 帧集中压在 tick 0 深拷贝；
+                // 小扇出继续走单 Arc<Bytes> 共享批次，保持低入队开销。
+                if targets.len() > 16 {
+                    self.broadcasts
+                        .broadcast_to_targets_materialized(&targets, &self_frames);
+                } else {
+                    self.broadcasts
+                        .broadcast_to_targets(&targets, self_frames);
+                }
             }
         }
         if emit_join

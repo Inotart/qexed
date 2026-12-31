@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::sync::LockResult;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use qexed_sdk_core::{
     BehaviorCtx, CommandBuffer, CoreCommand, CoreSdk, EntityState, RawId,
 };
@@ -329,13 +329,93 @@ fn claim_projectile_buckets(
     claimed
 }
 
-/// 共享广播批次：同一批帧扇出给 N 个目标时仅克隆 N 个 `Arc` 指针，
-/// 帧体深拷贝推迟到每个目标出队时（由各自 UUID 分片锁并行完成）。
-type BroadcastBatch = Arc<ReplyFrames>;
+/// 共享广播帧：字节负载在入队处由 `Vec<u8>` 零拷贝转为 `Bytes`，扇出时仅克隆指针。
+pub(super) struct SharedBroadcastFrames {
+    frames: Vec<(&'static str, Bytes)>,
+    /// 既有测试直接通过 `BroadcastQueue::iter()/front()/back()` 检查入队帧；
+    /// 仅在 `cfg(test)` 保留可读视图，release 不产生任何额外拷贝。
+    #[cfg(test)]
+    materialized: ReplyFrames,
+}
+
+/// 共享广播批次：
+/// - `Shared`：同一批帧扇出给多个目标时只构造一次 `Bytes`，出队时按目标物化 `Vec<u8>`；
+/// - `Owned`：大扇出（入服互见）在入队处按目标分摊物化，出队时 `Arc::try_unwrap` 零拷贝移入发送帧。
+#[derive(Clone)]
+pub(super) enum BroadcastBatch {
+    Shared(Arc<SharedBroadcastFrames>),
+    Owned(Arc<ReplyFrames>),
+}
+
+impl BroadcastBatch {
+    #[inline]
+    fn from_frames(frames: ReplyFrames) -> Self {
+        #[cfg(test)]
+        let materialized = frames
+            .iter()
+            .map(|(name, payload)| (*name, payload.clone()))
+            .collect();
+        let frames = frames
+            .into_iter()
+            .map(|(name, payload)| (name, Bytes::from(payload)))
+            .collect();
+        Self::Shared(Arc::new(SharedBroadcastFrames {
+            frames,
+            #[cfg(test)]
+            materialized,
+        }))
+    }
+
+    #[inline]
+    fn from_owned_frames(frames: ReplyFrames) -> Self {
+        Self::Owned(Arc::new(frames))
+    }
+
+    #[inline]
+    fn frame_len(&self) -> usize {
+        match self {
+            Self::Shared(arc) => arc.frames.len(),
+            Self::Owned(arc) => arc.len(),
+        }
+    }
+
+    /// 兼容既有测试直接读取 `BroadcastQueue` 中的 `ReplyFrames` 视图。
+    #[cfg(test)]
+    #[inline]
+    fn as_reply_frames(&self) -> &ReplyFrames {
+        match self {
+            Self::Shared(arc) => &arc.materialized,
+            Self::Owned(arc) => arc.as_ref(),
+        }
+    }
+}
 
 fn next_broadcast_seq() -> u64 {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 小扇出去重使用栈数组，避免每次广播分配 `HashSet`；大扇出回退 `HashSet`。
+#[inline]
+fn for_each_unique_target(targets: &[Uuid], mut visit: impl FnMut(Uuid)) {
+    if targets.len() <= 16 {
+        let mut seen = [Uuid::nil(); 16];
+        let mut count = 0;
+        for &target in targets {
+            if !seen[..count].contains(&target) {
+                seen[count] = target;
+                count += 1;
+                visit(target);
+            }
+        }
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(targets.len());
+        for &target in targets {
+            if seen.insert(target) {
+                visit(target);
+            }
+        }
+    }
 }
 
 /// 单目标广播队列；兼容 `VecDeque<ReplyFrames>` 的遍历与 `push_back(ReplyFrames)` 写入。
@@ -343,6 +423,8 @@ fn next_broadcast_seq() -> u64 {
 #[derive(Default)]
 pub(super) struct BroadcastQueue {
     batches: VecDeque<(u64, BroadcastBatch, bool)>,
+    /// 待发帧总数，仅用于出队时精确预分配输出容量。
+    frames: usize,
 }
 
 impl BroadcastQueue {
@@ -350,24 +432,31 @@ impl BroadcastQueue {
     #[cfg(test)]
     #[inline]
     pub(super) fn iter(&self) -> impl Iterator<Item = &ReplyFrames> + '_ {
-        self.batches.iter().map(|(_, batch, _)| batch.as_ref())
+        self.batches
+            .iter()
+            .map(|(_, batch, _)| batch.as_reply_frames())
     }
 
     #[cfg(test)]
     #[inline]
     pub(super) fn front(&self) -> Option<&ReplyFrames> {
-        self.batches.front().map(|(_, batch, _)| batch.as_ref())
+        self.batches
+            .front()
+            .map(|(_, batch, _)| batch.as_reply_frames())
     }
 
     #[cfg(test)]
     #[inline]
     pub(super) fn back(&self) -> Option<&ReplyFrames> {
-        self.batches.back().map(|(_, batch, _)| batch.as_ref())
+        self.batches
+            .back()
+            .map(|(_, batch, _)| batch.as_reply_frames())
     }
 
     #[inline]
     fn push_shared(&mut self, seq: u64, batch: &BroadcastBatch, mirrored: bool) {
-        self.batches.push_back((seq, Arc::clone(batch), mirrored));
+        self.frames += batch.frame_len();
+        self.batches.push_back((seq, batch.clone(), mirrored));
     }
 
     /// 兼容直接写入 `broadcasts` 锁的调用点（`admin.rs` / `streaming.rs`）。
@@ -376,8 +465,8 @@ impl BroadcastQueue {
         if frames.is_empty() {
             return;
         }
-        self.batches
-            .push_back((next_broadcast_seq(), Arc::new(frames), false));
+        let batch = BroadcastBatch::from_frames(frames);
+        self.push_shared(next_broadcast_seq(), &batch, false);
     }
 
     #[cfg(test)]
@@ -398,15 +487,34 @@ impl IntoIterator for BroadcastQueue {
 
 #[inline]
 fn push_batch(out: &mut ReplyFrames, batch: BroadcastBatch) {
-    match Arc::try_unwrap(batch) {
-        Ok(frames) => out.extend(frames),
-        Err(shared) => out.extend(shared.iter().cloned()),
+    match batch {
+        BroadcastBatch::Owned(arc) => match Arc::try_unwrap(arc) {
+            Ok(frames) => out.extend(frames),
+            Err(shared) => out.extend(shared.iter().cloned()),
+        },
+        BroadcastBatch::Shared(arc) => match Arc::try_unwrap(arc) {
+            Ok(shared) => out.extend(
+                shared
+                    .frames
+                    .into_iter()
+                    .map(|(name, payload)| (name, payload.to_vec())),
+            ),
+            Err(shared) => out.extend(
+                shared
+                    .frames
+                    .iter()
+                    .map(|(name, payload)| (*name, payload.to_vec())),
+            ),
+        },
     }
 }
 
 /// 16 路分片广播队列：按目标 UUID 固定分片，消除单一全局 Mutex 的入队/出队争用。
 struct BroadcastQueues {
     shards: Vec<Mutex<HashMap<Uuid, BroadcastQueue>>>,
+    /// 各分片的待发批次数：入队在锁内先增后 push，出队持锁按移除批次减，
+    /// 使 `drain_for` 在稳态空队列时可仅凭原子读早退而不抢分片锁。
+    shard_counts: Vec<AtomicUsize>,
     /// 兼容直接访问 `broadcasts` 锁的调用方；出队时与分片按全局单调序号归并，
     /// 保证两个来源交错的帧 FIFO 顺序与旧单队列完全一致。
     compat: Mutex<HashMap<Uuid, BroadcastQueue>>,
@@ -445,6 +553,9 @@ impl BroadcastQueues {
         Self {
             shards: (0..TICK_BUCKETS)
                 .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+            shard_counts: (0..TICK_BUCKETS)
+                .map(|_| AtomicUsize::new(0))
                 .collect(),
             compat: Mutex::new(HashMap::new()),
             compat_dirty: AtomicBool::new(false),
@@ -503,8 +614,8 @@ impl BroadcastQueues {
     }
 
     #[inline]
-    fn shard(&self, uuid: &Uuid) -> &Mutex<HashMap<Uuid, BroadcastQueue>> {
-        &self.shards[uuid_tick_bucket(uuid)]
+    fn shard_index(uuid: &Uuid) -> usize {
+        uuid_tick_bucket(uuid)
     }
 
     /// 兼容 `.broadcasts.lock().unwrap()` / `.unwrap_or_else(|e| e.into_inner())`。
@@ -520,31 +631,43 @@ impl BroadcastQueues {
         if frames.is_empty() {
             return;
         }
-        self.enqueue_shared(target, next_broadcast_seq(), Arc::new(frames));
+        self.enqueue_shared(target, next_broadcast_seq(), BroadcastBatch::from_frames(frames));
     }
 
-    /// 批量扇出：只构造 1 个 `Arc<ReplyFrames>`，对 V 个目标仅克隆 V 个指针。
+    /// 批量扇出：只构造 1 份 `Bytes` 共享批次，对 V 个目标仅克隆 V 个 `Arc` 指针。
     pub(super) fn broadcast_to_targets(&self, targets: &[Uuid], frames: ReplyFrames) {
         if frames.is_empty() || targets.is_empty() {
             return;
         }
         let seq = next_broadcast_seq();
-        let batch = Arc::new(frames);
-        // 同一批帧对同一目标只入队一次（观众索引/扇出调用方可能含重复 UUID）。
-        let mut seen = std::collections::HashSet::with_capacity(targets.len());
-        for &target in targets {
-            if seen.insert(target) {
-                self.enqueue_shared(target, seq, Arc::clone(&batch));
-            }
+        let batch = BroadcastBatch::from_frames(frames);
+        for_each_unique_target(targets, |target| {
+            self.enqueue_shared(target, seq, batch.clone());
+        });
+    }
+
+    /// 大扇出增量物化：在入队处（各玩家入服时刻）按目标分摊 `Vec<u8>` 拷贝，
+    /// 使集中排空的 tick 0 出队时 `Arc::try_unwrap` 成功、零拷贝移入发送帧。
+    /// 帧集合、字节与顺序与共享批次完全一致，仅把拷贝成本从单 tick 分摊到各次入服。
+    pub(super) fn broadcast_to_targets_materialized(&self, targets: &[Uuid], frames: &ReplyFrames) {
+        if frames.is_empty() || targets.is_empty() {
+            return;
         }
+        let seq = next_broadcast_seq();
+        for_each_unique_target(targets, |target| {
+            let batch = BroadcastBatch::from_owned_frames(frames.to_vec());
+            self.enqueue_shared(target, seq, batch);
+        });
     }
 
     fn enqueue_shared(&self, target: Uuid, seq: u64, batch: BroadcastBatch) {
+        let bucket = Self::shard_index(&target);
         {
-            let mut map = self
-                .shard(&target)
+            let mut map = self.shards[bucket]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // 先发布计数再 push：drain_for 读到 0 时不可能有已入队但未计数的批次。
+            self.shard_counts[bucket].fetch_add(1, Ordering::Release);
             map.entry(target)
                 .or_default()
                 .push_shared(seq, &batch, false);
@@ -560,11 +683,23 @@ impl BroadcastQueues {
 
     /// 出队指定玩家的全部待发批次，按序号归并 compat 原生写入；独占负载零拷贝移动。
     pub(super) fn drain_for(&self, uuid: &Uuid) -> ReplyFrames {
-        let shard_queue = self
-            .shard(uuid)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(uuid);
+        let bucket = Self::shard_index(uuid);
+        // 稳态快路径：两把锁均无需触碰，零分配返回空帧。
+        if self.shard_counts[bucket].load(Ordering::Acquire) == 0
+            && !self.compat_dirty.load(Ordering::Acquire)
+        {
+            return Vec::new();
+        }
+        let shard_queue = {
+            let mut map = self.shards[bucket]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let queue = map.remove(uuid);
+            if let Some(q) = &queue {
+                self.shard_counts[bucket].fetch_sub(q.batches.len(), Ordering::Release);
+            }
+            queue
+        };
         let explicit_compat = if self.compat_dirty.load(Ordering::Acquire) {
             let mut map = self
                 .compat
@@ -585,7 +720,11 @@ impl BroadcastQueues {
         } else {
             None
         };
-        let mut out = ReplyFrames::new();
+        let capacity = shard_queue.as_ref().map_or(0, |q| q.frames)
+            + explicit_compat
+                .as_ref()
+                .map_or(0, |c| c.iter().map(|(_, batch)| batch.frame_len()).sum::<usize>());
+        let mut out = ReplyFrames::with_capacity(capacity);
         match (shard_queue, explicit_compat) {
             (Some(shard), Some(compat)) if !compat.is_empty() => {
                 let mut a = shard
@@ -623,14 +762,21 @@ impl BroadcastQueues {
 
     /// 玩家退出：清理两个来源的残留队列。
     pub(super) fn remove(&self, uuid: &Uuid) {
-        self.shard(uuid)
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(uuid);
-        self.compat
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(uuid);
+        let bucket = Self::shard_index(uuid);
+        {
+            let mut map = self.shards[bucket]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(queue) = map.remove(uuid) {
+                self.shard_counts[bucket].fetch_sub(queue.batches.len(), Ordering::Release);
+            }
+        }
+        if self.compat_dirty.load(Ordering::Acquire) {
+            self.compat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uuid);
+        }
     }
 }
 
@@ -1439,6 +1585,83 @@ mod broadcast_queue_tests {
         queues.push_broadcast(uuid, frame(7));
         let view = queues.lock().unwrap();
         assert_eq!(view[&uuid].front(), Some(&frame(7)));
+    }
+
+    #[test]
+    fn materialized_and_shared_broadcasts_are_byte_identical() {
+        let shared = BroadcastQueues::new();
+        let materialized = BroadcastQueues::new();
+        let alice = Uuid::from_u128(11);
+        let bob = Uuid::from_u128(12);
+        let carol = Uuid::from_u128(13);
+        let targets = [alice, bob, carol, alice];
+        let frames = ReplyFrames::from([
+            ("minecraft:test", vec![1, 2, 3]),
+            ("minecraft:other", vec![4, 5]),
+        ]);
+        shared.broadcast_to_targets(&targets, frames.clone());
+        materialized.broadcast_to_targets_materialized(&targets, &frames);
+        for uuid in [alice, bob, carol] {
+            assert_eq!(shared.drain_for(&uuid), frames);
+            assert_eq!(materialized.drain_for(&uuid), frames);
+            assert!(shared.drain_for(&uuid).is_empty());
+            assert!(materialized.drain_for(&uuid).is_empty());
+        }
+        assert!(shared
+            .shard_counts
+            .iter()
+            .all(|c| c.load(Ordering::Acquire) == 0));
+        assert!(materialized
+            .shard_counts
+            .iter()
+            .all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn materialized_broadcast_preserves_fifo_with_compat_writes() {
+        let queues = BroadcastQueues::new();
+        let alice = Uuid::from_u128(21);
+        let bob = Uuid::from_u128(22);
+        queues.broadcast_to_targets_materialized(&[alice, bob], &frame(1));
+        queues.push_broadcast(alice, frame(2));
+        queues
+            .lock()
+            .unwrap()
+            .entry(bob)
+            .or_default()
+            .push_back(frame(3));
+        queues.broadcast_to_targets_materialized(&[alice, bob], &frame(4));
+        assert_eq!(
+            queues.drain_for(&alice),
+            ReplyFrames::from([
+                ("minecraft:test", vec![1]),
+                ("minecraft:test", vec![2]),
+                ("minecraft:test", vec![4]),
+            ])
+        );
+        assert_eq!(
+            queues.drain_for(&bob),
+            ReplyFrames::from([
+                ("minecraft:test", vec![1]),
+                ("minecraft:test", vec![3]),
+                ("minecraft:test", vec![4]),
+            ])
+        );
+    }
+
+    #[test]
+    fn drain_for_empty_fast_path_and_remove_keep_shard_counts() {
+        let queues = BroadcastQueues::new();
+        let uuid = Uuid::from_u128(31);
+        assert!(queues.drain_for(&uuid).is_empty());
+        assert!(!queues.compat_dirty.load(Ordering::Acquire));
+        queues.push_broadcast(uuid, frame(9));
+        queues.remove(&uuid);
+        assert!(queues
+            .shard_counts
+            .iter()
+            .all(|c| c.load(Ordering::Acquire) == 0));
+        assert!(queues.drain_for(&uuid).is_empty());
     }
 }
 
