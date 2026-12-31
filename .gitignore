@@ -211,3 +211,5 @@ docs/_build/
 *.swp
 *.swo
 *~
+# fuzz 驱动崩溃样本（根目录）
+/crashes/
