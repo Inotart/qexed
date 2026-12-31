@@ -32,7 +32,7 @@ cargo test -p qexed_block --locked
 - 强类型属性枚举：`Facing` / `WireSide` / `WallConnection` / `WallHeight` / `Half` / `Hinge` / `Delay` / `Axis` / `Face` / `StairShape` / `SlabType` / `ComparatorMode` / `Attachment` / `Orientation` / `NoteInstrument`
 - 117 个按属性集合规范化的 `XxxState` struct（`RedstoneWireState` / `DoorState` / `WallState` / `LeverState` ≡ `ButtonState` 等），均提供 `const fn from_id` / `to_id` / `with_*`
 - `const fn meta(state_id) -> BlockMeta`、`const fn break_info(state_id) -> BreakInfo`、`drop_for_state`：硬度、爆炸抗性、正确工具、最低工具等级、普通/ silk-touch 掉落、逐状态发光、碰撞轮廓、固体性、可替换、红石导体、可含水、方块实体、声音集
-- 展开后的方块标签常量 `TAG_*` 与 `const fn is_*`，含 `WALL_POST_OVERRIDE`、`WOODEN_FENCES`、`MINEABLE_*`、`REPLACEABLE` 等
+- 展开后的方块标签常量 `TAG_*` 与 `const fn is_*`，含 `WALL_POST_OVERRIDE`、`WOODEN_FENCES`、`MINEABLE_*`、`REPLACEABLE` 等；热路径另有编译期枚举匹配宏 `is_button_kind!`（由 `buttons` 标签生成，O(1) 且变体由编译器校验）
 
 ## 已知取舍
 

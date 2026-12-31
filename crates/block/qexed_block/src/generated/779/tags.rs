@@ -503,3 +503,28 @@ pub const TAG_WATERLOGGABLE: [u16; 522] = [
     1273, 1274, 1276, 1277, 1278, 1280, 1281, 1282, 1298, 1302,
 ];
 pub const fn is_waterloggable(kind: BlockKind) -> bool { tag_contains(&TAG_WATERLOGGABLE, kind) }
+
+/// Compile-time button check generated from `minecraft:tags/block/buttons.json`.
+/// Expands to enum-variant patterns validated by the compiler (O(1), no table lookup).
+#[macro_export]
+macro_rules! is_button_kind {
+    ($kind:expr) => {
+        matches!($kind,
+            $crate::BlockKind::StoneButton
+            | $crate::BlockKind::OakButton
+            | $crate::BlockKind::SpruceButton
+            | $crate::BlockKind::BirchButton
+            | $crate::BlockKind::JungleButton
+            | $crate::BlockKind::AcaciaButton
+            | $crate::BlockKind::CherryButton
+            | $crate::BlockKind::DarkOakButton
+            | $crate::BlockKind::PaleOakButton
+            | $crate::BlockKind::MangroveButton
+            | $crate::BlockKind::PoplarButton
+            | $crate::BlockKind::BambooButton
+            | $crate::BlockKind::CrimsonButton
+            | $crate::BlockKind::WarpedButton
+            | $crate::BlockKind::PolishedBlackstoneButton,
+        )
+    };
+}

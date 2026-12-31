@@ -367,6 +367,7 @@ pub enum Value {
     Y,
     Z,
     Zombie,
+    Invalid,
 }
 
 impl Value {
@@ -525,6 +526,7 @@ impl Value {
             Value::Y => "y",
             Value::Z => "z",
             Value::Zombie => "zombie",
+            Value::Invalid => "<invalid>",
         }
     }
     pub const fn as_u8(self) -> Option<u8> {
@@ -592,7 +594,7 @@ pub const fn int_to_value(n: u8) -> Value {
         7 => Value::V7,
         8 => Value::V8,
         9 => Value::V9,
-        _ => Value::V0,
+        _ => Value::Invalid,
     }
 }
 

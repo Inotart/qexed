@@ -1428,6 +1428,24 @@ pub const PROP_VALUES: [u8; 7625] = [
     122, 90, 87, 122, 90, 87, 122, 126, 69,
 ];
 
+const fn prop_accepts(kind: BlockKind, prop: Prop, value: Value) -> bool {
+    let s = &BLOCK_SCHEMAS[kind as usize];
+    let mut i = 0usize;
+    while i < s.props_len as usize {
+        let ps = &PROP_SCHEMAS[s.props_offset as usize + i];
+        if ps.prop == prop as u8 {
+            let mut j = 0usize;
+            while j < ps.values_len as usize {
+                if PROP_VALUES[ps.values_offset as usize + j] == value as u8 { return true; }
+                j += 1;
+            }
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// View over a generated state struct or raw `BlockState`.
 pub trait StateView {
     fn state_id(&self) -> u32;
@@ -1487,23 +1505,31 @@ impl BlockState {
     pub const fn is_waterlogged(self) -> bool {
         matches!(self.get(Prop::Waterlogged), Some(Value::True))
     }
+    /// Vanilla derived facts for this state (O(1) const lookup).
+    pub const fn meta(self) -> super::meta::BlockMeta { super::meta::meta(self.0) }
+    pub const fn has_collision(self) -> bool { self.meta().has_collision }
+    pub const fn is_opaque_full_cube(self) -> bool { self.meta().is_opaque_full_cube() }
+    pub const fn is_redstone_conductor(self) -> bool { self.meta().redstone_conductor }
+    pub const fn block_entity_kind(self) -> Option<super::meta::BlockEntityKind> {
+        self.meta().block_entity
+    }
     pub const fn with_facing(self, v: Facing) -> Self {
         self.with(Prop::Facing, v.to_value())
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
         self.with(Prop::Waterlogged, bool_to_value(v))
     }
-    pub const fn with_north(self, v: WallConnection) -> Self {
-        self.with(Prop::North, v.to_value())
+    pub const fn with_north(self, v: Value) -> Self {
+        self.with(Prop::North, v)
     }
-    pub const fn with_east(self, v: WallConnection) -> Self {
-        self.with(Prop::East, v.to_value())
+    pub const fn with_east(self, v: Value) -> Self {
+        self.with(Prop::East, v)
     }
-    pub const fn with_south(self, v: WallConnection) -> Self {
-        self.with(Prop::South, v.to_value())
+    pub const fn with_south(self, v: Value) -> Self {
+        self.with(Prop::South, v)
     }
-    pub const fn with_west(self, v: WallConnection) -> Self {
-        self.with(Prop::West, v.to_value())
+    pub const fn with_west(self, v: Value) -> Self {
+        self.with(Prop::West, v)
     }
     pub const fn with_power(self, v: u8) -> Self {
         self.with(Prop::Power, int_to_value(v))
@@ -1544,6 +1570,42 @@ impl BlockState {
     pub const fn with_mode(self, v: ComparatorMode) -> Self {
         self.with(Prop::Mode, v.to_value())
     }
+    pub const fn with_wire_north(self, v: WireSide) -> Self {
+        self.with(Prop::North, v.to_value())
+    }
+    pub const fn with_wire_east(self, v: WireSide) -> Self {
+        self.with(Prop::East, v.to_value())
+    }
+    pub const fn with_wire_south(self, v: WireSide) -> Self {
+        self.with(Prop::South, v.to_value())
+    }
+    pub const fn with_wire_west(self, v: WireSide) -> Self {
+        self.with(Prop::West, v.to_value())
+    }
+    pub const fn with_wall_north(self, v: WallConnection) -> Self {
+        self.with(Prop::North, v.to_value())
+    }
+    pub const fn with_wall_east(self, v: WallConnection) -> Self {
+        self.with(Prop::East, v.to_value())
+    }
+    pub const fn with_wall_south(self, v: WallConnection) -> Self {
+        self.with(Prop::South, v.to_value())
+    }
+    pub const fn with_wall_west(self, v: WallConnection) -> Self {
+        self.with(Prop::West, v.to_value())
+    }
+    pub const fn with_bool_north(self, v: bool) -> Self {
+        self.with(Prop::North, bool_to_value(v))
+    }
+    pub const fn with_bool_east(self, v: bool) -> Self {
+        self.with(Prop::East, bool_to_value(v))
+    }
+    pub const fn with_bool_south(self, v: bool) -> Self {
+        self.with(Prop::South, bool_to_value(v))
+    }
+    pub const fn with_bool_west(self, v: bool) -> Self {
+        self.with(Prop::West, bool_to_value(v))
+    }
 }
 
 impl StateView for BlockState {
@@ -1575,10 +1637,12 @@ impl AgeBerriesState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_berries(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Berries, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Berries, bool_to_value(v)) { return self; }
+        Self { berries: v, ..self }
     }
 }
 impl StateView for AgeBerriesState {
@@ -1622,22 +1686,28 @@ impl AgeEastNorthSouthUpWestState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_east(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, bool_to_value(v)) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, bool_to_value(v)) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, bool_to_value(v)) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_up(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Up, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Up, bool_to_value(v)) { return self; }
+        Self { up: v, ..self }
     }
     pub const fn with_west(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, bool_to_value(v)) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for AgeEastNorthSouthUpWestState {
@@ -1669,10 +1739,12 @@ impl AgeFacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for AgeFacingState {
@@ -1704,10 +1776,12 @@ impl AgeFacingState56 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for AgeFacingState56 {
@@ -1739,10 +1813,12 @@ impl AgeHalfState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_half(self, v: Half) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Half, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Half, v.to_value()) { return self; }
+        Self { half: v, ..self }
     }
 }
 impl StateView for AgeHalfState {
@@ -1780,16 +1856,20 @@ impl AgeHangingStageWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_hanging(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Hanging, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Hanging, bool_to_value(v)) { return self; }
+        Self { hanging: v, ..self }
     }
     pub const fn with_stage(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Stage, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Stage, int_to_value(v)) { return self; }
+        Self { stage: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for AgeHangingStageWaterloggedState {
@@ -1824,13 +1904,16 @@ impl AgeLeavesStageState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
     pub const fn with_leaves(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Leaves, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Leaves, v) { return self; }
+        Self { leaves: v, ..self }
     }
     pub const fn with_stage(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Stage, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Stage, int_to_value(v)) { return self; }
+        Self { stage: v, ..self }
     }
 }
 impl StateView for AgeLeavesStageState {
@@ -1859,7 +1942,8 @@ impl AgeState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
 }
 impl StateView for AgeState {
@@ -1888,7 +1972,8 @@ impl AgeState39 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
 }
 impl StateView for AgeState39 {
@@ -1917,7 +2002,8 @@ impl AgeState51 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
 }
 impl StateView for AgeState51 {
@@ -1946,7 +2032,8 @@ impl AgeState69 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
 }
 impl StateView for AgeState69 {
@@ -1975,7 +2062,8 @@ impl AgeState70 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
 }
 impl StateView for AgeState70 {
@@ -2004,7 +2092,8 @@ impl AgeState73 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_age(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Age, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Age, int_to_value(v)) { return self; }
+        Self { age: v, ..self }
     }
 }
 impl StateView for AgeState73 {
@@ -2051,25 +2140,32 @@ impl AttachedDisarmedEastNorthPoweredSouthWestState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_attached(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Attached, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Attached, bool_to_value(v)) { return self; }
+        Self { attached: v, ..self }
     }
     pub const fn with_disarmed(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Disarmed, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Disarmed, bool_to_value(v)) { return self; }
+        Self { disarmed: v, ..self }
     }
     pub const fn with_east(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, bool_to_value(v)) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, bool_to_value(v)) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
     pub const fn with_south(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, bool_to_value(v)) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_west(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, bool_to_value(v)) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for AttachedDisarmedEastNorthPoweredSouthWestState {
@@ -2104,13 +2200,16 @@ impl AttachedFacingPoweredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_attached(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Attached, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Attached, bool_to_value(v)) { return self; }
+        Self { attached: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for AttachedFacingPoweredState {
@@ -2145,13 +2244,16 @@ impl AttachedRotationWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_attached(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Attached, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Attached, bool_to_value(v)) { return self; }
+        Self { attached: v, ..self }
     }
     pub const fn with_rotation(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Rotation, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Rotation, int_to_value(v)) { return self; }
+        Self { rotation: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for AttachedRotationWaterloggedState {
@@ -2189,16 +2291,20 @@ impl AttachedThicknessVerticalDirectionWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_attached(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Attached, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Attached, bool_to_value(v)) { return self; }
+        Self { attached: v, ..self }
     }
     pub const fn with_thickness(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Thickness, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Thickness, v) { return self; }
+        Self { thickness: v, ..self }
     }
     pub const fn with_vertical_direction(self, v: VerticalDirection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::VerticalDirection, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::VerticalDirection, v.to_value()) { return self; }
+        Self { vertical_direction: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for AttachedThicknessVerticalDirectionWaterloggedState {
@@ -2233,13 +2339,16 @@ impl AttachmentFacingPoweredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_attachment(self, v: Attachment) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Attachment, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Attachment, v.to_value()) { return self; }
+        Self { attachment: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for AttachmentFacingPoweredState {
@@ -2274,13 +2383,16 @@ impl AxisCreakingHeartStateNaturalState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_axis(self, v: Axis) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Axis, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Axis, v.to_value()) { return self; }
+        Self { axis: v, ..self }
     }
     pub const fn with_creaking_heart_state(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::CreakingHeartState, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::CreakingHeartState, v) { return self; }
+        Self { creaking_heart_state: v, ..self }
     }
     pub const fn with_natural(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Natural, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Natural, bool_to_value(v)) { return self; }
+        Self { natural: v, ..self }
     }
 }
 impl StateView for AxisCreakingHeartStateNaturalState {
@@ -2309,7 +2421,8 @@ impl AxisState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_axis(self, v: Axis) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Axis, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Axis, v.to_value()) { return self; }
+        Self { axis: v, ..self }
     }
 }
 impl StateView for AxisState {
@@ -2338,7 +2451,8 @@ impl AxisState42 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_axis(self, v: Axis) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Axis, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Axis, v.to_value()) { return self; }
+        Self { axis: v, ..self }
     }
 }
 impl StateView for AxisState42 {
@@ -2370,10 +2484,12 @@ impl AxisWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_axis(self, v: Axis) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Axis, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Axis, v.to_value()) { return self; }
+        Self { axis: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for AxisWaterloggedState {
@@ -2402,7 +2518,8 @@ impl BerriesState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_berries(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Berries, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Berries, bool_to_value(v)) { return self; }
+        Self { berries: v, ..self }
     }
 }
 impl StateView for BerriesState {
@@ -2431,7 +2548,8 @@ impl BitesState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_bites(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Bites, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Bites, int_to_value(v)) { return self; }
+        Self { bites: v, ..self }
     }
 }
 impl StateView for BitesState {
@@ -2460,7 +2578,8 @@ impl BloomState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_bloom(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Bloom, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Bloom, bool_to_value(v)) { return self; }
+        Self { bloom: v, ..self }
     }
 }
 impl StateView for BloomState {
@@ -2495,13 +2614,16 @@ impl BottomDistanceWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_bottom(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Bottom, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Bottom, bool_to_value(v)) { return self; }
+        Self { bottom: v, ..self }
     }
     pub const fn with_distance(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Distance, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Distance, int_to_value(v)) { return self; }
+        Self { distance: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for BottomDistanceWaterloggedState {
@@ -2542,19 +2664,24 @@ impl BottomEastNorthSouthWestState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_bottom(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Bottom, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Bottom, bool_to_value(v)) { return self; }
+        Self { bottom: v, ..self }
     }
     pub const fn with_east(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, v.to_value()) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, v.to_value()) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, v.to_value()) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_west(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, v.to_value()) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for BottomEastNorthSouthWestState {
@@ -2589,13 +2716,16 @@ impl CanSummonShriekingWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_can_summon(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::CanSummon, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::CanSummon, bool_to_value(v)) { return self; }
+        Self { can_summon: v, ..self }
     }
     pub const fn with_shrieking(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Shrieking, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Shrieking, bool_to_value(v)) { return self; }
+        Self { shrieking: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for CanSummonShriekingWaterloggedState {
@@ -2630,13 +2760,16 @@ impl CandleState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_candles(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Candles, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Candles, int_to_value(v)) { return self; }
+        Self { candles: v, ..self }
     }
     pub const fn with_lit(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Lit, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Lit, bool_to_value(v)) { return self; }
+        Self { lit: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for CandleState {
@@ -2665,7 +2798,8 @@ impl ChargesState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_charges(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Charges, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Charges, int_to_value(v)) { return self; }
+        Self { charges: v, ..self }
     }
 }
 impl StateView for ChargesState {
@@ -2700,13 +2834,16 @@ impl ComparatorState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_mode(self, v: ComparatorMode) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Mode, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Mode, v.to_value()) { return self; }
+        Self { mode: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for ComparatorState {
@@ -2738,10 +2875,12 @@ impl ConditionalFacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_conditional(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Conditional, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Conditional, bool_to_value(v)) { return self; }
+        Self { conditional: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for ConditionalFacingState {
@@ -2776,13 +2915,16 @@ impl CopperGolemPoseFacingWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_copper_golem_pose(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::CopperGolemPose, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::CopperGolemPose, v) { return self; }
+        Self { copper_golem_pose: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for CopperGolemPoseFacingWaterloggedState {
@@ -2820,16 +2962,20 @@ impl CopperGrateState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
     pub const fn with_side_chain(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::SideChain, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::SideChain, v) { return self; }
+        Self { side_chain: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for CopperGrateState {
@@ -2864,13 +3010,16 @@ impl CrackedFacingWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_cracked(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Cracked, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Cracked, bool_to_value(v)) { return self; }
+        Self { cracked: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for CrackedFacingWaterloggedState {
@@ -2905,13 +3054,16 @@ impl CraftingOrientationTriggeredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_crafting(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Crafting, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Crafting, bool_to_value(v)) { return self; }
+        Self { crafting: v, ..self }
     }
     pub const fn with_orientation(self, v: Orientation) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Orientation, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Orientation, v.to_value()) { return self; }
+        Self { orientation: v, ..self }
     }
     pub const fn with_triggered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Triggered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Triggered, bool_to_value(v)) { return self; }
+        Self { triggered: v, ..self }
     }
 }
 impl StateView for CraftingOrientationTriggeredState {
@@ -2952,19 +3104,24 @@ impl DoorState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_half(self, v: Half) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Half, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Half, v.to_value()) { return self; }
+        Self { half: v, ..self }
     }
     pub const fn with_hinge(self, v: Hinge) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Hinge, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Hinge, v.to_value()) { return self; }
+        Self { hinge: v, ..self }
     }
     pub const fn with_open(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Open, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Open, bool_to_value(v)) { return self; }
+        Self { open: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for DoorState {
@@ -3011,25 +3168,32 @@ impl DownEastNorthSouthUpWaterloggedWestState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_down(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Down, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Down, bool_to_value(v)) { return self; }
+        Self { down: v, ..self }
     }
     pub const fn with_east(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, bool_to_value(v)) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, bool_to_value(v)) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, bool_to_value(v)) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_up(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Up, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Up, bool_to_value(v)) { return self; }
+        Self { up: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
     pub const fn with_west(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, bool_to_value(v)) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for DownEastNorthSouthUpWaterloggedWestState {
@@ -3073,22 +3237,28 @@ impl DownEastNorthSouthUpWestState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_down(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Down, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Down, bool_to_value(v)) { return self; }
+        Self { down: v, ..self }
     }
     pub const fn with_east(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, bool_to_value(v)) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, bool_to_value(v)) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, bool_to_value(v)) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_up(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Up, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Up, bool_to_value(v)) { return self; }
+        Self { up: v, ..self }
     }
     pub const fn with_west(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, bool_to_value(v)) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for DownEastNorthSouthUpWestState {
@@ -3117,7 +3287,8 @@ impl DragState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_drag(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Drag, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Drag, bool_to_value(v)) { return self; }
+        Self { drag: v, ..self }
     }
 }
 impl StateView for DragState {
@@ -3146,7 +3317,8 @@ impl DustedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_dusted(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Dusted, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Dusted, int_to_value(v)) { return self; }
+        Self { dusted: v, ..self }
     }
 }
 impl StateView for DustedState {
@@ -3187,19 +3359,24 @@ impl EastNorthSouthUpWestState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_east(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, bool_to_value(v)) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, bool_to_value(v)) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, bool_to_value(v)) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_up(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Up, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Up, bool_to_value(v)) { return self; }
+        Self { up: v, ..self }
     }
     pub const fn with_west(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, bool_to_value(v)) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for EastNorthSouthUpWestState {
@@ -3231,10 +3408,12 @@ impl EggsHatchState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_eggs(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Eggs, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Eggs, int_to_value(v)) { return self; }
+        Self { eggs: v, ..self }
     }
     pub const fn with_hatch(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Hatch, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Hatch, int_to_value(v)) { return self; }
+        Self { hatch: v, ..self }
     }
 }
 impl StateView for EggsHatchState {
@@ -3266,10 +3445,12 @@ impl EnabledFacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_enabled(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Enabled, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Enabled, bool_to_value(v)) { return self; }
+        Self { enabled: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for EnabledFacingState {
@@ -3301,10 +3482,12 @@ impl ExtendedFacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_extended(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Extended, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Extended, bool_to_value(v)) { return self; }
+        Self { extended: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for ExtendedFacingState {
@@ -3336,10 +3519,12 @@ impl EyeFacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_eye(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Eye, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Eye, bool_to_value(v)) { return self; }
+        Self { eye: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for EyeFacingState {
@@ -3371,10 +3556,12 @@ impl FaceFacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_face(self, v: Face) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Face, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Face, v.to_value()) { return self; }
+        Self { face: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for FaceFacingState {
@@ -3406,10 +3593,12 @@ impl FacingFlowerAmountState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_flower_amount(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::FlowerAmount, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::FlowerAmount, int_to_value(v)) { return self; }
+        Self { flower_amount: v, ..self }
     }
 }
 impl StateView for FacingFlowerAmountState {
@@ -3444,13 +3633,16 @@ impl FacingHalfWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_half(self, v: Half) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Half, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Half, v.to_value()) { return self; }
+        Self { half: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingHalfWaterloggedState {
@@ -3485,13 +3677,16 @@ impl FacingHasBookPoweredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_has_book(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::HasBook, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::HasBook, bool_to_value(v)) { return self; }
+        Self { has_book: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for FacingHasBookPoweredState {
@@ -3523,10 +3718,12 @@ impl FacingHoneyLevelState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_honey_level(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::HoneyLevel, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::HoneyLevel, int_to_value(v)) { return self; }
+        Self { honey_level: v, ..self }
     }
 }
 impl StateView for FacingHoneyLevelState {
@@ -3561,13 +3758,16 @@ impl FacingHydrationWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_hydration(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Hydration, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Hydration, int_to_value(v)) { return self; }
+        Self { hydration: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingHydrationWaterloggedState {
@@ -3605,16 +3805,20 @@ impl FacingLitSignalFireWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_lit(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Lit, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Lit, bool_to_value(v)) { return self; }
+        Self { lit: v, ..self }
     }
     pub const fn with_signal_fire(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::SignalFire, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::SignalFire, bool_to_value(v)) { return self; }
+        Self { signal_fire: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingLitSignalFireWaterloggedState {
@@ -3646,10 +3850,12 @@ impl FacingLitState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_lit(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Lit, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Lit, bool_to_value(v)) { return self; }
+        Self { lit: v, ..self }
     }
 }
 impl StateView for FacingLitState {
@@ -3684,13 +3890,16 @@ impl FacingOccupiedPartState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Occupied, bool_to_value(v)) { return self; }
+        Self { occupied: v, ..self }
     }
     pub const fn with_part(self, v: Part) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Part, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Part, v.to_value()) { return self; }
+        Self { part: v, ..self }
     }
 }
 impl StateView for FacingOccupiedPartState {
@@ -3725,13 +3934,16 @@ impl FacingOminousVaultStateState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_ominous(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Ominous, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Ominous, bool_to_value(v)) { return self; }
+        Self { ominous: v, ..self }
     }
     pub const fn with_vault_state(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::VaultState, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::VaultState, v) { return self; }
+        Self { vault_state: v, ..self }
     }
 }
 impl StateView for FacingOminousVaultStateState {
@@ -3763,10 +3975,12 @@ impl FacingOpenState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_open(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Open, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Open, bool_to_value(v)) { return self; }
+        Self { open: v, ..self }
     }
 }
 impl StateView for FacingOpenState {
@@ -3804,16 +4018,20 @@ impl FacingPowerSculkSensorPhaseWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_power(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Power, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Power, int_to_value(v)) { return self; }
+        Self { power: v, ..self }
     }
     pub const fn with_sculk_sensor_phase(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::SculkSensorPhase, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::SculkSensorPhase, v) { return self; }
+        Self { sculk_sensor_phase: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingPowerSculkSensorPhaseWaterloggedState {
@@ -3845,10 +4063,12 @@ impl FacingPoweredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for FacingPoweredState {
@@ -3880,10 +4100,12 @@ impl FacingPoweredState72 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for FacingPoweredState72 {
@@ -3918,13 +4140,16 @@ impl FacingPoweredWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingPoweredWaterloggedState {
@@ -3956,10 +4181,12 @@ impl FacingSegmentAmountState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_segment_amount(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::SegmentAmount, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::SegmentAmount, int_to_value(v)) { return self; }
+        Self { segment_amount: v, ..self }
     }
 }
 impl StateView for FacingSegmentAmountState {
@@ -3994,13 +4221,16 @@ impl FacingShortTypeState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_short(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Short, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Short, bool_to_value(v)) { return self; }
+        Self { short: v, ..self }
     }
     pub const fn with_type_(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Type, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Type, v) { return self; }
+        Self { type_: v, ..self }
     }
 }
 impl StateView for FacingShortTypeState {
@@ -4047,25 +4277,32 @@ impl FacingSlot0OccupiedSlot1OccupiedSlot2OccupiedSlot3OccupiedSlot4OccupiedSlot
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_slot_0_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Slot0Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Slot0Occupied, bool_to_value(v)) { return self; }
+        Self { slot_0_occupied: v, ..self }
     }
     pub const fn with_slot_1_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Slot1Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Slot1Occupied, bool_to_value(v)) { return self; }
+        Self { slot_1_occupied: v, ..self }
     }
     pub const fn with_slot_2_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Slot2Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Slot2Occupied, bool_to_value(v)) { return self; }
+        Self { slot_2_occupied: v, ..self }
     }
     pub const fn with_slot_3_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Slot3Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Slot3Occupied, bool_to_value(v)) { return self; }
+        Self { slot_3_occupied: v, ..self }
     }
     pub const fn with_slot_4_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Slot4Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Slot4Occupied, bool_to_value(v)) { return self; }
+        Self { slot_4_occupied: v, ..self }
     }
     pub const fn with_slot_5_occupied(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Slot5Occupied, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Slot5Occupied, bool_to_value(v)) { return self; }
+        Self { slot_5_occupied: v, ..self }
     }
 }
 impl StateView for FacingSlot0OccupiedSlot1OccupiedSlot2OccupiedSlot3OccupiedSlot4OccupiedSlot5OccupiedState {
@@ -4094,7 +4331,8 @@ impl FacingState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for FacingState {
@@ -4123,7 +4361,8 @@ impl FacingState68 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
 }
 impl StateView for FacingState68 {
@@ -4158,13 +4397,16 @@ impl FacingTiltWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_tilt(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Tilt, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Tilt, v) { return self; }
+        Self { tilt: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingTiltWaterloggedState {
@@ -4196,10 +4438,12 @@ impl FacingTriggeredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_triggered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Triggered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Triggered, bool_to_value(v)) { return self; }
+        Self { triggered: v, ..self }
     }
 }
 impl StateView for FacingTriggeredState {
@@ -4231,10 +4475,12 @@ impl FacingTypeState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_type_(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Type, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Type, v) { return self; }
+        Self { type_: v, ..self }
     }
 }
 impl StateView for FacingTypeState {
@@ -4269,13 +4515,16 @@ impl FacingTypeWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_type_(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Type, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Type, v) { return self; }
+        Self { type_: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingTypeWaterloggedState {
@@ -4307,10 +4556,12 @@ impl FacingWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingWaterloggedState {
@@ -4342,10 +4593,12 @@ impl FacingWaterloggedState94 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for FacingWaterloggedState94 {
@@ -4383,16 +4636,20 @@ impl FenceGateState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_in_wall(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::InWall, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::InWall, bool_to_value(v)) { return self; }
+        Self { in_wall: v, ..self }
     }
     pub const fn with_open(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Open, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Open, bool_to_value(v)) { return self; }
+        Self { open: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for FenceGateState {
@@ -4433,19 +4690,24 @@ impl FenceState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_east(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, bool_to_value(v)) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, bool_to_value(v)) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, bool_to_value(v)) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
     pub const fn with_west(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, bool_to_value(v)) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for FenceState {
@@ -4474,7 +4736,8 @@ impl HalfState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_half(self, v: Half) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Half, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Half, v.to_value()) { return self; }
+        Self { half: v, ..self }
     }
 }
 impl StateView for HalfState {
@@ -4506,10 +4769,12 @@ impl HangingWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_hanging(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Hanging, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Hanging, bool_to_value(v)) { return self; }
+        Self { hanging: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for HangingWaterloggedState {
@@ -4544,13 +4809,16 @@ impl HasBottle0HasBottle1HasBottle2State {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_has_bottle_0(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::HasBottle0, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::HasBottle0, bool_to_value(v)) { return self; }
+        Self { has_bottle_0: v, ..self }
     }
     pub const fn with_has_bottle_1(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::HasBottle1, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::HasBottle1, bool_to_value(v)) { return self; }
+        Self { has_bottle_1: v, ..self }
     }
     pub const fn with_has_bottle_2(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::HasBottle2, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::HasBottle2, bool_to_value(v)) { return self; }
+        Self { has_bottle_2: v, ..self }
     }
 }
 impl StateView for HasBottle0HasBottle1HasBottle2State {
@@ -4582,10 +4850,12 @@ impl HasRecordPlaylistModeState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_has_record(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::HasRecord, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::HasRecord, bool_to_value(v)) { return self; }
+        Self { has_record: v, ..self }
     }
     pub const fn with_playlist_mode(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::PlaylistMode, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::PlaylistMode, bool_to_value(v)) { return self; }
+        Self { playlist_mode: v, ..self }
     }
 }
 impl StateView for HasRecordPlaylistModeState {
@@ -4614,7 +4884,8 @@ impl HatchState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_hatch(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Hatch, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Hatch, int_to_value(v)) { return self; }
+        Self { hatch: v, ..self }
     }
 }
 impl StateView for HatchState {
@@ -4649,13 +4920,16 @@ impl InstrumentNotePoweredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_instrument(self, v: NoteInstrument) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Instrument, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Instrument, v.to_value()) { return self; }
+        Self { instrument: v, ..self }
     }
     pub const fn with_note(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Note, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Note, int_to_value(v)) { return self; }
+        Self { note: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for InstrumentNotePoweredState {
@@ -4687,10 +4961,12 @@ impl InvertedPowerState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_inverted(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Inverted, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Inverted, bool_to_value(v)) { return self; }
+        Self { inverted: v, ..self }
     }
     pub const fn with_power(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Power, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Power, int_to_value(v)) { return self; }
+        Self { power: v, ..self }
     }
 }
 impl StateView for InvertedPowerState {
@@ -4719,7 +4995,8 @@ impl LayersState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_layers(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Layers, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Layers, int_to_value(v)) { return self; }
+        Self { layers: v, ..self }
     }
 }
 impl StateView for LayersState {
@@ -4754,13 +5031,16 @@ impl LeavesState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_distance(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Distance, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Distance, int_to_value(v)) { return self; }
+        Self { distance: v, ..self }
     }
     pub const fn with_persistent(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Persistent, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Persistent, bool_to_value(v)) { return self; }
+        Self { persistent: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for LeavesState {
@@ -4789,7 +5069,8 @@ impl LevelState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_level(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Level, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Level, int_to_value(v)) { return self; }
+        Self { level: v, ..self }
     }
 }
 impl StateView for LevelState {
@@ -4818,7 +5099,8 @@ impl LevelState53 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_level(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Level, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Level, int_to_value(v)) { return self; }
+        Self { level: v, ..self }
     }
 }
 impl StateView for LevelState53 {
@@ -4847,7 +5129,8 @@ impl LevelState90 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_level(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Level, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Level, int_to_value(v)) { return self; }
+        Self { level: v, ..self }
     }
 }
 impl StateView for LevelState90 {
@@ -4879,10 +5162,12 @@ impl LevelWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_level(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Level, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Level, int_to_value(v)) { return self; }
+        Self { level: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for LevelWaterloggedState {
@@ -4917,13 +5202,16 @@ impl LeverState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_face(self, v: Face) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Face, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Face, v.to_value()) { return self; }
+        Self { face: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for LeverState {
@@ -4952,7 +5240,8 @@ impl LitState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_lit(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Lit, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Lit, bool_to_value(v)) { return self; }
+        Self { lit: v, ..self }
     }
 }
 impl StateView for LitState {
@@ -4981,7 +5270,8 @@ impl ModeState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_mode(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Mode, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Mode, v) { return self; }
+        Self { mode: v, ..self }
     }
 }
 impl StateView for ModeState {
@@ -5010,7 +5300,8 @@ impl ModeState89 {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_mode(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Mode, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Mode, v) { return self; }
+        Self { mode: v, ..self }
     }
 }
 impl StateView for ModeState89 {
@@ -5039,7 +5330,8 @@ impl MoistureState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_moisture(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Moisture, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Moisture, int_to_value(v)) { return self; }
+        Self { moisture: v, ..self }
     }
 }
 impl StateView for MoistureState {
@@ -5071,10 +5363,12 @@ impl OminousTrialSpawnerStateState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_ominous(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Ominous, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Ominous, bool_to_value(v)) { return self; }
+        Self { ominous: v, ..self }
     }
     pub const fn with_trial_spawner_state(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::TrialSpawnerState, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::TrialSpawnerState, v) { return self; }
+        Self { trial_spawner_state: v, ..self }
     }
 }
 impl StateView for OminousTrialSpawnerStateState {
@@ -5103,7 +5397,8 @@ impl OrientationState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_orientation(self, v: Orientation) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Orientation, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Orientation, v.to_value()) { return self; }
+        Self { orientation: v, ..self }
     }
 }
 impl StateView for OrientationState {
@@ -5135,10 +5430,12 @@ impl PicklesWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_pickles(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Pickles, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Pickles, int_to_value(v)) { return self; }
+        Self { pickles: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for PicklesWaterloggedState {
@@ -5167,7 +5464,8 @@ impl PotentSulfurStateState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_potent_sulfur_state(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::PotentSulfurState, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::PotentSulfurState, v) { return self; }
+        Self { potent_sulfur_state: v, ..self }
     }
 }
 impl StateView for PotentSulfurStateState {
@@ -5202,13 +5500,16 @@ impl PowerSculkSensorPhaseWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_power(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Power, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Power, int_to_value(v)) { return self; }
+        Self { power: v, ..self }
     }
     pub const fn with_sculk_sensor_phase(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::SculkSensorPhase, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::SculkSensorPhase, v) { return self; }
+        Self { sculk_sensor_phase: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for PowerSculkSensorPhaseWaterloggedState {
@@ -5237,7 +5538,8 @@ impl PowerState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_power(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Power, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Power, int_to_value(v)) { return self; }
+        Self { power: v, ..self }
     }
 }
 impl StateView for PowerState {
@@ -5269,10 +5571,12 @@ impl PoweredRotationState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
     pub const fn with_rotation(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Rotation, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Rotation, int_to_value(v)) { return self; }
+        Self { rotation: v, ..self }
     }
 }
 impl StateView for PoweredRotationState {
@@ -5307,13 +5611,16 @@ impl PoweredShapeWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
     pub const fn with_shape(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Shape, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Shape, v) { return self; }
+        Self { shape: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for PoweredShapeWaterloggedState {
@@ -5342,7 +5649,8 @@ impl PoweredState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for PoweredState {
@@ -5374,10 +5682,12 @@ impl RedstoneTorchState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_lit(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Lit, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Lit, bool_to_value(v)) { return self; }
+        Self { lit: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for RedstoneTorchState {
@@ -5418,19 +5728,24 @@ impl RedstoneWireState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_east(self, v: WireSide) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, v.to_value()) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: WireSide) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, v.to_value()) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_power(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Power, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Power, int_to_value(v)) { return self; }
+        Self { power: v, ..self }
     }
     pub const fn with_south(self, v: WireSide) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, v.to_value()) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_west(self, v: WireSide) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, v.to_value()) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for RedstoneWireState {
@@ -5468,16 +5783,20 @@ impl RepeaterState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_delay(self, v: Delay) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Delay, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Delay, v.to_value()) { return self; }
+        Self { delay: v, ..self }
     }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_locked(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Locked, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Locked, bool_to_value(v)) { return self; }
+        Self { locked: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
 }
 impl StateView for RepeaterState {
@@ -5506,7 +5825,8 @@ impl RotationState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_rotation(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Rotation, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Rotation, int_to_value(v)) { return self; }
+        Self { rotation: v, ..self }
     }
 }
 impl StateView for RotationState {
@@ -5538,10 +5858,12 @@ impl RotationWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_rotation(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Rotation, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Rotation, int_to_value(v)) { return self; }
+        Self { rotation: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for RotationWaterloggedState {
@@ -5573,10 +5895,12 @@ impl ShapeWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_shape(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Shape, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Shape, v) { return self; }
+        Self { shape: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for ShapeWaterloggedState {
@@ -5608,10 +5932,12 @@ impl SlabState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_type_(self, v: SlabType) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Type, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Type, v.to_value()) { return self; }
+        Self { type_: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for SlabState {
@@ -5640,7 +5966,8 @@ impl SnowyState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_snowy(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Snowy, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Snowy, bool_to_value(v)) { return self; }
+        Self { snowy: v, ..self }
     }
 }
 impl StateView for SnowyState {
@@ -5669,7 +5996,8 @@ impl StageState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_stage(self, v: u8) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Stage, int_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Stage, int_to_value(v)) { return self; }
+        Self { stage: v, ..self }
     }
 }
 impl StateView for StageState {
@@ -5707,16 +6035,20 @@ impl StairsState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_half(self, v: Half) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Half, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Half, v.to_value()) { return self; }
+        Self { half: v, ..self }
     }
     pub const fn with_shape(self, v: StairShape) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Shape, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Shape, v.to_value()) { return self; }
+        Self { shape: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for StairsState {
@@ -5751,13 +6083,16 @@ impl ThicknessVerticalDirectionWaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_thickness(self, v: Value) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Thickness, v).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Thickness, v) { return self; }
+        Self { thickness: v, ..self }
     }
     pub const fn with_vertical_direction(self, v: VerticalDirection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::VerticalDirection, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::VerticalDirection, v.to_value()) { return self; }
+        Self { vertical_direction: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for ThicknessVerticalDirectionWaterloggedState {
@@ -5786,7 +6121,8 @@ impl TipState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_tip(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Tip, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Tip, bool_to_value(v)) { return self; }
+        Self { tip: v, ..self }
     }
 }
 impl StateView for TipState {
@@ -5827,19 +6163,24 @@ impl TrapdoorState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_facing(self, v: Facing) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Facing, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Facing, v.to_value()) { return self; }
+        Self { facing: v, ..self }
     }
     pub const fn with_half(self, v: Half) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Half, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Half, v.to_value()) { return self; }
+        Self { half: v, ..self }
     }
     pub const fn with_open(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Open, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Open, bool_to_value(v)) { return self; }
+        Self { open: v, ..self }
     }
     pub const fn with_powered(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Powered, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Powered, bool_to_value(v)) { return self; }
+        Self { powered: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for TrapdoorState {
@@ -5868,7 +6209,8 @@ impl UnstableState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_unstable(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Unstable, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Unstable, bool_to_value(v)) { return self; }
+        Self { unstable: v, ..self }
     }
 }
 impl StateView for UnstableState {
@@ -5912,22 +6254,28 @@ impl WallState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_east(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::East, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::East, v.to_value()) { return self; }
+        Self { east: v, ..self }
     }
     pub const fn with_north(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::North, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::North, v.to_value()) { return self; }
+        Self { north: v, ..self }
     }
     pub const fn with_south(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::South, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::South, v.to_value()) { return self; }
+        Self { south: v, ..self }
     }
     pub const fn with_up(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Up, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Up, bool_to_value(v)) { return self; }
+        Self { up: v, ..self }
     }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
     pub const fn with_west(self, v: WallConnection) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::West, v.to_value()).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::West, v.to_value()) { return self; }
+        Self { west: v, ..self }
     }
 }
 impl StateView for WallState {
@@ -5956,7 +6304,8 @@ impl WaterloggedState {
     }
     pub const fn as_block_state(&self) -> BlockState { BlockState(self.to_id()) }
     pub const fn with_waterlogged(self, v: bool) -> Self {
-        Self::from_id(BlockState(self.to_id()).with(Prop::Waterlogged, bool_to_value(v)).to_id())
+        if !prop_accepts(kind_of(self.base_state), Prop::Waterlogged, bool_to_value(v)) { return self; }
+        Self { waterlogged: v, ..self }
     }
 }
 impl StateView for WaterloggedState {

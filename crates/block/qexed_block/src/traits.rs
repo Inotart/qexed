@@ -122,10 +122,27 @@ pub trait Connectable {
 
 /// Redstone signal emission/propagation contract.
 pub trait RedstoneSignal: BlockType {
-    /// Direct signal strength `0..=15` emitted toward `side` (`None` for block-side power).
+    /// Signal emitted toward `side`; `None` is the undirected block-level
+    /// strong signal (e.g. redstone block / lit redstone torch), so directional
+    /// components such as diodes, levers and wires return 0 for `None`.
     fn emitted_signal(&self, side: Option<Facing>) -> u8;
+    /// Weak signal emitted toward `side`.
     fn weak_signal(&self, side: Facing) -> u8 { self.emitted_signal(Some(side)) }
-    fn strong_signal(&self) -> u8 { self.emitted_signal(None) }
+    /// Undirected block-level strong signal (e.g. redstone block).
+    fn undirected_signal(&self) -> u8 { self.emitted_signal(None) }
+    /// Vanilla `BlockState.getSignal(getter, pos, direction)` with world access.
+    /// Needed by redstone wire whose output depends on neighbours.
+    fn get_signal<W: BlockWorldView>(
+        &self, _world: &W, _pos: (i32, i32, i32), side: Facing,
+    ) -> u8 { self.emitted_signal(Some(side)) }
+    /// Vanilla `BlockState.getDirectSignal(...)`.
+    fn get_direct_signal<W: BlockWorldView>(
+        &self, world: &W, pos: (i32, i32, i32), side: Facing,
+    ) -> u8 { self.get_signal(world, pos, side) }
+    /// Vanilla `RedstoneWireBlock.shouldConnectTo(state, getter, pos, direction)`.
+    fn should_connect_to<W: BlockWorldView>(
+        &self, _world: &W, _pos: (i32, i32, i32), _side: Facing,
+    ) -> bool { false }
     fn conducts_redstone(&self) -> bool { self.meta().redstone_conductor }
 }
 

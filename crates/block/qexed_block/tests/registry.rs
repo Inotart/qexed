@@ -211,8 +211,11 @@ fn hot_path_setters_and_typed_states_match_official() {
     let by_name = state_by_name(&states);
     let wire = by_name["minecraft:redstone_wire[east=none,north=side,power=3,south=up,west=none]"];
     let s = BlockState(wire)
-        .with_north(qexed_block::WallConnection::Up)
+        .with_wire_north(WireSide::Up)
         .with_power(15);
+    assert_eq!(STATE_NAMES[s.to_id() as usize],
+        "minecraft:redstone_wire[east=none,north=up,power=15,south=up,west=none]");
+    assert_eq!(BlockState(wire).with_north(Value::Up).to_id(), BlockState(wire).with_wire_north(WireSide::Up).to_id());
     assert_eq!(STATE_NAMES[s.to_id() as usize],
         "minecraft:redstone_wire[east=none,north=up,power=15,south=up,west=none]");
     let typed = qexed_block::RedstoneWireState::from_id(wire)
@@ -235,7 +238,8 @@ fn hot_path_setters_and_typed_states_match_official() {
     let button_on = ButtonState::from_id(button).with_powered(true);
     assert_eq!(STATE_NAMES[button_on.to_id() as usize],
         "minecraft:stone_button[face=floor,facing=north,powered=true]");
-    assert_eq!(redstone_signal_for_state(BlockState(button_on.to_id()), None), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(button_on.to_id()), Some(Facing::Down)), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(button_on.to_id()), Some(Facing::North)), Some(0));
 
     let repeater = by_name["minecraft:repeater[delay=1,facing=north,locked=false,powered=true]"];
     let delayed = qexed_block::generated::RepeaterState::from_id(repeater)
@@ -350,10 +354,47 @@ fn redstone_dispatch_covers_all_buttons_without_string_matching() {
         let first = kind.first_state_id();
         for id in first..first + kind.state_count() as u32 {
             let s = BlockState(id);
-            let powered = matches!(s.get(Prop::Powered), Some(Value::True));
-            assert_eq!(redstone_signal_for_state(s, Some(Facing::North)), Some(if powered { 15 } else { 0 }));
+            let st = ButtonState::from_id(id);
+            let attached = match st.face {
+                qexed_block::generated::Face::Floor => Facing::Down,
+                qexed_block::generated::Face::Ceiling => Facing::Up,
+                qexed_block::generated::Face::Wall => st.facing,
+            };
+            let expected = Some(if st.powered { 15 } else { 0 });
+            assert_eq!(redstone_signal_for_state(s, Some(attached)), expected);
+            let other = match attached { Facing::North => Facing::South, _ => Facing::North };
+            assert_eq!(redstone_signal_for_state(s, Some(other)), Some(0));
             checked += 1;
         }
     }
     assert!(checked >= buttons.len() * 6);
+}
+
+#[test]
+fn redstone_semantics_and_invalid_numeric_values() {
+    let (states, _) = registry_sections();
+    let by_name = state_by_name(&states);
+    let wire = by_name["minecraft:redstone_wire[east=none,north=none,power=15,south=none,west=none]"];
+    let typed = qexed_block::RedstoneWireState::from_id(wire);
+    assert_eq!(redstone_signal_for_state(BlockState(wire), Some(Facing::East)), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(wire), Some(Facing::Down)), Some(0));
+    assert_eq!(redstone_signal_for_state(BlockState(wire), Some(Facing::Up)), Some(0));
+    assert_eq!(redstone_signal_for_state(BlockState(wire), None), Some(0));
+    // Out-of-range numeric setter must not silently coerce to V0 (power=0).
+    assert_eq!(typed.with_power(99).to_id(), wire);
+    assert_eq!(typed.with_power(200).power, 15);
+
+    let lever = by_name["minecraft:lever[face=wall,facing=east,powered=true]"];
+    assert_eq!(redstone_signal_for_state(BlockState(lever), Some(Facing::East)), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(lever), Some(Facing::West)), Some(0));
+
+    let repeater = by_name["minecraft:repeater[delay=1,facing=south,locked=false,powered=true]"];
+    assert_eq!(redstone_signal_for_state(BlockState(repeater), Some(Facing::South)), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(repeater), None), Some(0));
+    let locked = by_name["minecraft:repeater[delay=1,facing=south,locked=true,powered=true]"];
+    assert_eq!(redstone_signal_for_state(BlockState(locked), Some(Facing::South)), Some(0));
+
+    let comparator = by_name["minecraft:comparator[facing=west,mode=subtract,powered=true]"];
+    assert_eq!(redstone_signal_for_state(BlockState(comparator), Some(Facing::West)), Some(15));
+    assert_eq!(redstone_signal_for_state(BlockState(comparator), Some(Facing::East)), Some(0));
 }

@@ -1291,6 +1291,7 @@ def emit_props(reg: Registry, fams: list[Family]) -> str:
     out.append("pub enum Value {")
     for v in vals:
         out.append(f"    {value_ident(v)},")
+    out.append("    Invalid,")
     out.append("}")
     out.append("")
     out.append("impl Value {")
@@ -1298,6 +1299,7 @@ def emit_props(reg: Registry, fams: list[Family]) -> str:
     out.append("        match self {")
     for v in vals:
         out.append(f"            Value::{value_ident(v)} => {rust_str(v)},")
+    out.append("            Value::Invalid => \"<invalid>\",")
     out.append("        }")
     out.append("    }")
     out.append("    pub const fn as_u8(self) -> Option<u8> {")
@@ -1319,7 +1321,7 @@ def emit_props(reg: Registry, fams: list[Family]) -> str:
     for v in vals:
         if v.isdigit():
             out.append(f"        {v} => Value::{value_ident(v)},")
-    out.append("        _ => Value::V0,")
+    out.append("        _ => Value::Invalid,")
     out.append("    }")
     out.append("}")
     out.append("")
@@ -1466,7 +1468,18 @@ def emit_states(reg: Registry, assem: dict) -> str:
     out += [emit_array("PROP_SCHEMAS", [f"PropSchema {{ prop: {a}, stride: {b}, values_offset: {c}, values_len: {d} }}"
                                         for a, b, c, d in prop_schemas], "PropSchema", 4)]
     out += [emit_array("PROP_VALUES", prop_values, "u8")]
-    out += ["", "/// View over a generated state struct or raw `BlockState`."]
+    out += ["", "const fn prop_accepts(kind: BlockKind, prop: Prop, value: Value) -> bool {"]
+    out += ["    let s = &BLOCK_SCHEMAS[kind as usize];", "    let mut i = 0usize;"]
+    out += ["    while i < s.props_len as usize {"]
+    out += ["        let ps = &PROP_SCHEMAS[s.props_offset as usize + i];"]
+    out += ["        if ps.prop == prop as u8 {"]
+    out += ["            let mut j = 0usize;"]
+    out += ["            while j < ps.values_len as usize {"]
+    out += ["                if PROP_VALUES[ps.values_offset as usize + j] == value as u8 { return true; }"]
+    out += ["                j += 1;"]
+    out += ["            }", "            return false;", "        }"]
+    out += ["        i += 1;", "    }", "    false", "}", ""]
+    out += ["/// View over a generated state struct or raw `BlockState`."]
     out += ["pub trait StateView {"]
     out += ["    fn state_id(&self) -> u32;"]
     out += ["    fn kind(&self) -> BlockKind { kind_of(self.state_id()) }"]
@@ -1524,10 +1537,17 @@ def emit_states(reg: Registry, assem: dict) -> str:
     out += ["    pub const fn is_waterlogged(self) -> bool {",
             "        matches!(self.get(Prop::Waterlogged), Some(Value::True))",
             "    }"]
-    # hot-path const setters
+    out += ["    /// Vanilla derived facts for this state (O(1) const lookup)."]
+    out += ["    pub const fn meta(self) -> super::meta::BlockMeta { super::meta::meta(self.0) }"]
+    out += ["    pub const fn has_collision(self) -> bool { self.meta().has_collision }"]
+    out += ["    pub const fn is_opaque_full_cube(self) -> bool { self.meta().is_opaque_full_cube() }"]
+    out += ["    pub const fn is_redstone_conductor(self) -> bool { self.meta().redstone_conductor }"]
+    out += ["    pub const fn block_entity_kind(self) -> Option<super::meta::BlockEntityKind> {"]
+    out += ["        self.meta().block_entity", "    }"]
+    # hot-path const setters (Value for generic side props; typed family setters below)
     hot = [("facing", "Facing", "facing"), ("waterlogged", "bool", "waterlogged"),
-           ("north", "WallConnection", "north"), ("east", "WallConnection", "east"),
-           ("south", "WallConnection", "south"), ("west", "WallConnection", "west"),
+           ("north", "Value", "north"), ("east", "Value", "east"),
+           ("south", "Value", "south"), ("west", "Value", "west"),
            ("power", "u8", "power"), ("lit", "bool", "lit"), ("open", "bool", "open"),
            ("powered", "bool", "powered"), ("half", "Half", "half"), ("hinge", "Hinge", "hinge"),
            ("delay", "Delay", "delay"), ("face", "Face", "face"),
@@ -1538,10 +1558,17 @@ def emit_states(reg: Registry, assem: dict) -> str:
             conv = "bool_to_value(v)"
         elif ty == "u8":
             conv = "int_to_value(v)"
+        elif ty == "Value":
+            conv = "v"
         else:
             conv = "v.to_value()"
         out += [f"    pub const fn with_{method}(self, v: {ty}) -> Self {{",
                 f"        self.with(Prop::{pascal(prop)}, {conv})", "    }"]
+    for prefix, ty in (("wire", "WireSide"), ("wall", "WallConnection"), ("bool", "bool")):
+        conv = "bool_to_value(v)" if ty == "bool" else "v.to_value()"
+        for side in ("north", "east", "south", "west"):
+            out += [f"    pub const fn with_{prefix}_{side}(self, v: {ty}) -> Self {{",
+                    f"        self.with(Prop::{pascal(side)}, {conv})", "    }"]
     out += ["}", "", "impl StateView for BlockState {"]
     out += ["    fn state_id(&self) -> u32 { self.0 }", "}", ""]
 
@@ -1601,7 +1628,8 @@ def emit_states(reg: Registry, assem: dict) -> str:
             else:
                 conv = "v.to_value()"
             out += [f"    pub const fn with_{method}(self, v: {ty}) -> Self {{",
-                    f"        Self::from_id(BlockState(self.to_id()).with(Prop::{pascal(p)}, {conv}).to_id())",
+                    f"        if !prop_accepts(kind_of(self.base_state), Prop::{pascal(p)}, {conv}) {{ return self; }}",
+                    f"        Self {{ {ident}: v, ..self }}",
                     "    }"]
         out += ["}", f"impl StateView for {fam.name} {{"]
         out += ["    fn state_id(&self) -> u32 { self.to_id() }", "}", ""]
@@ -1693,10 +1721,15 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
     out += ["pub struct BlockMeta {"]
     out += ["    pub hardness: f32,", "    pub blast_resistance: f32,", "    pub tool: ToolKind,",
             "    pub min_tier: ToolTier,", "    pub drop: DropSpec,", "    pub light_emission: u8,",
-            "    pub collision: CollisionKind,", "    pub solid: bool,", "    pub replaceable: bool,",
+            "    pub collision: CollisionKind,", "    pub has_collision: bool,", "    pub can_occlude: bool,",
+            "    pub solid: bool,", "    pub replaceable: bool,",
             "    pub redstone_conductor: bool,", "    pub waterloggable: bool,",
             "    pub block_entity: Option<BlockEntityKind>,", "    pub sound_set: SoundSet,",
             "    pub random_ticks: bool,", "}"]
+    out += ["impl BlockMeta {"]
+    out += ["    /// `canOcclude && isShapeFullBlock(occlusionShape)` (glass / leaves / stairs = false)."]
+    out += ["    pub const fn is_opaque_full_cube(self) -> bool {"]
+    out += ["        self.can_occlude && matches!(self.collision, CollisionKind::FullCube)", "    }", "}"]
     out += ["", "/// Break/harvest facts for a state."]
     out += ["#[derive(Clone, Copy, PartialEq, Debug)]"]
     out += ["pub struct BreakInfo {"]
@@ -1728,15 +1761,19 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
                  coll_key in ("full_cube", "slab", "stairs", "wall", "fence", "fence_gate",
                           "door", "trapdoor", "button", "pressure_plate", "bed", "chest",
                           "cake", "cauldron", "anvil", "hopper", "column")))
-        conductor = (not p.redstone_conductor_never and not p.is_air and not p.liquid and
-                     coll_key in ("full_cube", "chest", "cake", "cauldron", "anvil", "hopper", "column"))
+        # Vanilla default isRedstoneConductor = isCollisionShapeFullBlock (full cube),
+        # with explicit `Properties.isRedstoneConductor(Blocks::never)` overrides.
+        conductor = (not p.redstone_conductor_never and not p.is_air and not p.liquid
+                     and coll_key == "full_cube")
+        has_collision = not p.no_collision
+        can_occlude = not p.no_occlusion and not p.no_collision
         waterloggable = "waterlogged" in assem["schemas"][b].order
         hardness = "f32::INFINITY" if p.hardness < 0.0 else fmt_f32(p.hardness)
         blast = fmt_f32(p.blast_resistance)
         be = f"Some(BlockEntityKind::{pascal(f.block_entity)})" if f.block_entity else "None"
         repl = "true" if (p.replaceable or b in data["tags"].get("replaceable", set())) else "false"
         sound = f"SoundSet::{pascal(f.sound if f.sound in sound_sets else 'stone')}"
-        meta_rows.append(f"BlockMeta {{ hardness: {hardness}, blast_resistance: {blast}, tool: {tool_map[f.tool]}, min_tier: {tier_map[f.min_tier]}, drop: DropSpec::NONE, light_emission: 0, collision: {coll}, solid: {'true' if solid else 'false'}, replaceable: {repl}, redstone_conductor: {'true' if conductor else 'false'}, waterloggable: {'true' if waterloggable else 'false'}, block_entity: {be}, sound_set: {sound}, random_ticks: {'true' if p.random_ticks else 'false'} }}")
+        meta_rows.append(f"BlockMeta {{ hardness: {hardness}, blast_resistance: {blast}, tool: {tool_map[f.tool]}, min_tier: {tier_map[f.min_tier]}, drop: DropSpec::NONE, light_emission: 0, collision: {coll}, has_collision: {'true' if has_collision else 'false'}, can_occlude: {'true' if can_occlude else 'false'}, solid: {'true' if solid else 'false'}, replaceable: {repl}, redstone_conductor: {'true' if conductor else 'false'}, waterloggable: {'true' if waterloggable else 'false'}, block_entity: {be}, sound_set: {sound}, random_ticks: {'true' if p.random_ticks else 'false'} }}")
         break_rows.append(f"BreakInfo {{ hardness: {hardness}, tool: {tool_map[f.tool]}, min_tier: {tier_map[f.min_tier]}, requires_correct_tool: {'true' if p.requires_correct_tool else 'false'}, drop: DropSpec::NONE }}")
     out += ["", emit_array("BLOCK_META", meta_rows, "BlockMeta", 2)]
     out += [emit_array("BREAK_INFO", break_rows, "BreakInfo", 2)]
@@ -1772,6 +1809,9 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
     out += ["", "pub const COLLISION_TABLE: [CollisionKind; " + str(len(coll_enum)) + "] = ["]
     out += ["    " + ", ".join(coll_map[k] for k in coll_enum) + ","]
     out += ["];"]
+    out += ["", "/// Returns the vanilla block entity type supported by this block kind, if any."]
+    out += ["pub const fn block_entity_kind(kind: BlockKind) -> Option<BlockEntityKind> {"]
+    out += ["    BLOCK_META[kind as usize].block_entity", "}"]
     return "\n".join(out) + "\n"
 
 
@@ -1798,6 +1838,17 @@ def emit_tags(reg: Registry, assem: dict, data: dict) -> str:
     out += ["", "/// Blocks that expose the `waterlogged` property in 26.4.1."]
     out += [emit_array("TAG_WATERLOGGABLE", wl, "u16")]
     out += ["pub const fn is_waterloggable(kind: BlockKind) -> bool { tag_contains(&TAG_WATERLOGGABLE, kind) }"]
+    # Compile-time macro for the hottest redstone tag: expands to exhaustive
+    # enum-pattern matching so the compiler validates every variant at build time.
+    button_kinds = [pascal(reg.blocks[i]) for i in sorted(bid[b] for b in tags.get("buttons", set()) if b in bid)]
+    out += ["", "/// Compile-time button check generated from `minecraft:tags/block/buttons.json`."]
+    out += ["/// Expands to enum-variant patterns validated by the compiler (O(1), no table lookup)."]
+    out += ["#[macro_export]", "macro_rules! is_button_kind {"]
+    out += ["    ($kind:expr) => {"]
+    out += ["        matches!($kind,"]
+    out += ["            " + "\n            | ".join(f"$crate::BlockKind::{k}" for k in button_kinds) + ","]
+    out += ["        )"]
+    out += ["    };", "}"]
     return "\n".join(out) + "\n"
 
 
@@ -1816,6 +1867,20 @@ def emit_mod() -> str:
             "pub use tags::*;\n")
 
 
+def validate_generated_states(src: str) -> None:
+    """Guard against loop-variable leakage in generated `XxxState::with_*` bodies."""
+    pattern = re.compile(
+        r"pub const fn with_(\w+)\(self, v: [^)]+\) -> Self \{\n"
+        r"        if !prop_accepts\(kind_of\(self\.base_state\), Prop::(\w+), ([^)]*)\)"
+    )
+    count = 0
+    for m in pattern.finditer(src):
+        count += 1
+        assert "self." not in m.group(3), f"leaked self reference in with_{m.group(1)}: {m.group(3)}"
+        assert "v" in m.group(3), f"missing argument v in with_{m.group(1)}: {m.group(3)}"
+    assert count > 200, f"expected >200 typed with_* setters, found {count}"
+
+
 def write_files(data: dict, assem: dict, apply: bool, check: bool) -> int:
     reg: Registry = data["reg"]
     generated = {
@@ -1826,6 +1891,7 @@ def write_files(data: dict, assem: dict, apply: bool, check: bool) -> int:
         "src/generated/779/meta.rs": emit_meta(reg, assem, data),
         "src/generated/779/tags.rs": emit_tags(reg, assem, data),
     }
+    validate_generated_states(generated["src/generated/779/states.rs"])
     drift = []
     total_bytes = 0
     for rel, content in generated.items():
