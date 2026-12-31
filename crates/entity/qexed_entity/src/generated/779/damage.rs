@@ -2,7 +2,7 @@
 // Regenerate with: python crates/entity/qexed_entity/tools/gen_entities.py --apply
 // Sources: 779 entity registry + joined-26.4.1.jar (protocol 779).
 
-#![allow(clippy::large_const_arrays, clippy::approx_constant)]
+#![allow(clippy::large_const_arrays, clippy::approx_constant, clippy::excessive_precision)]
 
 pub const DAMAGE_TYPE_COUNT: usize = 51;
 

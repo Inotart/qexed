@@ -58,135 +58,816 @@ thread_local! {
     static REDSTONE_PROPAGATING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// 红石导体强充能快照：`direct_signal_into` 变化时向邻域传播更新
+/// （26.4.1 方块更新穿过实体方块的链式传播语义）。按世界实例+坐标键控。
+static STRONG_POWER_CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), u8>>> = OnceLock::new();
+
+fn strong_power_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), u8>> {
+    STRONG_POWER_CACHE.get_or_init(std::sync::Mutex::default)
+}
+
+/// 单个方块在流体判定中的缓存信息（等价原版 `BlockState` + `FluidState` 查询）。
+#[derive(Debug, Clone, Copy)]
+struct FluidCellInfo {
+    /// 液体方块（water/lava）的 `(类型, level)`；其它方块为 None。
+    liquid: Option<(fluid::FluidKind, u8)>,
+    /// `BlockState.getFluidState()`（含水方块视为水 source level=0）。
+    fluid: Option<(fluid::FluidKind, u8)>,
+    full_collision: bool,
+    can_hold_any: bool,
+    liquid_container: bool,
+    solid: bool,
+}
+
+impl FluidCellInfo {
+    fn from_name(name: &str) -> Self {
+        let liquid = fluid::fluid_at(name);
+        let fluid = liquid.or_else(|| fluid::waterlogged_fluid_at(name).map(|kind| (kind, 0)));
+        Self {
+            liquid,
+            fluid,
+            full_collision: fluid::is_full_collision_block(name),
+            can_hold_any: fluid::can_hold_any_fluid(name),
+            liquid_container: fluid::has_waterlogged_property(name),
+            solid: fluid::is_solid_block_name(name),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FluidCaches {
+    cells: HashMap<(i32, i32, i32), FluidCellInfo>,
+    holes: HashMap<(i32, i32, i32), bool>,
+}
+
+const HORIZONTAL_DIRS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
 impl PlayWorld {
-    fn requeue_fluid_pos(&self, dimension: &str, x: i32, y: i32, z: i32) {
+    /// 从待处理队列移除已转换/失效的流体位置，避免遗留无效流体 tick。
+    fn remove_fluid_pos(&self, dimension: &str, x: i32, y: i32, z: i32) {
         self.fluid_queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert((dimension.to_string(), x, y, z));
+            .remove(&(dimension.to_string(), x, y, z));
     }
 
-    /// 世界流体推进：每 tick 至多处理 512 个排队位置；
-    /// 源/流动方块按重力优先、水平 level 衰减扩散，无上游支撑的流动方块消散为空气。
-    /// 未到推进间隔的位置重新入队，绝不因间隔判定而丢弃。
+    /// 26.4.1 `LiquidBlock.onPlace`/`neighborChanged` → `shouldSpreadLiquid`：
+    /// 仅评估 `(x, y, z)` 当前液体方块自身（熔岩→黑曜石/圆石/玄武岩，水→脆冰），
+    /// 转换时写入方块、移除该格队列并记录 `block_update` + `level_event 1501`。
+    fn resolve_liquid_mix_at(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) -> bool {
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return false;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return false;
+        };
+        let Some((kind, level)) = fluid::fluid_at(name) else {
+            return false;
+        };
+        let neighbor_at = |dx: i32, dy: i32, dz: i32| -> Option<&str> {
+            self.get_block_in(dimension, x + dx, y + dy, z + dz)
+                .and_then(|id| self.registry.block_state_name(id))
+        };
+        let neighbors = fluid::LIQUID_MIX_NEIGHBORS.map(|(dx, dy, dz)| {
+            let neighbor_name = neighbor_at(dx, dy, dz);
+            fluid::LiquidMixNeighbor {
+                water: neighbor_name.is_some_and(fluid::is_water_state),
+                blue_ice: neighbor_name.is_some_and(fluid::is_blue_ice),
+            }
+        });
+        let below_is_soul_soil = neighbor_at(0, -1, 0).is_some_and(fluid::is_soul_soil);
+        let Some(result_name) =
+            fluid::liquid_mix_result(kind, level, below_is_soul_soil, neighbors)
+        else {
+            return false;
+        };
+        let Some(result_state) = self.registry.block_state_id(result_name) else {
+            return false;
+        };
+        if result_state == state
+            || self
+                .set_block_in(dimension, x, y, z, result_state)
+                .is_none()
+        {
+            return false;
+        }
+        let frames = out.entry(dimension.to_string()).or_default();
+        frames.push((
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((x, y, z), result_state),
+        ));
+        frames.push((
+            PACKET_LEVEL_EVENT,
+            level_event_payload(1501, (x, y, z), 0, false),
+        ));
+        self.remove_fluid_pos(dimension, x, y, z);
+        true
+    }
+
+    /// 新液体放置/邻居变化后立即评估该格及其 6 邻域（原版同步 neighborChanged 语义），
+    /// 使水与熔岩接触在当 tick 转换，而非等待下一次 5/20/30 tick 扩散。
+    fn resolve_liquid_mix_around(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        self.resolve_liquid_mix_at(dimension, x, y, z, out);
+        for (dx, dy, dz) in fluid::NEIGHBORS {
+            self.resolve_liquid_mix_at(dimension, x + dx, y + dy, z + dz, out);
+        }
+    }
+
+    fn block_name_at(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Option<&str> {
+        self.get_block_in(dimension, x, y, z)
+            .and_then(|id| self.registry.block_state_name(id))
+    }
+
+    fn fluid_cell_info(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        caches: &mut FluidCaches,
+    ) -> FluidCellInfo {
+        if let Some(info) = caches.cells.get(&(x, y, z)) {
+            return *info;
+        }
+        let info = FluidCellInfo::from_name(
+            self.block_name_at(dimension, x, y, z)
+                .unwrap_or("minecraft:air"),
+        );
+        caches.cells.insert((x, y, z), info);
+        info
+    }
+
+    /// 26.4.1 `canPassThroughWall` 近似：任一碰撞形状为整格 `Shapes.block()` 即阻挡，
+    /// 否则非完整形状（台阶/楼梯/栅栏/门等）其合并面不完全遮挡时可通过。
+    fn can_pass_through_wall_info(a: &FluidCellInfo, b: &FluidCellInfo) -> bool {
+        !(a.full_collision || b.full_collision)
+    }
+
+    /// 26.4.1 `canHoldSpecificFluid`（`getFlowing(8)` 非源；`source` 由调用方给出）：
+    /// 液体方块直接返回 true；`LiquidBlockContainer` 仅允许 water source（`SimpleWaterloggedBlock`）；
+    /// 其余空气/可冲走方块由 `canHoldAnyFluid` 决定。
+    fn can_hold_specific_fluid(
+        info: &FluidCellInfo,
+        kind: fluid::FluidKind,
+        incoming_is_source: bool,
+    ) -> bool {
+        if info.liquid.is_some() {
+            return true;
+        }
+        if info.liquid_container {
+            return kind == fluid::FluidKind::Water
+                && incoming_is_source
+                && info.fluid.is_none();
+        }
+        info.can_hold_any
+    }
+
+    /// 26.4.1 `canMaybePassThrough`：目标不能是同类流体源，且目标可容纳流体、壁面可穿过。
+    fn can_maybe_pass_through(
+        kind: fluid::FluidKind,
+        current: &FluidCellInfo,
+        target: &FluidCellInfo,
+    ) -> bool {
+        if target
+            .fluid
+            .is_some_and(|(target_kind, target_level)| {
+                target_kind == kind && fluid::fluid_is_source_level(target_level)
+            })
+        {
+            return false;
+        }
+        if !target.can_hold_any {
+            return false;
+        }
+        Self::can_pass_through_wall_info(current, target)
+    }
+
+    /// `FluidState.canBeReplacedWith`（26.4.1 `WaterFluid`/`LavaFluid`）：
+    /// 同类流体在水平/向下均不被覆盖（自身 tick 重算）；水仅允许向下替换熔岩；
+    /// 熔岩仅当其高度 >= 4/9（amount >= 4）时可被水替换；空流体可替换。
+    fn can_fluid_replace_target(
+        kind: fluid::FluidKind,
+        target: &FluidCellInfo,
+        direction: (i32, i32, i32),
+    ) -> bool {
+        let Some((target_kind, target_level)) = target.fluid else {
+            return true;
+        };
+        if target_kind == kind {
+            return false;
+        }
+        match (kind, target_kind) {
+            (fluid::FluidKind::Water, fluid::FluidKind::Lava) => {
+                fluid::fluid_amount(target_level) >= 4
+            }
+            (fluid::FluidKind::Lava, fluid::FluidKind::Water) => direction == (0, -1, 0),
+            _ => false,
+        }
+    }
+
+    /// 26.4.1 `FlowingFluid.getNewLiquid`：计算 `(x,y,z)` 目标格应得到的流体 level。
+    /// 返回 `None` 表示 `Fluids.EMPTY`；`Some(8)` 为下落，`Some(0)` 为源。
+    fn new_fluid_level(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        x: i32,
+        y: i32,
+        z: i32,
+        info: &FluidCellInfo,
+        caches: &mut FluidCaches,
+    ) -> Option<u8> {
+        let mut max_amount = 0_u8;
+        let mut source_count = 0_u8;
+        for (dx, dz) in HORIZONTAL_DIRS {
+            let neighbor = self.fluid_cell_info(dimension, x + dx, y, z + dz, caches);
+            let Some((neighbor_kind, neighbor_level)) = neighbor.fluid else {
+                continue;
+            };
+            if neighbor_kind != kind || !Self::can_pass_through_wall_info(info, &neighbor) {
+                continue;
+            }
+            if fluid::fluid_is_source_level(neighbor_level) {
+                source_count += 1;
+            }
+            max_amount = max_amount.max(fluid::fluid_amount(neighbor_level));
+        }
+        if source_count >= 2 && kind.can_convert_to_source() {
+            let below = self.fluid_cell_info(dimension, x, y - 1, z, caches);
+            if below.solid
+                || below.fluid.is_some_and(|(below_kind, below_level)| {
+                    below_kind == kind && fluid::fluid_is_source_level(below_level)
+                })
+            {
+                return Some(0);
+            }
+        }
+        let above = self.fluid_cell_info(dimension, x, y + 1, z, caches);
+        if above
+            .fluid
+            .is_some_and(|(above_kind, _)| above_kind == kind)
+            && Self::can_pass_through_wall_info(info, &above)
+        {
+            return Some(8);
+        }
+        let amount = max_amount.saturating_sub(kind.drop_off_for_dimension(dimension));
+        fluid::flow_level_for_amount(amount)
+    }
+
+    /// 26.4.1 `isWaterHole`：下方可通过且下方为同类流体或可容纳下落流体。
+    fn is_water_hole_at(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        pos: (i32, i32, i32),
+        info: &FluidCellInfo,
+        caches: &mut FluidCaches,
+    ) -> bool {
+        if let Some(&hole) = caches.holes.get(&pos) {
+            return hole;
+        }
+        let below = self.fluid_cell_info(dimension, pos.0, pos.1 - 1, pos.2, caches);
+        let hole = Self::can_pass_through_wall_info(info, &below)
+            && (below.fluid.is_some_and(|(below_kind, _)| below_kind == kind)
+                || (below.can_hold_any
+                    && Self::can_hold_specific_fluid(&below, kind, false)));
+        caches.holes.insert(pos, hole);
+        hole
+    }
+
+    fn can_pass_through_for_slope(
+        kind: fluid::FluidKind,
+        current: &FluidCellInfo,
+        neighbor: &FluidCellInfo,
+    ) -> bool {
+        Self::can_maybe_pass_through(kind, current, neighbor)
+            && Self::can_hold_specific_fluid(neighbor, kind, false)
+    }
+
+    /// 26.4.1 `FlowingFluid.getSlopeDistance`：在 `getSlopeFindDistance` 范围内搜索
+    /// 最近落水洞距离；找不到返回 1000。
+    #[allow(clippy::too_many_arguments)]
+    fn slope_distance(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        pos: (i32, i32, i32),
+        info: &FluidCellInfo,
+        distance: u16,
+        from_dir: (i32, i32),
+        caches: &mut FluidCaches,
+    ) -> u16 {
+        let mut best = 1000_u16;
+        let slope_find = u16::from(kind.slope_find_distance_for_dimension(dimension));
+        for (dx, dz) in HORIZONTAL_DIRS {
+            if (dx, dz) == from_dir {
+                continue;
+            }
+            let neighbor_pos = (pos.0 + dx, pos.1, pos.2 + dz);
+            let neighbor = self.fluid_cell_info(
+                dimension,
+                neighbor_pos.0,
+                neighbor_pos.1,
+                neighbor_pos.2,
+                caches,
+            );
+            if !Self::can_pass_through_for_slope(kind, info, &neighbor) {
+                continue;
+            }
+            if self.is_water_hole_at(dimension, kind, neighbor_pos, &neighbor, caches) {
+                return distance;
+            }
+            if distance < slope_find {
+                let candidate = self.slope_distance(
+                    dimension,
+                    kind,
+                    neighbor_pos,
+                    &neighbor,
+                    distance + 1,
+                    (-dx, -dz),
+                    caches,
+                );
+                if candidate < best {
+                    best = candidate;
+                }
+            }
+        }
+        best
+    }
+
+    /// 26.4.1 `FlowingFluid.getSpread`：仅保留最近落水洞方向的水平扩散目标。
+    fn compute_spread_targets(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        x: i32,
+        y: i32,
+        z: i32,
+        current: &FluidCellInfo,
+        caches: &mut FluidCaches,
+    ) -> Vec<((i32, i32, i32), u8)> {
+        let mut chosen: Vec<((i32, i32, i32), u8)> = Vec::new();
+        let mut best = 1000_u16;
+        for (dx, dz) in HORIZONTAL_DIRS {
+            let target_pos = (x + dx, y, z + dz);
+            let target = self.fluid_cell_info(
+                dimension,
+                target_pos.0,
+                target_pos.1,
+                target_pos.2,
+                caches,
+            );
+            if !Self::can_maybe_pass_through(kind, current, &target) {
+                continue;
+            }
+            let Some(new_level) = self.new_fluid_level(
+                dimension,
+                kind,
+                target_pos.0,
+                target_pos.1,
+                target_pos.2,
+                &target,
+                caches,
+            ) else {
+                continue;
+            };
+            if !Self::can_hold_specific_fluid(&target, kind, fluid::fluid_is_source_level(new_level))
+            {
+                continue;
+            }
+            let slope = if self.is_water_hole_at(dimension, kind, target_pos, &target, caches) {
+                0
+            } else {
+                self.slope_distance(
+                    dimension,
+                    kind,
+                    target_pos,
+                    &target,
+                    1,
+                    (-dx, -dz),
+                    caches,
+                )
+            };
+            if slope < best {
+                chosen.clear();
+            }
+            if slope <= best {
+                if Self::can_fluid_replace_target(kind, &target, (dx, 0, dz)) {
+                    chosen.push((target_pos, new_level));
+                }
+                best = slope;
+            }
+        }
+        chosen
+    }
+
+    fn horizontal_source_count(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> u8 {
+        let mut count = 0_u8;
+        for (dx, dz) in HORIZONTAL_DIRS {
+            if self
+                .block_name_at(dimension, x + dx, y, z + dz)
+                .and_then(fluid::fluid_state_at)
+                .is_some_and(|(neighbor_kind, neighbor_level)| {
+                    neighbor_kind == kind && fluid::fluid_is_source_level(neighbor_level)
+                })
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn set_block_with_update(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) -> bool {
+        if self.set_block_in(dimension, x, y, z, state_id).is_none() {
+            return false;
+        }
+        out.entry(dimension.to_string())
+            .or_default()
+            .push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), state_id)));
+        true
+    }
+
+    /// 26.4.1 `FlowingFluid.spreadTo`：写入目标流体（含特殊水岩浆/含水方块处理）。
+    #[allow(clippy::too_many_arguments)]
+    fn spread_to_target(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        x: i32,
+        y: i32,
+        z: i32,
+        new_level: u8,
+        direction: (i32, i32, i32),
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let Some(target_state) = self.get_block_in(dimension, x, y, z) else {
+            return;
+        };
+        let Some(target_name) = self.registry.block_state_name(target_state) else {
+            return;
+        };
+        let target_info = FluidCellInfo::from_name(target_name);
+        // LavaFluid.spreadTo(DOWN) 覆盖：向下流入 Water tag 时液体方块变石头并 fizz，
+        // 熔岩不进入该格；非液体含水方块不替换（由 canHoldSpecificFluid 挡住，不会走到这里）。
+        if direction == (0, -1, 0)
+            && kind == fluid::FluidKind::Lava
+            && target_info
+                .fluid
+                .is_some_and(|(fluid_kind, _)| fluid_kind == fluid::FluidKind::Water)
+        {
+            if target_info.liquid.is_some()
+                && let Some(stone) = self.registry.block_state_id("minecraft:stone")
+            {
+                self.set_block_with_update(dimension, x, y, z, stone, out);
+                self.remove_fluid_pos(dimension, x, y, z);
+            }
+            out.entry(dimension.to_string()).or_default().push((
+                PACKET_LEVEL_EVENT,
+                level_event_payload(1501, (x, y, z), 0, false),
+            ));
+            return;
+        }
+        // 水流入/接触熔岩：等价原版水放置触发熔岩格 `shouldSpreadLiquid`，
+        // 熔岩源变成黑曜石、流动熔岩变成圆石（替换熔岩自身而非水）。
+        if kind == fluid::FluidKind::Water
+            && let Some((target_kind, target_level)) = target_info.liquid
+            && target_kind == fluid::FluidKind::Lava
+        {
+            let result_name = if fluid::fluid_is_source_level(target_level) {
+                "minecraft:obsidian"
+            } else {
+                "minecraft:cobblestone"
+            };
+            if let Some(result_state) = self.registry.block_state_id(result_name)
+                && self.set_block_with_update(dimension, x, y, z, result_state, out)
+            {
+                let frames = out.entry(dimension.to_string()).or_default();
+                frames.push((
+                    PACKET_LEVEL_EVENT,
+                    level_event_payload(1501, (x, y, z), 0, false),
+                ));
+                self.remove_fluid_pos(dimension, x, y, z);
+            }
+            return;
+        }
+        // SimpleWaterloggedBlock.placeLiquid：仅水 source 可把干燥可含水方块设为 waterlogged=true。
+        if target_info.liquid_container
+            && target_info.fluid.is_none()
+            && kind == fluid::FluidKind::Water
+            && fluid::fluid_is_source_level(new_level)
+        {
+            if let Some(waterlogged_id) = crate::redstone::state_id_with_props(
+                self.registry,
+                target_name,
+                &[("waterlogged", "true")],
+            ) && self.set_block_with_update(dimension, x, y, z, waterlogged_id, out)
+            {
+                self.resolve_liquid_mix_around(dimension, x, y, z, out);
+            }
+            return;
+        }
+        let Some(new_state) = fluid::fluid_state_id(self.registry, kind, new_level) else {
+            return;
+        };
+        if self.set_block_with_update(dimension, x, y, z, new_state, out) {
+            // 新流体放置会向 6 邻域发送 NC 更新：立即处理接触转换。
+            self.resolve_liquid_mix_around(dimension, x, y, z, out);
+        }
+    }
+
+    /// 26.4.1 `FlowingFluid.spreadToSides`：仅当当前流体仍有扩散余量时，
+    /// 按 `getSpread` 的最近落水洞优先级向水平方向扩散。
+    #[allow(clippy::too_many_arguments)]
+    fn spread_to_sides(
+        &self,
+        dimension: &str,
+        kind: fluid::FluidKind,
+        x: i32,
+        y: i32,
+        z: i32,
+        current: &FluidCellInfo,
+        level: u8,
+        caches: &mut FluidCaches,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let spread_amount = if fluid::fluid_is_falling_level(level) {
+            7
+        } else {
+            fluid::fluid_amount(level).saturating_sub(kind.drop_off_for_dimension(dimension))
+        };
+        if spread_amount == 0 {
+            return;
+        }
+        let targets = self.compute_spread_targets(dimension, kind, x, y, z, current, caches);
+        for ((tx, ty, tz), new_level) in targets {
+            self.spread_to_target(
+                dimension,
+                kind,
+                tx,
+                ty,
+                tz,
+                new_level,
+                (tx - x, 0, tz - z),
+                out,
+            );
+        }
+    }
+
+    /// 26.4.1 `FlowingFluid.spread`：向下优先（下落 level=8），下方为同类流体时
+    /// 不重复覆盖；非源方块下方为落水洞时不再水平扩散；否则按 spreadToSides 扩散。
+    fn spread_fluid_at(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        kind: fluid::FluidKind,
+        level: u8,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let mut caches = FluidCaches::default();
+        let current = self.fluid_cell_info(dimension, x, y, z, &mut caches);
+        let below_pos = (x, y - 1, z);
+        let below = self.fluid_cell_info(dimension, below_pos.0, below_pos.1, below_pos.2, &mut caches);
+        if Self::can_maybe_pass_through(kind, &current, &below)
+            && let Some(new_level) = self.new_fluid_level(
+                dimension,
+                kind,
+                below_pos.0,
+                below_pos.1,
+                below_pos.2,
+                &below,
+                &mut caches,
+            )
+            && Self::can_fluid_replace_target(kind, &below, (0, -1, 0))
+            && Self::can_hold_specific_fluid(
+                &below,
+                kind,
+                fluid::fluid_is_source_level(new_level),
+            )
+        {
+            self.spread_to_target(
+                dimension,
+                kind,
+                below_pos.0,
+                below_pos.1,
+                below_pos.2,
+                new_level,
+                (0, -1, 0),
+                out,
+            );
+            if self.horizontal_source_count(dimension, kind, x, y, z) >= 3 {
+                self.spread_to_sides(
+                    dimension,
+                    kind,
+                    x,
+                    y,
+                    z,
+                    &current,
+                    level,
+                    &mut caches,
+                    out,
+                );
+            }
+            return;
+        }
+        if !fluid::fluid_is_source_level(level)
+            && self.is_water_hole_at(dimension, kind, (x, y, z), &current, &mut caches)
+        {
+            return;
+        }
+        self.spread_to_sides(
+            dimension,
+            kind,
+            x,
+            y,
+            z,
+            &current,
+            level,
+            &mut caches,
+            out,
+        );
+    }
+
+    /// 处理单个到期的流体位置：先同步液体混合，再按 `getNewLiquid` 更新状态，
+    /// 最后执行原版 `spread`。
+    fn tick_fluid_position(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        self.resolve_liquid_mix_around(dimension, x, y, z, out);
+        let Some(name) = self.block_name_at(dimension, x, y, z) else {
+            return;
+        };
+        let (kind, mut level, is_liquid_block) = if let Some((kind, level)) = fluid::fluid_at(name)
+        {
+            (kind, level, true)
+        } else if let Some(kind) = fluid::waterlogged_fluid_at(name) {
+            (kind, 0, false)
+        } else {
+            return;
+        };
+        if is_liquid_block && !fluid::fluid_is_source_level(level) {
+            let mut caches = FluidCaches::default();
+            let info = self.fluid_cell_info(dimension, x, y, z, &mut caches);
+            let new_level =
+                self.new_fluid_level(dimension, kind, x, y, z, &info, &mut caches);
+            if new_level != Some(level) {
+                match new_level {
+                    None => {
+                        let air = u32::from(AIR_STATE_ID);
+                        if self.set_block_with_update(dimension, x, y, z, air, out) {
+                            self.resolve_liquid_mix_around(dimension, x, y, z, out);
+                        }
+                        return;
+                    }
+                    Some(new_level) => {
+                        let Some(new_state) = fluid::fluid_state_id(self.registry, kind, new_level)
+                        else {
+                            return;
+                        };
+                        if !self.set_block_with_update(dimension, x, y, z, new_state, out) {
+                            return;
+                        }
+                        self.resolve_liquid_mix_around(dimension, x, y, z, out);
+                        // 状态更新/邻域混合可能已把当前格转换（如水接触蓝冰→脆冰）。
+                        let still_same = self
+                            .block_name_at(dimension, x, y, z)
+                            .and_then(fluid::fluid_at)
+                            .is_some_and(|(current_kind, current_level)| {
+                                current_kind == kind && current_level == new_level
+                            });
+                        if !still_same {
+                            return;
+                        }
+                        level = new_level;
+                    }
+                }
+            }
+        }
+        self.spread_fluid_at(dimension, x, y, z, kind, level, out);
+    }
+
+    /// 世界流体推进：每 tick 至多处理 512 个受影响位置，队列去重且稳定后清空，
+    /// 不保留无效流体/每 tick 全服扫描。到期位置按原版延迟（水 5、下界熔岩 10、
+    /// 主世界熔岩 30 tick）推进；未到期位置仍做同步液体混合检查并留在队列等待到期。
     pub fn tick_fluids_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
         let last = self.last_fluid_tick.swap(tick, Ordering::Relaxed);
         if last == tick {
             return Vec::new();
         }
-        let batch: Vec<(String, i32, i32, i32)> = {
-            let mut queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
-            let taken: Vec<_> = queue
-                .iter()
-                .take(MAX_FLUID_POSITIONS_PER_TICK)
-                .cloned()
-                .collect();
-            for item in &taken {
-                queue.remove(item);
+        let snapshot: Vec<(String, i32, i32, i32)> = {
+            let queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.is_empty() {
+                return Vec::new();
             }
-            taken
+            let mut snapshot: Vec<_> = queue.iter().cloned().collect();
+            snapshot.sort();
+            snapshot
         };
-        if batch.is_empty() {
+        let mut due_batch: Vec<(String, i32, i32, i32)> = Vec::new();
+        let mut cleanup_batch: Vec<(String, i32, i32, i32)> = Vec::new();
+        let mut deferred_mix: Vec<(String, i32, i32, i32)> = Vec::new();
+        for item in &snapshot {
+            let (dimension, x, y, z) = (&item.0, item.1, item.2, item.3);
+            let Some(name) = self.block_name_at(dimension, x, y, z) else {
+                if cleanup_batch.len() < MAX_FLUID_POSITIONS_PER_TICK {
+                    cleanup_batch.push(item.clone());
+                }
+                continue;
+            };
+            match fluid::fluid_state_at(name) {
+                Some((kind, _)) => {
+                    let interval = kind.tick_interval_for_dimension(dimension);
+                    if tick.is_multiple_of(interval) {
+                        if due_batch.len() < MAX_FLUID_POSITIONS_PER_TICK {
+                            due_batch.push(item.clone());
+                        }
+                    } else if deferred_mix.len() < MAX_FLUID_POSITIONS_PER_TICK {
+                        deferred_mix.push(item.clone());
+                    }
+                }
+                None => {
+                    if cleanup_batch.len() < MAX_FLUID_POSITIONS_PER_TICK {
+                        cleanup_batch.push(item.clone());
+                    }
+                }
+            }
+        }
+        if due_batch.is_empty() && cleanup_batch.is_empty() && deferred_mix.is_empty() {
             return Vec::new();
         }
-        let air = AIR_STATE_ID as u32;
-        let mut out: HashMap<String, ReplyFrames> = HashMap::new();
-        for (dimension, x, y, z) in batch {
-            let Some(state) = self.get_block_in(&dimension, x, y, z) else {
-                continue;
-            };
-            let Some(name) = self.registry.block_state_name(state) else {
-                continue;
-            };
-            let Some((kind, level)) = fluid::fluid_at(name) else {
-                continue;
-            };
-            let above_name = self
-                .get_block_in(&dimension, x, y + 1, z)
-                .and_then(|id| self.registry.block_state_name(id));
-            let neighbor_states: Vec<(u8, &str)> = fluid::NEIGHBORS
+        if let Some(remaining) = MAX_FLUID_POSITIONS_PER_TICK.checked_sub(due_batch.len()) {
+            cleanup_batch.truncate(remaining);
+        } else {
+            cleanup_batch.clear();
+        }
+        {
+            let mut queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
+            for item in due_batch.iter().chain(cleanup_batch.iter()) {
+                queue.remove(item);
+            }
+        }
+        // 大量未到期位置时轮转混合检查窗口，避免固定窗口外的位置长期得不到同步混合。
+        let deferred_window: Vec<(String, i32, i32, i32)> = if deferred_mix.len() > 1 {
+            let len = deferred_mix.len();
+            let offset = (tick as usize).wrapping_mul(131) % len;
+            deferred_mix
                 .into_iter()
-                .filter_map(|(dx, dy, dz)| {
-                    self.get_block_in(&dimension, x + dx, y + dy, z + dz)
-                        .and_then(|id| self.registry.block_state_name(id))
-                        .map(|n| (1_u8, n))
-                })
-                .collect();
-            if level > 0
-                && !fluid::has_flow_support_from_above(kind, level, above_name, &neighbor_states)
-            {
-                if self.set_block_in(&dimension, x, y, z, air).is_some() {
-                    out.entry(dimension.clone())
-                        .or_default()
-                        .push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), air)));
-                    self.enqueue_fluid(&dimension, x, y, z);
-                }
-                continue;
-            }
-            if !tick.is_multiple_of(kind.tick_interval()) {
-                self.requeue_fluid_pos(&dimension, x, y, z);
-                continue;
-            }
-            let below_replaceable = self
-                .get_block_in(&dimension, x, y - 1, z)
-                .and_then(|id| self.registry.block_state_name(id))
-                .is_some_and(|n| fluid::is_replaceable(n, kind));
-            for ((dx, dy, dz), new_level) in fluid::flow_targets(kind, level, below_replaceable) {
-                let (tx, ty, tz) = (x + dx, y + dy, z + dz);
-                let Some(target_state) = self.get_block_in(&dimension, tx, ty, tz) else {
-                    continue;
-                };
-                let Some(target_name) = self.registry.block_state_name(target_state) else {
-                    continue;
-                };
-                if !fluid::is_replaceable(target_name, kind) {
-                    // 水/熔岩接触：源熔岩生成黑曜石，其余生成圆石。
-                    if let Some((other, other_level)) = fluid::fluid_at(target_name)
-                        && other != kind
-                    {
-                        let result_name = if (kind == fluid::FluidKind::Water && other_level == 0)
-                            || (kind == fluid::FluidKind::Lava && level == 0)
-                        {
-                            "minecraft:obsidian"
-                        } else {
-                            "minecraft:cobblestone"
-                        };
-                        if let Some(result_state) = self.registry.block_state_id(result_name)
-                            && result_state != target_state
-                            && self.set_block_in(&dimension, tx, ty, tz, result_state).is_some()
-                        {
-                            out.entry(dimension.clone()).or_default().push((
-                                PACKET_BLOCK_UPDATE,
-                                block_update_payload((tx, ty, tz), result_state),
-                            ));
-                            self.enqueue_fluid(&dimension, tx, ty, tz);
-                        }
-                    }
-                    continue;
-                }
-                // 原版 FluidState.canBeReplacedWith：同类流动水仅允许更低 level（更大流量）覆盖。
-                if let Some((other_kind, target_level)) = fluid::fluid_at(target_name)
-                    && other_kind == kind
-                    && target_level > 0
-                    && new_level >= target_level
-                {
-                    continue;
-                }
-                let Some(new_state) = fluid::fluid_state_id(self.registry, kind, new_level) else {
-                    continue;
-                };
-                if new_state != target_state
-                    && self.set_block_in(&dimension, tx, ty, tz, new_state).is_some()
-                {
-                    out.entry(dimension.clone()).or_default().push((
-                        PACKET_BLOCK_UPDATE,
-                        block_update_payload((tx, ty, tz), new_state),
-                    ));
-                    self.enqueue_fluid(&dimension, tx, ty, tz);
-                }
-            }
-            // 源/有效流动方块保持排队，便于邻近方块被破坏后立即重新评估扩散。
-            self.requeue_fluid_pos(&dimension, x, y, z);
+                .cycle()
+                .skip(offset)
+                .take(MAX_FLUID_POSITIONS_PER_TICK)
+                .collect()
+        } else {
+            deferred_mix
+        };
+        let mut out: HashMap<String, ReplyFrames> = HashMap::new();
+        for (dimension, x, y, z) in due_batch {
+            self.tick_fluid_position(&dimension, x, y, z, &mut out);
+        }
+        // 非流体位置（邻域排队的空气/被替换方块）无需处理，已从队列移除。
+        drop(cleanup_batch);
+        for (dimension, x, y, z) in deferred_window {
+            self.resolve_liquid_mix_around(&dimension, x, y, z, &mut out);
         }
         if out.is_empty() {
             return Vec::new();
@@ -476,7 +1157,9 @@ impl PlayWorld {
     /// 比较器后沿输入信号：比较器模式用容器填充度（原版 `hasAnalogOutputSignal`
     /// 无条件覆盖数字信号，故陷阱箱打开时不激活背朝它的比较器），
     /// 中继器模式用数字强信号（陷阱箱打开时以访问数激活背朝它的中继器）。
-    /// 若后方为红石导体，再与导体后一格信号取最大（原版 `DiodeBlock.getInputSignal`）。
+    /// 26.4.1 `DiodeBlock.getInputSignal`：输入位于 `pos.relative(FACING)`
+    /// （facing=输入侧，输出在反方向）；若输入侧为红石导体，
+    /// 再与导体同一方向再后一格信号取最大。
     fn diode_rear_input(
         &self,
         dimension: &str,
@@ -487,7 +1170,7 @@ impl PlayWorld {
         analog: bool,
     ) -> u8 {
         let (dx, dy, dz) = redstone::facing_offset(facing);
-        let (bx, by, bz) = (x - dx, y - dy, z - dz);
+        let (bx, by, bz) = (x + dx, y + dy, z + dz);
         let Some(back_name) = self.state_name_at(dimension, bx, by, bz) else {
             return 0;
         };
@@ -497,7 +1180,7 @@ impl PlayWorld {
         }
         let mut input = self.neighbor_signal(dimension, bx, by, bz);
         if input < 15 && redstone::is_redstone_conductor(back_base) {
-            let behind = self.neighbor_signal(dimension, bx - dx, by - dy, bz - dz);
+            let behind = self.neighbor_signal(dimension, bx + dx, by + dy, bz + dz);
             input = input.max(behind);
         }
         input
@@ -547,45 +1230,177 @@ impl PlayWorld {
         redstone::strong_signal(&name)
     }
 
-    /// Wiki "Redstone dust" / 26.4.1 `DefaultRedstoneWireEvaluator`：
+    /// 26.4.1 `SignalGetter.getDirectSignalTo(pos)`：各方向邻居向 `pos` 提供的
+    /// 直接（强充能）信号最大值。红石粉指向 `pos` 时按连接属性定向输出、
+    /// 站立红石火把仅向下、拉杆/按钮/红石块向所有方向、二极管沿输出方向。
+    fn direct_signal_into(&self, dimension: &str, x: i32, y: i32, z: i32) -> u8 {
+        const DIRS: [(u8, i32, i32, i32); 6] = [
+            (0, 0, -1, 0),
+            (1, 0, 1, 0),
+            (2, 0, 0, -1),
+            (3, 0, 0, 1),
+            (4, -1, 0, 0),
+            (5, 1, 0, 0),
+        ];
+        let mut strong = 0_u8;
+        for &(dir, dx, dy, dz) in &DIRS {
+            let Some(name) = self.state_name_at(dimension, x + dx, y + dy, z + dz) else {
+                continue;
+            };
+            let (base, props) = redstone::parse_state_name(&name);
+            // 红石粉不提供直接强充能信号：原版红石粉求值期间 `shouldSignal=false`，
+            // 且粉→上方导体的强充能会与导体→粉的反馈形成自持环路，原版通过
+            // `RedstoneWireBlock.getSignal` 的连接门控与求值顺序避免。
+            let direct = if redstone::is_redstone_wire(base) {
+                0
+            } else if base == "minecraft:redstone_torch" {
+                if dir == 0 && props.get("lit") == Some(&"true") {
+                    15
+                } else {
+                    0
+                }
+            } else if base == "minecraft:redstone_wall_torch" {
+                let facing = props.get("facing").copied().unwrap_or("north");
+                let dir_name = match dir {
+                    2 => "north",
+                    3 => "south",
+                    4 => "west",
+                    5 => "east",
+                    _ => "",
+                };
+                if facing != dir_name && props.get("lit") == Some(&"true") {
+                    15
+                } else {
+                    0
+                }
+            } else if base == "minecraft:redstone_block" {
+                15
+            } else if base == "minecraft:lever"
+                || base.ends_with("_button")
+                || base.ends_with("_pressure_plate")
+            {
+                if props.get("powered") == Some(&"true") {
+                    15
+                } else {
+                    0
+                }
+            } else if redstone::is_repeater(base) || redstone::is_comparator(base) {
+                let facing = props.get("facing").copied().unwrap_or("north");
+                let dir_name = match dir {
+                    2 => "north",
+                    3 => "south",
+                    4 => "west",
+                    5 => "east",
+                    _ => "",
+                };
+                if facing == dir_name && props.get("powered") == Some(&"true") {
+                    15
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            strong = strong.max(direct);
+            if strong >= 15 {
+                return 15;
+            }
+        }
+        strong
+    }
+
+    /// 邻居方块向指定方向（目标→源偏移方向 0=DOWN..5=EAST）提供的信号强度。
+    /// 红石粉按 `getSignal` 连接属性定向输出；比较器按模拟输出、陷阱箱按访问数；
+    /// 红石导体按 `getSignal` 叠加 `getDirectSignalTo` 强充能信号。
+    fn signal_toward_at(
+        &self,
+        dimension: &str,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        offset_dir: u8,
+    ) -> u8 {
+        let Some(name) = self.state_name_at(dimension, sx, sy, sz) else {
+            return 0;
+        };
+        let (base, props) = redstone::parse_state_name(&name);
+        if base == "minecraft:trapped_chest" {
+            return self.trapped_chest_open_signal(dimension, sx, sy, sz);
+        }
+        if redstone::is_comparator(base) {
+            if props.get("powered") != Some(&"true") {
+                return 0;
+            }
+            return self.comparator_target_output(dimension, sx, sy, sz, &props);
+        }
+        let own = redstone::signal_toward(&name, offset_dir);
+        if own >= 15 || !redstone::is_redstone_conductor(base) {
+            return own;
+        }
+        // 26.4.1 `SignalGetter.getSignal`：红石导体额外叠加 `getDirectSignalTo` 强充能。
+        own.max(self.direct_signal_into(dimension, sx, sy, sz))
+    }
+
+    /// Wiki "Redstone dust" / 26.4.1 `DefaultRedstoneWireEvaluator.calculateTargetStrength`：
     /// `max(block_signal, incoming_wire_signal - 1)`，强信号为 15 时直接取 15；
-    /// 水平方向区分上坡（导体上方红石粉）与下坡（非导体下方红石粉）。
+    /// `block_signal` 来自非红石粉邻居的定向建议信号（`shouldSignal=false` 时红石粉不参与）；
+    /// `incoming_wire_signal` 取水平相邻红石粉以及上/下坡邻格红石粉的最大功率。
     fn wire_target_power(&self, dimension: &str, x: i32, y: i32, z: i32) -> u8 {
-        let above_name = self
-            .state_name_at(dimension, x, y + 1, z)
-            .unwrap_or_default();
-        let above_conductor =
-            redstone::is_redstone_conductor(redstone::parse_state_name(&above_name).0);
+        const DIRS: [(u8, i32, i32, i32); 6] = [
+            (0, 0, -1, 0),
+            (1, 0, 1, 0),
+            (2, 0, 0, -1),
+            (3, 0, 0, 1),
+            (4, -1, 0, 0),
+            (5, 1, 0, 0),
+        ];
         let mut block_signal = 0_u8;
-        let mut incoming_wire = 0_u8;
-        for (dx, dy, dz) in redstone::NEIGHBORS {
+        for &(dir, dx, dy, dz) in &DIRS {
             let (nx, ny, nz) = (x + dx, y + dy, z + dz);
             let Some(nb_name) = self.state_name_at(dimension, nx, ny, nz) else {
                 continue;
             };
-            let (nb_base, _) = redstone::parse_state_name(&nb_name);
-            if redstone::is_redstone_wire(nb_base) {
-                if dy == 0 {
-                    incoming_wire = incoming_wire.max(redstone::strong_signal(&nb_name));
-                }
+            if redstone::is_redstone_wire(redstone::parse_state_name(&nb_name).0) {
                 continue;
             }
-            block_signal = block_signal.max(self.neighbor_signal(dimension, nx, ny, nz));
-            if dy != 0 {
-                continue;
+            block_signal = block_signal.max(self.signal_toward_at(dimension, nx, ny, nz, dir));
+            if block_signal >= 15 {
+                return 15;
             }
-            let nb_conductor = redstone::is_redstone_conductor(nb_base);
-            if nb_conductor && !above_conductor {
-                if let Some(up) = self.state_name_at(dimension, nx, ny + 1, nz)
-                    && redstone::is_redstone_wire(redstone::parse_state_name(&up).0)
+        }
+        let wire_power = |name: &str| -> u8 {
+            if redstone::is_redstone_wire(redstone::parse_state_name(name).0) {
+                redstone::strong_signal(name)
+            } else {
+                0
+            }
+        };
+        let mut incoming_wire = 0_u8;
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, nz) = (x + dx, z + dz);
+            // 邻格缺失（空气）按非导体处理：原版 getIncomingWireSignal 对空气邻居
+            // 仍检查其下方一格的下坡红石粉（DefaultRedstoneWireEvaluator）。
+            let nb_name = self.state_name_at(dimension, nx, y, nz);
+            if let Some(nb) = &nb_name {
+                incoming_wire = incoming_wire.max(wire_power(nb));
+            }
+            let nb_conductor = nb_name.as_deref().is_some_and(|nb| {
+                redstone::is_redstone_conductor(redstone::parse_state_name(nb).0)
+            });
+            if nb_conductor {
+                let above = self.state_name_at(dimension, nx, y + 1, nz);
+                let above_conductor = above
+                    .as_deref()
+                    .is_some_and(|name| {
+                        redstone::is_redstone_conductor(redstone::parse_state_name(name).0)
+                    });
+                if !above_conductor
+                    && let Some(up_name) = above
                 {
-                    incoming_wire = incoming_wire.max(redstone::strong_signal(&up));
+                    incoming_wire = incoming_wire.max(wire_power(&up_name));
                 }
-            } else if !nb_conductor
-                && let Some(down) = self.state_name_at(dimension, nx, ny - 1, nz)
-                && redstone::is_redstone_wire(redstone::parse_state_name(&down).0)
-            {
-                incoming_wire = incoming_wire.max(redstone::strong_signal(&down));
+            } else if let Some(down) = self.state_name_at(dimension, nx, y - 1, nz) {
+                incoming_wire = incoming_wire.max(wire_power(&down));
             }
         }
         let from_wire = incoming_wire.saturating_sub(1);
@@ -638,16 +1453,26 @@ impl PlayWorld {
                     self.state_name_at(&dimension, nx, ny, nz)
                 })
             } else if redstone::is_redstone_torch(base) {
-                // 火把被相邻强电源（不含红石粉/火把自身反馈）关闭，否则点亮。
-                let powered = redstone::NEIGHBORS.iter().any(|&(dx, dy, dz)| {
-                    self.state_name_at(&dimension, x + dx, y + dy, z + dz)
-                        .is_some_and(|nb| {
-                            let (nb_base, _) = redstone::parse_state_name(&nb);
-                            !redstone::is_redstone_wire(nb_base)
-                                && !redstone::is_redstone_torch(nb_base)
-                                && self.neighbor_signal(&dimension, x + dx, y + dy, z + dz) > 0
-                        })
-                });
+                // 26.4.1 `RedstoneTorchBlock.hasNeighborSignal`：落地火把检查下方方块向 DOWN
+                // 的信号；墙挂红石火把检查支撑墙方块沿 facing 反方向发出的信号。
+                let powered = if base == "minecraft:redstone_wall_torch" {
+                    let facing = props.get("facing").copied().unwrap_or("north");
+                    let (dx, dy, dz) = redstone::facing_offset(facing);
+                    let back = (x - dx, y - dy, z - dz);
+                    // 支撑墙位于火把的 opposite(facing) 偏移方向；
+                    // 传入偏移方向后红石粉按 opposite(offset) 读取连接。
+                    let offset_dir = match facing {
+                        "north" => 3,
+                        "south" => 2,
+                        "east" => 4,
+                        "west" => 5,
+                        _ => 2,
+                    };
+                    self.signal_toward_at(&dimension, back.0, back.1, back.2, offset_dir) > 0
+                } else {
+                    let below = (x, y - 1, z);
+                    self.signal_toward_at(&dimension, below.0, below.1, below.2, 0) > 0
+                };
                 if (props.get("lit") == Some(&"true")) == powered {
                     redstone::set_bool_prop(self.registry, name, "lit", !powered)
                 } else {
@@ -659,8 +1484,12 @@ impl PlayWorld {
                 // 26.4.1 `RepeaterBlock.isLocked` → `DiodeBlock.getAlternateSignal` →
                 // `SignalGetter.getControlInputSignal(pos, sideDir, true)`：
                 // 仅左右侧的输出中中继器/比较器（`DiodeBlock`，直接强供）可锁定。
-                // 注：qexed 红石状态中 `facing` 表示输出方向（见 `facing_offset`），
-                // 故侧向二极管的输出须指向本中继器（即 `facing == side_dir.getOpposite()`）。
+                // 26.4.1 `RepeaterBlock.isLocked` → `DiodeBlock.getAlternateSignal` →
+                // `SignalGetter.getControlInputSignal(pos, sideDir, true)`：
+                // 仅左右侧的输出中中继器/比较器（`DiodeBlock`，直接强供）可锁定。
+                // 原版二极管 `facing` 为输入侧、输出在反方向（见 `diode_rear_input`），
+                // 故侧向二极管的输出指向本中继器 ⟺ `side.facing == side_dir`（本中继器在
+                // 侧向二极管的 `facing.getOpposite()`，即输出方向）。
                 let side_dir = |sx: i32, sz: i32| -> &'static str {
                     match (sx - x, sz - z) {
                         (1, 0) => "east",
@@ -673,12 +1502,7 @@ impl PlayWorld {
                     .into_iter()
                     .any(|(sx, sy, sz)| {
                         let side = side_dir(sx, sz);
-                        let expected_dir = match side {
-                            "north" => "south",
-                            "south" => "north",
-                            "east" => "west",
-                            _ => "east",
-                        };
+                        let expected_dir = side;
                         self.state_name_at(&dimension, sx, sy, sz)
                             .is_some_and(|side_name| {
                                 let (side_base, side_props) = redstone::parse_state_name(&side_name);
@@ -726,7 +1550,11 @@ impl PlayWorld {
                 // 容器物品量变化时 `powered` 可能不变，但模拟输出强度会变，需驱动下游重新求值。
                 self.enqueue_redstone_neighbors(&dimension, x, y, z);
                 None
-            } else if redstone::is_powered_consumer(base) {
+            } else if redstone::is_powered_consumer(base)
+                || base.ends_with("_door")
+                || base.ends_with("_trapdoor")
+                || base.ends_with("_fence_gate")
+            {
                 let key = if props.contains_key("lit") {
                     "lit"
                 } else if props.contains_key("powered") {
@@ -737,23 +1565,53 @@ impl PlayWorld {
                 if key.is_empty() {
                     None
                 } else {
-                    // 弱信号：红石粉以其功率直接驱动相邻机构，不再额外衰减。
-                    let active = redstone::NEIGHBORS.iter().any(|&(dx, dy, dz)| {
-                        self.neighbor_signal(&dimension, x + dx, y + dy, z + dz) > 0
+                    // 弱信号：红石粉以其功率直接驱动相邻机构，不再额外衰减（按连接方向）。
+                    const DIRS: [(u8, i32, i32, i32); 6] = [
+                        (0, 0, -1, 0),
+                        (1, 0, 1, 0),
+                        (2, 0, 0, -1),
+                        (3, 0, 0, 1),
+                        (4, -1, 0, 0),
+                        (5, 1, 0, 0),
+                    ];
+                    let mut active = DIRS.iter().any(|&(dir, dx, dy, dz)| {
+                        self.signal_toward_at(&dimension, x + dx, y + dy, z + dz, dir) > 0
                     });
+                    // 26.4.1 `DoorBlock.neighborChanged`：同时检查另一半格位置邻居信号，
+                    // 使信号源贴在任意半格旁都能驱动整扇门。
+                    if base.ends_with("_door") {
+                        let other_y = match props.get("half").copied() {
+                            Some("lower") => y + 1,
+                            Some("upper") => y - 1,
+                            _ => y,
+                        };
+                        active = active
+                            || DIRS.iter().any(|&(dir, dx, dy, dz)| {
+                                self.signal_toward_at(
+                                    &dimension,
+                                    x + dx,
+                                    other_y + dy,
+                                    z + dz,
+                                    dir,
+                                ) > 0
+                            });
+                    }
                     let current = props.get(key) == Some(&"true");
                     if current == active {
                         None
                     } else {
-                        let mut changes: Vec<(&str, &str)> =
-                            vec![(key, if active { "true" } else { "false" })];
-                        if active
-                            && props.contains_key("open")
-                            && (base.contains("_door")
-                                || base.contains("_trapdoor")
-                                || base.contains("_fence_gate"))
+                        let mut changes: Vec<(&str, &str)> = vec![(
+                            key,
+                            if active { "true" } else { "false" },
+                        )];
+                        if props.contains_key("open")
+                            && (base.ends_with("_door")
+                                || base.ends_with("_trapdoor")
+                                || base.ends_with("_fence_gate"))
                         {
-                            changes.push(("open", "true"));
+                            // 26.4.1 DoorBlock / TrapDoorBlock / FenceGateBlock.neighborChanged：
+                            // `open` 与 `powered` 均直接跟随红石信号（断电时门关闭）。
+                            changes.push(("open", if active { "true" } else { "false" }));
                         }
                         redstone::state_id_with_props(self.registry, name, &changes)
                     }
@@ -761,16 +1619,67 @@ impl PlayWorld {
             } else {
                 None
             };
+            // 26.4.1：方块更新会穿过红石导体继续传播（强充能状态变化驱动
+            // 相邻机构，如拉杆→石块→火把）。导体无自身状态，用强充能快照
+            // 检测变化后再入队邻域，避免无限乒乓。
+            if redstone::is_redstone_conductor(base) {
+                let now = self.direct_signal_into(&dimension, x, y, z);
+                let key = (
+                    self as *const PlayWorld as usize,
+                    dimension.to_string(),
+                    x,
+                    y,
+                    z,
+                );
+                let changed = strong_power_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, now)
+                    .map(|prev| prev != now)
+                    .unwrap_or(true);
+                if changed {
+                    self.enqueue_redstone_neighbors(&dimension, x, y, z);
+                }
+            }
             if let Some(next_state) = next_state
                 && next_state != state
                 && self.set_block_in(&dimension, x, y, z, next_state).is_some()
             {
-                out.entry(dimension.clone())
-                    .or_default()
-                    .push((
+                let frames = out.entry(dimension.clone()).or_default();
+                frames.push((
+                    PACKET_BLOCK_UPDATE,
+                    block_update_payload((x, y, z), next_state),
+                ));
+                if let Some(((cx, cy, cz), synced)) =
+                    self.sync_door_companion(&dimension, x, y, z, next_state)
+                {
+                    frames.push((
                         PACKET_BLOCK_UPDATE,
-                        block_update_payload((x, y, z), next_state),
+                        block_update_payload((cx, cy, cz), synced),
                     ));
+                }
+                let is_door = base.ends_with("_door");
+                let old_open = props.get("open").copied() == Some("true");
+                let new_open = self
+                    .registry
+                    .block_state_name(next_state)
+                    .is_some_and(|next_name| {
+                        redstone::parse_state_name(next_name)
+                            .1
+                            .get("open")
+                            .copied()
+                            == Some("true")
+                    });
+                if is_door && old_open != new_open {
+                    frames.push(crate::sound::sound_frame(
+                        super::blocks::door_sound_event(base, new_open),
+                        crate::sound::SOURCE_BLOCK,
+                        (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                        1.0,
+                        0.9,
+                        i64::from(x) * 31 + i64::from(y) * 17 + i64::from(z),
+                    ));
+                }
                 self.enqueue_redstone(&dimension, x, y, z);
             }
         }

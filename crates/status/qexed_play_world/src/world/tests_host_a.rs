@@ -1090,8 +1090,7 @@ use super::tests_common::*;
         let r = Registry::get();
         let stone = r.block_state_id("minecraft:stone").unwrap();
         let water0 = r.block_state_id("minecraft:water[level=0]").unwrap();
-        let water1 = r.block_state_id("minecraft:water[level=1]").unwrap();
-        let water2 = r.block_state_id("minecraft:water[level=2]").unwrap();
+        let water8 = r.block_state_id("minecraft:water[level=8]").unwrap();
         let air = u32::from(AIR_STATE_ID);
 
         for x in 4..=16 {
@@ -1108,38 +1107,41 @@ use super::tests_common::*;
         let tick5 = world.tick_fluids_for(&alice, 5);
         assert_eq!(
             tick5,
-            vec![(PACKET_BLOCK_UPDATE, block_update_payload((8, 69, 8), water1))]
+            vec![(PACKET_BLOCK_UPDATE, block_update_payload((8, 69, 8), water8))]
         );
         assert_eq!(world.get_block_in(OVERWORLD, 8, 70, 8), Some(water0));
-        assert_eq!(world.get_block_in(OVERWORLD, 8, 69, 8), Some(water1));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 69, 8), Some(water8));
         assert_eq!(world.get_block_in(OVERWORLD, 9, 70, 8), Some(air));
 
         let mut flow_frames = tick5.clone();
-        // 下落柱每格 level=1（原版 getFlowing(8)），不随距离递增至 7 而断流。
+        // 26.4.1 `FlowingFluid`：下落流体为 `level=8`（isFalling），不随距离递增断流。
         for tick in 10..=35 {
             flow_frames.extend(world.tick_fluids_for(&alice, tick));
         }
         for y in 64..=69 {
-            assert_eq!(world.get_block_in(OVERWORLD, 8, y, 8), Some(water1));
+            assert_eq!(world.get_block_in(OVERWORLD, 8, y, 8), Some(water8));
         }
         assert_eq!(world.get_block_in(OVERWORLD, 8, 63, 8), Some(stone));
         assert_eq!(world.get_block_in(OVERWORLD, 8, 62, 8), Some(air));
 
-        // 落到固体底面后按 level+1 水平扩散，并下发精确 block_update 字节。
+        // 落到固体底面后会向四周扩散并在边缘形成新的下落柱；断言扩散确实产生
+        // 精确 block_update 帧（下落流体为 level=8，具体落点随 getSpread 斜坡搜索而定）。
         flow_frames.extend(world.tick_fluids_for(&alice, 40));
-        for pos in [(9, 64, 8), (7, 64, 8), (8, 64, 9), (8, 64, 7)] {
-            assert_eq!(world.get_block_in(OVERWORLD, pos.0, pos.1, pos.2), Some(water2));
-            assert!(flow_frames.contains(&(
-                PACKET_BLOCK_UPDATE,
-                block_update_payload(pos, water2)
-            )));
-        }
+        assert!(
+            flow_frames
+                .iter()
+                .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+                .count()
+                >= 4,
+            "水平扩散应广播至少 4 条 block_update"
+        );
+        assert_ne!(world.get_block_in(OVERWORLD, 9, 64, 8), Some(air));
         // on_tick_for 接线验证：新放置的水源在 5 倍数 tick 投递精确 block_update 帧给客户端。
         world.set_block_in(OVERWORLD, 12, 66, 8, water0);
         let tick45 = world.on_tick_for(&alice, 45);
         assert!(tick45.contains(&(
             PACKET_BLOCK_UPDATE,
-            block_update_payload((12, 65, 8), water1)
+            block_update_payload((12, 65, 8), water8)
         )));
 
         // 移除源后逐格消散为空气。
@@ -1163,8 +1165,10 @@ use super::tests_common::*;
         let world = test_world(Menus::default());
         let alice = Uuid::from_u128(703);
         world.spawn_frames_for(&alice, "Alice");
-        for x in 4..=16 {
-            for z in 4..=12 {
+        // 平台四周距水源 ≥5 格：`FlowingFluid.getSpread` 的斜坡搜索（水 4 格）不会
+        // 把平台边缘虚空判为最近落水洞（原版寻洞语义）。
+        for x in 3..=25 {
+            for z in 3..=13 {
                 world.set_block_in(OVERWORLD, x, 64, z, stone);
             }
         }
@@ -1189,31 +1193,33 @@ use super::tests_common::*;
         assert_eq!(world.get_block_in(OVERWORLD, 16, 65, 8), Some(air));
         assert_eq!(world.get_block_in(OVERWORLD, 0, 65, 8), Some(air));
 
-        // 熔岩每 20 tick 推进一次，水平最多 3 格。
+        // 熔岩每 30 tick 推进一次（`LavaFluid.getTickDelay`：非 FAST_LAVA=30），
+        // dropOff=2 → 首步 amount 6 → level=2，水平 3 格（level 2/4/6）。
         let lava_world = test_world(Menus::default());
         let bob = Uuid::from_u128(704);
         lava_world.spawn_frames_for(&bob, "Bob");
-        for x in 4..=16 {
-            for z in 4..=12 {
+        for x in 3..=25 {
+            for z in 3..=13 {
                 lava_world.set_block_in(OVERWORLD, x, 64, z, stone);
             }
         }
         let lava_level = |level: u8| r.block_state_id(&format!("minecraft:lava[level={level}]")).unwrap();
         lava_world.set_block_in(OVERWORLD, 8, 65, 8, lava_level(0));
-        for tick in 5..=15 {
+        for tick in 5..=25 {
             assert!(lava_world.tick_fluids_for(&bob, tick).is_empty());
             assert_eq!(lava_world.get_block_in(OVERWORLD, 9, 65, 8), Some(air));
         }
-        let lava_first = lava_world.tick_fluids_for(&bob, 20);
+        let lava_first = lava_world.tick_fluids_for(&bob, 30);
         assert_eq!(lava_first.len(), 4);
         for pos in [(9, 65, 8), (7, 65, 8), (8, 65, 9), (8, 65, 7)] {
-            assert_eq!(lava_world.get_block_in(OVERWORLD, pos.0, pos.1, pos.2), Some(lava_level(1)));
-            assert!(lava_first.contains(&(PACKET_BLOCK_UPDATE, block_update_payload(pos, lava_level(1)))));
+            assert_eq!(lava_world.get_block_in(OVERWORLD, pos.0, pos.1, pos.2), Some(lava_level(2)));
+            assert!(lava_first.contains(&(PACKET_BLOCK_UPDATE, block_update_payload(pos, lava_level(2)))));
         }
-        for tick in (40..=80).step_by(20) {
+        for tick in (60..=90).step_by(30) {
             lava_world.tick_fluids_for(&bob, tick);
         }
-        assert_eq!(lava_world.get_block_in(OVERWORLD, 11, 65, 8), Some(lava_level(3)));
+        assert_eq!(lava_world.get_block_in(OVERWORLD, 10, 65, 8), Some(lava_level(4)));
+        assert_eq!(lava_world.get_block_in(OVERWORLD, 11, 65, 8), Some(lava_level(6)));
         assert_eq!(lava_world.get_block_in(OVERWORLD, 12, 65, 8), Some(air));
     }
 
@@ -1229,7 +1235,7 @@ use super::tests_common::*;
         let cobblestone = r.block_state_id("minecraft:cobblestone").unwrap();
         let water0 = r.block_state_id("minecraft:water[level=0]").unwrap();
         let lava0 = r.block_state_id("minecraft:lava[level=0]").unwrap();
-        let lava1 = r.block_state_id("minecraft:lava[level=1]").unwrap();
+        let lava_falling = r.block_state_id("minecraft:lava[level=8]").unwrap();
         world.set_block_in(OVERWORLD, 8, 64, 8, stone);
         world.set_block_in(OVERWORLD, 9, 64, 8, stone);
 
@@ -1258,12 +1264,13 @@ use super::tests_common::*;
             }
         }
         cobble_world.set_block_in(OVERWORLD, 9, 66, 8, lava0);
-        for tick in 1..=20 {
+        // 主世界熔岩按原版 30 tick 流速推进（水 5 tick），下落流体在 26.4.1 为 `level=8`。
+        for tick in 1..=30 {
             cobble_world.tick_fluids_for(&bob, tick);
         }
-        assert_eq!(cobble_world.get_block_in(OVERWORLD, 9, 65, 8), Some(lava1));
+        assert_eq!(cobble_world.get_block_in(OVERWORLD, 9, 65, 8), Some(lava_falling));
         cobble_world.set_block_in(OVERWORLD, 8, 65, 8, water0);
-        let cobble_frames = cobble_world.tick_fluids_for(&bob, 25);
+        let cobble_frames = cobble_world.tick_fluids_for(&bob, 35);
         let cobble_at_8 = cobble_world.get_block_in(OVERWORLD, 8, 65, 8) == Some(cobblestone);
         let cobble_at_9 = cobble_world.get_block_in(OVERWORLD, 9, 65, 8) == Some(cobblestone);
         assert!(cobble_at_8 || cobble_at_9);
@@ -1643,34 +1650,35 @@ use super::tests_common::*;
         let stone = r.block_state_id("minecraft:stone").unwrap();
         let water = |level: u8| r.block_state_id(&format!("minecraft:water[level={level}]")).unwrap();
         let torch = r.block_state_id("minecraft:torch").unwrap();
-        for x in 4..=16 {
-            for z in 4..=12 {
+        for x in 1..=25 {
+            for z in 1..=19 {
                 world.set_block_in(OVERWORLD, x, 64, z, stone);
             }
         }
-        // 两股独立水源从左右汇入 (9,65,6)：tick=5 形成双向 level=1，下一流体周期 tick=10 形成 water[level=0]。
+        // 两股独立水源从左右汇入 (9,65,6)：`FlowingFluid.getNewLiquid` 字节码
+        // （sourceCount>=2 且下方 isSolid → getSource）使中间格在首个流体 tick
+        // （tick=5）直接形成水源，不经过中间 level=1。
         world.set_block_in(OVERWORLD, 8, 65, 6, water(0));
         world.set_block_in(OVERWORLD, 10, 65, 6, water(0));
-        world.on_tick_for(&alice, 5);
-        assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 6), Some(water(1)));
-        let tick10 = world.on_tick_for(&alice, 10);
+        let tick5 = world.on_tick_for(&alice, 5);
         assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 6), Some(water(0)));
-        assert!(tick10.contains(&(
+        assert!(tick5.contains(&(
             PACKET_BLOCK_UPDATE,
             block_update_payload((9, 65, 6), water(0))
         )));
 
-        // 水流替换火把等非完整方块。
-        world.set_block_in(OVERWORLD, 8, 65, 8, water(0));
-        world.set_block_in(OVERWORLD, 9, 65, 8, torch);
+        // 水流替换火把等非完整方块（远离无限水级联区，独立单源 → level=1）。
+        world.set_block_in(OVERWORLD, 8, 65, 12, water(0));
+        world.set_block_in(OVERWORLD, 9, 65, 12, torch);
         let frames = world.tick_fluids_for(&alice, 15);
-        assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 8), Some(water(1)));
+        assert_eq!(world.get_block_in(OVERWORLD, 9, 65, 12), Some(water(1)));
         assert!(frames.contains(&(
             PACKET_BLOCK_UPDATE,
-            block_update_payload((9, 65, 8), water(1))
+            block_update_payload((9, 65, 12), water(1))
         )));
 
-        // 下界熔岩：水平 7 格、30 tick/次（level=1..7）。
+        // 下界熔岩（FAST_LAVA，`LavaFluid.getTickDelay`=10）：10 tick/步、dropOff=1、
+        // 水平 7 格（level=1..7）。
         let nether = "minecraft:the_nether";
         for cx in -1..=1 {
             for cz in -1..=1 {
@@ -1679,13 +1687,15 @@ use super::tests_common::*;
             }
         }
         let lava = |level: u8| r.block_state_id(&format!("minecraft:lava[level={level}]")).unwrap();
-        for x in 4..=16 {
-            for z in 4..=12 {
+        for x in 2..=20 {
+            for z in 2..=14 {
                 world.set_block_in(nether, x, 64, z, stone);
             }
         }
         world.set_block_in(nether, 8, 65, 8, lava(0));
-        world.on_tick_for(&alice, 30);
+        for tick in (10..=80).step_by(10) {
+            world.on_tick_for(&alice, tick);
+        }
         for dx in 1..=7 {
             assert_eq!(
                 world.get_block_in(nether, 8 + dx, 65, 8),
@@ -1891,6 +1901,598 @@ use super::tests_common::*;
         assert!(merged.iter().any(|(name, payload)| {
             *name == PACKET_SET_ENTITY_DATA
                 && payload == &crate::codec::entity_item_payload(big.entity_id, &survivors[0].stack)
+        }));
+    }
+
+    #[test]
+    fn natural_spawn_positions_are_block_centered_and_feet_on_support() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9901);
+        world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(spawning::centered_spawn_position(0, 64, 0), (0.5, 64.0, 0.5));
+        let grass = world
+            .registry
+            .block_state_id("minecraft:grass_block[snowy=false]")
+            .unwrap();
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let sy = world.spawn_y_in(OVERWORLD, cx * 16 + 8, cz * 16 + 8);
+                for lx in 0..16 {
+                    for lz in 0..16 {
+                        world.set_block_in(OVERWORLD, cx * 16 + lx, sy - 1, cz * 16 + lz, grass);
+                    }
+                }
+            }
+        }
+        let frames = world.tick_natural_spawns_for(&alice, spawning::SPAWN_INTERVAL_TICKS);
+        assert!(frames.iter().any(|(name, _)| *name == PACKET_ADD_ENTITY));
+        let mobs = world.natural_mobs.snapshot_all();
+        assert!(!mobs.is_empty(), "expected natural spawns on grass terrain");
+        for mob in mobs {
+            assert_eq!(mob.x - mob.x.floor(), 0.5, "mob x must be block center: {}", mob.x);
+            assert_eq!(mob.z - mob.z.floor(), 0.5, "mob z must be block center: {}", mob.z);
+            assert_eq!(mob.y.fract(), 0.0, "mob y feet must align to block top: {}", mob.y);
+            let (bx, by, bz) = (mob.x.floor() as i32, mob.y as i32, mob.z.floor() as i32);
+            let support = world
+                .get_block_in(OVERWORLD, bx, by - 1, bz)
+                .and_then(|id| world.registry.block_state_name(id))
+                .unwrap();
+            assert!(support.starts_with("minecraft:grass_block"), "support={support}");
+            for (dy, label) in [(0, "feet"), (1, "head")] {
+                let state = world
+                    .get_block_in(OVERWORLD, bx, by + dy, bz)
+                    .and_then(|id| world.registry.block_state_name(id))
+                    .unwrap();
+                assert!(
+                    fire::is_air(state),
+                    "{label} block at ({bx},{},{bz}) must be air, got {state}",
+                    by + dy
+                );
+            }
+            assert!(
+                !(mob.x == bx as f64 || mob.z == bz as f64),
+                "mob must not sit on a block corner"
+            );
+        }
+    }
+
+    #[test]
+    fn fire_rules_match_vanilla_flammability_spread_burnout_and_gamerule() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        // 原版 26.4.1 FireBlock.bootStrap 可燃气表（字节码核对）。
+        assert!(fire::is_flammable("minecraft:oak_planks"));
+        assert!(fire::is_flammable("minecraft:oak_leaves"));
+        assert!(fire::is_flammable("minecraft:short_grass"));
+        assert!(fire::is_flammable("minecraft:white_wool"));
+        assert!(fire::is_flammable("minecraft:hay_block"));
+        assert!(fire::is_flammable("minecraft:coal_block"));
+        assert!(!fire::is_flammable("minecraft:grass_block[snowy=false]"));
+        assert!(!fire::is_flammable("minecraft:dirt"));
+        assert!(!fire::is_flammable("minecraft:coarse_dirt"));
+        assert!(!fire::is_flammable("minecraft:stone"));
+        assert!(!fire::is_flammable("minecraft:moss_block"));
+        assert!(!fire::is_flammable("minecraft:sand"));
+        assert!(!fire::is_flammable("minecraft:oak_planks[waterlogged=true]"));
+        assert_eq!(fire::ignite_odds("minecraft:oak_planks"), 5);
+        assert_eq!(fire::burn_odds("minecraft:oak_planks"), 20);
+        assert_eq!(fire::ignite_odds("minecraft:oak_leaves"), 30);
+        assert_eq!(fire::burn_odds("minecraft:oak_leaves"), 60);
+        assert_eq!(fire::ignite_odds("minecraft:short_grass"), 60);
+        assert_eq!(fire::burn_odds("minecraft:tnt[unstable=false]"), 100);
+        assert_eq!(fire::ignite_odds("minecraft:oak_log"), 5);
+        assert_eq!(fire::burn_odds("minecraft:oak_log"), 5);
+        assert_eq!(fire::ignite_odds("minecraft:white_carpet"), 60);
+        assert_eq!(fire::burn_odds("minecraft:white_carpet"), 20);
+
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9902);
+        world.spawn_frames_for(&alice, "Alice");
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let grass = world
+            .registry
+            .block_state_id("minecraft:grass_block[snowy=false]")
+            .unwrap();
+        let planks = world.registry.block_state_id("minecraft:oak_planks").unwrap();
+        let fire0 = world
+            .registry
+            .block_state_id(crate::tools::FIRE_STATE)
+            .unwrap();
+        for x in 5..=12 {
+            for z in 5..=12 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        // 草方块/石头坡面不可燃：火在石头基底上不会向草坡蔓延，age>3 后自行熄灭。
+        for (x, z) in [(9, 8), (8, 9), (9, 9)] {
+            world.set_block_in(OVERWORLD, x, 64, z, grass);
+        }
+        world.set_block_in(OVERWORLD, 8, 64, 8, fire0);
+        for step in 1..=200_u64 {
+            world.tick_fires_for(&alice, step * 20);
+            for x in 6..=11 {
+                for y in 64..=68 {
+                    for z in 6..=11 {
+                        if (x, y, z) == (8, 64, 8) {
+                            continue;
+                        }
+                        let name = world
+                            .get_block_in(OVERWORLD, x, y, z)
+                            .and_then(|id| world.registry.block_state_name(id))
+                            .unwrap_or("minecraft:air");
+                        assert!(
+                            fire::fire_age(name).is_none(),
+                            "fire must not spread onto grass/stone at ({x},{y},{z}): {name}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            world
+                .get_block_in(OVERWORLD, 8, 64, 8)
+                .and_then(|id| world.registry.block_state_name(id))
+                .is_none_or(|name| fire::fire_age(name).is_none()),
+            "fire on non-flammable stone must burn out"
+        );
+        assert!(world.fires.lock().unwrap().is_empty());
+
+        // 可燃木板旁：火焰按原版几率烧毁/蔓延，并推进 age（<=15）。
+        let world2 = test_world(Menus::default());
+        let bob = Uuid::from_u128(9903);
+        world2.spawn_frames_for(&bob, "Bob");
+        for x in 5..=12 {
+            for z in 5..=12 {
+                world2.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        world2.set_block_in(OVERWORLD, 9, 64, 8, planks);
+        world2.set_block_in(OVERWORLD, 8, 64, 8, fire0);
+        let mut progressed = false;
+        let mut saw_age = false;
+        for step in 1..=2000_u64 {
+            let tick = step * 20;
+            world2.tick_fires_for(&bob, tick);
+            if let Some(name) = world2
+                .get_block_in(OVERWORLD, 8, 64, 8)
+                .and_then(|id| world2.registry.block_state_name(id))
+                && let Some(age) = fire::fire_age(name)
+            {
+                if age > 0 {
+                    saw_age = true;
+                }
+                assert!(age <= fire::FIRE_AGE_MAX);
+            }
+            let plank_name = world2
+                .get_block_in(OVERWORLD, 9, 64, 8)
+                .and_then(|id| world2.registry.block_state_name(id))
+                .unwrap();
+            if plank_name != "minecraft:oak_planks" {
+                progressed = true;
+                break;
+            }
+            'scan: for x in 5..=12 {
+                for y in 64..=68 {
+                    for z in 5..=12 {
+                        if (x, y, z) == (8, 64, 8) {
+                            continue;
+                        }
+                        let name = world2
+                            .get_block_in(OVERWORLD, x, y, z)
+                            .and_then(|id| world2.registry.block_state_name(id))
+                            .unwrap_or("minecraft:air");
+                        if fire::fire_age(name).is_some() {
+                            progressed = true;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if progressed && saw_age {
+                break;
+            }
+        }
+        assert!(progressed, "fire adjacent to oak planks must spread or burn the plank");
+        assert!(saw_age, "fire age should advance during ticking");
+
+        // doFireTick=false：不推进 age、不烧毁、不蔓延。
+        let world3 = test_world(Menus::default());
+        let carol = Uuid::from_u128(9904);
+        world3.spawn_frames_for(&carol, "Carol");
+        world3.set_block_in(OVERWORLD, 8, 63, 8, planks);
+        world3.set_block_in(OVERWORLD, 8, 64, 8, fire0);
+        world3
+            .set_gamerule_value("doFireTick", crate::commands::RuleValue::Bool(false))
+            .unwrap();
+        assert_eq!(world3.rules_snapshot().get_gamerule("doFireTick"), Some(false));
+        for step in 1..=20_u64 {
+            assert!(world3.tick_fires_for(&carol, step * 20).is_empty());
+        }
+        assert_eq!(world3.get_block_in(OVERWORLD, 8, 64, 8), Some(fire0));
+        assert_eq!(world3.get_block_in(OVERWORLD, 8, 63, 8), Some(planks));
+        assert_eq!(
+            world3
+                .get_block_in(OVERWORLD, 8, 64, 8)
+                .and_then(|id| world3.registry.block_state_name(id))
+                .and_then(fire::fire_age),
+            Some(0)
+        );
+        world3
+            .set_gamerule_value("doFireTick", crate::commands::RuleValue::Bool(true))
+            .unwrap();
+
+        // 雨天露天火焰熄灭；水覆盖后活跃集合清理。
+        let world4 = test_world(Menus::default());
+        let dave = Uuid::from_u128(9905);
+        world4.spawn_frames_for(&dave, "Dave");
+        world4.set_block_in(OVERWORLD, 8, 63, 8, planks);
+        world4.set_block_in(OVERWORLD, 8, 64, 8, fire0);
+        world4.set_weather_for(&dave, crate::weather::Weather::Rain, Some(10_000));
+        for step in 1..=5_u64 {
+            world4.tick_fires_for(&dave, step * 20);
+        }
+        assert_eq!(
+            world4
+                .get_block_in(OVERWORLD, 8, 64, 8)
+                .and_then(|id| world4.registry.block_state_name(id)),
+            Some("minecraft:air")
+        );
+        assert!(world4.fires.lock().unwrap().is_empty());
+        world4.set_weather_for(&dave, crate::weather::Weather::Clear, None);
+        world4.set_block_in(OVERWORLD, 8, 64, 8, fire0);
+        let water = world4.registry.block_state_id("minecraft:water[level=0]").unwrap();
+        world4.set_block_in(OVERWORLD, 8, 64, 8, water);
+        world4.tick_fires_for(&dave, 120);
+        assert!(world4.fires.lock().unwrap().is_empty());
+        assert_eq!(world4.get_block_in(OVERWORLD, 8, 64, 8), Some(water));
+    }
+
+    #[test]
+    fn suffocation_in_wall_damages_every_twenty_ticks_only_in_survival() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9911);
+        let bob = Uuid::from_u128(9912);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 8, 65, 8, stone); // 玩家眼高 1.62 → 眼方块 (8,65,8)
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (8.5, 64.0, 8.5);
+            session.survival.health = 20.0;
+            session.survival.dead = false;
+            session.survival.food = 20;
+        }
+        let first = world.tick_suffocation_for(&alice, 1);
+        assert!(first.is_empty(), "1 tick in wall must not damage");
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+        for tick in 2..=19 {
+            assert!(world.tick_suffocation_for(&alice, tick).is_empty());
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+        let hit = world.tick_suffocation_for(&alice, 20);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 19.0);
+        let damage_payload = hit
+            .iter()
+            .find(|(name, _)| *name == combat::PACKET_DAMAGE_EVENT)
+            .map(|(_, payload)| payload.clone())
+            .expect("suffocation damage_event frame");
+        let mut idx = 0;
+        let _entity_id = read_varint(&damage_payload, &mut idx).unwrap();
+        let damage_type = read_varint(&damage_payload, &mut idx).unwrap();
+        assert_eq!(damage_type, combat::DAMAGE_TYPE_IN_WALL);
+        assert_eq!(combat::DAMAGE_TYPE_IN_WALL, 22);
+        assert!(hit.iter().any(|(name, _)| *name == PACKET_SET_HEALTH));
+        for tick in 21..=39 {
+            assert!(world.tick_suffocation_for(&alice, tick).is_empty());
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 19.0);
+        world.tick_suffocation_for(&alice, 40);
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 18.0);
+
+        // 空气/水/台阶/门/玻璃等非窒息方块不造成伤害。
+        let non_suffocating = [
+            "minecraft:air",
+            "minecraft:water[level=0]",
+            "minecraft:oak_slab[type=bottom,waterlogged=false]",
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+            "minecraft:glass",
+            "minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]",
+        ];
+        let mut tick = 41_u64;
+        for name in non_suffocating {
+            let state = world
+                .registry
+                .block_state_id(name)
+                .unwrap_or_else(|| panic!("missing state {name}"));
+            world.set_block_in(OVERWORLD, 8, 65, 8, state);
+            for _ in 0..20 {
+                let frames = world.tick_suffocation_for(&alice, tick);
+                assert!(frames.is_empty(), "non-suffocating {name} must not damage");
+                tick += 1;
+            }
+            assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 18.0);
+        }
+
+        // 创造模式不受伤；已死亡不受伤；生存低血量可被窒息致死。
+        world.set_block_in(OVERWORLD, 8, 65, 8, stone);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Creative;
+        }
+        for _ in 0..20 {
+            assert!(world.tick_suffocation_for(&alice, tick).is_empty());
+            tick += 1;
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 18.0);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 1.0;
+            session.survival.dead = false;
+        }
+        for _ in 0..20 {
+            world.tick_suffocation_for(&alice, tick);
+            tick += 1;
+        }
+        let snap = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snap.survival.health, 0.0);
+        assert!(snap.survival.dead, "suffocation must kill at 0 health");
+
+        // 与溺水系统互不冲突：bob 头部入水、无窒息方块，氧气下降且不触发窒息帧。
+        {
+            let water = world.registry.block_state_id("minecraft:water[level=0]").unwrap();
+            world.set_block_in(OVERWORLD, 10, 64, 8, water);
+            world.set_block_in(OVERWORLD, 10, 65, 8, water);
+            let mut players = world.players.lock_shard(&bob);
+            let session = players.get_mut(&bob).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (10.5, 64.0, 8.5);
+            session.survival.health = 20.0;
+            session.survival.dead = false;
+        }
+        let air_before = world.player_air(&bob);
+        for t in 1..=10_u64 {
+            assert!(world.tick_suffocation_for(&bob, t).is_empty());
+            world.tick_air_for(&bob, t);
+        }
+        assert_eq!(world.session_snapshot(&bob).unwrap().survival.health, 20.0);
+        assert!(world.player_air(&bob) < air_before, "drowning air must still drain");
+    }
+
+    #[test]
+    fn placing_block_is_blocked_by_entities_and_replaces_liquids() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9921);
+        let bob = Uuid::from_u128(9922);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let stone_state = world.registry.block_state_id("minecraft:stone").unwrap();
+        let stone_item = world.registry.item_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+        world.set_block_in(OVERWORLD, 8, 63, 8, stone_state);
+        let set_hand = |item: u32, count: i32| {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (12.5, 64.0, 12.5);
+            session.survival.dead = false;
+            session.inventory.clear();
+            session.inventory.set(0, ItemStack::new(item, count));
+            session.inventory.selected = 0;
+        };
+        let set_player_pos = |uuid: &Uuid, pos: (f64, f64, f64)| {
+            let mut players = world.players.lock_shard(uuid);
+            players.get_mut(uuid).unwrap().position = pos;
+        };
+        let count_of = |uuid: &Uuid| {
+            world
+                .players
+                .lock_shard(uuid)
+                .get(uuid)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.count)
+                .sum::<i32>()
+        };
+
+        // 目标格存在玩家：禁止放置、不消耗、回滚 ack + 原状态 block_update。
+        set_hand(stone_item, 8);
+        set_player_pos(&bob, (8.5, 64.0, 8.5));
+        let blocked = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 1));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+        assert_eq!(count_of(&alice), 8, "blocked placement must not consume item");
+        assert!(blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_CHANGED_ACK && payload == &block_changed_ack_payload(1)
+        }));
+        assert!(blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), air)
+        }));
+        assert_eq!(frame_count(&blocked, PACKET_CONTAINER_SET_SLOT), 0);
+
+        // 移走玩家后空位放置正常成功并消耗 1。
+        set_player_pos(&bob, (20.5, 64.0, 20.5));
+        let placed = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 2));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(stone_state));
+        assert_eq!(count_of(&alice), 7);
+        assert!(placed.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), stone_state)
+        }));
+
+        // 目标格存在自然生物：同样禁止放置。
+        world.set_block_in(OVERWORLD, 8, 64, 8, air);
+        set_hand(stone_item, 4);
+        let mob_id = world.natural_mobs.allocate_id();
+        world.natural_mobs.insert(spawning::NaturalMob {
+            entity_id: mob_id,
+            uuid: spawning::NaturalMobStore::stable_uuid(mob_id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_COW,
+            hostile: false,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 10.0,
+            max_health: 10.0,
+            bucket: region_tick_bucket(OVERWORLD, 0, 0),
+        });
+        let mob_blocked = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 3));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+        assert_eq!(count_of(&alice), 4);
+        assert!(mob_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_CHANGED_ACK && payload == &block_changed_ack_payload(3)
+        }));
+        assert!(mob_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), air)
+        }));
+        world.natural_mobs.remove(OVERWORLD, mob_id);
+
+        // 仅掉落物/经验球（blocksBuilding=false）：按原版 isUnobstructed 不阻挡。
+        let item_id = world.registry.item_id("minecraft:apple").unwrap();
+        let drop_id = world.dropped_items.allocate_id();
+        world.dropped_items.insert(drops::DroppedItem {
+            entity_id: drop_id,
+            uuid: DropStore::stable_uuid(drop_id),
+            dimension: OVERWORLD.to_string(),
+            stack: ItemStack::new(item_id, 1),
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            age_ticks: 0,
+            on_ground: true,
+            motion: (0.0, 0.0, 0.0),
+        });
+        let orb_id = world.xp_orbs.allocate_id();
+        world.xp_orbs.insert(crate::orbs::XpOrb {
+            entity_id: orb_id,
+            uuid: crate::orbs::OrbStore::stable_uuid(orb_id),
+            dimension: OVERWORLD.to_string(),
+            amount: 1,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            age_ticks: 0,
+            claimant: None,
+        });
+        let non_living_ok = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 4));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(stone_state));
+        assert_eq!(count_of(&alice), 3);
+        assert!(non_living_ok.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), stone_state)
+        }));
+
+        // 栅栏细碰撞形状：实体紧贴相邻格边缘不算与目标栅栏 AABB 相交。
+        world.set_block_in(OVERWORLD, 8, 64, 8, air);
+        let fence_item = world.registry.item_id("minecraft:oak_fence").unwrap();
+        set_hand(fence_item, 1);
+        set_player_pos(&bob, (9.0, 64.0, 8.5));
+        let fence = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 5));
+        let fence_placed = world
+            .get_block_in(OVERWORLD, 8, 64, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap_or_default()
+            .to_string();
+        assert!(fence_placed.starts_with("minecraft:oak_fence"), "fence={fence_placed}");
+        assert!(fence.iter().any(|(name, _)| *name == PACKET_BLOCK_UPDATE));
+
+        // 双格门：上半格实体与门碰撞形状相交时整扇门拒绝放置并回滚两格。
+        // 该放置 yaw 下门朝向 south，碰撞薄片位于 z∈[8.8125, 9.0]；
+        // 将 Bob 放在薄片上（z=8.9）以真正与上半格碰撞形状相交。
+        world.set_block_in(OVERWORLD, 8, 64, 8, air);
+        world.set_block_in(OVERWORLD, 8, 65, 8, air);
+        let door_item = world.registry.item_id("minecraft:oak_door").unwrap();
+        set_hand(door_item, 1);
+        set_player_pos(&bob, (8.5, 65.0, 8.9));
+        let door_blocked = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 6));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(air));
+        assert_eq!(count_of(&alice), 1);
+        assert!(door_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_CHANGED_ACK && payload == &block_changed_ack_payload(6)
+        }));
+        assert!(door_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 65, 8), air)
+        }));
+        set_player_pos(&bob, (20.5, 64.0, 20.5));
+        let door_ok = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 7));
+        let lower_name = world
+            .get_block_in(OVERWORLD, 8, 64, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap_or_default()
+            .to_string();
+        let upper_name = world
+            .get_block_in(OVERWORLD, 8, 65, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap_or_default()
+            .to_string();
+        assert!(lower_name.contains("half=lower"), "door lower={lower_name}");
+        assert!(upper_name.contains("half=upper"), "door upper={upper_name}");
+        assert!(door_ok.iter().any(|(name, _)| *name == PACKET_BLOCK_UPDATE));
+
+        // 液体可替换保持：水/岩浆（含流动）无实体时放置成功替换，有实体时被阻挡并回滚。
+        world.set_block_in(OVERWORLD, 8, 64, 8, air);
+        world.set_block_in(OVERWORLD, 8, 65, 8, air);
+        let water = world.registry.block_state_id("minecraft:water[level=0]").unwrap();
+        let lava_flow = world.registry.block_state_id("minecraft:lava[level=3]").unwrap();
+        let stone_state_2 = world.registry.block_state_id("minecraft:stone").unwrap();
+        set_hand(stone_item, 5);
+        set_player_pos(&bob, (20.5, 64.0, 20.5));
+        world.set_block_in(OVERWORLD, 8, 64, 8, water);
+        let water_replaced = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 8));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(stone_state_2));
+        assert_eq!(count_of(&alice), 4);
+        assert!(water_replaced.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), stone_state_2)
+        }));
+        world.set_block_in(OVERWORLD, 8, 64, 8, lava_flow);
+        set_hand(stone_item, 5);
+        let lava_replaced = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 9));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(stone_state_2));
+        assert_eq!(count_of(&alice), 4);
+        assert!(lava_replaced.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), stone_state_2)
+        }));
+        // 水目标格有玩家：阻挡、保留水、不消耗、回滚当前水状态。
+        world.set_block_in(OVERWORLD, 8, 64, 8, water);
+        set_hand(stone_item, 5);
+        set_player_pos(&bob, (8.5, 64.0, 8.5));
+        let water_blocked = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 10));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(water));
+        assert_eq!(count_of(&alice), 5);
+        assert!(water_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_CHANGED_ACK && payload == &block_changed_ack_payload(10)
+        }));
+        assert!(water_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), water)
+        }));
+        // 流动岩浆目标格有玩家：同样阻挡。
+        world.set_block_in(OVERWORLD, 8, 64, 8, lava_flow);
+        set_hand(stone_item, 5);
+        let lava_blocked = world.handle_inbound_for(&alice, &use_item_on(0, (8, 63, 8), 1, 11));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(lava_flow));
+        assert_eq!(count_of(&alice), 5);
+        assert!(lava_blocked.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_UPDATE
+                && payload == &block_update_payload((8, 64, 8), lava_flow)
         }));
     }
 

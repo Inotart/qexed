@@ -325,13 +325,23 @@ mod tests {
         (world, alice)
     }
 
-    fn world_state(world: &PlayWorld, alice: &uuid::Uuid) -> String {
+    fn world_state(world: &PlayWorld, alice: &uuid::Uuid, ignore_mob_drops: bool) -> String {
         let session = world.session_snapshot(alice).expect("Alice session");
+        let rotten_flesh = world.registry().item_id("minecraft:rotten_flesh");
         let inventory: Vec<(u32, i32)> = session
             .inventory
             .slots
             .iter()
-            .map(|slot| (slot.item, slot.count))
+            .map(|slot| {
+                let entry = (slot.item, slot.count);
+                // `/kill` 掉落物归属不同：将腐肉槽视作空槽而非删除该槽，
+                // 保持背包槽位数一致（filter 会让两侧 Vec 长度不等）。
+                if ignore_mob_drops && rotten_flesh == Some(slot.item) {
+                    (0, 0)
+                } else {
+                    entry
+                }
+            })
             .collect();
         format!(
             "effects={:?}|mobs={:?}|inventory={inventory:?}|blocks={:?}",
@@ -349,6 +359,15 @@ mod tests {
 
     #[test]
     fn console_commands_match_in_game_slash_world_state_and_relative_origin() {
+        use qexed_play_world::codec::{
+            PACKET_ENTITY_EVENT, PACKET_REMOVE_ENTITIES, entity_event_payload,
+            remove_entities_payload,
+        };
+
+        // 26.4.1 `LivingEntity.die` / `tickDeath` 实体事件。
+        const ENTITY_EVENT_DEATH: u8 = 3;
+        const ENTITY_EVENT_POOF: u8 = 60;
+
         let (rcon_world, alice) = setup_world_with_player();
         let (ingame_world, ingame_alice) = setup_world_with_player();
         let ctx = RconContext {
@@ -369,6 +388,7 @@ mod tests {
             "/give @a diamond 3",
             "/kill @e[type=zombie]",
         ];
+        let mut summoned_zombie_id: Option<i32> = None;
         for command in commands {
             let response = ctx.dispatch(command);
             assert!(!response.starts_with("Unknown command"), "{command}: {response}");
@@ -379,15 +399,71 @@ mod tests {
             if command.starts_with("/give") {
                 assert!(response.contains("已给予"), "{command}: {response}");
             }
+            if command.starts_with("/summon zombie") {
+                let rcon_mobs = rcon_world.natural_mob_snapshot();
+                assert_eq!(rcon_mobs.len(), 1, "{command}: {response}");
+                // 两侧在同一条命令执行后的 mob 一致性由下方 `world_state` 比对与
+                // 20 tick 死亡时序断言覆盖；此处控制台侧刚执行完，游戏内侧尚未执行。
+                summoned_zombie_id = Some(rcon_mobs[0].1);
+            }
             // 游戏内 `/` 的相对坐标基准是执行者位置；重置到与控制台相同的
             // CONSOLE_ORIGIN 后再执行，即可逐条比对相同基准下的世界状态。
             ingame_world.handle_inbound_for(&ingame_alice, &move_player_frame(8.5, 64.0, 8.5));
-            ingame_world.handle_inbound_for(&ingame_alice, &chat_command_frame(command));
+            let ingame_frames =
+                ingame_world.handle_inbound_for(&ingame_alice, &chat_command_frame(command));
+            // `/kill @e[type=zombie]` 的掉落物按执行者归属结算：控制台执行者无实体不入库，
+            // 游戏内执行者 Alice 会拿到腐肉；比对时仅排除这一归属差异，并单独断言死亡时序。
+            let ignore_mob_drops = command == "/kill @e[type=zombie]";
             assert_eq!(
-                world_state(&rcon_world, &alice),
-                world_state(&ingame_world, &ingame_alice),
+                world_state(&rcon_world, &alice, ignore_mob_drops),
+                world_state(&ingame_world, &ingame_alice, ignore_mob_drops),
                 "world state diverged after `{command}`"
             );
+            if command == "/kill @e[type=zombie]" {
+                let zombie_id = summoned_zombie_id.expect("summoned zombie id");
+                assert!(response.contains("已清除 1 个生物"), "{response}");
+                // 26.4.1 LivingEntity.die：立即广播 event 3 并结算掉落，
+                // 尸体保留 20 tick 死亡动画，不得立即 remove_entities。
+                assert!(
+                    ingame_frames.contains(&(
+                        PACKET_ENTITY_EVENT,
+                        entity_event_payload(zombie_id, ENTITY_EVENT_DEATH),
+                    )),
+                    "in-game `/kill` must emit entity_event(id,3)"
+                );
+                assert!(
+                    !ingame_frames
+                        .iter()
+                        .any(|(packet, _)| *packet == PACKET_REMOVE_ENTITIES),
+                    "26.4.1 death animation must keep the corpse for 20 ticks"
+                );
+                assert_eq!(rcon_world.natural_mob_snapshot().len(), 1);
+                assert_eq!(ingame_world.natural_mob_snapshot().len(), 1);
+                let rotten_flesh = rcon_world
+                    .registry()
+                    .item_id("minecraft:rotten_flesh")
+                    .unwrap();
+                assert!(
+                    ingame_world
+                        .session_snapshot(&ingame_alice)
+                        .unwrap()
+                        .inventory
+                        .slots
+                        .iter()
+                        .any(|slot| slot.item == rotten_flesh && slot.count > 0),
+                    "in-game `/kill` actor must receive the zombie drop"
+                );
+                assert!(
+                    !rcon_world
+                        .session_snapshot(&alice)
+                        .unwrap()
+                        .inventory
+                        .slots
+                        .iter()
+                        .any(|slot| slot.item == rotten_flesh),
+                    "console `/kill` has no player entity to credit the drop to"
+                );
+            }
             if command == "/tp @a ~5 ~ ~" {
                 assert_eq!(
                     rcon_world.session_snapshot(&alice).unwrap().position,
@@ -406,7 +482,57 @@ mod tests {
             ingame_world.session_snapshot(&ingame_alice).unwrap().position,
             (8.5, 64.0, 8.5)
         );
+
+        // 26.4.1 LivingEntity.tickDeath：deathTime 1..=19 保留尸体，
+        // 第 20 tick 广播 event 60（POOF）并 remove_entities；控制台与游戏内 `/kill` 同步完成。
+        let zombie_id = summoned_zombie_id.expect("summoned zombie id");
+        for tick in 1..=20_u64 {
+            let rcon_frames = rcon_world.tick_natural_mob_ai_for(&alice, tick, None);
+            let ingame_frames = ingame_world.tick_natural_mob_ai_for(&ingame_alice, tick, None);
+            if tick < 20 {
+                for frames in [&rcon_frames, &ingame_frames] {
+                    assert!(
+                        !frames
+                            .iter()
+                            .any(|(packet, _)| *packet == PACKET_REMOVE_ENTITIES),
+                        "deathTime={tick} must not remove the corpse"
+                    );
+                    assert!(
+                        !frames.contains(&(
+                            PACKET_ENTITY_EVENT,
+                            entity_event_payload(zombie_id, ENTITY_EVENT_POOF),
+                        )),
+                        "deathTime={tick} must not emit POOF yet"
+                    );
+                }
+                assert_eq!(rcon_world.natural_mob_snapshot().len(), 1);
+                assert_eq!(ingame_world.natural_mob_snapshot().len(), 1);
+            } else {
+                for frames in [&rcon_frames, &ingame_frames] {
+                    assert!(
+                        frames.contains(&(
+                            PACKET_ENTITY_EVENT,
+                            entity_event_payload(zombie_id, ENTITY_EVENT_POOF),
+                        )),
+                        "tick 20 must broadcast event 60 (POOF)"
+                    );
+                    assert!(
+                        frames.contains(&(
+                            PACKET_REMOVE_ENTITIES,
+                            remove_entities_payload(&[zombie_id]),
+                        )),
+                        "tick 20 must remove_entities"
+                    );
+                }
+            }
+        }
         assert!(rcon_world.natural_mob_snapshot().is_empty());
+        assert!(ingame_world.natural_mob_snapshot().is_empty());
+        assert_eq!(
+            world_state(&rcon_world, &alice, true),
+            world_state(&ingame_world, &ingame_alice, true),
+            "world state diverged after 20-tick death animation"
+        );
         let resistance = qexed_play_world::effects::effect_id("resistance").unwrap();
         assert_eq!(
             rcon_world.effect_snapshot(&alice),

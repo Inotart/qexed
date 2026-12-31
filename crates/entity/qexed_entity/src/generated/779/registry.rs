@@ -2,7 +2,7 @@
 // Regenerate with: python crates/entity/qexed_entity/tools/gen_entities.py --apply
 // Sources: 779 entity registry + joined-26.4.1.jar (protocol 779).
 
-#![allow(clippy::large_const_arrays, clippy::approx_constant)]
+#![allow(clippy::large_const_arrays, clippy::approx_constant, clippy::excessive_precision)]
 
 use super::attributes::AttributeKind;
 
@@ -2640,7 +2640,7 @@ pub const ENTITY_METAS: [EntityMeta; 163] = [
         category: MobCategory::Monster,
         width: 1.3964844,
         height: 1.4,
-        eye_height: 1.19,
+        eye_height: 1.18999998,
         fixed_dimensions: false,
         fire_immune: false,
         summonable: true,
@@ -3706,7 +3706,7 @@ pub const ENTITY_METAS: [EntityMeta; 163] = [
         category: MobCategory::Creature,
         width: 1.4,
         height: 1.4,
-        eye_height: 1.19,
+        eye_height: 1.18999998,
         fixed_dimensions: false,
         fire_immune: false,
         summonable: true,
@@ -4954,7 +4954,7 @@ pub const ENTITY_METAS: [EntityMeta; 163] = [
         category: MobCategory::Monster,
         width: 1.3964844,
         height: 1.4,
-        eye_height: 1.19,
+        eye_height: 1.18999998,
         fixed_dimensions: false,
         fire_immune: true,
         summonable: true,

@@ -199,10 +199,21 @@ impl PlayWorld {
     }
 
     /// `/kill @e` 附带清理自然生物；`type` 过滤仅保留匹配名称的生物。
-    fn kill_mobs(&self, type_filter: Option<&str>, out: &mut ReplyFrames) -> usize {
-        let mobs = self.natural_mobs.clear_dimension(OVERWORLD);
-        let mut removed = Vec::new();
-        for mob in mobs {
+    /// 匹配生物走原版死亡动画（event 3 + 死亡音效 + 掉落/经验立即结算，
+    /// 尸体保留 20 tick 后由 AI tick 发送 event 60/remove_entities）。
+    fn kill_mobs(
+        &self,
+        actor: &Uuid,
+        type_filter: Option<&str>,
+        out: &mut ReplyFrames,
+    ) -> usize {
+        let tick = self.world_tick.load(Ordering::Relaxed);
+        let mut killed = 0usize;
+        let mut death_frames = ReplyFrames::new();
+        for mob in self.natural_mobs.alive_snapshot_all() {
+            if mob.dimension != OVERWORLD {
+                continue;
+            }
             let name = spawning::MOB_NAME_IDS
                 .iter()
                 .find(|(_, id)| *id == mob.entity_type)
@@ -214,17 +225,35 @@ impl PlayWorld {
                     name == Some(want)
                 }
             };
-            if matches {
-                removed.push(mob.entity_id);
-            } else {
-                self.natural_mobs.insert(mob);
+            if !matches {
+                continue;
+            }
+            if !self.natural_mobs.mark_dead(&mob.dimension, mob.entity_id) {
+                continue;
+            }
+            killed += 1;
+            let frames = super::combat::natural_mob_death_frames(&mob, tick);
+            death_frames.extend(frames);
+            if let Some((drop, xp)) =
+                spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
+            {
+                let inv_frames = {
+                    let mut players = self.players.lock_shard(actor);
+                    players.get_mut(actor).map(|session| {
+                        session.inventory.add_item(drop.item, drop.count);
+                        Self::inventory_frames(&session.inventory)
+                    })
+                };
+                if let Some(frames) = inv_frames {
+                    out.extend(frames);
+                }
+                self.spawn_xp_orb_for(actor, &mob.dimension, mob.x, mob.y, mob.z, xp, out);
             }
         }
-        if !removed.is_empty() {
-            let frames = vec![(PACKET_REMOVE_ENTITIES, remove_entities_payload(&removed))];
-            self.broadcast_global_frames(&Uuid::nil(), &frames, out);
+        if !death_frames.is_empty() {
+            self.broadcast_global_frames(actor, &death_frames, out);
         }
-        removed.len()
+        killed
     }
 
     pub(super) fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
@@ -512,7 +541,7 @@ impl PlayWorld {
                                 Some(_) => true,
                             };
                             if include_mobs {
-                                let removed = self.kill_mobs(type_filter, &mut out);
+                                let removed = self.kill_mobs(uuid, type_filter, &mut out);
                                 Self::system_msg(&mut out, &format!("已清除 {removed} 个生物"));
                             }
                         }
@@ -1010,10 +1039,21 @@ impl PlayWorld {
                     return out;
                 };
                 let (bx, by, bz) = (x.floor() as i32, y.floor() as i32, z.floor() as i32);
-                if self.set_block_in(OVERWORLD, bx, by, bz, state_id).is_none() {
+                // `set_block_in` 返回 None 既可能是坐标/区块无效，也可能是目标已是同一方块
+                // （set_block_raw 无变更返回 false）。先按世界高度与区块加载状态区分，
+                // 使 `/setblock ... air` 清空空气格是合法无操作而非“方块坐标无效”。
+                let in_height = (crate::codec::MIN_Y..crate::codec::MIN_Y + crate::codec::CHUNK_HEIGHT)
+                    .contains(&by);
+                if !in_height
+                    || self
+                        .chunk_in(OVERWORLD, bx.div_euclid(16), bz.div_euclid(16))
+                        .is_err()
+                    || self.get_block_in(OVERWORLD, bx, by, bz).is_none()
+                {
                     Self::system_msg(&mut out, "方块坐标无效");
                     return out;
                 }
+                let _ = self.set_block_in(OVERWORLD, bx, by, bz, state_id);
                 let frames = vec![(
                     PACKET_BLOCK_UPDATE,
                     block_update_payload((bx, by, bz), state_id),
@@ -1245,7 +1285,14 @@ mod tests {
         for uuid in [alice, bob, carol] {
             assert!(world.session_snapshot(&uuid).unwrap().survival.dead);
         }
-        assert!(world.natural_mobs.snapshot_all().is_empty());
+        let dying_mobs = world.natural_mobs.snapshot_all();
+        assert_eq!(dying_mobs.len(), 1);
+        assert!(world.natural_mobs.is_dead(OVERWORLD, dying_mobs[0].entity_id));
+        assert_eq!(
+            world.natural_mobs.death_time(OVERWORLD, dying_mobs[0].entity_id),
+            Some(0),
+            "/kill @e 后自然生物进入 20 tick 死亡动画保留期"
+        );
         assert_eq!(frame_count(&frames, PACKET_SET_HEALTH), 1);
         assert_eq!(broadcast_frames(&world, &bob, PACKET_SET_HEALTH).len(), 1);
         assert_eq!(broadcast_frames(&world, &carol, PACKET_SET_HEALTH).len(), 1);

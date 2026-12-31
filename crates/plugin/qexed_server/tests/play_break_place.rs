@@ -22,10 +22,19 @@ fn free_port() -> u16 {
 }
 
 fn start_server(port: u16) -> ChildGuard {
+    let root = std::env::temp_dir().join(format!("qexed-break-place-{port}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("create temp root");
+    std::fs::write(
+        root.join("ops.json"),
+        r#"[{"uuid":"","name":"QexedProbe","level":4,"bypassesPlayerLimit":true}]"#,
+    )
+    .expect("write ops.json");
     let child = Command::new(env!("CARGO_BIN_EXE_qexed_server"))
-        .current_dir(std::env::temp_dir())
+        .current_dir(&root)
         .env("QEXED_BIND", format!("127.0.0.1:{port}"))
-        .env("QEXED_CONFIG_ROOT", std::env::temp_dir())
+        .env("QEXED_ROOT", &root)
+        .env("QEXED_CONFIG_ROOT", &root)
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

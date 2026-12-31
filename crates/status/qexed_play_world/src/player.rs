@@ -89,7 +89,34 @@ impl GameMode {
     }
 }
 
-/// 26.4.1 物品栈：基础 `item`/`count` 之外携带名称、Lore、附魔、CustomModelData、耐久与药水类型。
+/// 26.4.1 `minecraft:block_state` 组件（BlockItemStateProperties）：显式方块属性表。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlockStateComponent {
+    pub properties: Vec<(String, String)>,
+}
+
+/// 26.4.1 `minecraft:block_entity_data`（TypedEntityData<BlockEntityType>）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockEntityDataComponent {
+    pub type_id: i32,
+    pub type_name: String,
+    pub nbt: Tag,
+}
+
+impl Eq for BlockEntityDataComponent {}
+
+/// 26.4.1 `minecraft:entity_data`（TypedEntityData<EntityType>）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityDataComponent {
+    pub type_id: i32,
+    pub type_name: String,
+    pub nbt: Tag,
+}
+
+impl Eq for EntityDataComponent {}
+
+/// 26.4.1 物品栈：基础 `item`/`count` 之外携带名称、Lore、附魔、CustomModelData、耐久、
+/// 药水类型，以及方块状态 / 方块实体 NBT / 实体 NBT 组件（中键拾取与刷怪蛋）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ItemStack {
     pub item: u32,
@@ -101,6 +128,12 @@ pub struct ItemStack {
     pub damage: Option<i32>,
     /// 药水类型（短名，如 `swiftness`；`None` 表示非药水或普通水瓶）。
     pub potion: Option<String>,
+    /// `minecraft:block_state` 组件属性（按状态字符串顺序）。
+    pub block_state: Vec<(String, String)>,
+    /// `minecraft:block_entity_data` 组件。
+    pub block_entity_data: Option<BlockEntityDataComponent>,
+    /// `minecraft:entity_data` 组件（刷怪蛋携带实体类型/自定义数据）。
+    pub entity_data: Option<EntityDataComponent>,
 }
 
 impl ItemStack {
@@ -114,6 +147,9 @@ impl ItemStack {
             custom_model_data: None,
             damage: None,
             potion: None,
+            block_state: Vec::new(),
+            block_entity_data: None,
+            entity_data: None,
         }
     }
 
@@ -127,7 +163,24 @@ impl ItemStack {
             custom_model_data: None,
             damage: None,
             potion: None,
+            block_state: Vec::new(),
+            block_entity_data: None,
+            entity_data: None,
         }
+    }
+
+    /// 原版 `ItemStack.isSameItemSameComponents`（忽略数量）。
+    pub fn same_item_and_components(&self, other: &Self) -> bool {
+        self.item == other.item
+            && self.name == other.name
+            && self.lore == other.lore
+            && self.enchantments == other.enchantments
+            && self.custom_model_data == other.custom_model_data
+            && self.damage == other.damage
+            && self.potion == other.potion
+            && self.block_state == other.block_state
+            && self.block_entity_data == other.block_entity_data
+            && self.entity_data == other.entity_data
     }
 
     /// 保留全部组件数据，仅替换数量（拆分/合并堆时使用）。
@@ -184,15 +237,6 @@ impl Inventory {
         }
     }
 
-    /// 默认背包：36 格 `minecraft:stone` ×64（保持既有可玩基线）。
-    pub fn default_stone(registry: &Registry) -> Self {
-        let stone = registry.item_id("minecraft:stone").unwrap_or(1);
-        Self {
-            slots: vec![ItemStack::new(stone, MAX_STACK); INVENTORY_SIZE],
-            selected: 0,
-            cursor: ItemStack::empty(),
-        }
-    }
 
     pub fn get(&self, index: usize) -> ItemStack {
         self.slots
@@ -239,12 +283,7 @@ impl Inventory {
             if slot.item == item
                 && slot.count > 0
                 && slot.count < MAX_STACK
-                && slot.name == stack.name
-                && slot.lore == stack.lore
-                && slot.enchantments == stack.enchantments
-                && slot.custom_model_data == stack.custom_model_data
-                && slot.damage == stack.damage
-                && slot.potion == stack.potion
+                && slot.same_item_and_components(&stack)
             {
                 let add = (MAX_STACK - slot.count).min(count);
                 slot.count += add;
@@ -342,12 +381,7 @@ impl Inventory {
                         remaining -= add;
                     } else if slot.item == cursor.item
                         && slot.count < MAX_STACK
-                        && slot.name == cursor.name
-                        && slot.lore == cursor.lore
-                        && slot.enchantments == cursor.enchantments
-                        && slot.custom_model_data == cursor.custom_model_data
-                        && slot.damage == cursor.damage
-                        && slot.potion == cursor.potion
+                        && slot.same_item_and_components(&cursor)
                     {
                         let add = (MAX_STACK - slot.count).min(remaining);
                         slot.count += add;
@@ -400,12 +434,7 @@ impl Inventory {
         }
         if slot.item == cursor.item
             && slot.count < MAX_STACK
-            && slot.name == cursor.name
-            && slot.lore == cursor.lore
-            && slot.enchantments == cursor.enchantments
-            && slot.custom_model_data == cursor.custom_model_data
-            && slot.damage == cursor.damage
-            && slot.potion == cursor.potion
+            && slot.same_item_and_components(&cursor)
         {
             let add = if right {
                 1.min(MAX_STACK - slot.count).min(cursor.count)
@@ -448,12 +477,7 @@ impl Inventory {
             let target = self.get(i);
             if target.item == stack.item
                 && target.count < MAX_STACK
-                && target.name == stack.name
-                && target.lore == stack.lore
-                && target.enchantments == stack.enchantments
-                && target.custom_model_data == stack.custom_model_data
-                && target.damage == stack.damage
-                && target.potion == stack.potion
+                && target.same_item_and_components(&stack)
             {
                 let add = (MAX_STACK - target.count).min(remaining);
                 self.slots[i].count += add;
@@ -737,7 +761,9 @@ pub struct PlayerSession {
 }
 
 impl PlayerSession {
-    pub fn new(username: &str, registry: &Registry) -> Self {
+    /// 新建玩家会话：原版新玩家默认背包全空（生存/创造/冒险一致），
+    /// 仅读档时由 `apply_player_data` 恢复已有玩家物品。
+    pub fn new(username: &str, _registry: &Registry) -> Self {
         let survival = SurvivalState::full();
         Self {
             username: username.to_string(),
@@ -745,7 +771,7 @@ impl PlayerSession {
             dimension: crate::dimension::OVERWORLD.to_string(),
             center: (0, 0),
             sent: std::collections::HashSet::new(),
-            inventory: Inventory::default_stone(registry),
+            inventory: Inventory::empty(),
             game_mode: GameMode::Creative,
             survival,
             attack_damage: 1.0,

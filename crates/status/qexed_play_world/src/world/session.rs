@@ -170,6 +170,7 @@ impl PlayWorld {
 
     /// 处理指定玩家的 779 入站帧。
     pub fn handle_inbound_for(&self, uuid: &Uuid, frame: &BytesMut) -> ReplyFrames {
+        let _flush = super::BroadcastFlushGuard::new(self);
         let Some((id, payload)) = split_inbound(frame) else {
             return Vec::new();
         };
@@ -184,6 +185,12 @@ impl PlayWorld {
                     self.end_shield_use(uuid);
                 }
                 self.handle_player_action_for(uuid, payload)
+            }
+            crate::codec::SERVERBOUND_PICK_ITEM_FROM_BLOCK => {
+                self.handle_pick_item_from_block_for(uuid, payload)
+            }
+            crate::codec::SERVERBOUND_PICK_ITEM_FROM_ENTITY => {
+                self.handle_pick_item_from_entity_for(uuid, payload)
             }
             SERVERBOUND_USE_ITEM_ON => self.handle_use_item_on_for(uuid, payload),
             SERVERBOUND_USE_ITEM => {
@@ -285,6 +292,7 @@ impl PlayWorld {
 
     /// 玩家每 tick 更新：下发区块/广播/时间/生存状态，并处理挖掘完成与周期存档。
     pub fn on_tick_for(&self, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        let _flush = super::BroadcastFlushGuard::new(self);
         let buckets = {
             let slots = self
                 .player_tick_slots
@@ -315,12 +323,10 @@ impl PlayWorld {
         frames.extend(self.tick_random_ticks_for_bucket(uuid, tick, Some(buckets)));
         frames.extend(self.tick_effects_for(uuid, tick));
         frames.extend(self.tick_air_for(uuid, tick));
-        if tick.is_multiple_of(20) && DIRTY_CHUNK_COUNT.load(Ordering::Acquire) > 0 {
-            self.flush_dirty_chunks();
-        }
         frames.extend(self.broadcasts.drain_for(uuid));
         let mut broadcast_batch: ReplyFrames = Vec::new();
         let mut break_outcomes: Vec<BreakOutcome> = Vec::new();
+        let mut pending_breaks: Vec<(i32, i32, i32, u32)> = Vec::new();
         let mut death_event: Option<ExternalEvent> = None;
         let block_dimension: Option<String>;
         {
@@ -360,39 +366,54 @@ impl PlayWorld {
                 death_event = death;
                 if !session.survival.dead
                     && let Some(dig) = session.pending_dig
-                        && dig.can_finish(Instant::now()) {
-                            session.pending_dig = None;
-                            if self.player_can_break(
-                                dimension,
-                                dig.position.0,
-                                dig.position.1,
-                                dig.position.2,
-                            )
-                                && let Some(current) = self.get_block_in(
-                                    dimension,
-                                    dig.position.0,
-                                    dig.position.1,
-                                    dig.position.2,
-                                )
-                                    && current != AIR_STATE_ID as u32 && current == dig.state_id {
-                                        let before = frames.len();
-                                        break_outcomes.push(self.apply_break(
-                                            uuid,
-                                            session,
-                                            dig.position.0,
-                                            dig.position.1,
-                                            dig.position.2,
-                                            current,
-                                            &mut frames,
-                                        ));
-                                        broadcast_batch.extend(frames[before..].iter().cloned());
-                                    }
-                        }
+                    && dig.can_finish(Instant::now())
+                {
+                    session.pending_dig = None;
+                    if self.player_can_break(
+                        dimension,
+                        dig.position.0,
+                        dig.position.1,
+                        dig.position.2,
+                    ) && let Some(current) = self.get_block_in(
+                        dimension,
+                        dig.position.0,
+                        dig.position.1,
+                        dig.position.2,
+                    ) && current != AIR_STATE_ID as u32
+                        && current == dig.state_id
+                    {
+                        pending_breaks.push((
+                            dig.position.0,
+                            dig.position.1,
+                            dig.position.2,
+                            current,
+                        ));
+                    }
+                }
             }
             if let Some(save) = &self.save_dir
                 && tick.is_multiple_of(100) {
                     let _ = save_player_data(save, uuid, self.registry, session);
                 }
+        }
+        let break_dimension = block_dimension
+            .as_deref()
+            .unwrap_or(OVERWORLD)
+            .to_string();
+        for (bx, by, bz, state_id) in pending_breaks {
+            let before = frames.len();
+            if let Some(outcome) = self.apply_break_unlocked(
+                uuid,
+                &break_dimension,
+                bx,
+                by,
+                bz,
+                state_id,
+                &mut frames,
+            ) {
+                broadcast_batch.extend(frames[before..].iter().cloned());
+                break_outcomes.push(outcome);
+            }
         }
         // 在释放 players 锁后再派发外部事件，避免跨进程阻塞与锁顺序风险。
         for outcome in break_outcomes {
@@ -579,6 +600,43 @@ impl PlayWorld {
             .broadcast_to_targets(&targets, frames.to_vec());
     }
 
+    /// 与 [`broadcast_near_position`] 相同的 64 格/同维度裁剪，并额外排除 `excluded`
+    /// （让已通过定向 sync 收到帧的受害者不再收到同一份广播帧）。
+    pub(super) fn broadcast_near_position_excluding(
+        &self,
+        actor: &Uuid,
+        excluded: &Uuid,
+        dimension: &str,
+        x: f64,
+        z: f64,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let cx = x.floor() as i32;
+        let cz = z.floor() as i32;
+        let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, map| {
+            out.extend(
+                map.iter()
+                    .filter(|(id, s)| {
+                        **id != *actor
+                            && **id != *excluded
+                            && s.dimension == dimension
+                            && (s.center.0 - cx.div_euclid(16)).abs() <= PLAYER_TRACKING_CHUNKS
+                            && (s.center.1 - cz.div_euclid(16)).abs() <= PLAYER_TRACKING_CHUNKS
+                    })
+                    .map(|(id, _)| *id),
+            );
+            out
+        });
+        if targets.is_empty() {
+            return;
+        }
+        self.broadcasts
+            .broadcast_to_targets(&targets, frames.to_vec());
+    }
+
     /// 使用每 tick 一次构建的观众倒排索引按实体区块广播，逐桶 O(1) 查表，
     /// 过滤条件与 `broadcast_near_position` 完全一致（同维度、4 区块盒、排除 actor）。
     pub(super) fn broadcast_near_position_with_viewers(
@@ -618,6 +676,23 @@ impl PlayWorld {
         if frames.is_empty() {
             return;
         }
+        if super::DEFERRED_BROADCAST_DEPTH.with(|d| d.get() > 0) {
+            super::DEFERRED_BROADCASTS.with(|q| {
+                q.borrow_mut()
+                    .push((*actor, dimension.map(str::to_string), frames.to_vec()));
+            });
+            return;
+        }
+        self.broadcast_except_in_now(actor, dimension, frames);
+    }
+
+    /// 立即执行广播（仅在 `BroadcastFlushGuard` 出口或确保不持玩家分片锁时调用）。
+    pub(super) fn broadcast_except_in_now(
+        &self,
+        actor: &Uuid,
+        dimension: Option<&str>,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
         // 同维度实体/方块广播按 64 格玩家追踪距离裁剪（原版 tracking range），
         // 避免 1000 玩家场景下 O(N²) 全网广播；全局广播（dimension=None，如聊天）保持全量。
         let actor_origin = self
@@ -660,6 +735,52 @@ impl PlayWorld {
         }
         self.broadcasts
             .broadcast_to_targets(&targets, frames.to_vec());
+    }
+
+    /// 广播区块光照增量帧：只发给同维度且已接收该区块的客户端（含发起编辑的玩家）。
+    pub(super) fn broadcast_light_updates(
+        &self,
+        dimension: &str,
+        updates: &[((i32, i32), Vec<u8>)],
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        if super::DEFERRED_BROADCAST_DEPTH.with(|d| d.get() > 0) {
+            super::DEFERRED_LIGHT_UPDATES.with(|q| {
+                q.borrow_mut().push((dimension.to_string(), updates.to_vec()));
+            });
+            return;
+        }
+        self.broadcast_light_updates_now(dimension, updates);
+    }
+
+    /// 立即把各区块 `light_update` 入队到对应观察者的广播队列。
+    pub(super) fn broadcast_light_updates_now(
+        &self,
+        dimension: &str,
+        updates: &[((i32, i32), Vec<u8>)],
+    ) {
+        for &(coord, ref payload) in updates {
+            let targets: Vec<Uuid> = self.players.fold_shards(Vec::new(), |mut out, players| {
+                out.extend(
+                    players
+                        .iter()
+                        .filter(|(_, session)| {
+                            session.dimension == dimension && session.sent.contains(&coord)
+                        })
+                        .map(|(target, _)| *target),
+                );
+                out
+            });
+            if targets.is_empty() {
+                continue;
+            }
+            self.broadcasts.broadcast_to_targets(
+                &targets,
+                vec![(PACKET_LIGHT_UPDATE, payload.clone())],
+            );
+        }
     }
 
     /// 把帧投递给同维度玩家：actor 若在该维度则直接追加到 `out`，其余玩家入广播队列。
@@ -768,8 +889,22 @@ impl PlayWorld {
         uuid: &Uuid,
         session: &mut PlayerSession,
     ) -> (ReplyFrames, Option<ExternalEvent>) {
+        self.prepare_survival_sync_with_hurt(uuid, session, None)
+    }
+
+    /// 生成生存状态同步帧。`hurt_sound` 为 `Some` 时按调用方给定的受伤音效（如
+    /// `DamageEffects.sound()`）且即使伤害被吸收/生命未变也播放；`None` 时仅在本次同步
+    /// 检测到生命值下降且未死亡时回退 `entity.player.hurt`（覆盖摔落/溺水/中毒等路径）。
+    /// 致命伤害只播放 `entity.player.death`，不重复播放受伤音效。
+    pub(super) fn prepare_survival_sync_with_hurt(
+        &self,
+        uuid: &Uuid,
+        session: &mut PlayerSession,
+        hurt_sound: Option<(&'static str, f32)>,
+    ) -> (ReplyFrames, Option<ExternalEvent>) {
         let mut out = Vec::new();
         let mut death_event = None;
+        let previous_health = session.last_health_sent.0;
         if session.survival.dead && !session.death_notified {
             session.death_notified = true;
             let keep_inventory = self.rules_snapshot_fast().keep_inventory;
@@ -785,21 +920,55 @@ impl PlayWorld {
             } else {
                 session.username.as_str()
             };
+            let entity_id = self.player_entity_id(uuid);
             let message = format!("{name} died");
             out.push((
                 PACKET_PLAYER_COMBAT_KILL,
-                player_combat_kill_payload(1, &message),
+                player_combat_kill_payload(entity_id, &message),
             ));
             Self::system_msg(&mut out, &format!("{name} died"));
+            // 原版 ServerPlayer.die：send PlayerCombatKill + broadcastEntityEvent(this, 3)，
+            // 客户端据此播放死亡动画/死亡音效与死亡界面（set_health 0 随下方同步下发）。
             out.push((
                 PACKET_GAME_EVENT,
                 game_event_payload(3, session.game_mode.as_u8() as f32),
+            ));
+            out.push((
+                PACKET_ENTITY_EVENT,
+                entity_event_payload(
+                    entity_id,
+                    super::combat::ENTITY_EVENT_DEATH,
+                ),
+            ));
+            out.push(crate::entity_sounds::player_death_sound_frame(
+                session.position,
+                self.world_tick.load(Ordering::Relaxed) as i64,
             ));
             if external_bridge::has_sink() {
                 death_event = Some(ExternalEvent::PlayerDeath {
                     player: self.external_player_snapshot(uuid, session),
                     cause: "unknown".to_string(),
                 });
+            }
+        }
+        if !session.survival.dead {
+            let sound = hurt_sound.or_else(|| {
+                (session.survival.health < previous_health).then_some((
+                    crate::entity_sounds::player_hurt_sound(
+                        super::combat::DAMAGE_TYPE_GENERIC,
+                    ),
+                    1.0,
+                ))
+            });
+            if let Some((name, pitch)) = sound {
+                out.push(crate::sound::sound_frame(
+                    name,
+                    crate::entity_sounds::SOURCE_PLAYERS,
+                    session.position,
+                    1.0,
+                    pitch,
+                    self.world_tick.load(Ordering::Relaxed) as i64,
+                ));
             }
         }
         if session.health_changed() {

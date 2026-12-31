@@ -102,27 +102,34 @@ fn ensure_vanilla_runtime_locked(version: &str) -> Result<(PathBuf, PathBuf), Pr
     let java = find_java_25().ok_or_else(|| {
         ProbeError::InvalidArgument("JDK not found; set QEXED_JAVA_HOME".to_string())
     })?;
+    let java_home = java
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&java);
     let gradle = if cfg!(windows) { "gradle.bat" } else { "gradle" };
-    let output = Command::new(gradle)
-        .args(["fetchVanilla", "--no-daemon"])
-        .current_dir(&base)
-        .env("JAVA_HOME", java.parent().unwrap_or(&java))
-        .env("QEXED_MC_VERSION", version)
-        .env_remove("GRADLE_OPTS")
-        .output()
-        .map_err(|e| ProbeError::InvalidArgument(format!("spawn gradle: {e}")))?;
-    if !output.status.success() {
-        return Err(ProbeError::InvalidArgument(format!(
-            "gradle fetchVanilla {version} failed: {}",
+    // VanillaGradle 0.3.2 要求 JVM >= 25；JAVA_HOME 必须是 JDK 根目录而非 .../bin。
+    // 对 Mojang version manifest 短暂不可达做有限次重试。
+    let mut last_err = String::new();
+    for _ in 0..3 {
+        let output = Command::new(gradle)
+            .args(["fetchVanilla", "--no-daemon"])
+            .current_dir(&base)
+            .env("JAVA_HOME", java_home)
+            .env("QEXED_MC_VERSION", version)
+            .env_remove("GRADLE_OPTS")
+            .output()
+            .map_err(|e| ProbeError::InvalidArgument(format!("spawn gradle: {e}")))?;
+        if output.status.success() && has_marker(&runtime_dir, version) {
+            return Ok((runtime_dir, driver_dir));
+        }
+        last_err = format!(
+            "gradle fetchVanilla {version} failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
-        )));
+        );
+        std::thread::sleep(std::time::Duration::from_millis(750));
     }
-    if !has_marker(&runtime_dir, version) {
-        return Err(ProbeError::InvalidArgument(format!(
-            "runtime jars missing after fetchVanilla {version}"
-        )));
-    }
-    Ok((runtime_dir, driver_dir))
+    Err(ProbeError::InvalidArgument(last_err))
 }
 
 /// 用协议对应版本的原版客户端 codec 逐帧回放真实会话并解析报告。

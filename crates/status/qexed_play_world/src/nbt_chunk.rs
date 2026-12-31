@@ -7,7 +7,7 @@ use qexed_nbt::{ListHeader, Tag, tag_id};
 use crate::block_entities::BlockEntity;
 use crate::codec::{
     CHUNK_HEIGHT, CHUNK_VOLUME, ChunkPacketInput, MIN_Y, SECTION_VOLUME, ceil_log2,
-    chunk_index, level_chunk_with_light_payload,
+    chunk_index, level_chunk_with_light_payload_with_light,
 };
 use crate::registry::{AIR_STATE_ID, Registry};
 
@@ -25,6 +25,10 @@ pub struct ChunkData {
     pub dirty: bool,
     /// Anvil `block_entities` 列表（按 `(x, y, z)` 排序）。
     pub block_entities: Vec<BlockEntity>,
+    /// 未打包的天空光等级（长度 `CHUNK_VOLUME`，与 `blocks` 同索引）。
+    pub sky_light: Vec<u8>,
+    /// 未打包的方块光等级（长度 `CHUNK_VOLUME`）。
+    pub block_light: Vec<u8>,
 }
 
 impl ChunkData {
@@ -40,8 +44,11 @@ impl ChunkData {
             heightmaps: std::array::from_fn(|_| Vec::new()),
             dirty: false,
             block_entities: Vec::new(),
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
         };
         data.recompute_heightmaps();
+        data.recompute_light();
         data
     }
 
@@ -183,7 +190,7 @@ impl ChunkData {
 
         let block_entities = parse_block_entities(root.get("block_entities"), x, z);
 
-        Ok(Self {
+        let mut data = Self {
             x,
             z,
             blocks,
@@ -191,7 +198,18 @@ impl ChunkData {
             heightmaps,
             dirty: false,
             block_entities,
-        })
+            sky_light: Vec::new(),
+            block_light: Vec::new(),
+        };
+        data.recompute_light();
+        Ok(data)
+    }
+
+    /// 按区块内方块重新计算并缓存天空光/方块光（区块外部按不透明边界保守处理）。
+    pub fn recompute_light(&mut self) {
+        let light = crate::light::compute_chunk_light(&self.blocks);
+        self.sky_light = light.sky;
+        self.block_light = light.block;
     }
 
     pub fn block(&self, x: i32, y: i32, z: i32) -> Option<u32> {
@@ -232,6 +250,15 @@ impl ChunkData {
 
     /// 修改方块并同步重算 3 个发往客户端的高度图。
     pub fn set_block(&mut self, x: i32, y: i32, z: i32, state_id: u32) -> bool {
+        let changed = self.set_block_raw(x, y, z, state_id);
+        if changed {
+            self.recompute_light();
+        }
+        changed
+    }
+
+    /// 修改方块/高度图但不重算光照（`PlayWorld` 负责跨区块增量光更新）。
+    pub(crate) fn set_block_raw(&mut self, x: i32, y: i32, z: i32, state_id: u32) -> bool {
         let Some(idx) = chunk_index(x, y, z) else {
             return false;
         };
@@ -253,6 +280,15 @@ impl ChunkData {
 
     /// 批量修改方块并只重算一次高度图；返回每个编辑是否真正发生变化。
     pub fn set_blocks(&mut self, edits: &[(i32, i32, i32, u32)]) -> Vec<bool> {
+        let changed = self.set_blocks_raw(edits);
+        if changed.iter().any(|&changed| changed) {
+            self.recompute_light();
+        }
+        changed
+    }
+
+    /// 批量修改方块但不重算光照。
+    pub(crate) fn set_blocks_raw(&mut self, edits: &[(i32, i32, i32, u32)]) -> Vec<bool> {
         let mut changed = Vec::with_capacity(edits.len());
         for &(lx, y, lz, state_id) in edits {
             let Some(idx) = chunk_index(lx, y, lz) else {
@@ -345,19 +381,23 @@ impl ChunkData {
     }
 
     pub fn level_chunk_with_light_payload(&self) -> Vec<u8> {
-        level_chunk_with_light_payload(&ChunkPacketInput {
-            chunk_x: self.x,
-            chunk_z: self.z,
-            blocks: &self.blocks,
-            biomes: &self.biomes,
-            heightmaps: &[
-                (1, &self.heightmaps[1]),
-                (4, &self.heightmaps[4]),
-                (5, &self.heightmaps[5]),
-            ],
-            registry: Registry::get(),
-            block_entities: &self.block_entities,
-        })
+        level_chunk_with_light_payload_with_light(
+            &ChunkPacketInput {
+                chunk_x: self.x,
+                chunk_z: self.z,
+                blocks: &self.blocks,
+                biomes: &self.biomes,
+                heightmaps: &[
+                    (1, &self.heightmaps[1]),
+                    (4, &self.heightmaps[4]),
+                    (5, &self.heightmaps[5]),
+                ],
+                registry: Registry::get(),
+                block_entities: &self.block_entities,
+            },
+            &self.sky_light,
+            &self.block_light,
+        )
     }
 
     /// 编码为 26.4.1 命名 NBT 区块（可被 [`Self::from_nbt`] 重新解析，用于 `.mca` 持久化）。

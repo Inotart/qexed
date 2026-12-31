@@ -443,12 +443,25 @@ use super::tests_common::*;
         write_varint(&mut attack_body, target.entity_id);
         let attack = inbound(SERVERBOUND_ATTACK, &attack_body);
         let attack_frames = world.handle_inbound_for(&alice, &attack);
+        // 26.4.1 `LivingEntity.die`：立即发 entity_event(id,3) 并结算掉落，
+        // 20 tick 死亡动画结束后才 broadcast remove_entities。
         assert!(attack_frames
+            .iter()
+            .any(|(name, _)| *name == PACKET_ENTITY_EVENT));
+        assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_some());
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
+        let mut removal = Vec::new();
+        for tick in 1..=25 {
+            removal.extend(world.tick_natural_mob_ai_for(&alice, tick, None));
+            if world.natural_mobs.get(OVERWORLD, target.entity_id).is_none() {
+                break;
+            }
+        }
+        assert!(removal
             .iter()
             .any(|(name, _)| *name == PACKET_REMOVE_ENTITIES));
         assert!(world.natural_mobs.get(OVERWORLD, target.entity_id).is_none());
-        let snapshot = world.session_snapshot(&alice).unwrap();
-        assert!(snapshot.inventory.slots.iter().any(|s| !s.is_empty()));
     }
 
     #[test]
@@ -698,10 +711,13 @@ use super::tests_common::*;
         let hit = world.tick_natural_mob_ai_for(&alice, 40, None);
         assert!(hit.iter().any(|(name, _)| *name == PACKET_SET_HEALTH));
         assert!(world.session_snapshot(&alice).unwrap().survival.health < 20.0);
-        // 白天露天灼烧：20 次 AI tick（400 tick）后僵尸被 sunlight 烧死。
+        // 白天露天灼烧：阳光灼烧致死 → 26.4.1 `tickDeath` 20 tick 死亡动画后移除尸体。
         world.rules_snapshot();
-        for i in 1..=22 {
+        for i in 1..=60 {
             world.tick_natural_mob_ai_for(&alice, 40 + i * 20, None);
+            if world.natural_mobs.get(OVERWORLD, id).is_none() {
+                break;
+            }
         }
         assert!(world.natural_mobs.get(OVERWORLD, id).is_none());
     }
@@ -732,9 +748,15 @@ use super::tests_common::*;
         assert_eq!(world.session_snapshot(&alice).unwrap().inventory.slots[0].count, 2);
         assert_eq!(world.dropped_items.snapshot().len(), 1);
 
-        // 等待冷却并推进重力，掉落物停在地面后被玩家拾取回背包。
+        // 等待冷却并推进重力（0.98 空气阻力下 Q 抛出水平飞行后落地），玩家走近后拾取回背包。
         let mut picked = false;
         for tick in 1..=40 {
+            if let Some(drop) = world.dropped_items.snapshot().into_iter().next() {
+                let mut players = world.players.lock_shard(&alice);
+                if let Some(session) = players.get_mut(&alice) {
+                    session.position = (drop.x, drop.y - 0.5, drop.z);
+                }
+            }
             let frames = world.tick_dropped_items_for(&alice, tick);
             if frames
                 .iter()
@@ -841,12 +863,12 @@ use super::tests_common::*;
         let _ = world.tick_dropped_items_for(&alice, 1);
         let drop = world.dropped_items.snapshot().pop().unwrap();
         assert!((drop.z - (z0 + 0.24)).abs() < 0.001, "first tick advances by initial speed");
-        assert!((drop.motion.2 - 0.216).abs() < 0.001, "horizontal drag is 0.90 per tick");
+        assert!((drop.motion.2 - 0.2352).abs() < 0.001, "horizontal drag is 0.98 per tick (Entity.getAirDrag)");
         let z1 = drop.z;
         let _ = world.tick_dropped_items_for(&alice, 2);
         let drop = world.dropped_items.snapshot().pop().unwrap();
         assert!(drop.z > z1 + 0.2, "item keeps flying forward");
-        assert!(drop.motion.2 < 0.216, "horizontal speed decays");
+        assert!(drop.motion.2 < 0.24, "horizontal speed decays");
     }
 
     #[test]
@@ -895,8 +917,8 @@ use super::tests_common::*;
             .and_then(|id| world.registry.block_state_name(id))
             .unwrap()
             .to_string();
-        assert!(lower.contains("half=lower") && lower.contains("facing=south"), "door bottom: {lower}");
-        assert!(upper.contains("half=upper") && upper.contains("facing=south"), "door top: {upper}");
+        assert!(lower.contains("half=lower") && lower.contains("facing=north"), "door bottom: {lower}");
+        assert!(upper.contains("half=upper") && upper.contains("facing=north"), "door top: {upper}");
     }
 
     #[test]
@@ -1328,6 +1350,12 @@ use super::tests_common::*;
         assert_eq!(world.dropped_items.snapshot()[0].stack.name, "Excalibur");
         let mut picked = false;
         for tick in 1..=40 {
+            if let Some(drop) = world.dropped_items.snapshot().into_iter().next() {
+                let mut players = world.players.lock_shard(&alice);
+                if let Some(session) = players.get_mut(&alice) {
+                    session.position = (drop.x, drop.y - 0.5, drop.z);
+                }
+            }
             let frames = world.tick_dropped_items_for(&alice, tick);
             if frames.iter().any(|(name, _)| *name == PACKET_REMOVE_ENTITIES) {
                 picked = true;
@@ -1343,4 +1371,782 @@ use super::tests_common::*;
         assert_eq!(restored.enchantments, enchanted.enchantments);
         assert_eq!(restored.custom_model_data, Some(1234));
         assert_eq!(restored.damage, Some(7));
+    }
+
+    fn queued_block_updates_for(world: &PlayWorld, uuid: &Uuid) -> Vec<Vec<u8>> {
+        let guard = world.broadcasts.lock().unwrap();
+        let Some(queue) = guard.get(uuid) else {
+            return Vec::new();
+        };
+        queue
+            .iter()
+            .flatten()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .map(|(_, payload)| payload.clone())
+            .collect()
+    }
+
+    fn door_props_at(
+        world: &PlayWorld,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> HashMap<String, String> {
+        let id = world.get_block_in(OVERWORLD, x, y, z).unwrap();
+        let name = world.registry.block_state_name(id).unwrap();
+        let (_, props) = redstone::parse_state_name(name);
+        props
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn first_sound_name(frames: &ReplyFrames) -> Option<String> {
+        frames.iter().find_map(|(id, payload)| {
+            if *id != crate::codec::PACKET_SOUND {
+                return None;
+            }
+            let mut pos = 0;
+            if crate::codec::read_varint(payload, &mut pos) != Some(0) {
+                return None;
+            }
+            crate::codec::read_string(payload, &mut pos)
+        })
+    }
+
+    #[test]
+    fn door_right_click_syncs_both_halves_and_broadcasts_updates() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(1910);
+        let bob = Uuid::from_u128(1911);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let state = |name: &str| world.registry.block_state_id(name).unwrap();
+
+        let lower_closed = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+        );
+        let upper_closed = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]",
+        );
+        let lower_open = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=true,powered=false]",
+        );
+        let upper_open = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=true,powered=false]",
+        );
+        world.set_block_in(OVERWORLD, 8, 64, 8, lower_closed);
+        world.set_block_in(OVERWORLD, 8, 65, 8, upper_closed);
+        world.broadcasts.lock().unwrap().remove(&bob);
+        world.broadcasts.lock().unwrap().remove(&alice);
+
+        // 右键下半格：两半格 open 同时翻转，actor 返回帧与同维度其他玩家都收到两帧。
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 501));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(lower_open));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(upper_open));
+        let updates: Vec<_> = frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(updates.len(), 2, "door open should emit exactly two block updates");
+        assert!(updates.contains(&block_update_payload((8, 64, 8), lower_open)));
+        assert!(updates.contains(&block_update_payload((8, 65, 8), upper_open)));
+        assert!(frames.iter().any(|(name, payload)| {
+            *name == PACKET_BLOCK_CHANGED_ACK && payload == &block_changed_ack_payload(501)
+        }));
+        assert_eq!(
+            first_sound_name(&frames).as_deref(),
+            Some("minecraft:block.wooden_door.open")
+        );
+        // 操作者只通过返回帧收到一次开门音效，广播队列不得再投递同一帧（避免双声）。
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|(name, _)| *name == crate::codec::PACKET_SOUND)
+                .count(),
+            1
+        );
+        assert!(
+            queued_block_updates_for(&world, &alice).is_empty(),
+            "actor must not receive duplicate door block updates from broadcast queue"
+        );
+        let queued = queued_block_updates_for(&world, &bob);
+        assert!(queued.contains(&block_update_payload((8, 64, 8), lower_open)));
+        assert!(queued.contains(&block_update_payload((8, 65, 8), upper_open)));
+
+        // 再右键上半格：两半格同步关闭。
+        world.broadcasts.lock().unwrap().remove(&bob);
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, 65, 8), 1, 502));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(lower_closed));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(upper_closed));
+        let updates: Vec<_> = frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(updates.len(), 2, "door close should emit exactly two block updates");
+        assert!(updates.contains(&block_update_payload((8, 64, 8), lower_closed)));
+        assert!(updates.contains(&block_update_payload((8, 65, 8), upper_closed)));
+        assert_eq!(
+            first_sound_name(&frames).as_deref(),
+            Some("minecraft:block.wooden_door.close")
+        );
+        let queued = queued_block_updates_for(&world, &bob);
+        assert!(queued.contains(&block_update_payload((8, 64, 8), lower_closed)));
+        assert!(queued.contains(&block_update_payload((8, 65, 8), upper_closed)));
+
+        // 铜门可手动开关并同步两半；铁门不能手动开关（26.4.1 canOpenByHand=false）。
+        let copper_lower_closed = state(
+            "minecraft:copper_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+        );
+        let copper_upper_closed = state(
+            "minecraft:copper_door[facing=north,half=upper,hinge=left,open=false,powered=false]",
+        );
+        let copper_lower_open = state(
+            "minecraft:copper_door[facing=north,half=lower,hinge=left,open=true,powered=false]",
+        );
+        let copper_upper_open = state(
+            "minecraft:copper_door[facing=north,half=upper,hinge=left,open=true,powered=false]",
+        );
+        world.set_block_in(OVERWORLD, 10, 64, 8, copper_lower_closed);
+        world.set_block_in(OVERWORLD, 10, 65, 8, copper_upper_closed);
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (10, 64, 8), 1, 503));
+        assert_eq!(world.get_block_in(OVERWORLD, 10, 64, 8), Some(copper_lower_open));
+        assert_eq!(world.get_block_in(OVERWORLD, 10, 65, 8), Some(copper_upper_open));
+        assert_eq!(
+            first_sound_name(&frames).as_deref(),
+            Some("minecraft:block.copper_door.open")
+        );
+
+        let iron_lower = state(
+            "minecraft:iron_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+        );
+        let iron_upper = state(
+            "minecraft:iron_door[facing=north,half=upper,hinge=left,open=false,powered=false]",
+        );
+        world.set_block_in(OVERWORLD, 12, 64, 8, iron_lower);
+        world.set_block_in(OVERWORLD, 12, 65, 8, iron_upper);
+        let _ = world.handle_inbound_for(&alice, &use_item_on(0, (12, 64, 8), 1, 504));
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 64, 8), Some(iron_lower));
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 65, 8), Some(iron_upper));
+    }
+
+    #[test]
+    fn redstone_power_cycle_syncs_both_door_halves() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(1920);
+        let bob = Uuid::from_u128(1921);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let state = |name: &str| world.registry.block_state_id(name).unwrap();
+
+        let lever_off = state("minecraft:lever[face=floor,facing=north,powered=false]");
+        let lower_closed = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+        );
+        let upper_closed = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]",
+        );
+        let lower_powered = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=true,powered=true]",
+        );
+        let upper_powered = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=true,powered=true]",
+        );
+        world.set_block_in(OVERWORLD, 7, 64, 8, lever_off);
+        world.set_block_in(OVERWORLD, 8, 64, 8, lower_closed);
+        world.set_block_in(OVERWORLD, 8, 65, 8, upper_closed);
+        world.broadcasts.lock().unwrap().remove(&bob);
+
+        // 拉杆拉下 → 红石充能：上下半格 open/powered 同步为 true 且都广播。
+        let _ = world.handle_inbound_for(&alice, &use_item_on(0, (7, 64, 8), 1, 601));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(lower_powered));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(upper_powered));
+        let queued = queued_block_updates_for(&world, &bob);
+        assert!(queued.contains(&block_update_payload((8, 64, 8), lower_powered)));
+        assert!(queued.contains(&block_update_payload((8, 65, 8), upper_powered)));
+
+        // 拉杆复位 → 断电：上下半格 open/powered 同步为 false 且都广播。
+        world.broadcasts.lock().unwrap().remove(&bob);
+        let _ = world.handle_inbound_for(&alice, &use_item_on(0, (7, 64, 8), 1, 602));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(lower_closed));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(upper_closed));
+        assert_eq!(door_props_at(&world, 8, 64, 8).get("open").map(String::as_str), Some("false"));
+        assert_eq!(door_props_at(&world, 8, 64, 8).get("powered").map(String::as_str), Some("false"));
+        assert_eq!(door_props_at(&world, 8, 65, 8).get("open").map(String::as_str), Some("false"));
+        assert_eq!(door_props_at(&world, 8, 65, 8).get("powered").map(String::as_str), Some("false"));
+        let queued = queued_block_updates_for(&world, &bob);
+        assert!(queued.contains(&block_update_payload((8, 64, 8), lower_closed)));
+        assert!(queued.contains(&block_update_payload((8, 65, 8), upper_closed)));
+
+        // 红石信号贴在门上半格旁时也能驱动上下两半。
+        let lever_on_upper_side = state("minecraft:lever[face=floor,facing=north,powered=false]");
+        let upper_door = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]",
+        );
+        let lower_door = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+        );
+        let lever_upper_pos = (9, 65, 8);
+        world.set_block_in(OVERWORLD, 9, 65, 8, lever_on_upper_side);
+        world.set_block_in(OVERWORLD, 10, 64, 8, lower_door);
+        world.set_block_in(OVERWORLD, 10, 65, 8, upper_door);
+        let _ = world.handle_inbound_for(
+            &alice,
+            &use_item_on(0, lever_upper_pos, 1, 603),
+        );
+        assert_eq!(
+            door_props_at(&world, 10, 64, 8).get("open").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            door_props_at(&world, 10, 64, 8).get("powered").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            door_props_at(&world, 10, 65, 8).get("open").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            door_props_at(&world, 10, 65, 8).get("powered").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn trapdoor_and_fence_gate_right_click_remain_single_block_updates() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(1930);
+        world.spawn_frames_for(&alice, "Alice");
+        let state = |name: &str| world.registry.block_state_id(name).unwrap();
+
+        let trap_closed = state(
+            "minecraft:oak_trapdoor[facing=north,half=top,open=false,powered=false,waterlogged=false]",
+        );
+        let trap_open = state(
+            "minecraft:oak_trapdoor[facing=north,half=top,open=true,powered=false,waterlogged=false]",
+        );
+        let gate_closed =
+            state("minecraft:oak_fence_gate[facing=north,in_wall=false,open=false,powered=false]");
+        let gate_open =
+            state("minecraft:oak_fence_gate[facing=north,in_wall=false,open=true,powered=false]");
+        world.set_block_in(OVERWORLD, 8, 64, 8, trap_closed);
+        world.set_block_in(OVERWORLD, 8, 65, 8, trap_closed);
+        world.set_block_in(OVERWORLD, 10, 64, 8, gate_closed);
+        world.set_block_in(OVERWORLD, 10, 65, 8, gate_closed);
+
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 701));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(trap_open));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(trap_closed));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+
+        let frames = world.handle_inbound_for(&alice, &use_item_on(0, (10, 64, 8), 1, 702));
+        assert_eq!(world.get_block_in(OVERWORLD, 10, 64, 8), Some(gate_open));
+        assert_eq!(world.get_block_in(OVERWORLD, 10, 65, 8), Some(gate_closed));
+        assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+    }
+
+    #[test]
+    fn door_repeated_toggles_emit_no_duplicate_or_extra_updates() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(1940);
+        let bob = Uuid::from_u128(1941);
+        world.spawn_frames_for(&alice, "Alice");
+        world.spawn_frames_for(&bob, "Bob");
+        let state = |name: &str| world.registry.block_state_id(name).unwrap();
+
+        let lower_closed = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]",
+        );
+        let upper_closed = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]",
+        );
+        let lower_open = state(
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=true,powered=false]",
+        );
+        let upper_open = state(
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=true,powered=false]",
+        );
+        world.set_block_in(OVERWORLD, 8, 64, 8, lower_closed);
+        world.set_block_in(OVERWORLD, 8, 65, 8, upper_closed);
+
+        for (sequence, expected_lower, expected_upper) in [
+            (801, lower_open, upper_open),
+            (802, lower_closed, upper_closed),
+        ] {
+            world.broadcasts.lock().unwrap().remove(&bob);
+            let frames =
+                world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, sequence));
+            assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(expected_lower));
+            assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(expected_upper));
+            let updates: Vec<_> = frames
+                .iter()
+                .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+                .map(|(_, payload)| payload.clone())
+                .collect();
+            assert_eq!(updates.len(), 2, "no duplicate block updates per toggle");
+            assert_eq!(
+                updates
+                    .iter()
+                    .filter(|p| **p == block_update_payload((8, 64, 8), expected_lower))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                updates
+                    .iter()
+                    .filter(|p| **p == block_update_payload((8, 65, 8), expected_upper))
+                    .count(),
+                1
+            );
+            let queued = queued_block_updates_for(&world, &bob);
+            assert_eq!(
+                queued
+                    .iter()
+                    .filter(|p| {
+                        **p == block_update_payload((8, 64, 8), expected_lower)
+                            || **p == block_update_payload((8, 65, 8), expected_upper)
+                    })
+                    .count(),
+                2
+            );
+        }
+
+        // 红石队列收敛后不应再产生额外门更新帧。
+        let settled = world.tick_redstone_for(&alice, 1);
+        assert_eq!(frame_count(&settled, PACKET_BLOCK_UPDATE), 0);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(lower_closed));
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 65, 8), Some(upper_closed));
+    }
+
+    fn park_player_far(world: &Arc<PlayWorld>, uuid: &Uuid) {
+        let mut players = world.players.lock_shard(uuid);
+        let session = players.get_mut(uuid).unwrap();
+        session.position = (500.5, 64.0, 500.5);
+        session.center = (31, 31);
+    }
+
+    #[test]
+    fn living_entity_gravity_matches_vanilla_acceleration_and_terminal_velocity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3001);
+        world.spawn_frames_for(&alice, "Alice");
+        park_player_far(&world, &alice);
+        let id = world.natural_mobs.allocate_id();
+        world.natural_mobs.insert(spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_COW,
+            hostile: false,
+            x: 8.5,
+            y: 70.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 10.0,
+            max_health: 10.0,
+            bucket: 0,
+        });
+        assert_eq!(world.natural_mobs.vertical_velocity(OVERWORLD, id), 0.0);
+        let mut expected_y = 70.0;
+        let mut expected_vy = 0.0;
+        let mut first_drop = 0.0;
+        let mut tenth_drop = 0.0;
+        let mut twentieth_drop = 0.0;
+        for tick in 1..=500 {
+            let prev_y = expected_y;
+            world.tick_natural_mob_ai_for(&alice, tick, Some(vec![0]));
+            let mob = world.natural_mobs.get(OVERWORLD, id).unwrap();
+            expected_vy =
+                (expected_vy - spawning::LIVING_GRAVITY) * spawning::LIVING_VERTICAL_DRAG;
+            expected_y += expected_vy;
+            assert!(
+                (mob.y - expected_y).abs() < 1e-9,
+                "tick {tick}: mob.y={} expected={expected_y}",
+                mob.y
+            );
+            assert!(
+                (world.natural_mobs.vertical_velocity(OVERWORLD, id) - expected_vy).abs() < 1e-9,
+                "tick {tick}: stored vy mismatch"
+            );
+            let drop = prev_y - mob.y;
+            match tick {
+                1 => first_drop = drop,
+                10 => tenth_drop = drop,
+                20 => twentieth_drop = drop,
+                _ => {}
+            }
+        }
+        assert!(
+            (first_drop - 0.08 * 0.98).abs() < 1e-9,
+            "first tick displacement ≈ 0.0784, got {first_drop}"
+        );
+        assert!(tenth_drop > first_drop * 2.0, "must accelerate by tick 10");
+        assert!(twentieth_drop > tenth_drop, "must keep accelerating by tick 20");
+        assert!((spawning::LIVING_TERMINAL_VELOCITY + 3.92).abs() < 1e-9);
+        let terminal = world.natural_mobs.vertical_velocity(OVERWORLD, id);
+        assert!(
+            (terminal - spawning::LIVING_TERMINAL_VELOCITY).abs() < 1e-3,
+            "terminal velocity got {terminal}"
+        );
+        // 速度重置（传送/击退/重生）后必须重新从 0 开始积分。
+        world.natural_mobs.reset_velocity(OVERWORLD, id);
+        assert_eq!(world.natural_mobs.vertical_velocity(OVERWORLD, id), 0.0);
+    }
+
+    #[test]
+    fn living_entity_lands_on_block_top_and_resets_vertical_velocity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3002);
+        world.spawn_frames_for(&alice, "Alice");
+        park_player_far(&world, &alice);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 4..=12 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 60, z, stone);
+            }
+        }
+        let id = world.natural_mobs.allocate_id();
+        world.natural_mobs.insert(spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_ZOMBIE,
+            hostile: true,
+            x: 8.5,
+            y: 70.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 20.0,
+            max_health: 20.0,
+            bucket: 0,
+        });
+        let mut landed = false;
+        // 夜间 tick 区间避免白天灼烧干扰。
+        for tick in 13_001..=13_080 {
+            world.tick_natural_mob_ai_for(&alice, tick, Some(vec![0]));
+            let mob = world.natural_mobs.get(OVERWORLD, id).unwrap();
+            if (mob.y - 61.0).abs() < 1e-9 {
+                assert_eq!(world.natural_mobs.vertical_velocity(OVERWORLD, id), 0.0);
+                landed = true;
+            }
+            assert!(mob.y >= 61.0 - 1e-9, "mob tunnelled through floor: {}", mob.y);
+        }
+        assert!(landed, "mob must land with feet aligned to block top (y=61.0)");
+        let mob = world.natural_mobs.get(OVERWORLD, id).unwrap();
+        assert!((mob.y - 61.0).abs() < 1e-9);
+        assert_eq!(world.natural_mobs.vertical_velocity(OVERWORLD, id), 0.0);
+    }
+
+    #[test]
+    fn item_entity_gravity_and_terminal_velocity_match_vanilla() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3003);
+        world.spawn_frames_for(&alice, "Alice");
+        park_player_far(&world, &alice);
+        let item = world.registry.item_id("minecraft:apple").unwrap();
+        let id = world.dropped_items.allocate_id();
+        world.dropped_items.insert(drops::DroppedItem {
+            entity_id: id,
+            uuid: DropStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            stack: ItemStack::new(item, 1),
+            x: 8.5,
+            y: 70.0,
+            z: 8.5,
+            age_ticks: 0,
+            on_ground: false,
+            motion: (0.0, 0.0, 0.0),
+        });
+        assert!((drops::GRAVITY_PER_TICK - 0.04).abs() < 1e-12);
+        assert!((drops::AIR_DRAG - 0.98).abs() < 1e-12);
+        assert!((drops::TERMINAL_VELOCITY + 1.96).abs() < 1e-12);
+        let mut expected_y = 70.0;
+        let mut motion_y = 0.0;
+        let mut first_drop = 0.0;
+        let mut twentieth_drop = 0.0;
+        for tick in 1..=30 {
+            let prev_y = expected_y;
+            world.tick_dropped_items_for(&alice, tick);
+            let drop = world.dropped_items.snapshot().into_iter().next().unwrap();
+            motion_y -= drops::GRAVITY_PER_TICK;
+            expected_y += motion_y;
+            motion_y *= drops::AIR_DRAG;
+            assert!((drop.y - expected_y).abs() < 1e-9, "tick {tick}: y={}", drop.y);
+            assert!((drop.motion.1 - motion_y).abs() < 1e-9, "tick {tick}: vy={}", drop.motion.1);
+            if tick == 1 {
+                first_drop = prev_y - drop.y;
+            }
+            if tick == 20 {
+                twentieth_drop = prev_y - drop.y;
+            }
+        }
+        assert!((first_drop - 0.04).abs() < 1e-9);
+        assert!(twentieth_drop > first_drop * 5.0, "item must accelerate");
+        // 保持在高空继续积分到终端速度（每 tick 复位 y 避免触碰世界底消失阈值）。
+        for step in 0..500 {
+            let tick = 31 + step;
+            world.tick_dropped_items_for(&alice, tick);
+            let (mut drop, meta) = world
+                .dropped_items
+                .snapshot_with_meta()
+                .into_iter()
+                .next()
+                .unwrap();
+            motion_y -= drops::GRAVITY_PER_TICK;
+            motion_y *= drops::AIR_DRAG;
+            assert!((drop.motion.1 - motion_y).abs() < 1e-9);
+            drop.y = 300.0;
+            drop.motion.0 = 0.0;
+            drop.motion.2 = 0.0;
+            world.dropped_items.replace_all(vec![(drop, meta)]);
+        }
+        assert!(
+            (motion_y - drops::TERMINAL_VELOCITY).abs() < 1e-3,
+            "item terminal velocity got {motion_y}"
+        );
+    }
+
+    #[test]
+    fn item_entity_lands_on_ground_and_stops() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3004);
+        world.spawn_frames_for(&alice, "Alice");
+        park_player_far(&world, &alice);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 4..=12 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 60, z, stone);
+            }
+        }
+        let item = world.registry.item_id("minecraft:apple").unwrap();
+        let id = world.dropped_items.allocate_id();
+        world.dropped_items.insert(drops::DroppedItem {
+            entity_id: id,
+            uuid: DropStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            stack: ItemStack::new(item, 1),
+            x: 8.5,
+            y: 70.0,
+            z: 8.5,
+            age_ticks: 0,
+            on_ground: false,
+            motion: (0.0, 0.0, 0.0),
+        });
+        for tick in 1..=80 {
+            world.tick_dropped_items_for(&alice, tick);
+            let drop = world.dropped_items.snapshot().into_iter().next().unwrap();
+            assert!(drop.y >= 61.5 - 1e-9, "drop tunnelled through floor: {}", drop.y);
+        }
+        let drop = world.dropped_items.snapshot().into_iter().next().unwrap();
+        assert!((drop.y - 61.5).abs() < 1e-9, "drop rest y={}", drop.y);
+        assert_eq!(drop.motion, (0.0, 0.0, 0.0));
+        assert!(drop.on_ground);
+    }
+
+    #[test]
+    fn experience_orb_gravity_terminal_velocity_and_landing_match_vanilla() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3005);
+        world.spawn_frames_for(&alice, "Alice");
+        park_player_far(&world, &alice);
+        let id = world.xp_orbs.allocate_id();
+        world.xp_orbs.insert(orbs::XpOrb {
+            entity_id: id,
+            uuid: OrbStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            amount: 5,
+            x: 8.5,
+            y: 70.0,
+            z: 8.5,
+            age_ticks: 0,
+            claimant: None,
+        });
+        assert!((orbs::GRAVITY_PER_TICK - 0.03).abs() < 1e-12);
+        assert!((orbs::AIR_DRAG - 0.98).abs() < 1e-12);
+        assert!((orbs::TERMINAL_VELOCITY + 1.47).abs() < 1e-12);
+        let mut expected_y = 70.0;
+        let mut motion_y = 0.0;
+        let mut first_drop = 0.0;
+        for tick in 1..=500 {
+            let prev_y = expected_y;
+            world.tick_xp_orbs_for(&alice, tick);
+            let orb = world.xp_orbs.snapshot().into_iter().next().unwrap();
+            motion_y -= orbs::GRAVITY_PER_TICK;
+            expected_y += motion_y;
+            motion_y *= orbs::AIR_DRAG;
+            assert!((orb.y - expected_y).abs() < 1e-9, "tick {tick}: y={}", orb.y);
+            assert!(
+                (world.xp_orbs.vertical_velocity(OVERWORLD, id) - motion_y).abs() < 1e-9,
+                "tick {tick}: stored vy mismatch"
+            );
+            if tick == 1 {
+                first_drop = prev_y - orb.y;
+            }
+        }
+        assert!((first_drop - 0.03).abs() < 1e-9);
+        assert!(
+            (motion_y - orbs::TERMINAL_VELOCITY).abs() < 1e-3,
+            "orb terminal velocity got {motion_y}"
+        );
+
+        // 落地：对齐支撑方块顶面 (+0.3 约定) 并清零速度。
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3006);
+        world.spawn_frames_for(&alice, "Alice");
+        park_player_far(&world, &alice);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 4..=12 {
+            for z in 4..=12 {
+                world.set_block_in(OVERWORLD, x, 60, z, stone);
+            }
+        }
+        let id = world.xp_orbs.allocate_id();
+        world.xp_orbs.insert(orbs::XpOrb {
+            entity_id: id,
+            uuid: OrbStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            amount: 5,
+            x: 8.5,
+            y: 70.0,
+            z: 8.5,
+            age_ticks: 0,
+            claimant: None,
+        });
+        for tick in 1..=80 {
+            world.tick_xp_orbs_for(&alice, tick);
+            let orb = world.xp_orbs.snapshot().into_iter().next().unwrap();
+            assert!(orb.y >= 61.3 - 1e-9, "orb tunnelled through floor: {}", orb.y);
+        }
+        let orb = world.xp_orbs.snapshot().into_iter().next().unwrap();
+        assert!((orb.y - 61.3).abs() < 1e-9, "orb rest y={}", orb.y);
+        assert_eq!(world.xp_orbs.vertical_velocity(OVERWORLD, id), 0.0);
+    }
+
+    #[test]
+    fn projectile_gravity_drag_and_terminal_velocity_match_vanilla_bytecode() {
+        use crate::projectiles::{Projectile, ProjectileKind};
+        assert!((ProjectileKind::Arrow.gravity() - 0.05).abs() < 1e-12);
+        assert!((ProjectileKind::Snowball.gravity() - 0.03).abs() < 1e-12);
+        assert!((ProjectileKind::Egg.gravity() - 0.03).abs() < 1e-12);
+        assert!((ProjectileKind::EnderPearl.gravity() - 0.03).abs() < 1e-12);
+        for kind in [
+            ProjectileKind::Arrow,
+            ProjectileKind::Snowball,
+            ProjectileKind::Egg,
+            ProjectileKind::EnderPearl,
+        ] {
+            assert!((kind.air_drag() - 0.99).abs() < 1e-12);
+        }
+        // Arrow: 先 move，再 *0.99，再 -0.05；终端速度 -0.05/(1-0.99) = -5.0。
+        let mut arrow = Projectile::launch(
+            1,
+            Uuid::nil(),
+            OVERWORLD,
+            ProjectileKind::Arrow,
+            8.5,
+            70.0,
+            8.5,
+            0.0,
+            0.0,
+        );
+        arrow.vx = 0.0;
+        arrow.vy = 0.0;
+        arrow.vz = 0.0;
+        arrow.step();
+        assert!((arrow.vy + 0.05).abs() < 1e-12);
+        for _ in 0..1000 {
+            arrow.step();
+        }
+        let arrow_terminal = -0.05 / (1.0 - 0.99);
+        assert!(
+            (arrow.vy - arrow_terminal).abs() < 1e-3,
+            "arrow terminal vy={}",
+            arrow.vy
+        );
+        // Throwable（雪球/鸡蛋/末影珍珠）：先 -0.03 再 *0.99 再 move；终端速度 -2.97。
+        for kind in [
+            ProjectileKind::Snowball,
+            ProjectileKind::Egg,
+            ProjectileKind::EnderPearl,
+        ] {
+            let mut p = Projectile::launch(
+                2,
+                Uuid::nil(),
+                OVERWORLD,
+                kind,
+                8.5,
+                70.0,
+                8.5,
+                0.0,
+                0.0,
+            );
+            p.vx = 0.0;
+            p.vy = 0.0;
+            p.vz = 0.0;
+            let y0 = p.y;
+            p.step();
+            assert!((p.vy + 0.03 * 0.99).abs() < 1e-12, "{kind:?} first vy");
+            assert!((p.y - (y0 - 0.03 * 0.99)).abs() < 1e-12, "{kind:?} first dy");
+            for _ in 0..1000 {
+                p.step();
+            }
+            let terminal = -0.03 * 0.99 / (1.0 - 0.99);
+            assert!(
+                (p.vy - terminal).abs() < 1e-3,
+                "{kind:?} terminal vy={}",
+                p.vy
+            );
+        }
+    }
+
+    #[test]
+    fn primed_tnt_falls_with_vanilla_gravity_and_drag() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(3007);
+        world.spawn_frames_for(&alice, "Alice");
+        let tnt = world
+            .registry
+            .block_state_id("minecraft:tnt[unstable=false]")
+            .unwrap();
+        world.set_block_in(OVERWORLD, 8, 100, 8, tnt);
+        let _ = world.prime_tnt_for(&alice, OVERWORLD, 8, 100, 8);
+        let mut prev_y = 100.5;
+        let mut vy = 0.0;
+        for tick in 1..=5 {
+            let frames = world.tick_tnt_fuses_for(&alice, tick);
+            let teleport = frames
+                .iter()
+                .find(|(name, _)| *name == PACKET_TELEPORT_ENTITY)
+                .expect("falling TNT should emit teleport_entity");
+            let mut idx = 0;
+            let _id = crate::codec::read_varint(&teleport.1, &mut idx).unwrap();
+            let _x = crate::codec::read_f64_be(&teleport.1, &mut idx).unwrap();
+            let y = crate::codec::read_f64_be(&teleport.1, &mut idx).unwrap();
+            vy = (vy - 0.04) * 0.98;
+            let expected_y = prev_y + vy;
+            assert!(
+                (y - expected_y).abs() < 1e-9,
+                "tick {tick}: TNT y={y} expected={expected_y}"
+            );
+            assert!(y < prev_y);
+            prev_y = y;
+        }
+        // 推进到引信结束以移除静态表中的实体，避免后续测试复用同一 world 地址时残留。
+        for tick in 6..=explosions::FUSE_TICKS {
+            world.tick_tnt_fuses_for(&alice, tick);
+        }
     }

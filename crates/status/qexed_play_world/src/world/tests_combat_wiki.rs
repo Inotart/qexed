@@ -292,7 +292,12 @@ fn shield_activation_5_ticks_frontal_block_and_ceil_durability() {
     );
     assert_eq!(read_varint(events[0], &mut idx), Some(bob_id + 1));
     assert_eq!(read_varint(events[0], &mut idx), Some(bob_id + 1));
-    assert_eq!(frames_with_payload(&frames, PACKET_SOUND).len(), 0);
+    let sounds: Vec<String> = frames_with_payload(&frames, PACKET_SOUND)
+        .iter()
+        .map(|p| read_sound_name(p))
+        .collect();
+    assert!(sounds.iter().any(|s| s == "minecraft:entity.player.attack.strong"));
+    assert!(sounds.iter().any(|s| s == "minecraft:entity.player.hurt"));
     assert_eq!(
         world
             .players
@@ -381,7 +386,12 @@ fn shield_axe_disables_for_100_ticks_and_durability_threshold_is_3() {
         19.0
     );
     assert!(!frames_with_payload(&frames, PACKET_DAMAGE_EVENT).is_empty());
-    assert!(frames_with_payload(&frames, PACKET_SOUND).is_empty());
+    let sounds: Vec<String> = frames_with_payload(&frames, PACKET_SOUND)
+        .iter()
+        .map(|p| read_sound_name(p))
+        .collect();
+    assert!(sounds.iter().any(|s| s == "minecraft:entity.player.attack.strong"));
+    assert!(sounds.iter().any(|s| s == "minecraft:entity.player.hurt"));
 
     // 禁用到期（+100 tick）且再次 begin_shield_use，5 tick 后恢复格挡。
     world
@@ -559,14 +569,27 @@ fn mob_attack_emits_start_and_stop_attacking_with_damage_event() {
             .any(|p| p.len() == 5 && read_i32_be(p, &mut 0) == mob_id && p[4] == 4)
     );
     let damages = frames_with_payload(&start_frames, PACKET_DAMAGE_EVENT);
-    assert_eq!(damages.len(), 1);
+    // 26.4.1 LivingEntity.hurtServer 对所有实际扣血均广播 damage_event：
+    // 白天露天僵尸在 tick 20 自身受 on_fire 阳光灼烧，同时近战命中玩家（mob_attack）。
+    // 二者属于不同受击实体的合法事件；这里精确校验玩家承受的 mob_attack 不重复。
+    let player_entity_id = world.player_entity_id(&alice);
+    let player_damages: Vec<&[u8]> = damages
+        .iter()
+        .copied()
+        .filter(|p| {
+            let mut idx = 0;
+            read_varint(p, &mut idx) == Some(player_entity_id)
+                && read_varint(p, &mut idx) == Some(DAMAGE_TYPE_MOB_ATTACK)
+        })
+        .collect();
+    assert_eq!(player_damages.len(), 1);
     let mut idx = 0;
     assert_eq!(
-        read_varint(damages[0], &mut idx),
-        Some(world.player_entity_id(&alice))
+        read_varint(player_damages[0], &mut idx),
+        Some(player_entity_id)
     );
     assert_eq!(
-        read_varint(damages[0], &mut idx),
+        read_varint(player_damages[0], &mut idx),
         Some(DAMAGE_TYPE_MOB_ATTACK)
     );
     assert_eq!(

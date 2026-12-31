@@ -30,6 +30,15 @@
 - 战斗与插件桥：`combat.rs`、`external_actions.rs`、`external_meta.rs`、`external_commands.rs`
 - 测试：`tests_common.rs`（共享夹具）+ `tests_host_a.rs`..`tests_host_d.rs`（71 个宿主行为测试原序四分）+ `tests_save_dir.rs`
 
+## 测试夹具（micro_world / micro_players）
+
+`qexed_play_world` 公开两个无 TCP 测试夹具模块（进程内直调 `PlayWorld`，纪律见根 `CONTRIBUTING.md` 与主 `readme.md`「测试基础设施」一节）：
+
+- `micro_world`：`MicroWorld` 微型世界（`new` / `with_chunks` / `with_view_radius` / `with_chunk_source` / `with_void_chunks`），`set_block` / `place` / `use_item_on` / `tick(s)` / `block` 与 `frames::block_updates` / `frames::acks` 帧断言；
+- `micro_players`：`spawn_player` 虚拟玩家、`send_packet` 自造包、`load_chunk` / `unload_chunk` / `chunk_loaded` / `prune_chunks` 区块控制，以及 `level_chunk_headers` / `forget_chunk_coords` / `add_entities` / `removed_entities` 779 逐字段解码助手。
+
+示例：`tests/micro_world_demo.rs`、`tests/micro_players_demo.rs`（`cargo test -p qexed_play_world --test micro_world_demo` 等）。
+
 ## 验证
 
 - 主机：`cargo check --workspace --all-targets --locked` = 0、`cargo clippy --workspace --all-targets --locked -- -D clippy::disallowed_macros` = 0、`cargo test --workspace --locked` 181 套件 0 failed。

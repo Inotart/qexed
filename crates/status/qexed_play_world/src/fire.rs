@@ -41,9 +41,202 @@ pub fn fire_state_id(
     registry.block_state_id(&fire_state_name(age, east, north, south, up, west))
 }
 
-/// 是否是可被火焰点燃/维持的固体（复用工具交互的可燃表）。
+/// 26.4.1 `FireBlock.bootStrap` 可燃表：`(igniteOdds, burnOdds)`。
+/// 可点燃/可被烧毁 = `igniteOdds > 0`；水logged 状态两者皆 0（`getIgniteOdds/getBurnOdds` 字节码）。
+fn short_base(state_name: &str) -> &str {
+    let (base, _) = crate::redstone::parse_state_name(state_name);
+    base.strip_prefix("minecraft:").unwrap_or(base)
+}
+
+fn fire_odds(state_name: &str) -> (i32, i32) {
+    let (base, props) = crate::redstone::parse_state_name(state_name);
+    if props.get("waterlogged") == Some(&"true") {
+        return (0, 0);
+    }
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    // `ColorCollection.forEach(setFlammable)`：羊毛/羊毛楼梯/羊毛台阶 (30,60)，地毯 (60,20)。
+    if short == "wool" || short.ends_with("_wool") {
+        return (30, 60);
+    }
+    if short.ends_with("_wool_stairs") || short.ends_with("_wool_slab") {
+        return (30, 60);
+    }
+    if short == "carpet"
+        || (short.ends_with("_carpet")
+            && !matches!(short, "moss_carpet" | "pale_moss_carpet"))
+    {
+        return (60, 20);
+    }
+    // 原木/木头/去皮/竹块/煤炭块 (5,5)；排除绯红/诡异非可燃木。
+    if !short.contains("crimson")
+        && !short.contains("warped")
+        && (short.ends_with("_log")
+            || short.ends_with("_wood")
+            || short == "bamboo_block"
+            || short == "stripped_bamboo_block"
+            || short == "coal_block")
+    {
+        return (5, 5);
+    }
+    if short.ends_with("_planks") && !short.contains("crimson") && !short.contains("warped") {
+        return (5, 20);
+    }
+    if (short.ends_with("_slab") || short.ends_with("_stairs"))
+        && !short.contains("crimson")
+        && !short.contains("warped")
+    {
+        let prefix = short
+            .strip_suffix("_slab")
+            .or_else(|| short.strip_suffix("_stairs"))
+            .unwrap_or(short);
+        const WOODS: &[&str] = &[
+            "oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "pale_oak",
+            "poplar", "mangrove", "bamboo", "bamboo_mosaic",
+        ];
+        if WOODS.contains(&prefix) {
+            return (5, 20);
+        }
+    }
+    if (short.ends_with("_fence") || short.ends_with("_fence_gate"))
+        && !short.contains("crimson")
+        && !short.contains("warped")
+    {
+        let prefix = short
+            .strip_suffix("_fence_gate")
+            .or_else(|| short.strip_suffix("_fence"))
+            .unwrap_or(short);
+        const WOODS: &[&str] = &["oak", "spruce", "birch", "jungle", "acacia", "cherry", "dark_oak", "pale_oak", "poplar", "mangrove", "bamboo"];
+        if WOODS.contains(&prefix) {
+            return (5, 20);
+        }
+    }
+    if short.ends_with("_leaves") {
+        return (30, 60);
+    }
+    if short.ends_with("_shelf") {
+        return (30, 20);
+    }
+    if matches!(
+        short,
+        "bamboo_mosaic" | "mangrove_roots" | "composter" | "beehive"
+    ) {
+        return (5, 20);
+    }
+    if short == "target" {
+        return (15, 20);
+    }
+    if matches!(short, "bookshelf" | "lectern" | "bee_nest") {
+        return (30, 20);
+    }
+    if short == "hay_block" {
+        return (60, 20);
+    }
+    if short == "tnt" {
+        return (15, 100);
+    }
+    if matches!(
+        short,
+        "pale_moss_block" | "pale_moss_carpet" | "pale_hanging_moss"
+    ) {
+        return (5, 100);
+    }
+    if matches!(short, "dried_kelp_block" | "straw_bed") {
+        return (30, 60);
+    }
+    if matches!(short, "bamboo" | "scaffolding") {
+        return (60, 60);
+    }
+    if matches!(short, "vine" | "glow_lichen") {
+        return (15, 100);
+    }
+    if matches!(short, "cave_vines" | "cave_vines_plant") {
+        return (15, 60);
+    }
+    if matches!(
+        short,
+        "azalea" | "flowering_azalea" | "hanging_roots"
+    ) {
+        return (30, 60);
+    }
+    if matches!(
+        short,
+        "short_grass"
+            | "fern"
+            | "dead_bush"
+            | "short_dry_grass"
+            | "tall_dry_grass"
+            | "sunflower"
+            | "lilac"
+            | "rose_bush"
+            | "peony"
+            | "red_shrub"
+            | "tall_grass"
+            | "large_fern"
+            | "dandelion"
+            | "golden_dandelion"
+            | "poppy"
+            | "open_eyeblossom"
+            | "closed_eyeblossom"
+            | "blue_orchid"
+            | "allium"
+            | "azure_bluet"
+            | "red_tulip"
+            | "orange_tulip"
+            | "white_tulip"
+            | "pink_tulip"
+            | "oxeye_daisy"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "torchflower"
+            | "pitcher_plant"
+            | "wither_rose"
+            | "pink_petals"
+            | "wildflowers"
+            | "leaf_litter"
+            | "cactus_flower"
+            | "sweet_berry_bush"
+            | "spore_blossom"
+            | "big_dripleaf"
+            | "big_dripleaf_stem"
+            | "small_dripleaf"
+            | "firefly_bush"
+            | "bush"
+    ) {
+        return (60, 100);
+    }
+    (0, 0)
+}
+
+/// 26.4.1 `FireBlock.getIgniteOdds(BlockState)`（含 waterlogged 归零）。
+pub fn ignite_odds(state_name: &str) -> i32 {
+    fire_odds(state_name).0
+}
+
+/// 26.4.1 `FireBlock.getBurnOdds(BlockState)`（含 waterlogged 归零）。
+pub fn burn_odds(state_name: &str) -> i32 {
+    fire_odds(state_name).1
+}
+
+/// 是否是可被火焰点燃/维持的可燃方块（原版 `FireBlock.canBurn` = igniteOdds > 0）。
 pub fn is_flammable(state_name: &str) -> bool {
-    crate::tools::is_ignitable_support(state_name)
+    ignite_odds(state_name) > 0
+}
+
+/// 具有完整 1×1×1 碰撞形状的火焰支撑面（原版 `state.isFaceSturdy(UP)` 的保守近似）。
+pub fn is_sturdy_support(state_name: &str) -> bool {
+    let short = short_base(state_name);
+    crate::tools::is_full_cube_block(short)
+}
+
+/// 原版维度 `infiniburn` 近似：下界岩/岩浆块在下界、基岩在末地永燃。
+pub fn is_infiniburn(dimension: &str, below_name: &str) -> bool {
+    let base = below_name.split('[').next().unwrap_or(below_name);
+    let dim = crate::dimension::normalize(dimension).unwrap_or_else(|| dimension.to_string());
+    matches!(
+        (dim.as_str(), base),
+        (crate::dimension::THE_NETHER, "minecraft:netherrack" | "minecraft:magma_block")
+            | (crate::dimension::THE_END, "minecraft:bedrock")
+    )
 }
 
 /// 是否为可被火焰替换的空气状态。
@@ -54,13 +247,33 @@ pub fn is_air(state_name: &str) -> bool {
     )
 }
 
-/// 火焰扩散的 5 个水平 + 上方偏移；火焰不向下直接蔓延。
+/// 火焰扩散的 5 个水平 + 上方偏移（保留兼容旧调用）。
 pub const SPREAD_OFFSETS: [(i32, i32, i32, &str); 5] = [
     (1, 0, 0, "east"),
     (-1, 0, 0, "west"),
     (0, 0, -1, "north"),
     (0, 0, 1, "south"),
     (0, 1, 0, "up"),
+];
+
+/// 26.4.1 `FireBlock.tick` 的 6 邻域烧毁顺序（east/west/below/above/north/south）。
+pub const BURN_OFFSETS: [(i32, i32, i32); 6] = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, -1, 0),
+    (0, 1, 0),
+    (0, 0, -1),
+    (0, 0, 1),
+];
+
+/// 26.4.1 `FireBlock.isValidFireLocation`：任一 6 邻域可点燃即视为有效位置。
+pub const NEIGHBOR_OFFSETS: [(i32, i32, i32); 6] = [
+    (1, 0, 0),
+    (-1, 0, 0),
+    (0, 1, 0),
+    (0, -1, 0),
+    (0, 0, 1),
+    (0, 0, -1),
 ];
 
 /// 确定性伪随机（0..1000），用于火焰 age 与蔓延判定。

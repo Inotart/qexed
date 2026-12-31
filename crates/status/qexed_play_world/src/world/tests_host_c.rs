@@ -882,6 +882,13 @@ use super::tests_common::*;
         let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
         let alice = Uuid::from_u128(311);
         world.spawn_frames_for(&alice, "Alice");
+        // 默认背包为空；显式放入石头以验证允许区域的真实放置路径。
+        let stone_item = world.registry.item_id("minecraft:stone").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, ItemStack::new(stone_item, 64));
+        }
         let dim = "qexed:test_arena";
         let _ = world.switch_dimension_for(&alice, dim);
         let stone = world.registry.block_state_id("minecraft:stone").unwrap();
@@ -966,6 +973,13 @@ use super::tests_common::*;
         let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
         let alice = Uuid::from_u128(312);
         world.spawn_frames_for(&alice, "Alice");
+        // 默认背包为空；显式放入石头以验证允许区域的真实放置路径。
+        let stone_item = world.registry.item_id("minecraft:stone").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, ItemStack::new(stone_item, 64));
+        }
         // 注入原版主世界全空气区块（测试用 CoreSdk 无区块引擎）。
         world.insert_chunk(OVERWORLD, 0, 0, ChunkData::void(0, 0, world.registry()));
         let stone = world.registry.block_state_id("minecraft:stone").unwrap();
@@ -2023,4 +2037,243 @@ use super::tests_common::*;
         let actual = world.entity_spawn_frames_in(dim, cx, cz);
         assert_eq!(actual, expected, "entity spawn frames diverged");
         assert_eq!(frame_count(&actual, PACKET_ADD_ENTITY), 6);
+    }
+
+    fn death_test_sound_name(payload: &[u8]) -> Option<String> {
+        let mut idx = 0;
+        if read_varint(payload, &mut idx)? != 0 {
+            return None;
+        }
+        read_string(payload, &mut idx)
+    }
+
+    #[test]
+    fn mob_death_emits_event3_sound_keeps_corpse_20_ticks_and_is_attack_guarded() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(8801);
+        let bob = Uuid::from_u128(8802);
+        world.spawn_frames_for(&alice, "Alice");
+        let sword = world.registry.item_id("minecraft:diamond_sword").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.inventory.set(0, ItemStack::new(sword, 1));
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 8.5);
+        }
+        let id = world.natural_mobs.allocate_id();
+        world.natural_mobs.insert(spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_COW,
+            hostile: false,
+            x: 8.5,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 2.0,
+            max_health: 10.0,
+            bucket: 0,
+        });
+        let mut body = Vec::new();
+        write_varint(&mut body, id);
+        let attack = inbound(SERVERBOUND_ATTACK, &body);
+        let kill = world.handle_inbound_for(&alice, &attack);
+        let death_events: Vec<_> = kill
+            .iter()
+            .filter(|(name, payload)| {
+                *name == PACKET_ENTITY_EVENT
+                    && *payload == entity_event_payload(id, combat::ENTITY_EVENT_DEATH)
+            })
+            .collect();
+        assert_eq!(death_events.len(), 1, "必须立即发送唯一一次 entity_event(id,3)");
+        assert_eq!(frame_count(&kill, PACKET_REMOVE_ENTITIES), 0, "不得立即移除实体");
+        assert!(
+            kill.iter()
+                .filter(|(name, _)| *name == crate::codec::PACKET_SOUND)
+                .any(|(_, payload)| {
+                    death_test_sound_name(payload).as_deref()
+                        == Some("minecraft:entity.cow.death")
+                }),
+            "必须播放原版 cow 死亡音效"
+        );
+        assert!(world.natural_mobs.get(OVERWORLD, id).is_some());
+        assert!(world.natural_mobs.is_dead(OVERWORLD, id));
+        assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), Some(0));
+        assert_eq!(world.natural_mobs.get(OVERWORLD, id).unwrap().health, 0.0);
+        // die 时立即掉落与经验球，而非移除时。
+        assert_eq!(world.xp_orbs.snapshot().len(), 1);
+        assert!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .any(|s| !s.is_empty()),
+            "die 时必须立即结算掉落"
+        );
+
+        // 死亡动画期间再次攻击：不重复触发死亡事件/音效，也不提前移除。
+        let again = world.handle_inbound_for(&alice, &attack);
+        assert!(again.is_empty(), "已死亡实体不可再被攻击");
+        assert_eq!(frame_count(&again, PACKET_ENTITY_EVENT), 0);
+        assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), Some(0));
+
+        // 晚加入/其他客户端扫描追踪可见性不崩溃。
+        let _ = world.spawn_frames_for(&bob, "Bob");
+
+        for tick in 1..=19u64 {
+            let frames = world.tick_natural_mob_ai_for(&alice, tick, None);
+            assert_eq!(
+                frame_count(&frames, PACKET_REMOVE_ENTITIES),
+                0,
+                "deathTime={tick} 不得提前 remove_entities"
+            );
+            assert!(world.natural_mobs.get(OVERWORLD, id).is_some());
+            assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), Some(tick as u32));
+        }
+        let final_frames = world.tick_natural_mob_ai_for(&alice, 20, None);
+        assert!(
+            final_frames.contains(&(
+                PACKET_REMOVE_ENTITIES,
+                remove_entities_payload(&[id]),
+            )),
+            "第 20 tick 必须发送 remove_entities"
+        );
+        assert!(
+            final_frames.contains(&(
+                PACKET_ENTITY_EVENT,
+                entity_event_payload(id, combat::ENTITY_EVENT_POOF),
+            )),
+            "原版 tickDeath(20) 同时广播 event 60"
+        );
+        assert!(world.natural_mobs.get(OVERWORLD, id).is_none());
+        assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), None);
+    }
+
+    #[test]
+    fn player_death_sends_event3_sound_and_combat_kill_without_remove() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(8803);
+        world.spawn_frames_for(&alice, "Alice");
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+        }
+        let reply = world.execute_command_for(&alice, "kill");
+        let entity_id = world.player_entity_id(&alice);
+        assert!(reply.contains(&(
+            PACKET_ENTITY_EVENT,
+            entity_event_payload(entity_id, combat::ENTITY_EVENT_DEATH),
+        )));
+        assert!(reply.contains(&(
+            PACKET_PLAYER_COMBAT_KILL,
+            player_combat_kill_payload(entity_id, "Alice died"),
+        )));
+        assert!(
+            reply
+                .iter()
+                .filter(|(name, _)| *name == crate::codec::PACKET_SOUND)
+                .any(|(_, payload)| {
+                    death_test_sound_name(payload).as_deref()
+                        == Some(combat::SOUND_PLAYER_DEATH)
+                })
+        );
+        assert_eq!(frame_count(&reply, PACKET_SET_HEALTH), 1);
+        assert_eq!(frame_count(&reply, PACKET_REMOVE_ENTITIES), 0);
+        assert!(world.session_snapshot(&alice).unwrap().survival.dead);
+
+        // 后续 tick 不重复发送死亡事件/音效。
+        let next = world.on_tick_for(&alice, 1);
+        assert_eq!(frame_count(&next, PACKET_ENTITY_EVENT), 0);
+        assert!(
+            next.iter()
+                .filter(|(name, _)| *name == crate::codec::PACKET_SOUND)
+                .all(|(_, payload)| {
+                    death_test_sound_name(payload).as_deref() != Some(combat::SOUND_PLAYER_DEATH)
+                })
+        );
+
+        // 重生语义不回归。
+        let respawn = world.handle_inbound_for(&alice, &inbound(SERVERBOUND_CLIENT_COMMAND, &[0]));
+        assert!(respawn.iter().any(|(name, _)| *name == PACKET_RESPAWN));
+        assert!(!world.session_snapshot(&alice).unwrap().survival.dead);
+    }
+
+    #[test]
+    fn kill_command_mob_death_uses_animation_and_delays_remove_20_ticks() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(8804);
+        world.spawn_frames_for(&alice, "Alice");
+        assert!(world.set_operator_for(Some(alice), "Alice", true));
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (8.5, 64.0, 8.5);
+        }
+        let summon = world.execute_command_for(&alice, "/summon cow 8 64 8");
+        assert!(!summon.is_empty());
+        let mobs = world.natural_mobs.snapshot_all();
+        assert_eq!(mobs.len(), 1);
+        let id = mobs[0].entity_id;
+
+        let kill = world.execute_command_for(&alice, "/kill @e[type=cow]");
+        assert!(kill.contains(&(
+            PACKET_ENTITY_EVENT,
+            entity_event_payload(id, combat::ENTITY_EVENT_DEATH),
+        )));
+        assert!(
+            kill.iter()
+                .filter(|(name, _)| *name == crate::codec::PACKET_SOUND)
+                .any(|(_, payload)| {
+                    death_test_sound_name(payload).as_deref()
+                        == Some("minecraft:entity.cow.death")
+                })
+        );
+        assert_eq!(frame_count(&kill, PACKET_REMOVE_ENTITIES), 0);
+        assert!(world.natural_mobs.get(OVERWORLD, id).is_some());
+        assert!(world.natural_mobs.is_dead(OVERWORLD, id));
+        assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), Some(0));
+        assert_eq!(world.xp_orbs.snapshot().len(), 1);
+        assert!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .slots
+                .iter()
+                .any(|s| !s.is_empty()),
+            "/kill 时立即结算掉落"
+        );
+
+        // 已进入死亡动画的实体不重复触发死亡事件/音效。
+        let again = world.execute_command_for(&alice, "/kill @e[type=cow]");
+        assert_eq!(frame_count(&again, PACKET_ENTITY_EVENT), 0);
+        assert_eq!(frame_count(&again, PACKET_REMOVE_ENTITIES), 0);
+        assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), Some(0));
+
+        for tick in 1..=19u64 {
+            let frames = world.tick_natural_mob_ai_for(&alice, tick, None);
+            assert_eq!(frame_count(&frames, PACKET_REMOVE_ENTITIES), 0);
+            assert_eq!(world.natural_mobs.death_time(OVERWORLD, id), Some(tick as u32));
+        }
+        let final_frames = world.tick_natural_mob_ai_for(&alice, 20, None);
+        assert!(final_frames.contains(&(
+            PACKET_ENTITY_EVENT,
+            entity_event_payload(id, combat::ENTITY_EVENT_POOF),
+        )));
+        assert!(final_frames.contains(&(
+            PACKET_REMOVE_ENTITIES,
+            remove_entities_payload(&[id]),
+        )));
+        assert!(world.natural_mobs.get(OVERWORLD, id).is_none());
     }

@@ -11,6 +11,7 @@ use qexed_packet::codec::nbt::{write_named_tag, write_nbt_string as write_nbt_by
 use qexed_packet::net_types::{Position, VarInt, VarLong};
 use qexed_packet::{PacketCodec as _, PacketReader, PacketWriter};
 
+use crate::light::{LIGHT_SECTION_BYTES, LIGHT_SECTION_COUNT, pack_section_nibbles};
 use crate::registry::{AIR_STATE_ID, Registry};
 
 pub const MIN_Y: i32 = -64;
@@ -32,6 +33,7 @@ pub const PACKET_FORGET_LEVEL_CHUNK: &str = "minecraft:forget_level_chunk";
 pub const PACKET_GAME_EVENT: &str = "minecraft:game_event";
 pub const PACKET_KEEP_ALIVE: &str = "minecraft:keep_alive";
 pub const PACKET_LEVEL_CHUNK_WITH_LIGHT: &str = "minecraft:level_chunk_with_light";
+pub const PACKET_LIGHT_UPDATE: &str = "minecraft:light_update";
 pub const PACKET_LEVEL_EVENT: &str = "minecraft:level_event";
 pub const PACKET_SOUND: &str = "minecraft:sound";
 pub const PACKET_UPDATE_ATTRIBUTES: &str = "minecraft:update_attributes";
@@ -102,6 +104,10 @@ pub const SERVERBOUND_SET_CARRIED_ITEM: i32 = 54;
 pub const SERVERBOUND_SET_CREATIVE_MODE_SLOT: i32 = 57;
 /// 779 Play Serverbound `minecraft:sign_update`（告示牌文本提交）。
 pub const SERVERBOUND_SIGN_UPDATE: i32 = 62;
+/// 779（26.4.1）Play Serverbound `minecraft:pick_item_from_block`：BlockPos(i64) + includeData(bool)。
+pub const SERVERBOUND_PICK_ITEM_FROM_BLOCK: i32 = 36;
+/// 779（26.4.1）Play Serverbound `minecraft:pick_item_from_entity`：entityId(VarInt) + includeData(bool)。
+pub const SERVERBOUND_PICK_ITEM_FROM_ENTITY: i32 = 37;
 pub const SERVERBOUND_USE_ITEM_ON: i32 = 66;
 pub const SERVERBOUND_USE_ITEM: i32 = 67;
 
@@ -671,6 +677,12 @@ pub const COMPONENT_ENCHANTMENTS: i32 = 13;
 pub const COMPONENT_CUSTOM_MODEL_DATA: i32 = 17;
 /// 26.4.1 `DataComponentType`：`potion_contents` = 54。
 pub const COMPONENT_POTION_CONTENTS: i32 = 54;
+/// 26.4.1 `DataComponentType`：`entity_data` = 61（TypedEntityData<EntityType>）。
+pub const COMPONENT_ENTITY_DATA: i32 = 61;
+/// 26.4.1 `DataComponentType`：`block_entity_data` = 63（TypedEntityData<BlockEntityType>）。
+pub const COMPONENT_BLOCK_ENTITY_DATA: i32 = 63;
+/// 26.4.1 `DataComponentType`：`block_state` = 79（BlockItemStateProperties）。
+pub const COMPONENT_BLOCK_STATE: i32 = 79;
 
 /// 26.4.1 `minecraft:enchantment` 注册表 ID（43 项内置附魔按资源名排序加载）。
 pub fn enchantment_registry_id(id: &str) -> i32 {
@@ -726,6 +738,34 @@ pub fn write_item_components(out: &mut Vec<u8>, stack: &crate::player::ItemStack
         buf.push(0);
         entries.push((COMPONENT_POTION_CONTENTS, buf));
     }
+    if let Some(entity_data) = &stack.entity_data {
+        // TypedEntityData.streamCodec(EntityType.STREAM_CODEC)：
+        // VarInt entityTypeRegistryId + anonymous NBT compound（不含根名/id）。
+        let mut buf = Vec::new();
+        write_varint(&mut buf, entity_data.type_id);
+        write_component_nbt(&mut buf, &entity_data.nbt);
+        entries.push((COMPONENT_ENTITY_DATA, buf));
+    }
+    if let Some(block_entity_data) = &stack.block_entity_data {
+        // TypedEntityData.streamCodec(ByteBufCodecs.registry(BLOCK_ENTITY_TYPE))：
+        // VarInt blockEntityTypeRegistryId + anonymous NBT compound。
+        let mut buf = Vec::new();
+        write_varint(&mut buf, block_entity_data.type_id);
+        write_component_nbt(&mut buf, &block_entity_data.nbt);
+        entries.push((COMPONENT_BLOCK_ENTITY_DATA, buf));
+    }
+    if !stack.block_state.is_empty() {
+        // BlockItemStateProperties.STREAM_CODEC：map<String,String>（VarInt count + key/value）。
+        let mut buf = Vec::new();
+        let mut props: Vec<&(String, String)> = stack.block_state.iter().collect();
+        props.sort_by(|a, b| a.0.cmp(&b.0));
+        write_varint(&mut buf, props.len() as i32);
+        for (key, value) in props {
+            write_string(&mut buf, key);
+            write_string(&mut buf, value);
+        }
+        entries.push((COMPONENT_BLOCK_STATE, buf));
+    }
     entries.sort_by_key(|(id, _)| *id);
     write_varint(out, entries.len() as i32);
     write_varint(out, 0);
@@ -733,6 +773,12 @@ pub fn write_item_components(out: &mut Vec<u8>, stack: &crate::player::ItemStack
         write_varint(out, id);
         out.extend_from_slice(&payload);
     }
+}
+
+/// 写 26.4.1 网络匿名 NBT 根 compound：单字节 TAG_Compound + 字段 + TAG_End。
+/// `Tag::serialize` 对根 compound 不写根名字，正好对应 `ByteBufCodecs.COMPOUND_TAG`。
+fn write_component_nbt(out: &mut Vec<u8>, tag: &Tag) {
+    let _ = tag.serialize(&mut PacketWriter::new(out));
 }
 
 /// 带数据组件补丁的 `ItemStack.OPTIONAL_STREAM_CODEC`。
@@ -829,38 +875,171 @@ pub fn inventory_to_menu_slot(index: usize) -> i16 {
     }
 }
 
-/// 默认背包填充：全部 36 格提供 `minecraft:stone`（26.4.1 物品 ID 1），
-/// 使玩家无需额外同步快捷栏切换即可放置方块。
-pub fn default_inventory(registry: &Registry) -> Vec<(u32, i32)> {
-    let stone = registry.item_id("minecraft:stone").unwrap_or(1);
-    vec![(stone, 64); 36]
+/// 写 26.4.1 `ByteBufCodecs.BIT_SET`：`BitSet.toByteArray()` 小端字节数组，
+/// 由 `VarInt(字节长度)` 前缀包裹（空 BitSet 仅写 `VarInt(0)`）。
+fn write_light_bitset(out: &mut Vec<u8>, bits: &[bool; LIGHT_SECTION_COUNT]) {
+    let len = bits
+        .iter()
+        .rposition(|&bit| bit)
+        .map_or(0, |last| last / 8 + 1);
+    write_varint(out, len as i32);
+    let mut bytes = vec![0u8; len];
+    for (index, &bit) in bits.iter().enumerate() {
+        if bit {
+            bytes[index / 8] |= 1 << (index % 8);
+        }
+    }
+    out.extend_from_slice(&bytes);
 }
 
-/// 26.4.1 `ClientboundLightUpdatePacketData`：静态日光（sky=15, block=0）。
+/// 将 24 个世界 section（每个 4096 个 u8 等级）打包为协议 nibble 数组。
+fn pack_light_section(levels: &[u8], section: usize) -> Vec<u8> {
+    let start = section * 4096;
+    let end = start + 4096;
+    let mut packed = Vec::with_capacity(LIGHT_SECTION_BYTES);
+    pack_section_nibbles(&levels[start..end], &mut packed);
+    packed
+}
+
+/// `ClientboundLightUpdatePacketData` 的 26 段完整编码（区块初次下发）。
 ///
-/// 参考旧版 `qexed::world::light::light_for_mode(WorldLightMode::Static)`：
-/// 24 个 section（384/16）的天空光全部 15、方块光全部 0；若发送全空光数据，
-/// 客户端 `ClientLevel.queueLightUpdate` 不会填充天空光，地形在画面中呈暗蓝色/全黑。
-/// 26.4.1 的 `ByteBufCodecs.BIT_SET` 使用 `BitSet.toByteArray()` + `writeByteArray`
-/// （小端字节数组），与旧版 `Vec<u64>` 的 `writeLongArray` 不同，需按 779 线格式编码。
-fn static_light_data() -> Vec<u8> {
-    const LIGHT_ARRAY_BYTES: usize = 2048;
-    // BitSet(0..24).toByteArray() = [0xFF, 0xFF, 0xFF]
-    let full_mask = [0xff_u8; SECTION_COUNT.div_ceil(8)];
-    let mut out = Vec::with_capacity(8 + SECTION_COUNT * (1 + LIGHT_ARRAY_BYTES));
-    write_varint(&mut out, full_mask.len() as i32); // skyYMask
-    out.extend_from_slice(&full_mask);
-    write_varint(&mut out, 0); // blockYMask
-    write_varint(&mut out, 0); // emptySkyYMask
-    write_varint(&mut out, full_mask.len() as i32); // emptyBlockYMask
-    out.extend_from_slice(&full_mask);
-    write_varint(&mut out, SECTION_COUNT as i32); // skyUpdates
-    for _ in 0..SECTION_COUNT {
-        write_varint(&mut out, LIGHT_ARRAY_BYTES as i32);
-        out.extend_from_slice(&[0xff_u8; LIGHT_ARRAY_BYTES]);
+/// 段顺序对齐 `LevelLightEngine`：索引 0 为世界下方 padding（空），
+/// 1..=24 对应 `MIN_Y..MIN_Y+384` 的 24 个世界 section，25 为世界上方 padding（天空光 15）。
+fn write_full_light_data(out: &mut Vec<u8>, sky_levels: &[u8], block_levels: &[u8]) {
+    let mut sky_present = [false; LIGHT_SECTION_COUNT];
+    let mut block_present = [false; LIGHT_SECTION_COUNT];
+    let mut sky_empty = [false; LIGHT_SECTION_COUNT];
+    let mut block_empty = [false; LIGHT_SECTION_COUNT];
+    let mut sky_arrays: Vec<Vec<u8>> = Vec::new();
+    let mut block_arrays: Vec<Vec<u8>> = Vec::new();
+
+    sky_empty[0] = true;
+    block_empty[0] = true;
+    for section in 0..SECTION_COUNT {
+        let light_index = section + 1;
+        let sky = pack_light_section(sky_levels, section);
+        if sky.iter().all(|&byte| byte == 0) {
+            sky_empty[light_index] = true;
+        } else {
+            sky_present[light_index] = true;
+            sky_arrays.push(sky);
+        }
+        let block = pack_light_section(block_levels, section);
+        if block.iter().all(|&byte| byte == 0) {
+            block_empty[light_index] = true;
+        } else {
+            block_present[light_index] = true;
+            block_arrays.push(block);
+        }
     }
-    write_varint(&mut out, 0); // blockUpdates
-    out
+    let top = LIGHT_SECTION_COUNT - 1;
+    sky_present[top] = true;
+    sky_arrays.push(vec![0xff; LIGHT_SECTION_BYTES]);
+    block_empty[top] = true;
+
+    write_light_bitset(out, &sky_present);
+    write_light_bitset(out, &block_present);
+    write_light_bitset(out, &sky_empty);
+    write_light_bitset(out, &block_empty);
+    write_varint(out, sky_arrays.len() as i32);
+    for array in &sky_arrays {
+        write_varint(out, array.len() as i32);
+        out.extend_from_slice(array);
+    }
+    write_varint(out, block_arrays.len() as i32);
+    for array in &block_arrays {
+        write_varint(out, array.len() as i32);
+        out.extend_from_slice(array);
+    }
+}
+
+/// `ClientboundLightUpdatePacketData` 的增量编码：仅写变化 section。
+fn write_delta_light_data(
+    out: &mut Vec<u8>,
+    sky_levels: &[u8],
+    block_levels: &[u8],
+    changed_sky: &[bool; SECTION_COUNT],
+    changed_block: &[bool; SECTION_COUNT],
+) {
+    let mut sky_present = [false; LIGHT_SECTION_COUNT];
+    let mut block_present = [false; LIGHT_SECTION_COUNT];
+    let mut sky_empty = [false; LIGHT_SECTION_COUNT];
+    let mut block_empty = [false; LIGHT_SECTION_COUNT];
+    let mut sky_arrays: Vec<Vec<u8>> = Vec::new();
+    let mut block_arrays: Vec<Vec<u8>> = Vec::new();
+
+    for (section, &changed) in changed_sky.iter().enumerate() {
+        if !changed {
+            continue;
+        }
+        let light_index = section + 1;
+        let sky = pack_light_section(sky_levels, section);
+        if sky.iter().all(|&byte| byte == 0) {
+            sky_empty[light_index] = true;
+        } else {
+            sky_present[light_index] = true;
+            sky_arrays.push(sky);
+        }
+    }
+    for (section, &changed) in changed_block.iter().enumerate() {
+        if !changed {
+            continue;
+        }
+        let light_index = section + 1;
+        let block = pack_light_section(block_levels, section);
+        if block.iter().all(|&byte| byte == 0) {
+            block_empty[light_index] = true;
+        } else {
+            block_present[light_index] = true;
+            block_arrays.push(block);
+        }
+    }
+
+    write_light_bitset(out, &sky_present);
+    write_light_bitset(out, &block_present);
+    write_light_bitset(out, &sky_empty);
+    write_light_bitset(out, &block_empty);
+    write_varint(out, sky_arrays.len() as i32);
+    for array in &sky_arrays {
+        write_varint(out, array.len() as i32);
+        out.extend_from_slice(array);
+    }
+    write_varint(out, block_arrays.len() as i32);
+    for array in &block_arrays {
+        write_varint(out, array.len() as i32);
+        out.extend_from_slice(array);
+    }
+}
+
+/// `ClientboundLightUpdatePacket`（779 Play Clientbound，包 ID 50）：
+/// `chunkX VarInt + chunkZ VarInt + ClientboundLightUpdatePacketData`。
+/// 26.4.1 该包已无 `trustEdges` 字段（`ClientboundLevelChunkWithLightPacket` 同样无）。
+pub fn light_update_payload(
+    chunk_x: i32,
+    chunk_z: i32,
+    sky_levels: &[u8],
+    block_levels: &[u8],
+    changed_sky: &[bool; SECTION_COUNT],
+    changed_block: &[bool; SECTION_COUNT],
+) -> Option<Vec<u8>> {
+    if !changed_sky.iter().any(|&changed| changed)
+        && !changed_block.iter().any(|&changed| changed)
+    {
+        return None;
+    }
+    let count = changed_sky.iter().filter(|&&changed| changed).count()
+        + changed_block.iter().filter(|&&changed| changed).count();
+    let mut out = Vec::with_capacity(32 + count * LIGHT_SECTION_BYTES);
+    write_varint(&mut out, chunk_x);
+    write_varint(&mut out, chunk_z);
+    write_delta_light_data(
+        &mut out,
+        sky_levels,
+        block_levels,
+        changed_sky,
+        changed_block,
+    );
+    Some(out)
 }
 
 /// `ClientboundLevelChunkWithLightPacket` 有效负载。
@@ -881,6 +1060,16 @@ pub struct ChunkPacketInput<'a> {
 }
 
 pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
+    let light = crate::light::compute_chunk_light(input.blocks);
+    level_chunk_with_light_payload_with_light(input, &light.sky, &light.block)
+}
+
+/// 使用调用方缓存的光照等级数组（未打包 u8，索引同 `blocks`）编码区块包。
+pub fn level_chunk_with_light_payload_with_light(
+    input: &ChunkPacketInput<'_>,
+    sky_levels: &[u8],
+    block_levels: &[u8],
+) -> Vec<u8> {
     let mut chunk_data = Vec::new();
 
     // heightmaps: map<Heightmap.Types, long[]>（VarInt count + VarInt ordinal + long[]）
@@ -972,11 +1161,13 @@ pub fn level_chunk_with_light_payload(input: &ChunkPacketInput<'_>) -> Vec<u8> {
         input.block_entities,
     ));
 
-    let mut out = Vec::with_capacity(8 + chunk_data.len() + 6);
+    let mut out = Vec::with_capacity(
+        8 + chunk_data.len() + 64 + 2 * SECTION_COUNT * (2 + LIGHT_SECTION_BYTES),
+    );
     out.extend_from_slice(&input.chunk_x.to_be_bytes());
     out.extend_from_slice(&input.chunk_z.to_be_bytes());
     out.extend_from_slice(&chunk_data);
-    out.extend_from_slice(&static_light_data());
+    write_full_light_data(&mut out, sky_levels, block_levels);
     out
 }
 
@@ -1098,8 +1289,11 @@ fn json_scalar_text(value: &serde_json::Value) -> String {
     }
 }
 
-/// 26.4.1 `SynchedEntityData.DataValue` 序列化器 ID（`EntityDataSerializers` 注册顺序）。
-/// 26.4.1 `EntityDataSerializers.bootstrap()` 注册序号（BYTE=0 … BOOLEAN=8）。
+/// 26.4.1 `SynchedEntityData.DataValue` 序列化器 ID（`EntityDataSerializers.bootstrap()` 注册顺序）。
+/// 26.4.1 注册顺序：BYTE=0、INT=1、LONG=2、FLOAT=3、STRING=4、COMPONENT=5、
+/// OPTIONAL_COMPONENT=6、ITEM_STACK=7、BOOLEAN=8、ROTATIONS=9、BLOCK_POS=10、
+/// OPTIONAL_BLOCK_POS=11、DIRECTION=12、OPTIONAL_LIVING_ENTITY_REFERENCE=13、
+/// BLOCK_STATE=14、OPTIONAL_BLOCK_STATE=15、PARTICLE=16 …
 pub const ENTITY_DATA_BYTE: i32 = 0;
 pub const ENTITY_DATA_INT: i32 = 1;
 pub const ENTITY_DATA_LONG: i32 = 2;
@@ -1109,6 +1303,15 @@ pub const ENTITY_DATA_COMPONENT: i32 = 5;
 pub const ENTITY_DATA_OPTIONAL_COMPONENT: i32 = 6;
 pub const ENTITY_DATA_ITEM_STACK: i32 = 7;
 pub const ENTITY_DATA_BOOLEAN: i32 = 8;
+
+/// `ENTITY_DATA_INT` 序列化器值编码：`ByteBufCodecs.VAR_INT`（LEB128 VarInt，不是 4 字节定长 BE）。
+/// 若误写定长 BE，客户端会只读首字节并把剩余字节误解析为后续 `DataValue`
+/// （经验球 amount=5 的 `00 00 00 05` 会被解析成 index=0 `DATA_SHARED_FLAGS_ID=0x05` 着火）。
+pub fn entity_data_int_value(value: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5);
+    write_varint(&mut out, value);
+    out
+}
 
 /// `ClientboundSetEntityDataPacket`：entityId VarInt + 若干 `(index u8, serializer VarInt, value)` + 0xff。
 pub fn set_entity_data_payload(entity_id: i32, values: &[(u8, i32, Vec<u8>)]) -> Vec<u8> {
@@ -1619,26 +1822,94 @@ mod tests {
     }
 
     #[test]
-    fn static_light_data_matches_26_4_1_bit_set_and_sky_arrays() {
-        let data = static_light_data();
+    fn light_data_matches_26_4_1_bit_set_and_empty_section_rules() {
+        let sky = vec![0u8; CHUNK_VOLUME];
+        let block = vec![0u8; CHUNK_VOLUME];
+        let mut data = Vec::new();
+        write_full_light_data(&mut data, &sky, &block);
         let mut pos = 0;
-        // 4 个 BitSet 使用 BitSet.toByteArray() + writeByteArray（24 位 = 3 字节）。
-        assert_eq!(read_varint(&data, &mut pos), Some(3));
-        assert_eq!(&data[pos..pos + 3], &[0xff, 0xff, 0xff]);
-        pos += 3;
-        assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockYMask
-        assert_eq!(read_varint(&data, &mut pos), Some(0)); // emptySkyYMask
-        assert_eq!(read_varint(&data, &mut pos), Some(3)); // emptyBlockYMask
-        assert_eq!(&data[pos..pos + 3], &[0xff, 0xff, 0xff]);
-        pos += 3;
-        assert_eq!(read_varint(&data, &mut pos), Some(SECTION_COUNT as i32));
-        for _ in 0..SECTION_COUNT {
-            assert_eq!(read_varint(&data, &mut pos), Some(2048));
-            assert!(data[pos..pos + 2048].iter().all(|&b| b == 0xff));
-            pos += 2048;
-        }
+        // 26 个光照段：0 下 padding、1..=24 世界、25 上 padding。
+        // 天空光仅上 padding 非空（全 15）。
+        assert_eq!(read_varint(&data, &mut pos), Some(4));
+        assert_eq!(&data[pos..pos + 4], &[0x00, 0x00, 0x00, 0x02]);
+        pos += 4;
+        assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockPresentMask
+        // emptySky = bit0..24；emptyBlock = bit0..25。
+        assert_eq!(read_varint(&data, &mut pos), Some(4));
+        assert_eq!(&data[pos..pos + 4], &[0xff, 0xff, 0xff, 0x01]);
+        pos += 4;
+        assert_eq!(read_varint(&data, &mut pos), Some(4));
+        assert_eq!(&data[pos..pos + 4], &[0xff, 0xff, 0xff, 0x03]);
+        pos += 4;
+        assert_eq!(read_varint(&data, &mut pos), Some(1)); // skyUpdates
+        assert_eq!(read_varint(&data, &mut pos), Some(2048));
+        assert!(data[pos..pos + 2048].iter().all(|&b| b == 0xff));
+        pos += 2048;
         assert_eq!(read_varint(&data, &mut pos), Some(0)); // blockUpdates
         assert_eq!(pos, data.len());
+    }
+
+    #[test]
+    fn real_light_data_encodes_nonzero_sections_and_delta_masks() {
+        let mut sky = vec![0u8; CHUNK_VOLUME];
+        let mut block = vec![0u8; CHUNK_VOLUME];
+        // 顶层 section（section 23）天空光 15；中层一个方块光 14。
+        for value in &mut sky[23 * 4096..24 * 4096] {
+            *value = 15;
+        }
+        block[10 * 4096 + 2790] = 14;
+        let mut data = Vec::new();
+        write_full_light_data(&mut data, &sky, &block);
+        let mut pos = 0;
+        assert_eq!(read_varint(&data, &mut pos), Some(4));
+        assert_eq!(&data[pos..pos + 4], &[0x00, 0x00, 0x00, 0x03]); // bits 24,25
+        pos += 4;
+        assert_eq!(read_varint(&data, &mut pos), Some(2));
+        assert_eq!(&data[pos..pos + 2], &[0x00, 0x08]); // bit 11
+        pos += 2;
+        // emptySky bits 0..23（bottom padding + sections 0..22）
+        let len = read_varint(&data, &mut pos).unwrap() as usize;
+        assert_eq!(len, 3);
+        assert_eq!(&data[pos..pos + len], &[0xff, 0xff, 0xff]);
+        pos += len;
+        // emptyBlock 除 bit11 外全部 26 位
+        let len = read_varint(&data, &mut pos).unwrap() as usize;
+        assert_eq!(len, 4);
+        assert_eq!(&data[pos..pos + len], &[0xff, 0xf7, 0xff, 0x03]);
+        pos += len;
+        assert_eq!(read_varint(&data, &mut pos), Some(2)); // sky arrays: section23 + top padding
+        assert_eq!(read_varint(&data, &mut pos), Some(2048));
+        assert!(data[pos..pos + 2048].iter().all(|&b| b == 0xff));
+        pos += 2048;
+        assert_eq!(read_varint(&data, &mut pos), Some(2048));
+        assert!(data[pos..pos + 2048].iter().all(|&b| b == 0xff));
+        pos += 2048;
+        assert_eq!(read_varint(&data, &mut pos), Some(1)); // block arrays
+        assert_eq!(read_varint(&data, &mut pos), Some(2048));
+        assert_eq!(data[pos..pos + 2048].iter().filter(|&&b| b != 0).count(), 1);
+        pos += 2048;
+        assert_eq!(pos, data.len());
+
+        let changed_sky = [false; SECTION_COUNT];
+        let mut changed_block = [false; SECTION_COUNT];
+        assert!(light_update_payload(1, -2, &sky, &block, &changed_sky, &changed_block).is_none());
+        changed_block[10] = true;
+        block[10 * 4096 + 2790] = 0;
+        let delta = light_update_payload(2, -3, &sky, &block, &changed_sky, &changed_block)
+            .expect("delta payload");
+        let mut p = 0;
+        assert_eq!(read_varint(&delta, &mut p), Some(2));
+        assert_eq!(read_varint(&delta, &mut p), Some(-3));
+        assert_eq!(read_varint(&delta, &mut p), Some(0)); // skyPresent
+        assert_eq!(read_varint(&delta, &mut p), Some(0)); // blockPresent
+        // emptySky 无；emptyBlock bit11
+        assert_eq!(read_varint(&delta, &mut p), Some(0));
+        assert_eq!(read_varint(&delta, &mut p), Some(2));
+        assert_eq!(&delta[p..p + 2], &[0x00, 0x08]);
+        p += 2;
+        assert_eq!(read_varint(&delta, &mut p), Some(0));
+        assert_eq!(read_varint(&delta, &mut p), Some(0));
+        assert_eq!(p, delta.len());
     }
 
     #[test]

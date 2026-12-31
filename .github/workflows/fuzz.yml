@@ -2,7 +2,7 @@ name: fuzz
 
 on:
   push:
-    branches: [main]
+    branches: [main, r1]
     paths:
       - "fuzz/**"
       - "crates/data_analysis/qexed_packet/**"
@@ -30,11 +30,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         working-directory: fuzz
-        run: cargo build --release --offline --all-targets
+        run: cargo build --release --all-targets
       - name: Smoke (pure Rust driver, 6 targets x 30s budget)
         working-directory: fuzz
         run: |
-          cargo run --release --offline --bin driver -- --target all --seed 1 --iters 1000000 --max-secs 180
+          cargo run --release --bin driver -- --target all --seed 1 --iters 1000000 --max-secs 180
 
   # libFuzzer 深跑：nightly，每目标 60s；crash 即红。
   fuzz-libfuzzer:

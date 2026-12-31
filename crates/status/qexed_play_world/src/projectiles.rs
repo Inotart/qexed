@@ -42,12 +42,18 @@ impl ProjectileKind {
         }
     }
 
+    /// 原版 26.4.1 各类投射物 `getDefaultGravity()` 字节码常量：
+    /// `AbstractArrow` 0.05d；`ThrowableProjectile`（雪球/鸡蛋/末影珍珠）0.03d。
     pub fn gravity(self) -> f64 {
         match self {
             Self::Arrow => 0.05,
-            Self::Snowball | Self::Egg => 0.03,
-            Self::EnderPearl => 0.04,
+            Self::Snowball | Self::Egg | Self::EnderPearl => 0.03,
         }
+    }
+
+    /// 原版空气阻力：`AbstractArrow.getAirDrag()` 与 `ThrowableProjectile.getAirDrag()` 均为 0.99f。
+    pub fn air_drag(self) -> f64 {
+        0.99
     }
 
     pub fn speed(self) -> f64 {
@@ -139,12 +145,34 @@ impl Projectile {
     }
 
     /// 推进 1 tick 弹道；返回 `false` 表示超时需移除。
+    ///
+    /// 对齐 26.4.1 字节码顺序：
+    /// - `AbstractArrow.tick`：先 `setPos(pos + delta)`，再 `applyInertia(0.99f)`，
+    ///   最后 `applyGravity()`（`vy = vy × 0.99 - 0.05`）。
+    /// - `ThrowableProjectile.tick`：先 `applyGravity()`，再 `applyInertia(0.99f)`
+    ///   （`v = (v - g) × 0.99`），最后 `setPos(pos + delta)`。
     pub fn step(&mut self) -> bool {
         self.age_ticks += 1;
-        self.vy -= self.kind.gravity();
-        self.x += self.vx;
-        self.y += self.vy;
-        self.z += self.vz;
+        let drag = self.kind.air_drag();
+        let gravity = self.kind.gravity();
+        match self.kind {
+            ProjectileKind::Arrow => {
+                self.x += self.vx;
+                self.y += self.vy;
+                self.z += self.vz;
+                self.vx *= drag;
+                self.vy = self.vy * drag - gravity;
+                self.vz *= drag;
+            }
+            ProjectileKind::Snowball | ProjectileKind::Egg | ProjectileKind::EnderPearl => {
+                self.vx *= drag;
+                self.vz *= drag;
+                self.vy = (self.vy - gravity) * drag;
+                self.x += self.vx;
+                self.y += self.vy;
+                self.z += self.vz;
+            }
+        }
         self.age_ticks < 200
     }
 }

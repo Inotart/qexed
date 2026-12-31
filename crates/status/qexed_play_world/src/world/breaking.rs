@@ -140,53 +140,60 @@ impl PlayWorld {
         }
     }
 
-    /// 破坏方块第一阶段（持 `players` 锁）：更新区块、写入方块更新帧，并收集待派发事件。
-    /// 返回 `BreakOutcome`，由调用者在释放锁后调用 [`PlayWorld::finish_break`] 完成派发与掉落结算。
-    pub(super) fn apply_break(
+    /// 不持 `players` 锁的破坏第一阶段：先改世界并广播方块更新，再短暂加锁结算工具磨损与掉落实体事件。
+    /// 持锁调用 `set_block_in` 会经 `refresh_shape_neighbors` 重入 `players.fold_shards` 自死锁。
+    pub(super) fn apply_break_unlocked(
         &self,
         uuid: &Uuid,
-        session: &mut PlayerSession,
+        dimension: &str,
         x: i32,
         y: i32,
         z: i32,
         state_id: u32,
         out: &mut ReplyFrames,
-    ) -> BreakOutcome {
-        let dimension = session.dimension.clone();
-        let mut block_break_event = None;
-        let mut tool_worn = false;
-        if self
-            .set_block_in(&dimension, x, y, z, AIR_STATE_ID as u32)
-            .is_some()
-        {
-            out.push((
-                PACKET_BLOCK_UPDATE,
-                block_update_payload((x, y, z), AIR_STATE_ID as u32),
-            ));
-            block_break_event = self.block_break_event(uuid, session, x, y, z, state_id);
-            tool_worn = durability::wear_selected_tool(self.registry, session);
-        }
-        if tool_worn {
-            out.push((
-                PACKET_CONTAINER_SET_CONTENT,
-                container_set_content_payload(&session.inventory.slots),
-            ));
-        }
-        let default_drop_item = if session.game_mode.is_survival_like() {
-            drop_item_for_block_state(self.registry, state_id)
-        } else {
-            None
+    ) -> Option<BreakOutcome> {
+        self.set_block_in(dimension, x, y, z, AIR_STATE_ID as u32)?;
+        out.push((
+            PACKET_BLOCK_UPDATE,
+            block_update_payload((x, y, z), AIR_STATE_ID as u32),
+        ));
+        let (block_break_event, default_drop_item, drops_event) = {
+            let mut players = self.players.lock_shard(uuid);
+            let Some(session) = players.get_mut(uuid) else {
+                return Some(BreakOutcome {
+                    block_break_event: None,
+                    drops_event: None,
+                    default_drop_item: None,
+                });
+            };
+            let block_break_event = self.block_break_event(uuid, session, x, y, z, state_id);
+            if durability::wear_selected_tool(self.registry, session) {
+                out.push((
+                    PACKET_CONTAINER_SET_CONTENT,
+                    container_set_content_payload(&session.inventory.slots),
+                ));
+            }
+            if session.game_mode.is_survival_like() {
+                let default_drop_item = drop_item_for_block_state(self.registry, state_id);
+                let drops_event = self.block_drops_event(
+                    uuid,
+                    session,
+                    x,
+                    y,
+                    z,
+                    state_id,
+                    default_drop_item,
+                );
+                (block_break_event, default_drop_item, drops_event)
+            } else {
+                (block_break_event, None, None)
+            }
         };
-        let drops_event = if session.game_mode.is_survival_like() {
-            self.block_drops_event(uuid, session, x, y, z, state_id, default_drop_item)
-        } else {
-            None
-        };
-        BreakOutcome {
+        Some(BreakOutcome {
             block_break_event,
             drops_event,
             default_drop_item,
-        }
+        })
     }
 
     /// 破坏方块第二阶段（不持 `players` 锁）：派发 `BlockBreak`/`BlockDrops`，
@@ -307,10 +314,9 @@ impl PlayWorld {
         }
     }
 
-    /// 生存 START_DESTROY_BLOCK 的实际落地：按插件修正后的所需时长建立/结算挖掘。
+    /// 生存 START_DESTROY_BLOCK 的落点：瞬时破坏返回坐标交由调用方在释放 `players` 锁后执行，
+    /// 否则记录 `PendingDig` 并返回 `None`。
     pub(super) fn apply_start_destroy(
-        &self,
-        uuid: &Uuid,
         session: &mut PlayerSession,
         x: i32,
         y: i32,
@@ -318,18 +324,14 @@ impl PlayWorld {
         state_id: u32,
         now: Instant,
         required: Duration,
-        out: &mut ReplyFrames,
-        block_broadcast: &mut ReplyFrames,
-        break_outcome: &mut Option<BreakOutcome>,
-    ) {
+    ) -> Option<(i32, i32, i32, u32)> {
         let dig = PendingDig::with_required((x, y, z), state_id, now, required);
         if dig_complete(&dig, now) {
             session.pending_dig = None;
-            let before = out.len();
-            *break_outcome = Some(self.apply_break(uuid, session, x, y, z, state_id, out));
-            block_broadcast.extend(out[before..].iter().cloned());
+            Some((x, y, z, state_id))
         } else {
             session.pending_dig = Some(dig);
+            None
         }
     }
 

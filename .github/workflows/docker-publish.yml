@@ -1,0 +1,118 @@
+name: Publish qexed Docker image
+
+# 构建 qexed_server 发布镜像并推送到 GitHub Container Registry：
+#   docker pull ghcr.io/qexed/qexed:latest
+#   docker run -d --name qexed -p 25565:25565 -p 25565:25565/udp \
+#       -v "$(pwd)/data:/data" ghcr.io/qexed/qexed:latest
+#
+# 镜像名固定小写（ghcr.io 不接受大写仓库名）；QEXED_ROOT=/data 持久化目录，
+# QEXED_* 环境变量可覆盖 server.properties 中的全部配置。
+
+on:
+  push:
+    branches: [r1]
+    tags: ["v*"]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - ".github/workflows/docker-publish.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/qexed/qexed
+
+jobs:
+  build-and-push:
+    name: Build and push to GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/r1' }}
+            type=sha,format=short
+            type=ref,event=tag
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  smoke-test:
+    name: Pull image and verify server starts
+    needs: build-and-push
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and check server readiness
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            REF="${IMAGE}:${GITHUB_REF_NAME}"
+          else
+            REF="${IMAGE}:latest"
+          fi
+          echo "Pulling ${REF}"
+          docker pull "$REF"
+          docker run -d --name qexed-smoke -p 25565:25565 -p 25565:25565/udp "$REF"
+          trap 'docker logs qexed-smoke 2>&1 || true; docker rm -f qexed-smoke >/dev/null 2>&1 || true' EXIT
+
+          for i in $(seq 1 90); do
+            if ! docker inspect -f '{{.State.Running}}' qexed-smoke 2>/dev/null | grep -q true; then
+              echo "::error::Server container exited prematurely"
+              docker logs qexed-smoke 2>&1 || true
+              exit 1
+            fi
+            if docker logs qexed-smoke 2>&1 | grep -q 'Done ('; then
+              echo "Server ready: $(docker logs qexed-smoke 2>&1 | grep 'Done (' | tail -1)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Server did not report 'Done (' within 180s"
+          docker logs qexed-smoke 2>&1 || true
+          exit 1

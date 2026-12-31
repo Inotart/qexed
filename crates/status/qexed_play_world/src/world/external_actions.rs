@@ -102,9 +102,6 @@ impl PlayWorld {
             }) else {
                 continue;
             };
-            if changed.iter().any(|c| *c) {
-                self.persist_chunk_in(&dimension, cx, cz);
-            }
             for (&did_change, &(lx, y, lz, state)) in changed.iter().zip(local_edits.iter()) {
                 if did_change {
                     by_dimension.entry(dimension.clone()).or_default().push((

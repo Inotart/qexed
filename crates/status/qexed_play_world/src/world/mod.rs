@@ -31,7 +31,7 @@ use crate::codec::{
     PACKET_COMMAND_SUGGESTIONS, PACKET_COMMANDS, PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT,
     PACKET_CONTAINER_SET_SLOT,
     PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
-    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_ENTITY_EVENT, PACKET_LEVEL_EVENT, PACKET_OPEN_SIGN_EDITOR,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_LIGHT_UPDATE, PACKET_ENTITY_EVENT, PACKET_LEVEL_EVENT, PACKET_OPEN_SIGN_EDITOR,
     PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
     PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
@@ -183,10 +183,15 @@ impl RulesSnapshot {
     }
 }
 
-/// 全局待持久化区块数 / 缓存区块数：仅作无锁早退提示，多世界并存时计数取和，
-/// 不会漏刷（本世界有脏区块时全局计数必 > 0），只可能保守多锁一次。
-static DIRTY_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
-static CACHED_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 缓存区块总数提示（仅作无锁早退，多世界并存时取和）。
+pub(crate) static CACHED_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// 可注入区块来源：`(dimension, cx, cz) -> Result<Option<NBT bytes>, String>`。
+/// 测试/宿主扩展用它替换默认区块创建（存档/引擎之外的注入点）。
+pub type ChunkSourceFn = std::sync::Arc<
+    dyn Fn(&str, i32, i32) -> Result<Option<Vec<u8>>, String> + Send + Sync,
+>;
+/// 测试/工具用的缓存区块计数别名（与 CACHED_CHUNK_COUNT 同一计数，供 force_remove 调整）。
+pub(crate) use CACHED_CHUNK_COUNT as CACHED_CHUNK_COUNT_FOR_TESTS;
 
 /// 每 tick 一次的观众倒排索引：按玩家中心 `(dimension, cx, cz)` 向 9×9 区块展开，
 /// 把实体位置广播的「逐桶 16 分片全表扫描」变为 O(1) 切片查询。
@@ -386,6 +391,53 @@ impl BroadcastBatch {
         match self {
             Self::Shared(arc) => &arc.materialized,
             Self::Owned(arc) => arc.as_ref(),
+        }
+    }
+}
+
+thread_local! {
+    pub(super) static DEFERRED_BROADCAST_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DEFERRED_BROADCASTS: std::cell::RefCell<
+        Vec<(uuid::Uuid, Option<String>, ReplyFrames)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+    pub(super) static DEFERRED_LIGHT_UPDATES: std::cell::RefCell<
+        Vec<(String, Vec<((i32, i32), Vec<u8>)>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 在 `handle_inbound_for` / `on_tick_for` 入口创建：把期间的广播延迟到出口统一发送，
+/// 避免 `set_block_in` 在持有 `players` 分片锁的调用链内重入 `players.fold_shards` 导致自死锁。
+pub(super) struct BroadcastFlushGuard<'a> {
+    world: &'a PlayWorld,
+}
+
+impl<'a> BroadcastFlushGuard<'a> {
+    #[inline]
+    pub(super) fn new(world: &'a PlayWorld) -> Self {
+        DEFERRED_BROADCAST_DEPTH.with(|d| d.set(d.get() + 1));
+        Self { world }
+    }
+}
+
+impl Drop for BroadcastFlushGuard<'_> {
+    fn drop(&mut self) {
+        let last = DEFERRED_BROADCAST_DEPTH.with(|d| {
+            let next = d.get().saturating_sub(1);
+            d.set(next);
+            next == 0
+        });
+        if !last {
+            return;
+        }
+        let batch = DEFERRED_BROADCASTS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for (actor, dimension, frames) in batch {
+            self.world
+                .broadcast_except_in_now(&actor, dimension.as_deref(), &frames);
+        }
+        let light_batch = DEFERRED_LIGHT_UPDATES.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for (dimension, updates) in light_batch {
+            self.world
+                .broadcast_light_updates_now(&dimension, &updates);
         }
     }
 }
@@ -1125,6 +1177,9 @@ pub struct PlayWorld {
     /// 高速实体瞬态稀疏碰撞切片（不占完整区块缓存、不下发客户端帧）。
     sparse_chunks: sparse_cache::SparseChunkCache,
     /// 正在加载/生成的区块键（单飞）：避免后台 worker 与主线程同时生成同一区块。
+    /// 可注入区块来源（测试/扩展 API）：替换默认区块创建（`CoreSdk::generate_chunk_in`）。
+    /// 返回 `Ok(None)` 表示该来源不处理，回退默认链（存档 → 注入 → 引擎）。
+    chunk_source: Mutex<Option<ChunkSourceFn>>,
     loading: Mutex<HashSet<(String, (i32, i32))>>,
     loading_cond: Condvar,
     work: Arc<WorkQueueShared>,
@@ -1232,7 +1287,6 @@ pub struct PlayWorld {
     /// 流体最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_fluid_tick: AtomicU64,
     /// 等待异步批持久化的区块键：`(dimension, (cx, cz))`。
-    dirty_chunks: Mutex<HashSet<(String, (i32, i32))>>,
     /// 玩家活跃状态效果（按 UUID 分片，与 `PlayerTable` 同键）。
     player_effects: Vec<Mutex<HashMap<Uuid, EffectSet>>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
@@ -1388,6 +1442,8 @@ mod sparse_cache;
 mod breaking;
 mod movement;
 mod interact;
+pub mod pick;
+pub mod spawn_egg;
 mod menu_clicks_a;
 mod menu_clicks_b;
 mod combat;

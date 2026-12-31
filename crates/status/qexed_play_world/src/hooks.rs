@@ -69,6 +69,8 @@ pub struct PlayWorldHooks {
     keep_alive: Arc<KeepAliveState>,
     /// 上次下发给客户端的移动速度倍率（状态效果变化时增量同步 attributes）。
     last_speed_multiplier: Arc<Mutex<HashMap<uuid::Uuid, f32>>>,
+    /// BGM 唯一发送闸门：同一玩家同一 3600-tick 窗口至多直发一帧背景音乐。
+    bgm_gate: crate::sound::SharedBgmGate,
 }
 
 impl PlayWorldHooks {
@@ -77,6 +79,7 @@ impl PlayWorldHooks {
             world,
             keep_alive: Arc::new(KeepAliveState::default()),
             last_speed_multiplier: Arc::new(Mutex::new(HashMap::new())),
+            bgm_gate: crate::sound::shared_bgm_gate(),
         }
     }
 
@@ -98,6 +101,11 @@ impl PlayHooks for PlayWorldHooks {
         baseline: &mut Vec<(&'static str, Vec<u8>)>,
     ) {
         if supports_native_world(protocol) {
+            // 重连/新 Play 会话：重置 BGM 闸门，允许新连接从 tick=0 重新开始周期。
+            self.bgm_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(&profile.uuid);
             baseline.extend(self.world.air_sync_frame(&profile.uuid));
             // 26.4.1 (779) 配方书新增 `recipe_book_add` 专属布局；旧协议经转译投影不兼容，仅 779 发送。
             if protocol == 779 {
@@ -135,7 +143,13 @@ impl PlayHooks for PlayWorldHooks {
             .map(|s| s.position)
             .unwrap_or((8.5, 64.0, 8.5));
         let seed = profile.uuid.as_u128() as i64;
-        if let Some(bgm) = crate::sound::tick_bgm(tick, pos, seed) {
+        // BGM 唯一发送路径：经闸门直发本玩家，绝不广播（同窗口重复驱动被闸门吞掉）。
+        if let Some(bgm) = self
+            .bgm_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frame_for(&profile.uuid, tick, pos, seed)
+        {
             out.push(bgm);
         }
         // 速度/缓慢药水：变化时才发 update_attributes（26.4 movement_speed=26，基础 0.1）。

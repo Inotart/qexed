@@ -1,0 +1,10 @@
+target
+.git
+.github
+.devcontainer
+.opencode
+logs
+expansions
+mappings
+qexed-bukkit-bridge-tests
+**/target

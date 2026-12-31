@@ -23,8 +23,17 @@ pub const MERGE_INTERVAL_TICKS: u64 = 40;
 pub const MERGE_BOX_XZ: f64 = 0.5;
 pub const MERGE_BOX_Y: f64 = 0.25;
 pub const MAX_STACK_COUNT: i32 = 64;
-/// 每 tick 下落距离（方块）。
-pub const GRAVITY_PER_TICK: f64 = 0.12;
+/// 原版 `ItemEntity.getDefaultGravity()` = 0.04（26.4.1 字节码 `ldc2_w 0.04d`）。
+pub const GRAVITY_PER_TICK: f64 = 0.04;
+/// 原版 `Entity.getAirDrag()` = 0.98（`ItemEntity.tick` 空中每 tick 三轴乘 0.98）。
+pub const AIR_DRAG: f64 = 0.98;
+/// 原版 `ItemEntity.setUnderwaterMovement()` = 0.99（水中阻力）。
+pub const WATER_DRAG: f64 = 0.99;
+/// 原版 `ItemEntity.setUnderLavaMovement()` = 0.95（岩浆阻力）。
+pub const LAVA_DRAG: f64 = 0.95;
+/// 空中终端下落速度：`-(g·d/(1-d)) = -1.96` 格/tick（向下为负）。
+/// 注：`ItemEntity.tick` 顺序为重力→移动→乘阻力，故稳态 `v = (v - g)·d`。
+pub const TERMINAL_VELOCITY: f64 = -(GRAVITY_PER_TICK * AIR_DRAG / (1.0 - AIR_DRAG));
 /// 拾取半径（水平，方块）。
 pub const PICKUP_RADIUS: f64 = 1.6;
 

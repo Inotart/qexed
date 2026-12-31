@@ -210,7 +210,7 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 - `340`（1.12.2）：`ProtocolStep340` 专属 13 帧出站 / 6 帧入站白名单；
 - `4..=763` 的 37 个协议：`ProtocolStepLegacyPlay` 只投影 `minecraft:login`、`minecraft:player_position`、`minecraft:custom_payload`，其余 779 帧丢弃；
 - 服务端主版本 `ServerVersion`（默认 779）由 `qexed_protocol::version` 提供，`CoreSdk` 暴露 `set_primary_protocol` / `set_primary_game_version` / `reset_primary_protocol`，Status 响应与 `qexed_play_plugin` 的门控同步反映；
-- `764..=779` 每个协议均有可用的下行/上行步骤（`ProtocolStepLegacy` 泛化投影 + `legacy_mappings` 稠密 ID 表）。`add_entity` 曾存在 772（1.21.7）布局错误：772 及以下速度字段是尾部 3×`i16` short 布局，773+ 才是 LP movement 布局，现已修复；`crates/plugin/qexed_server/tests/versioned_add_entity_e2e.rs` 用官方映射无头原版客户端按版本抽测该转译链（默认 `1.21.7,1.21.8,1.21.9,1.20.6`，可用 `QEXED_E2E_VERSIONS=1.21.7,26.3,...` 覆盖）。
+- `764..=779` 每个协议均有可用的下行/上行步骤（`ProtocolStepLegacy` 泛化投影 + `legacy_mappings` 稠密 ID 表）。`add_entity` 曾存在 772（1.21.7）布局错误：772 及以下速度字段是尾部 3×`i16` short 布局，773+ 才是 LP movement 布局；已按该边界修正，并有 `crates/plugin/qexed_server/tests/versioned_add_entity_e2e.rs` 的官方映射无头原版客户端抽测通过记录（默认 `1.21.7,1.21.8,1.21.9,1.20.6`，可用 `QEXED_E2E_VERSIONS=1.21.7,26.3,...` 覆盖；其余协议未逐一实机验证）。
 
 **原生可玩世界只覆盖 `764..=779`**（`supports_native_world`）；更老协议保持最小 Play 基线，以保证 54 协议矩阵零回归。`qexed_protocol` 中无法从 minecraft-data 可靠映射的复杂包仍以 OPAQUE `RestBuffer` 字节透传，分档见 `packets_manifest::PACKET_TIERS`。
 
@@ -404,7 +404,7 @@ cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
 | `qexed_item` | 1686 物品 / 123 数据组件 | 独立静态层，业务接入推进中 |
 | `qexed_entity` | 163 实体 / 40 属性默认值表 / 51 伤害类型 | 独立静态层，业务接入推进中 |
 
-`qexed_world` 通过 `src/data/qexed_bridge.rs` **只读**接入 `qexed_block`：`verify_registry_alignment` 对全部 37,840 状态做两源（生成静态表 vs `reports/block_states.json`）零漂移校验，热路径 `is_air` 已迁移到 `qexed_bridge::is_air_state` 位集查询；注册表整合 phase 0 已完成，后续 phase 的查询助手（发光/不透明满方块/破坏信息/方块实体）已就绪。
+`qexed_world` 通过 `src/data/qexed_bridge.rs` **只读**接入 `qexed_block`：`verify_registry_alignment` 对全部 37,840 状态做两源（生成静态表 vs `reports/block_states.json`）零漂移校验，热路径 `is_air` 已迁移到 `qexed_bridge::is_air_state` 位集查询（`cargo test -p qexed_world --offline --locked` 13 套件通过）；注册表整合 phase 0 的只读校验与 `is_air` 查询已落地，其余查询助手（发光/不透明满方块/破坏信息/方块实体）仍待逐项接入调用点。
 
 ### Fuzzing
 
@@ -424,7 +424,7 @@ cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
 - **libFuzzer**（nightly + cargo-fuzz，Linux/macOS/WSL）：`cargo fuzz run <target> -F libfuzzer`——`libfuzzer-sys` 与 `fuzz_targets/*` 二进制目标仅在 `libfuzzer` feature 下构建；
 - **stable / Windows 回退长跑驱动**：`cargo test --manifest-path fuzz/Cargo.toml --features long-run`（`long-run` feature 加大迭代数，纯 Rust 实现，不依赖 libFuzzer/nightly）。
 
-> 状态：`fuzz_targets/` 目标实现尚未提交，以上命令以目标代码落地后为准；落地前 fuzz workspace 不参与任何 CI 门禁。
+> 状态：6 个 `fuzz_targets/` 目标与 `.github/workflows/fuzz.yml` 已落地。已通过 Windows 回退驱动实测 1,800,000 iters / 54.6s / 0 panic，并在此期间修复 4 个真实健壮性缺陷（`qexed_packet::Vec<T>::deserialize` 无界 reserve、NBT `LIST(END,len>0)`、`qexed_nbt` 数组无界 `with_capacity`、qexed_packet NBT 截断长度 panic）。libFuzzer 模式需 nightly + cargo-fuzz（Linux/macOS/WSL），本环境未实跑；CI 在 Linux stable 上执行回退 smoke，并另设 nightly libFuzzer 每目标 60s 深跑任务。
 
 ---
 

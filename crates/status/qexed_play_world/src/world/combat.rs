@@ -10,6 +10,10 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::codec::{write_string, write_varint};
+use crate::entity_sounds::{
+    PlayerAttackSound, mob_death_sound_frame, mob_hurt_sound_frame, player_attack_sound_frame,
+    player_hurt_sound,
+};
 use crate::sound::{SOURCE_BLOCK, SOURCE_PLAYER, sound_frame};
 
 thread_local! {
@@ -38,6 +42,50 @@ pub const ENTITY_EVENT_DEATH: u8 = 3;
 pub const ENTITY_EVENT_START_ATTACKING: u8 = 4;
 pub const ENTITY_EVENT_STOP_ATTACKING: u8 = 5;
 pub const ENTITY_EVENT_USE_ITEM_COMPLETE: u8 = 9;
+/// `LivingEntity.tickDeath` 在 `deathTime >= 20` 时 `broadcastEntityEvent(this, (byte)60)`（POOF 粒子）后移除。
+pub const ENTITY_EVENT_POOF: u8 = 60;
+/// 26.4.1 `LivingEntity.tickDeath` 字节码：`deathTime` 累计到 20 tick 时移除实体。
+pub const NATURAL_MOB_DEATH_TICKS: u32 = 20;
+/// 26.4.1 `SoundEvents.PLAYER_DEATH`。
+pub const SOUND_PLAYER_DEATH: &str = crate::entity_sounds::SOUND_PLAYER_DEATH;
+
+/// 生物受伤/死亡音效的确定性随机音高种子（`getVoicePitch` 0.8..1.2）。
+fn mob_sound_seed(mob: &spawning::NaturalMob, tick: u64) -> i64 {
+    (mob.entity_id as i64)
+        .wrapping_mul(0x09E3_779B_97F4_A7C1)
+        .wrapping_add(tick as i64)
+}
+
+/// 自然生物受伤瞬间的原版音效帧：`getHurtSound()`（`makeSound` → volume/pitch）。
+pub(super) fn natural_mob_hurt_sound_frames(
+    mob: &spawning::NaturalMob,
+    tick: u64,
+) -> ReplyFrames {
+    vec![mob_hurt_sound_frame(
+        mob.entity_type,
+        (mob.x, mob.y, mob.z),
+        mob_sound_seed(mob, tick),
+    )]
+}
+
+/// 自然生物死亡瞬间的原版客户端帧：`entity_event(id, 3)`（客户端播放死亡动画）+
+/// `getDeathSound()` 音效帧（与服务端 `LivingEntity.hurtServer` 的 `makeSound(getDeathSound())` 对齐）。
+pub(super) fn natural_mob_death_frames(
+    mob: &spawning::NaturalMob,
+    tick: u64,
+) -> ReplyFrames {
+    vec![
+        (
+            PACKET_ENTITY_EVENT,
+            entity_event_payload(mob.entity_id, ENTITY_EVENT_DEATH),
+        ),
+        mob_death_sound_frame(
+            mob.entity_type,
+            (mob.x, mob.y, mob.z),
+            mob_sound_seed(mob, tick),
+        ),
+    ]
+}
 
 /// 779 `minecraft:damage_event`（id 26）与 `minecraft:cooldown`（id 23）。
 pub const PACKET_DAMAGE_EVENT: &str = "minecraft:damage_event";
@@ -47,8 +95,12 @@ pub const PACKET_COOLDOWN: &str = "minecraft:cooldown";
 pub const DAMAGE_TYPE_ARROW: i32 = 0;
 pub const DAMAGE_TYPE_EXPLOSION: i32 = 9;
 pub const DAMAGE_TYPE_GENERIC: i32 = 18;
+/// 26.4.1 `data/minecraft/damage_type/in_wall.json`（`message_id=inWall`，按注册名字典序 ID=22）。
+pub const DAMAGE_TYPE_IN_WALL: i32 = 22;
 pub const DAMAGE_TYPE_MOB_ATTACK: i32 = 28;
 pub const DAMAGE_TYPE_MOB_PROJECTILE: i32 = 30;
+/// 26.4.1 `DamageTypes.ON_FIRE`（阳光灼烧/着火持续伤害，id 31）。
+pub const DAMAGE_TYPE_ON_FIRE: i32 = 31;
 pub const DAMAGE_TYPE_PLAYER_ATTACK: i32 = 34;
 pub const DAMAGE_TYPE_PLAYER_EXPLOSION: i32 = 35;
 
@@ -119,6 +171,44 @@ impl PlayWorld {
         }
     }
 
+    /// 按原版 `Player.attack` / `canCriticalAttack` / `isSweepAttack` / `attackVisualEffects`
+    /// 近似选择玩家攻击音效：
+    /// - 满蓄力（本服未跟踪攻击冷却，按原版满蓄力处理）；
+    /// - 下落中且非地面（`on_ground == Some(false)` 且 `fall_start_y > y`）→ CRIT；
+    /// - 主手剑且站在地面 → SWEEP；
+    /// - 其余满蓄力命中 → STRONG。
+    fn player_attack_sound_for(&self, uuid: &Uuid) -> PlayerAttackSound {
+        let (position, fall_start_y, selected_name) = {
+            let players = self.players.lock_shard(uuid);
+            match players.get(uuid) {
+                Some(session) => (
+                    session.position,
+                    session.survival.fall_start_y,
+                    self.registry
+                        .item(session.inventory.selected_stack().item)
+                        .map(|info| info.name),
+                ),
+                None => ((0.0, 0.0, 0.0), None, None),
+            }
+        };
+        let on_ground = self
+            .on_ground
+            .lock()
+            .ok()
+            .and_then(|ground| ground.get(uuid).copied());
+        let crit =
+            on_ground == Some(false) && fall_start_y.is_some_and(|start| position.1 < start);
+        if crit {
+            return PlayerAttackSound::Crit;
+        }
+        let sword = selected_name.is_some_and(|name| name.ends_with("_sword"));
+        if sword && on_ground == Some(true) {
+            PlayerAttackSound::Sweep
+        } else {
+            PlayerAttackSound::Strong
+        }
+    }
+
     /// `ServerboundAttackPacket`：entityId VarInt。
     /// 先派发完整 `PlayerAttack`（对齐 v4 战斗/插件事件链），再保留 r1 小游戏棋子的
     /// `NpcInteract(action="attack")` 行为，合并两路帧。
@@ -165,6 +255,13 @@ impl PlayWorld {
             if pvp && !attacker_dead {
                 let damage = attack * self.incoming_damage_multiplier(&target_uuid);
                 let tick = self.world_tick.load(Ordering::Relaxed);
+                let attack_frame = (damage > 0.0).then(|| {
+                    player_attack_sound_frame(
+                        self.player_attack_sound_for(uuid),
+                        attacker_pos.unwrap_or((0.0, 0.0, 0.0)),
+                        tick as i64,
+                    )
+                });
                 let (actor_frames, broadcast_frames, death_event) = {
                     let _guard = PvpChatBatchGuard::enter();
                     self.resolve_player_hit(
@@ -180,6 +277,9 @@ impl PlayWorld {
                     )
                 };
                 frames.extend(actor_frames);
+                if let Some(frame) = &attack_frame {
+                    frames.push(frame.clone());
+                }
                 // 方案 4：全服死亡聊天消息保持原版全服可见；聊天帧由每 tick 全局批次
                 // 统一投递（每名在线玩家含死者/击杀者恰好 1 条），不再重复附加到击杀者帧或
                 // 再次 `broadcast_except` 给已收到 sync 的受害者。其余广播帧（如小服 damage_event）
@@ -207,16 +307,28 @@ impl PlayWorld {
                             session.position.2,
                         )
                     });
-                if !near_frames.is_empty()
-                    && let Some((victim_dim, victim_x, victim_z)) = victim_pos
-                {
-                    self.broadcast_near_position(
-                        uuid,
-                        &victim_dim,
-                        victim_x,
-                        victim_z,
-                        &near_frames,
-                    );
+                if let Some((victim_dim, victim_x, victim_z)) = victim_pos {
+                    if !near_frames.is_empty() {
+                        // 受害者已通过 sync 收到受伤/死亡/伤害事件帧；其余追踪玩家按 64 格广播，
+                        // 避免同一 clientbound damage_event / sound / entity_event 重复投递。
+                        self.broadcast_near_position_excluding(
+                            uuid,
+                            &target_uuid,
+                            &victim_dim,
+                            victim_x,
+                            victim_z,
+                            &near_frames,
+                        );
+                    }
+                    if let Some(frame) = &attack_frame {
+                        self.broadcast_near_position(
+                            uuid,
+                            &victim_dim,
+                            victim_x,
+                            victim_z,
+                            std::slice::from_ref(frame),
+                        );
+                    }
                 }
                 self.apply_death_event(&target_uuid, death_event, &mut frames);
             }
@@ -282,6 +394,10 @@ impl PlayWorld {
             .as_deref()
             .and_then(|dim| self.natural_mobs.get(dim, entity_id));
         if let Some(mob) = mob {
+            // 已进入死亡动画（deathTime > 0 或已标记死亡）的尸体不可再被攻击。
+            if self.natural_mobs.is_dead(&mob.dimension, entity_id) {
+                return ReplyFrames::new();
+            }
             let attack = {
                 let players = self.players.lock_shard(uuid);
                 players
@@ -294,6 +410,7 @@ impl PlayWorld {
             };
             let mut out = ReplyFrames::new();
             if attack > 0.0 {
+                let tick = self.world_tick.load(Ordering::Relaxed);
                 // 原版 ClientboundDamageEventPacket(id 26)：客户端生物受击红闪 + 受伤音效。
                 let attacker_entity_id = self.player_entity_id(uuid);
                 let attacker_pos = self
@@ -301,6 +418,13 @@ impl PlayWorld {
                     .lock_shard(uuid)
                     .get(uuid)
                     .map(|session| session.position);
+                let attack_frame = player_attack_sound_frame(
+                    self.player_attack_sound_for(uuid),
+                    attacker_pos.unwrap_or((mob.x, mob.y, mob.z)),
+                    tick as i64,
+                );
+                out.push(attack_frame.clone());
+                self.broadcast_except_in(uuid, Some(&mob.dimension), &[attack_frame]);
                 let damage_event = (
                     PACKET_DAMAGE_EVENT,
                     damage_event_payload(
@@ -315,38 +439,45 @@ impl PlayWorld {
                 self.broadcast_except_in(uuid, Some(&mob.dimension), &[damage_event]);
                 let remaining = (mob.health - attack).max(0.0);
                 if remaining <= 0.0 {
-                    self.natural_mobs.remove(&mob.dimension, entity_id);
-                    let remove = vec![(
-                        PACKET_REMOVE_ENTITIES,
-                        remove_entities_payload(&[entity_id]),
-                    )];
-                    self.broadcast_except_in(uuid, Some(&mob.dimension), &remove);
-                    out.extend(remove);
-                    if let Some((drop, xp)) = spawning::mob_drop(
-                        self.registry,
-                        mob.entity_type,
-                        self.world_tick.load(Ordering::Relaxed),
-                        self.seed,
-                    ) {
-                        {
-                            let mut players = self.players.lock_shard(uuid);
-                            if let Some(session) = players.get_mut(uuid) {
-                                session.inventory.add_item(drop.item, drop.count);
-                                out.extend(Self::inventory_frames(&session.inventory));
+                    if self.natural_mobs.mark_dead(&mob.dimension, entity_id) {
+                        // 原版 die：立即广播 event 3 + 死亡音效，尸体保留 20 tick 后再移除。
+                        let death_frames = natural_mob_death_frames(&mob, tick);
+                        self.broadcast_except_in(uuid, Some(&mob.dimension), &death_frames);
+                        out.extend(death_frames);
+                        if let Some((drop, xp)) = spawning::mob_drop(
+                            self.registry,
+                            mob.entity_type,
+                            tick,
+                            self.seed,
+                        ) {
+                            {
+                                let mut players = self.players.lock_shard(uuid);
+                                if let Some(session) = players.get_mut(uuid) {
+                                    session.inventory.add_item(drop.item, drop.count);
+                                    out.extend(Self::inventory_frames(&session.inventory));
+                                }
                             }
+                            self.spawn_xp_orb_for(uuid, &mob.dimension, mob.x, mob.y, mob.z, xp, &mut out);
                         }
-                        self.spawn_xp_orb_for(uuid, &mob.dimension, mob.x, mob.y, mob.z, xp, &mut out);
                     }
                 } else {
                     let mut updated = mob;
                     updated.health = remaining;
                     self.natural_mobs.insert(updated.clone());
-                    let health = vec![(
+                    // 原版 LivingEntity.dealDefaultKnockback：沿攻击者→目标方向击退（远离攻击者，
+                    // 强度 0.4 并受 KNOCKBACK_RESISTANCE 衰减；Warden/铁傀儡抵抗 100% 不移动）。
+                    self.apply_mob_knockback(&updated, attacker_pos, 0.4);
+                    // 非致命：原版 LivingEntity.hurtServer → playHurtSound（entity.<type>.hurt）
+                    // + set_entity_data(DATA_HEALTH_ID)。受击红闪/抖动由先前广播的 damage_event 触发。
+                    let hurt_frames = natural_mob_hurt_sound_frames(&updated, tick);
+                    let health = [(
                         PACKET_SET_ENTITY_DATA,
                         entity_health_payload(entity_id, remaining),
                     )];
-                    self.broadcast_except_in(uuid, Some(&updated.dimension), &health);
-                    out.extend(health);
+                    let mut near_frames = hurt_frames;
+                    near_frames.extend(health.iter().cloned());
+                    self.broadcast_except_in(uuid, Some(&updated.dimension), &near_frames);
+                    out.extend(near_frames);
                 }
             }
             {
@@ -922,7 +1053,12 @@ impl PlayWorld {
             if !session.survival.dead {
                 session.survival.damage(raw_damage);
             }
-            self.prepare_survival_sync(uuid, session)
+            // 非致命：按 DamageEffects 选 player.hurt*；致命：prepare_survival_sync 只发死亡音效。
+            self.prepare_survival_sync_with_hurt(
+                uuid,
+                session,
+                Some((player_hurt_sound(damage_type_id), 1.0)),
+            )
         };
         let mut others = sync.clone();
         others.retain(|(name, _)| {
@@ -945,22 +1081,31 @@ impl PlayWorld {
                 attacker_pos,
             ),
         );
+        // 小服（≤32 在线）按原版把 damage_event 一并广播给附近玩家；
+        // 大服只随受害者 sync 定向投递（下方 sync_for_victim），避免 O(玩家数) 帧爆炸。
         if self.online_players.load(Ordering::Relaxed) <= 32 {
-            broadcast_frames.push(damage_fx);
-        } else {
-            self.broadcasts.push_broadcast(*uuid, vec![damage_fx]);
+            broadcast_frames.push(damage_fx.clone());
         }
         broadcast_frames.extend(others);
-        let sync_for_victim = if PVP_DEATH_CHAT_BATCHED.with(|flag| flag.get()) {
+        let mut sync_for_victim = if PVP_DEATH_CHAT_BATCHED.with(|flag| flag.get()) {
             let mut filtered = sync.clone();
             filtered.retain(|(name, _)| *name != PACKET_SYSTEM_CHAT);
             filtered
         } else {
             sync.clone()
         };
+        // 原版 ClientboundDamageEventPacket 由 broadcastDamageEvent 同时发给追踪者与受伤者本人。
+        // 受害者从 sync 收到唯一一份 damage_event；附近玩家从 broadcast_frames 收到。
+        sync_for_victim.push(damage_fx.clone());
         self.deliver_to_player(actor, uuid, &sync_for_victim, &mut actor_frames);
         if actor == uuid {
-            actor_frames.extend(broadcast_frames.iter().cloned());
+            // 受害者本人也是触发 tick 的 actor 时，避免同一帧（damage_event/受伤音效/事件）
+            // 在 actor_frames 中出现两次。
+            for frame in &broadcast_frames {
+                if !actor_frames.contains(frame) {
+                    actor_frames.push(frame.clone());
+                }
+            }
         }
         (actor_frames, broadcast_frames, death_event)
     }

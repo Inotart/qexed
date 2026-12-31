@@ -21,6 +21,7 @@ qexed_sdk_core.workspace = true
 qexed_plugin_api.workspace = true
 qexed_world.workspace = true
 log.workspace = true
+qexed_log.workspace = true
 bytes.workspace = true
 flate2.workspace = true
 uuid.workspace = true
@@ -29,6 +30,7 @@ serde_json.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+qexed_block.workspace = true
 qexed_kernel.workspace = true
 qexed_world_plugin.workspace = true
 qexed_plugin.workspace = true

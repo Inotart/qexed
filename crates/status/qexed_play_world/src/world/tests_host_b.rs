@@ -434,7 +434,7 @@ use super::tests_common::*;
         world.set_block(8, 65, 8, state("minecraft:redstone_torch[lit=true]"));
         world.set_block(9, 65, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
         world.set_block(9, 66, 8, state("minecraft:stone"));
-        world.set_block(8, 65, 9, state("minecraft:lever[face=wall,facing=north,powered=false]"));
+        world.set_block(7, 64, 8, state("minecraft:lever[face=wall,facing=east,powered=false]"));
         world.on_tick_for(&alice, 1);
         let wire_power = || -> u8 {
             let id = world.get_block(9, 65, 8).unwrap();
@@ -457,8 +457,8 @@ use super::tests_common::*;
             r.block_state_name(world.get_block(9, 65, 8).unwrap())
         );
 
-        // 打开相邻拉杆 → 火把熄灭（反相）→ 红石粉失电。
-        world.handle_inbound_for(&alice, &use_item_on(0, (8, 65, 9), 1, 1));
+        // 打开附着在石块侧面的拉杆 → 石块强充能 → 火把熄灭（反相）→ 红石粉失电。
+        world.handle_inbound_for(&alice, &use_item_on(0, (7, 64, 8), 1, 1));
         world.on_tick_for(&alice, 2);
         assert_eq!(
             r.block_state_name(world.get_block(8, 65, 8).unwrap()),
@@ -467,7 +467,7 @@ use super::tests_common::*;
         assert_eq!(wire_power(), 0);
 
         // 关闭拉杆 → 火把重新点亮并恢复供电。
-        world.handle_inbound_for(&alice, &use_item_on(0, (8, 65, 9), 1, 2));
+        world.handle_inbound_for(&alice, &use_item_on(0, (7, 64, 8), 1, 2));
         world.on_tick_for(&alice, 3);
         assert_eq!(
             r.block_state_name(world.get_block(8, 65, 8).unwrap()),
@@ -492,7 +492,7 @@ use super::tests_common::*;
 
         world.set_block(8, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=false]"));
         world.set_block(9, 64, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
-        world.set_block(10, 64, 8, state("minecraft:repeater[delay=2,facing=east,locked=false,powered=false]"));
+        world.set_block(10, 64, 8, state("minecraft:repeater[delay=2,facing=west,locked=false,powered=false]"));
         world.set_block(11, 64, 8, state("minecraft:redstone_wire[east=up,north=up,power=0,south=up,west=up]"));
         world.set_block(12, 64, 8, state("minecraft:redstone_lamp[lit=false]"));
         world.set_block(8, 65, 8, state("minecraft:iron_door[facing=north,half=lower,hinge=left,open=false,powered=false]"));
@@ -978,10 +978,12 @@ use super::tests_common::*;
 
         world.set_block_in(OVERWORLD, 8, 64, 8, dirt_state);
         let mut frames = Vec::new();
+        // `set_block_in` 会触发邻域支撑刷新并重入 players 分片锁，
+        // 因此必须通过 apply_break_unlocked 在锁外执行破坏第一阶段。
+        let _ = world.apply_break_unlocked(&alice, OVERWORLD, 8, 64, 8, dirt_state, &mut frames);
         {
-            let mut players = world.players.lock_shard(&alice);
-            let session = players.get_mut(&alice).unwrap();
-            let _ = world.apply_break(&alice, session, 8, 64, 8, dirt_state, &mut frames);
+            let players = world.players.lock_shard(&alice);
+            let session = players.get(&alice).unwrap();
             assert_eq!(
                 session
                     .inventory
@@ -1005,8 +1007,13 @@ use super::tests_common::*;
             let mut stack = session.inventory.get(slot);
             stack.damage = Some(1560);
             session.inventory.set(slot, stack);
-            let mut frames = Vec::new();
-            let _ = world.apply_break(&alice, session, 8, 64, 8, dirt_state, &mut frames);
+        }
+        let mut frames = Vec::new();
+        let _ = world.apply_break_unlocked(&alice, OVERWORLD, 8, 64, 8, dirt_state, &mut frames);
+        {
+            let players = world.players.lock_shard(&alice);
+            let session = players.get(&alice).unwrap();
+            let slot = session.inventory.selected_index();
             assert!(session.inventory.get(slot).is_empty());
         }
 
@@ -1127,11 +1134,9 @@ use super::tests_common::*;
         }
 
         let mut frames = Vec::new();
-        let outcome = {
-            let mut players = world.players.lock_shard(&alice);
-            let session = players.get_mut(&alice).unwrap();
-            world.apply_break(&alice, session, 8, 64, 8, dirt, &mut frames)
-        };
+        let outcome = world
+            .apply_break_unlocked(&alice, OVERWORLD, 8, 64, 8, dirt, &mut frames)
+            .expect("break outcome");
         world.finish_break(&alice, outcome, &mut frames);
 
         // 掉落物实体帧（ADD_ENTITY + SET_ENTITY_DATA），冷却前不直接进背包。
@@ -1230,11 +1235,9 @@ use super::tests_common::*;
         });
         world.set_block_in(OVERWORLD, 8, 64, 8, stone).unwrap();
         let mut frames = Vec::new();
-        let outcome = {
-            let mut players = world.players.lock_shard(&alice);
-            let session = players.get_mut(&alice).unwrap();
-            world.apply_break(&alice, session, 8, 64, 8, stone, &mut frames)
-        };
+        let outcome = world
+            .apply_break_unlocked(&alice, OVERWORLD, 8, 64, 8, stone, &mut frames)
+            .expect("break outcome");
         world.finish_break(&alice, outcome, &mut frames);
         external_bridge::clear_test_handler();
 
@@ -1341,15 +1344,17 @@ use super::tests_common::*;
         };
 
         world.set_block(9, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=false]"));
-        world.set_block(10, 64, 8, state("minecraft:repeater[delay=1,facing=east,locked=false,powered=false]"));
-        // 侧向二极管由 (10,64,6) 红石块稳定供电，输出朝向本中继器（facing=south）→ 锁定。
+        // 26.4.1 二极管 facing=输入侧，输出在反方向：facing=west → 从 (9,64,8) 取输入。
+        world.set_block(10, 64, 8, state("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]"));
+        // 侧向二极管由 (10,64,6) 红石块供电且输出指向本中继器
+        // （facing=north → 输入 north，输出 south 到 (10,64,8)）→ 锁定。
         world.set_block(10, 64, 6, state("minecraft:redstone_block"));
-        world.set_block(10, 64, 7, state("minecraft:comparator[facing=south,mode=compare,powered=true]"));
+        world.set_block(10, 64, 7, state("minecraft:comparator[facing=north,mode=compare,powered=true]"));
         world.on_tick_for(&alice, 1);
         assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("true"));
 
         // 点亮后输入：锁定态保持 powered=false，且不随延迟到期变化。
-        world.handle_inbound_for(&alice, &use_item_on(0, (9, 64, 8), 1, 1));
+        world.set_block(9, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=true]"));
         assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("true"));
         assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
         for tick in 2..=6 {
@@ -1357,29 +1362,29 @@ use super::tests_common::*;
             assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
         }
 
-        // 侧向二极管输出背离本中继器（facing=north）→ 不锁定。
-        world.set_block(10, 64, 7, state("minecraft:comparator[facing=north,mode=compare,powered=true]"));
+        // 侧向二极管输出背离本中继器（facing=south，输入来自本中继器）→ 不锁定。
+        world.set_block(10, 64, 7, state("minecraft:comparator[facing=south,mode=compare,powered=true]"));
         world.on_tick_for(&alice, 7);
         assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("false"));
         world.on_tick_for(&alice, 8);
         world.on_tick_for(&alice, 9);
         assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("true"));
 
-        // 输出中的侧向中继器（facing=south）同样可锁定，并冻结当前 powered=true。
+        // 输出中的侧向中继器（facing=north，由 (10,64,6) 强供）同样可锁定，并冻结当前 powered=true。
         world.set_block(
             10,
             64,
             7,
-            state("minecraft:repeater[delay=1,facing=south,locked=false,powered=true]"),
+            state("minecraft:repeater[delay=1,facing=north,locked=false,powered=true]"),
         );
         world.on_tick_for(&alice, 10);
         assert_eq!(props_at(10, 64, 8).get("locked").map(String::as_str), Some("true"));
-        world.handle_inbound_for(&alice, &use_item_on(0, (9, 64, 8), 1, 2));
         for tick in 11..=14 {
             world.on_tick_for(&alice, tick);
             assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("true"));
         }
-        // 侧向二极管熄灭 → locked 清除，后输入复位生效。
+        // 侧向二极管熄灭/转向且后输入断开 → locked 清除，后输入复位生效。
+        world.set_block(9, 64, 8, state("minecraft:lever[face=floor,facing=north,powered=false]"));
         world.set_block(
             10,
             64,
@@ -1585,18 +1590,18 @@ use super::tests_common::*;
         // 下方空气：拒绝放置（26.4.1 DoorBlock.canSurvive）。
         assert_eq!(tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.2, 8.5, getter), None);
         world.set_block(8, 63, 8, state("minecraft:stone"));
-        // yaw=180 → 玩家朝向 north，门朝向 south；无相邻固体/门时按瞄准点平分决定铰链。
+        // yaw=180 → 玩家朝向 north（DoorBlock FACING = getHorizontalDirection()，无 getOpposite）；无相邻固体/门时按瞄准点平分决定铰链。
         let (lower, upper) = tools::door_place_states(r, door, 180.0, (8, 64, 8), 8.2, 8.5, getter)
             .expect("supported door places both halves");
         let lower_name = r.block_state_name(lower).unwrap();
         let upper_name = r.block_state_name(upper).unwrap();
         assert_eq!(
             lower_name,
-            "minecraft:oak_door[facing=south,half=lower,hinge=left,open=false,powered=false]"
+            "minecraft:oak_door[facing=north,half=lower,hinge=left,open=false,powered=false]"
         );
         assert_eq!(
             upper_name,
-            "minecraft:oak_door[facing=south,half=upper,hinge=left,open=false,powered=false]"
+            "minecraft:oak_door[facing=north,half=upper,hinge=left,open=false,powered=false]"
         );
         // 瞄准点偏另一侧 → 铰链 right。
         let (lower_right, upper_right) =
@@ -1851,3 +1856,416 @@ use super::tests_common::*;
         external_bridge::clear_test_handler();
     }
 
+    #[test]
+    fn fence_self_placement_and_surrounded_break_do_not_deadlock() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(641);
+        world.spawn_frames_for(&alice, "Alice");
+        {
+            let mut players = world.players.lock_shard(&alice);
+            if let Some(session) = players.get_mut(&alice) {
+                session.game_mode = GameMode::Creative;
+            }
+        }
+        let r = Registry::get();
+        let state = |name: &str| r.block_state_id(name).expect("known state");
+        let name = |x: i32, y: i32, z: i32| -> String {
+            r.block_state_name(world.get_block(x, y, z).unwrap())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let empty_fence =
+            "minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]";
+
+        // 新放置的栅栏自身也要按邻域重算连接，而不是只有旧栅栏更新。
+        world.set_block(9, 64, 8, state(empty_fence));
+        world.set_block(8, 64, 8, state(empty_fence));
+        assert!(name(8, 64, 8).contains("east=true"), "{}", name(8, 64, 8));
+        assert!(name(9, 64, 8).contains("west=true"), "{}", name(9, 64, 8));
+
+        // 四周都是栅栏时拆除中心栅栏：邻域连接更新绝不能重入持锁的 set_block_in。
+        world.set_block(8, 64, 7, state(empty_fence));
+        world.set_block(8, 64, 9, state(empty_fence));
+        world.set_block(7, 64, 8, state(empty_fence));
+        world.set_block(8, 64, 8, state(empty_fence));
+        let frames = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 99));
+        assert!(frames.iter().any(|(name, _)| *name == PACKET_BLOCK_UPDATE));
+        assert_eq!(world.get_block(8, 64, 8), Some(AIR_STATE_ID as u32));
+        assert!(name(8, 64, 7).contains("south=false"), "{}", name(8, 64, 7));
+        assert!(name(8, 64, 9).contains("north=false"), "{}", name(8, 64, 9));
+        assert!(name(7, 64, 8).contains("east=false"), "{}", name(7, 64, 8));
+        let _ = state;
+    }
+
+    #[test]
+    fn furnace_family_updates_lit_block_state_and_emits_block_update() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(6411);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let beef = registry.item_id("minecraft:beef").unwrap();
+        let oak_planks = registry.item_id("minecraft:oak_planks").unwrap();
+        let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+        let cooked_beef = registry.item_id("minecraft:cooked_beef").unwrap();
+        let state_id = |name: &str| registry.block_state_id(name).expect("known state");
+
+        let cases = [
+            (4, "minecraft:furnace", raw_iron),
+            (8, "minecraft:blast_furnace", raw_iron),
+            (12, "minecraft:smoker", beef),
+        ];
+        let mut on_ids = Vec::new();
+        let mut off_ids = Vec::new();
+        for &(x, base, input) in &cases {
+            let off = state_id(&format!("{base}[facing=north,lit=false]"));
+            let on = state_id(&format!("{base}[facing=north,lit=true]"));
+            on_ids.push(on);
+            off_ids.push(off);
+            assert!(world.set_block_in(OVERWORLD, x, 64, 4, off).is_some());
+            let _ = world.set_furnace_state_at(
+                OVERWORLD,
+                x,
+                64,
+                4,
+                &FurnaceState {
+                    input: ItemStack::new(input, 1),
+                    // 一格橡木木板 = 300 tick 连续燃烧（普通炉 200 tick 熔炼，高炉/烟熏炉 100 tick）。
+                    fuel: ItemStack::new(oak_planks, 1),
+                    ..FurnaceState::default()
+                },
+            );
+        }
+
+        // 第 1 tick 点火：三种炉子 lit 均变 true，并各返回一条 block_update。
+        let started = world.on_tick_for(&alice, 1);
+        for &(x, base, _) in &cases {
+            let expected = state_id(&format!("{base}[facing=north,lit=true]"));
+            assert_eq!(
+                world.get_block_in(OVERWORLD, x, 64, 4),
+                Some(expected),
+                "{base} lit after ignition"
+            );
+        }
+        let updates: Vec<u32> = started
+            .iter()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .map(|(_, payload)| block_update_state(payload))
+            .collect();
+        assert_eq!(updates.len(), 3, "one lit block_update per furnace on ignition");
+        for id in &on_ids {
+            assert!(updates.contains(id), "missing lit=true state {id}");
+        }
+
+        // 持续燃烧期间不重复广播方块状态。
+        let steady = world.on_tick_for(&alice, 2);
+        assert_eq!(frame_count(&steady, PACKET_BLOCK_UPDATE), 0);
+
+        for tick in 3..=100 {
+            let frames = world.on_tick_for(&alice, tick);
+            assert_eq!(
+                frame_count(&frames, PACKET_BLOCK_UPDATE),
+                0,
+                "unexpected block_update at steady tick {tick}"
+            );
+        }
+        assert_eq!(
+            world.furnace_state_at(OVERWORLD, 8, 64, 4).unwrap().output.item,
+            iron_ingot
+        );
+        assert_eq!(
+            world.furnace_state_at(OVERWORLD, 12, 64, 4).unwrap().output.item,
+            cooked_beef
+        );
+        assert!(world.furnace_state_at(OVERWORLD, 4, 64, 4).unwrap().output.is_empty());
+
+        for tick in 101..=200 {
+            let frames = world.on_tick_for(&alice, tick);
+            assert_eq!(
+                frame_count(&frames, PACKET_BLOCK_UPDATE),
+                0,
+                "unexpected block_update at steady tick {tick}"
+            );
+        }
+        assert_eq!(
+            world.furnace_state_at(OVERWORLD, 4, 64, 4).unwrap().output.item,
+            iron_ingot
+        );
+
+        for tick in 201..=299 {
+            let frames = world.on_tick_for(&alice, tick);
+            assert_eq!(
+                frame_count(&frames, PACKET_BLOCK_UPDATE),
+                0,
+                "unexpected block_update at steady tick {tick}"
+            );
+        }
+        // 第 300 tick 木板烧尽：三炉同 tick 熄灭。
+        let finished = world.on_tick_for(&alice, 300);
+        for &(x, base, _) in &cases {
+            let expected = state_id(&format!("{base}[facing=north,lit=false]"));
+            assert_eq!(
+                world.get_block_in(OVERWORLD, x, 64, 4),
+                Some(expected),
+                "{base} unlit after fuel exhaustion"
+            );
+        }
+        assert_eq!(
+            world.furnace_state_at(OVERWORLD, 4, 64, 4).unwrap().output.item,
+            iron_ingot
+        );
+        let updates: Vec<u32> = finished
+            .iter()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .map(|(_, payload)| block_update_state(payload))
+            .collect();
+        assert_eq!(updates.len(), 3, "one lit block_update per furnace on burnout");
+        for id in &off_ids {
+            assert!(updates.contains(id), "missing lit=false state {id}");
+        }
+    }
+
+    #[test]
+    fn sealed_furnace_skips_lit_state_update_but_still_smelts() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(6412);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let stick = registry.item_id("minecraft:stick").unwrap();
+        let iron_ingot = registry.item_id("minecraft:iron_ingot").unwrap();
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+        let off = registry
+            .block_state_id("minecraft:furnace[facing=north,lit=false]")
+            .unwrap();
+        let (x, y, z) = (8, 64, 8);
+        for (dx, dy, dz) in redstone::NEIGHBORS {
+            world.set_block_in(OVERWORLD, x + dx, y + dy, z + dz, stone);
+        }
+        world.set_block_in(OVERWORLD, x, y, z, off);
+        let _ = world.set_furnace_state_at(
+            OVERWORLD,
+            x,
+            y,
+            z,
+            &FurnaceState {
+                input: ItemStack::new(raw_iron, 1),
+                fuel: ItemStack::new(stick, 2),
+                ..FurnaceState::default()
+            },
+        );
+
+        let started = world.on_tick_for(&alice, 1);
+        assert_eq!(
+            world.get_block_in(OVERWORLD, x, y, z),
+            Some(off),
+            "sealed furnace must keep original lit state"
+        );
+        assert_eq!(
+            frame_count(&started, PACKET_BLOCK_UPDATE),
+            0,
+            "sealed furnace must not emit lit block_update"
+        );
+        let burning = world.furnace_state_at(OVERWORLD, x, y, z).unwrap();
+        assert!(burning.burn_time > 0);
+        assert!(burning.cook_time > 0);
+
+        for tick in 2..=200 {
+            let frames = world.on_tick_for(&alice, tick);
+            assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 0);
+        }
+        assert_eq!(world.get_block_in(OVERWORLD, x, y, z), Some(off));
+        let state = world.furnace_state_at(OVERWORLD, x, y, z).unwrap();
+        assert_eq!(state.output.item, iron_ingot);
+        assert_eq!(state.output.count, 1);
+        assert!(state.input.is_empty());
+        assert_eq!(state.burn_time, 0);
+
+        // 解除封闭后仍可打开熔炉并看到产物，说明优化不影响 BlockEntity 数据与后续取出。
+        assert!(world.set_block_in(OVERWORLD, x - 1, y, z, air).is_some());
+        let opened = world.open_furnace_for(&alice, OVERWORLD, x, y, z);
+        assert!(opened.iter().any(|(name, _)| *name == PACKET_OPEN_SCREEN));
+        assert_eq!(
+            world.furnace_state_at(OVERWORLD, x, y, z).unwrap().output.item,
+            iron_ingot
+        );
+    }
+
+    #[test]
+    fn furnace_lit_update_not_skipped_with_air_or_transparent_neighbor() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(6413);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let stick = registry.item_id("minecraft:stick").unwrap();
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        let glass = registry.block_state_id("minecraft:glass").unwrap();
+        let off = registry
+            .block_state_id("minecraft:furnace[facing=north,lit=false]")
+            .unwrap();
+        let on = registry
+            .block_state_id("minecraft:furnace[facing=north,lit=true]")
+            .unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        // (4,64,4) 仅 +X 邻居为空气；(12,64,4) 仅 +X 邻居为玻璃：
+        // 玻璃虽为完整碰撞立方体但透光不遮挡，两种情况都必须正常更新 lit。
+        for (fx, open_neighbor) in [(4, air), (12, glass)] {
+            let (x, y, z) = (fx, 64, 4);
+            for (dx, dy, dz) in redstone::NEIGHBORS {
+                world.set_block_in(OVERWORLD, x + dx, y + dy, z + dz, stone);
+            }
+            world.set_block_in(OVERWORLD, x + 1, y, z, open_neighbor);
+            world.set_block_in(OVERWORLD, x, y, z, off);
+            let _ = world.set_furnace_state_at(
+                OVERWORLD,
+                x,
+                y,
+                z,
+                &FurnaceState {
+                    input: ItemStack::new(raw_iron, 1),
+                    fuel: ItemStack::new(stick, 1),
+                    ..FurnaceState::default()
+                },
+            );
+        }
+
+        let frames = world.on_tick_for(&alice, 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 4, 64, 4), Some(on));
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 64, 4), Some(on));
+        let lit_updates = frames
+            .iter()
+            .filter(|(name, _)| *name == PACKET_BLOCK_UPDATE)
+            .filter(|(_, payload)| block_update_state(payload) == on)
+            .count();
+        assert_eq!(lit_updates, 2, "air and glass neighbors must not trigger skip");
+    }
+
+    #[test]
+    fn furnace_lava_bucket_returns_empty_bucket_only_when_consumed() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(6414);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let raw_iron = registry.item_id("minecraft:raw_iron").unwrap();
+        let lava_bucket = registry.item_id("minecraft:lava_bucket").unwrap();
+        let bucket = registry.item_id("minecraft:bucket").unwrap();
+        let off = registry
+            .block_state_id("minecraft:furnace[facing=north,lit=false]")
+            .unwrap();
+        let on = registry
+            .block_state_id("minecraft:furnace[facing=north,lit=true]")
+            .unwrap();
+
+        // A：暴露熔炉点燃并实际消耗 1 个岩浆桶 -> 燃料槽立即变为 1 个空桶，燃烧时长保持 20000 tick。
+        let (ax, ay, az) = (8, 64, 8);
+        world.set_block_in(OVERWORLD, ax, ay, az, off);
+        let _ = world.set_furnace_state_at(
+            OVERWORLD,
+            ax,
+            ay,
+            az,
+            &FurnaceState {
+                input: ItemStack::new(raw_iron, 1),
+                fuel: ItemStack::new(lava_bucket, 1),
+                ..FurnaceState::default()
+            },
+        );
+        let before = world.furnace_state_at(OVERWORLD, ax, ay, az).unwrap();
+        assert_eq!(before.fuel.item, lava_bucket);
+        assert_eq!(before.fuel.count, 1, "untouched fuel slot keeps lava bucket");
+
+        // B：未消耗前手动取出燃料槽，拿到的是岩浆桶本体，不得提前返还空桶。
+        let (bx, by, bz) = (4, 64, 4);
+        world.set_block_in(OVERWORLD, bx, by, bz, off);
+        let _ = world.set_furnace_state_at(
+            OVERWORLD,
+            bx,
+            by,
+            bz,
+            &FurnaceState {
+                fuel: ItemStack::new(lava_bucket, 1),
+                ..FurnaceState::default()
+            },
+        );
+        let _ = world.open_furnace_for(&alice, OVERWORLD, bx, by, bz);
+        let taken = world.handle_inbound_for(&alice, &container_click(FURNACE_WINDOW_ID, 1, 0));
+        assert!(taken.iter().any(|(name, _)| *name == PACKET_CONTAINER_SET_CONTENT));
+        let snapshot = world.session_snapshot(&alice).unwrap();
+        assert_eq!(snapshot.inventory.cursor.item, lava_bucket);
+        assert_eq!(snapshot.inventory.cursor.count, 1);
+        assert!(world.furnace_state_at(OVERWORLD, bx, by, bz).unwrap().fuel.is_empty());
+        assert!(world.dropped_items.snapshot().is_empty());
+
+        // C：没有可熔炼输入时不消耗燃料，岩浆桶保持不变。
+        let (cx, cy, cz) = (12, 64, 4);
+        world.set_block_in(OVERWORLD, cx, cy, cz, off);
+        let _ = world.set_furnace_state_at(
+            OVERWORLD,
+            cx,
+            cy,
+            cz,
+            &FurnaceState {
+                fuel: ItemStack::new(lava_bucket, 1),
+                ..FurnaceState::default()
+            },
+        );
+
+        // D：异常堆叠 2 个岩浆桶：消耗 1 个后槽内保留 1 个岩浆桶，多余空桶掉落到熔炉坐标，避免覆盖/复制。
+        let (dx, dy, dz) = (12, 64, 8);
+        world.set_block_in(OVERWORLD, dx, dy, dz, off);
+        let _ = world.set_furnace_state_at(
+            OVERWORLD,
+            dx,
+            dy,
+            dz,
+            &FurnaceState {
+                input: ItemStack::new(raw_iron, 1),
+                fuel: ItemStack::new(lava_bucket, 2),
+                ..FurnaceState::default()
+            },
+        );
+
+        let started = world.on_tick_for(&alice, 1);
+        let state_a = world.furnace_state_at(OVERWORLD, ax, ay, az).unwrap();
+        assert_eq!(state_a.fuel.item, bucket);
+        assert_eq!(state_a.fuel.count, 1);
+        assert_eq!(state_a.burn_time_total, 20000);
+        assert_eq!(state_a.burn_time, 19999);
+        assert_eq!(world.get_block_in(OVERWORLD, ax, ay, az), Some(on));
+        assert!(
+            started
+                .iter()
+                .any(|(name, payload)| *name == PACKET_BLOCK_UPDATE
+                    && block_update_state(payload) == on),
+            "lava bucket ignition must broadcast lit=true"
+        );
+
+        let state_c = world.furnace_state_at(OVERWORLD, cx, cy, cz).unwrap();
+        assert_eq!(state_c.fuel.item, lava_bucket);
+        assert_eq!(state_c.fuel.count, 1);
+        assert_eq!(state_c.burn_time, 0);
+
+        let state_d = world.furnace_state_at(OVERWORLD, dx, dy, dz).unwrap();
+        assert_eq!(state_d.fuel.item, lava_bucket);
+        assert_eq!(state_d.fuel.count, 1);
+        let dropped = world.dropped_items.snapshot();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].stack.item, bucket);
+        assert_eq!(dropped[0].stack.count, 1);
+
+        // 继续燃烧时不重复返还/复制空桶。
+        let _ = world.on_tick_for(&alice, 2);
+        let state_a = world.furnace_state_at(OVERWORLD, ax, ay, az).unwrap();
+        assert_eq!(state_a.fuel.item, bucket);
+        assert_eq!(state_a.fuel.count, 1);
+        assert_eq!(state_a.burn_time, 19998);
+        assert_eq!(world.dropped_items.snapshot().len(), 1);
+    }

@@ -40,6 +40,9 @@ pub struct ServerRules {
     pub do_mob_spawning: bool,
     #[serde(default = "default_true")]
     pub do_weather_cycle: bool,
+    /// 26.4.1 `doFireTick` 等价：false 时火焰不推进 age/不蔓延/不烧毁（仍可被天气/水移除）。
+    #[serde(default = "default_true")]
+    pub do_fire_tick: bool,
     #[serde(default = "default_random_tick_speed")]
     pub random_tick_speed: i32,
 }
@@ -55,6 +58,7 @@ impl Default for ServerRules {
             do_daylight_cycle: true,
             do_mob_spawning: true,
             do_weather_cycle: true,
+            do_fire_tick: true,
             random_tick_speed: default_random_tick_speed(),
         }
     }
@@ -139,6 +143,7 @@ impl ServerRules {
             "dodaylightcycle" => Some(self.do_daylight_cycle),
             "domobspawning" => Some(self.do_mob_spawning),
             "doweathercycle" => Some(self.do_weather_cycle),
+            "dofiretick" => Some(self.do_fire_tick),
             _ => None,
         }
     }
@@ -157,6 +162,7 @@ impl ServerRules {
             "dodaylightcycle" => Self::set_bool_rule(value, &mut self.do_daylight_cycle),
             "domobspawning" => Self::set_bool_rule(value, &mut self.do_mob_spawning),
             "doweathercycle" => Self::set_bool_rule(value, &mut self.do_weather_cycle),
+            "dofiretick" => Self::set_bool_rule(value, &mut self.do_fire_tick),
             "pvp" => Self::set_bool_rule(value, &mut self.pvp),
             "randomtickspeed" => match value {
                 crate::commands::RuleValue::Int(speed) => {
@@ -180,8 +186,9 @@ impl ServerRules {
     }
 
     /// 所有支持的布尔规则名（规范大小写，按字典序）。
-    pub const GAMERULES: [&'static str; 7] = [
+    pub const GAMERULES: [&'static str; 8] = [
         "doDaylightCycle",
+        "doFireTick",
         "doMobSpawning",
         "doWeatherCycle",
         "fallDamage",

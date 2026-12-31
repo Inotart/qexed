@@ -13,7 +13,8 @@ use crate::registry::Registry;
 /// 单 tick 红石队列处理上限（与 26.4.1 红石更新收敛语义一致的工程上界）。
 pub const MAX_REDSTONE_UPDATES_PER_TICK: usize = 256;
 /// 红石更新队列硬容量上限，防止异常回路无限堆积导致连接超时。
-pub const MAX_REDSTONE_QUEUE_LEN: usize = 4096;
+/// （放置热路径每个方块入队自身+6 邻域，批量重建时需要更大余量。）
+pub const MAX_REDSTONE_QUEUE_LEN: usize = 16384;
 /// Wiki "Redstone comparator"：比较器后沿/侧沿信号传播固定延迟 2 game tick。
 pub const COMPARATOR_DELAY_TICKS: u64 = 2;
 
@@ -235,6 +236,8 @@ pub fn is_redstone_conductor(base: &str) -> bool {
             | "water"
             | "lava"
             | "bubble_column"
+            | "glass"
+            | "tinted_glass"
             | "fire"
             | "soul_fire"
             | "redstone_wire"
@@ -417,23 +420,115 @@ pub fn comparator_output_signal(rear: u8, side_max: u8, mode: &str) -> u8 {
     }
 }
 
-/// 红石粉是否与相邻方块建立视觉连接（对应原版 `RedStoneWireBlock.shouldConnectTo`）。
-pub fn wire_connects_to(base: &str, props: &HashMap<&str, &str>) -> bool {
+/// 红石粉连接属性 `side`/`up` 是否视为已连接（26.4.1 `RedstoneSide.isConnected`）。
+fn wire_side_connected(props: &HashMap<&str, &str>, key: &str) -> bool {
+    matches!(props.get(key).copied(), Some("side" | "up"))
+}
+
+/// 输入红石状态是否为“孤立点”（四向均未连接；用于 `getConnectionState` 的 isDot 早退）。
+pub fn wire_is_dot(props: &HashMap<&str, &str>) -> bool {
+    ["east", "north", "south", "west"]
+        .iter()
+        .all(|key| !wire_side_connected(props, key))
+}
+
+/// 26.4.1 `shouldConnectTo`（含方向）：默认 `isSignalSource && direction != null`；
+/// 中继器仅沿 facing 轴连接（RepeaterBlock.shouldRedstoneWireConnectTo）；
+/// 观察者仅正面（facing）连接（ObserverBlock.shouldRedstoneWireConnectTo）。
+fn wire_should_connect_to_dir(base: &str, props: &HashMap<&str, &str>, dir: &str) -> bool {
+    if is_redstone_wire(base) {
+        return true;
+    }
     match base {
-        "minecraft:redstone_wire"
-        | "minecraft:redstone_block"
+        "minecraft:repeater" => {
+            let facing = props.get("facing").copied().unwrap_or("north");
+            let opposite = opposite_horizontal_facing(facing);
+            dir == facing || dir == opposite
+        }
+        "minecraft:observer" => props.get("facing").copied() == Some(dir),
+        "minecraft:redstone_block"
         | "minecraft:redstone_torch"
         | "minecraft:redstone_wall_torch"
-        | "minecraft:repeater"
         | "minecraft:comparator"
         | "minecraft:lever"
         | "minecraft:trapped_chest"
         | "minecraft:daylight_detector"
-        | "minecraft:target" => true,
-        "minecraft:observer" => props.get("powered") == Some(&"true"),
-        _ if base.ends_with("_button") || base.ends_with("_pressure_plate") => true,
-        _ => props.contains_key("power") && !is_powered_consumer(base),
+        | "minecraft:target"
+        | "minecraft:detector_rail"
+        | "minecraft:tripwire_hook"
+        | "minecraft:tripwire"
+        | "minecraft:sculk_sensor"
+        | "minecraft:calibrated_sculk_sensor" => true,
+        _ => {
+            base.ends_with("_button")
+                || base.ends_with("_pressure_plate")
+        }
     }
+}
+
+fn wire_should_connect_to_name_dir(name: &str, dir: &str) -> bool {
+    let (base, props) = parse_state_name(name);
+    wire_should_connect_to_dir(base, &props, dir)
+}
+
+/// 26.4.1 `getConnectingSide`：邻格可承载红石粉（`isFaceSturdy(UP)`/漏斗/活板门），
+/// 非完整方块但能提供支撑面时也视为可承接爬坡连接。
+/// 26.4.1 `RedstoneWireBlock.canSurviveOn`：邻格顶面坚固（`isFaceSturdy(UP)`）或漏斗或活板门。
+/// 顶/双层台阶与完整方块（含玻璃）的顶面为完整面；楼梯与底台阶的顶面不完整。
+fn wire_support_survive(name: &str) -> bool {
+    let (base, props) = parse_state_name(name);
+    if base.ends_with("_trapdoor") {
+        return true;
+    }
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    crate::tools::is_full_cube_block(base)
+        || base == "minecraft:hopper"
+        || (short.ends_with("_slab") && matches!(props.get("type").copied(), Some("top" | "double")))
+}
+
+/// `BlockState.isFaceSturdy(level, pos, direction.getOpposite())`（SupportType.FULL）：
+/// 仅完整碰撞方块的侧面为完整面（台阶/楼梯/漏斗侧面只有半高 → 不坚固）。
+fn wire_face_sturdy_back(name: &str) -> bool {
+    let (base, _) = parse_state_name(name);
+    crate::tools::is_full_cube_block(base)
+}
+
+/// 单方向 `getConnectingSide` 计算（26.4.1 字节码逐分支对齐）。
+fn wire_connect_side(
+    dir: &str,
+    neighbor: Option<&str>,
+    neighbor_above: Option<&str>,
+    neighbor_below: Option<&str>,
+    can_climb: bool,
+) -> &'static str {
+    if can_climb
+        && neighbor.is_some_and(wire_support_survive)
+        && neighbor_above.is_some_and(|above| wire_should_connect_to_name_dir(above, dir))
+    {
+        return if neighbor.is_some_and(wire_face_sturdy_back) {
+            WIRE_CONNECTION_UP
+        } else {
+            WIRE_CONNECTION_SIDE
+        };
+    }
+    if let Some(name) = neighbor {
+        if wire_should_connect_to_name_dir(name, dir) {
+            return WIRE_CONNECTION_SIDE;
+        }
+        let (base, _) = parse_state_name(name);
+        if !is_redstone_conductor(base)
+            && neighbor_below.is_some_and(|below| is_redstone_wire(parse_state_name(below).0))
+        {
+            return WIRE_CONNECTION_SIDE;
+        }
+    }
+    WIRE_CONNECTION_NONE
+}
+
+/// 红石粉是否与相邻方块建立视觉连接（对应原版 `RedStoneWireBlock.shouldConnectTo`，
+/// 不含方向约束；带方向的判定见 [`wire_should_connect_to_dir`]）。
+pub fn wire_connects_to(base: &str, props: &HashMap<&str, &str>) -> bool {
+    wire_should_connect_to_dir(base, props, "")
 }
 
 /// 某一方向的红石粉连接值（对应 26.4.1 `RedStoneWireBlock.getConnectingSide`）：
@@ -449,38 +544,7 @@ pub fn wire_connection_value_detailed(
     neighbor_below: Option<&str>,
     can_survive_on_above: bool,
 ) -> &'static str {
-    let neighbor_base = neighbor.map(|name| parse_state_name(name).0);
-    // 原版第一步：上方非导电时，若邻格可承载红石粉且邻格上方是信号源（红石粉），
-    // 邻格为完整方块时连接 `up`（爬坡），否则连接 `side`。
-    if can_survive_on_above
-        && neighbor_above.is_some_and(|above| is_redstone_wire(parse_state_name(above).0))
-        && neighbor_base.is_some_and(|base| {
-            is_redstone_conductor(base)
-                || base.ends_with("_trapdoor")
-                || base == "minecraft:hopper"
-        })
-    {
-        return if neighbor_base.is_some_and(|base| {
-            is_redstone_conductor(base) || base.ends_with("_trapdoor")
-        }) {
-            WIRE_CONNECTION_UP
-        } else {
-            WIRE_CONNECTION_SIDE
-        };
-    }
-    // 原版第二步：邻格为红石信号源，或邻格不导电且其下方是红石粉（下坡）时连接 `side`。
-    if let Some(name) = neighbor {
-        let (base, props) = parse_state_name(name);
-        if wire_connects_to(base, &props) {
-            return WIRE_CONNECTION_SIDE;
-        }
-        if !is_redstone_conductor(base)
-            && neighbor_below.is_some_and(|below| is_redstone_wire(parse_state_name(below).0))
-        {
-            return WIRE_CONNECTION_SIDE;
-        }
-    }
-    WIRE_CONNECTION_NONE
+    wire_connect_side("east", neighbor, neighbor_above, neighbor_below, can_survive_on_above)
 }
 
 /// 计算红石粉四向连接属性，顺序与 26.4.1 状态名字典序一致：`east/north/south/west`。
@@ -503,47 +567,82 @@ pub struct WireNeighbors<'a> {
 }
 
 pub fn wire_connection_props(neighbors: &WireNeighbors<'_>) -> [(&'static str, &'static str); 4] {
+    wire_connection_props_with_dot(neighbors, false)
+}
+
+/// 26.4.1 `RedstoneWireBlock.getConnectionState` 四向属性计算：
+/// 1) 按 `getConnectingSide` 逐向计算；
+/// 2) 输入状态与结果均为孤立点时保持孤立点；
+/// 3) 否则应用角连接规则（NS 轴无连接时补齐 E/W，EW 轴无连接时补齐 N/S）。
+pub fn wire_connection_props_with_dot(
+    neighbors: &WireNeighbors<'_>,
+    input_is_dot: bool,
+) -> [(&'static str, &'static str); 4] {
     let can_climb = neighbors
         .above
         .map(|name| !is_redstone_conductor(parse_state_name(name).0))
         .unwrap_or(true);
+    let east = wire_connect_side(
+        "east",
+        neighbors.east,
+        neighbors.east_above,
+        neighbors.east_below,
+        can_climb,
+    );
+    let north = wire_connect_side(
+        "north",
+        neighbors.north,
+        neighbors.north_above,
+        neighbors.north_below,
+        can_climb,
+    );
+    let south = wire_connect_side(
+        "south",
+        neighbors.south,
+        neighbors.south_above,
+        neighbors.south_below,
+        can_climb,
+    );
+    let west = wire_connect_side(
+        "west",
+        neighbors.west,
+        neighbors.west_above,
+        neighbors.west_below,
+        can_climb,
+    );
+    let mut east = east;
+    let mut north = north;
+    let mut south = south;
+    let mut west = west;
+    let connected = |side: &str| side != WIRE_CONNECTION_NONE;
+    if input_is_dot && !connected(east) && !connected(north) && !connected(south) && !connected(west)
+    {
+        return [
+            ("east", WIRE_CONNECTION_NONE),
+            ("north", WIRE_CONNECTION_NONE),
+            ("south", WIRE_CONNECTION_NONE),
+            ("west", WIRE_CONNECTION_NONE),
+        ];
+    }
+    let no_ns = !connected(north) && !connected(south);
+    let no_ew = !connected(east) && !connected(west);
+    if !connected(west) && no_ns {
+        west = WIRE_CONNECTION_SIDE;
+    }
+    if !connected(east) && no_ns {
+        east = WIRE_CONNECTION_SIDE;
+    }
+    if !connected(north) && no_ew {
+        north = WIRE_CONNECTION_SIDE;
+    }
+    if !connected(south) && no_ew {
+        south = WIRE_CONNECTION_SIDE;
+    }
     [
-        (
-            "east",
-            wire_connection_value_detailed(
-                neighbors.east,
-                neighbors.east_above,
-                neighbors.east_below,
-                can_climb,
-            ),
-        ),
-        (
-            "north",
-            wire_connection_value_detailed(
-                neighbors.north,
-                neighbors.north_above,
-                neighbors.north_below,
-                can_climb,
-            ),
-        ),
-        (
-            "south",
-            wire_connection_value_detailed(
-                neighbors.south,
-                neighbors.south_above,
-                neighbors.south_below,
-                can_climb,
-            ),
-        ),
-        (
-            "west",
-            wire_connection_value_detailed(
-                neighbors.west,
-                neighbors.west_above,
-                neighbors.west_below,
-                can_climb,
-            ),
-        ),
+        ("east", east),
+        ("north", north),
+        ("south", south),
+        ("west", west),
     ]
 }
 
@@ -558,7 +657,9 @@ pub fn wire_state_id(
     if !is_redstone_wire(parse_state_name(name).0) {
         return None;
     }
-    let [(_, east), (_, north), (_, south), (_, west)] = wire_connection_props(neighbors);
+    let input_is_dot = wire_is_dot(&parse_state_name(name).1);
+    let [(_, east), (_, north), (_, south), (_, west)] =
+        wire_connection_props_with_dot(neighbors, input_is_dot);
     let power = power.min(15).to_string();
     state_id_with_props_or_insert(
         registry,
@@ -578,6 +679,38 @@ pub fn wire_state_from_getter<F>(
     registry: &Registry,
     name: &str,
     power: u8,
+    x: i32,
+    y: i32,
+    z: i32,
+    get: F,
+) -> Option<u32>
+where
+    F: Fn(i32, i32, i32) -> Option<String>,
+{
+    let input_is_dot = wire_is_dot(&parse_state_name(name).1);
+    wire_state_from_getter_with_dot(registry, name, power, input_is_dot, x, y, z, get)
+}
+
+/// 放置路径：`getStateForPlacement` 以 `crossState`（四向均 side，非 dot）作为输入。
+pub fn wire_state_for_placement<F>(
+    registry: &Registry,
+    name: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    get: F,
+) -> Option<u32>
+where
+    F: Fn(i32, i32, i32) -> Option<String>,
+{
+    wire_state_from_getter_with_dot(registry, name, 0, false, x, y, z, get)
+}
+
+fn wire_state_from_getter_with_dot<F>(
+    registry: &Registry,
+    name: &str,
+    power: u8,
+    input_is_dot: bool,
     x: i32,
     y: i32,
     z: i32,
@@ -614,7 +747,94 @@ where
         west_above: west_above.as_deref(),
         west_below: west_below.as_deref(),
     };
-    wire_state_id(registry, name, power, &neighbors)
+    if !is_redstone_wire(parse_state_name(name).0) {
+        return None;
+    }
+    let [(_, east), (_, north), (_, south), (_, west)] =
+        wire_connection_props_with_dot(&neighbors, input_is_dot);
+    let power = power.min(15).to_string();
+    state_id_with_props_or_insert(
+        registry,
+        name,
+        &[
+            ("power", &power),
+            ("east", east),
+            ("north", north),
+            ("south", south),
+            ("west", west),
+        ],
+    )
+}
+
+/// 二极管判定（中继器/比较器）。
+fn redstone_is_diode(base: &str) -> bool {
+    base == "minecraft:repeater" || base == "minecraft:comparator"
+}
+
+/// 26.4.1 `RedstoneWireBlock.getSignal`：给定源坐标相对目标坐标的偏移事件方向
+/// （0=DOWN,1=UP,2=NORTH,3=SOUTH,4=WEST,5=EAST），返回该方块向目标方向发射的信号强度。
+/// 非红石粉按 [`strong_signal`] 处理（与所有方向一致）。
+pub fn signal_toward(name: &str, offset_dir: u8) -> u8 {
+    let (base, props) = parse_state_name(name);
+    if base == "minecraft:redstone_wall_torch" {
+        let facing = props.get("facing").copied().unwrap_or("north");
+        let dir_name = match offset_dir {
+            0 => "down",
+            1 => "up",
+            2 => "north",
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => "",
+        };
+        if facing == dir_name {
+            return 0;
+        }
+        return if props.get("lit") == Some(&"true") { 15 } else { 0 };
+    }
+    // 26.4.1 `DiodeBlock.getSignal`：二极管仅在 `direction == FACING` 时输出
+    // ownSignal（facing=输入侧，输出在 `FACING.getOpposite()`；接收方读取时
+    // 传入的 direction 为「接收方→源」，故接收方位于 `pos.relative(FACING)`）。
+    if redstone_is_diode(base) {
+        let facing = props.get("facing").copied().unwrap_or("north");
+        let dir_name = match offset_dir {
+            2 => "north",
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => "",
+        };
+        if facing == dir_name && props.get("powered") == Some(&"true") {
+            return 15;
+        }
+        return 0;
+    }
+    if is_redstone_wire(base) {
+        let power = props
+            .get("power")
+            .and_then(|value| value.parse::<u8>().ok())
+            .unwrap_or(0)
+            .min(15);
+        return match offset_dir {
+            0 => 0,
+            1 => power,
+            dir => {
+                let toward = match dir {
+                    2 => "south",
+                    3 => "north",
+                    4 => "east",
+                    5 => "west",
+                    _ => return 0,
+                };
+                if matches!(props.get(toward).copied(), Some("side" | "up")) {
+                    power
+                } else {
+                    0
+                }
+            }
+        };
+    }
+    strong_signal(name)
 }
 
 pub fn is_wire_or_source(base: &str, props: &HashMap<&str, &str>) -> bool {
@@ -879,16 +1099,10 @@ mod tests {
             assert_eq!(strong_signal(&name), expected_power);
             assert_eq!(props.get("north"), Some(&"none"));
             assert_eq!(props.get("south"), Some(&"none"));
-            if i == 0 {
-                assert_eq!(props.get("west"), Some(&"side"), "redstone_block connects side");
-                assert_eq!(props.get("east"), Some(&"side"));
-            } else if i == 15 {
-                assert_eq!(props.get("west"), Some(&"side"));
-                assert_eq!(props.get("east"), Some(&"none"), "line end has no east connection");
-            } else {
-                assert_eq!(props.get("west"), Some(&"side"));
-                assert_eq!(props.get("east"), Some(&"side"));
-            }
+            // getConnectionState 角规则：N/S 轴无连接时 E/W 补 side stub（26.4.1
+            // 直线端点同样向两端延伸），故整条直线的 east/west 均为 side。
+            assert_eq!(props.get("west"), Some(&"side"), "x={x}");
+            assert_eq!(props.get("east"), Some(&"side"), "x={x}");
         }
     }
 
@@ -1062,5 +1276,31 @@ mod tests {
         assert_eq!(queue.len(), MAX_REDSTONE_QUEUE_LEN);
         queue.clear();
         assert!(queue.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fixture_debug_tests {
+    use super::*;
+    use crate::registry::Registry;
+
+    #[test]
+    fn staircase_climb_matches_vanilla_fixture() {
+        let r = Registry::get();
+        let cross = "minecraft:redstone_wire[east=side,north=side,power=13,south=side,west=side]";
+        let glass = "minecraft:glass";
+        let upper = "minecraft:redstone_wire[east=none,north=up,power=12,south=side,west=none]";
+        let get = |x: i32, y: i32, z: i32| -> Option<String> {
+            match (x, y, z) {
+                (0, 0, 1) => Some(glass.to_string()), // glass south of wire
+                (0, 1, 1) => Some(upper.to_string()), // wire above south glass
+                _ => None,
+            }
+        };
+        let next = wire_state_from_getter(r, cross, 13, 0, 0, 0, get).unwrap();
+        assert_eq!(
+            r.block_state_name(next),
+            Some("minecraft:redstone_wire[east=none,north=side,power=13,south=up,west=none]")
+        );
     }
 }

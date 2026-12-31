@@ -8,7 +8,8 @@ use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_play_world::codec::{
     PACKET_BLOCK_CHANGED_ACK, PACKET_BLOCK_UPDATE, PACKET_LEVEL_CHUNK_WITH_LIGHT,
     PACKET_PLAYER_POSITION, PACKET_SET_HELD_SLOT, SERVERBOUND_MOVE_PLAYER_POS,
-    SERVERBOUND_PLAYER_ACTION, SERVERBOUND_USE_ITEM_ON, pack_block_pos, write_varint,
+    SERVERBOUND_PLAYER_ACTION, SERVERBOUND_SET_CREATIVE_MODE_SLOT, SERVERBOUND_USE_ITEM_ON,
+    pack_block_pos, write_varint,
 };
 use qexed_play_world::{PlayWorld, PlayWorldHooks, Registry};
 use qexed_play::PlayHooks;
@@ -108,6 +109,22 @@ fn vanilla_chunks_support_break_and_place_blocks() {
         "spawn frames must set held slot"
     );
 
+    // 测试前置：生产默认背包为空；显式通过创造槽位包给快捷栏槽 0 放入 64 石头。
+    let mut creative_body = Vec::new();
+    creative_body.extend_from_slice(&36_i16.to_be_bytes()); // menu slot 36 = 快捷栏 0
+    write_varint(&mut creative_body, 64);
+    write_varint(&mut creative_body, registry.item_id("minecraft:stone").unwrap() as i32);
+    write_varint(&mut creative_body, 0); // added components
+    write_varint(&mut creative_body, 0); // removed components
+    let mut creative_frame = Vec::new();
+    write_varint(&mut creative_frame, SERVERBOUND_SET_CREATIVE_MODE_SLOT);
+    creative_frame.extend_from_slice(&creative_body);
+    world.handle_inbound(&BytesMut::from(&creative_frame[..]));
+    assert_eq!(
+        world.session_snapshot(&uuid::Uuid::nil()).unwrap().inventory.slots[0],
+        qexed_play_world::ItemStack::new(registry.item_id("minecraft:stone").unwrap(), 64)
+    );
+
     // 选一个真实存在的地面方块（出生点附近，y 从高到低找第一个非空气方块）。
     let spawn_y = world.spawn_y(8, 8);
     let target_y = spawn_y - 1;
@@ -135,6 +152,10 @@ fn vanilla_chunks_support_break_and_place_blocks() {
     assert_eq!(world.get_block(8, target_y, 8), Some(air));
 
     // 放置：对刚破坏的位置的下方方块顶面（Direction.UP=1）使用物品。
+    // 26.4.1 `replaceClicked` 会把水等可替换方块原位替换；默认海洋地形下
+    // (8, target_y - 1, 8) 可能是水，显式铺实点击支撑格，保证测试验证的是
+    // 「破坏后按 UP 面在相邻格放置」链路而非流体替换分支。
+    world.set_block(8, target_y - 1, 8, stone);
     let place = use_item_on_frame(8, target_y - 1, 8, 1, 9);
     let replies = world.handle_inbound(&place);
     let update = replies
@@ -147,7 +168,7 @@ fn vanilla_chunks_support_break_and_place_blocks() {
     );
     let mut cursor = 8;
     let state = qexed_play_world::codec::read_varint(&update.1, &mut cursor).unwrap();
-    assert_eq!(state as u32, stone, "default held item is stone");
+    assert_eq!(state as u32, stone, "explicit held item is stone");
     assert!(
         replies
             .iter()

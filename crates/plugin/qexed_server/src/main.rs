@@ -61,8 +61,20 @@ use qexed_world_plugin::VanillaWorldPlugin;
 use server_config::{load_paper_global, load_server_properties, resolve};
 use tokio::sync::watch;
 
+#[cfg(feature = "console-subscriber")]
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    console_subscriber::init();
+    run().await
+}
+
+#[cfg(not(feature = "console-subscriber"))]
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    run().await
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     // 全局日志服务：配置来自 <QEXED_CONFIG_ROOT>/log.toml（默认当前目录），
     // 同时输出到控制台与轮转文件；项目内禁用 println!/print!。

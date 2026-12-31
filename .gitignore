@@ -1,30 +1,213 @@
-/target
-/log
-/config
-/run
-/cache
-log.toml
-/assets/
-/undefined
-/tools
+# ============================================================
+# Qexed 服务端运行态（不入库）
+# ============================================================
+/log/
+/logs/
 *.log
 *.log.gz
-/.tmp
-/mc-worldgen
-/.devcontainer/codelldb-linux-x64.vsix
-# 真实客户端测试在 cwd 解压的 LWJGL 原生库
-.lwjgl/
-# 独立 workspace 的进程插件构建产物
-/plugins/*/target
+*.log.gz.gz
 
+# 默认世界与存档（显式 QEXED_PLAY_SAVE_DIR / QEXED_SAVE_DIR 才落盘）
+/world/
+/worlds/
+/playerdata/
+/region/
+**/*.mca
+
+# 服务端运行配置与缓存（含 RCON 密码、Velocity secret 等）
+/ops.json
+/serverconfig.json
+log.toml
+**/log.toml
+/config/
+/config/*.toml
+qexed-bukkit-bridge-tests/plugins/T3SmokePlugin/config.yml
+/cache/
+/run/
+/.tmp/
+/target/
+/dist/
+/assets/
+/undefined
+/tools/
+/mc-worldgen/
+
+# 真实客户端测试解压的 LWJGL 原生库
+.lwjgl/
+
+# 插件构建产物（独立 workspace）
+/plugins/*/target
+/plugins/*/lib/
+/plugins/*/*.so
+/plugins/*/*.dll
+/plugins/*/*.dylib
 
 # 本地任务/状态/设计文档不随仓库上 GitHub
 /.opencode/
-/ops.json/
-/logs/
-/world
-fuzz/target
+.idea/
+
+# ============================================================
+# Rust / Cargo
+# ============================================================
+debug/
+target/
+**/target/
+**/debug/
+*.pdb
+**/*.rs.bk
+rustc-ice-*.txt
+
+# cargo mutants 变异测试数据
+**/mutants.out*/
+
+# ============================================================
+# Fuzzing（cargo-fuzz / libfuzzer）
+# ============================================================
+fuzz/target/
 fuzz/Cargo.lock
+fuzz/corpus/
+fuzz/artifacts/
 fuzz/crashes/*.hex
 fuzz/crashes/crash-*
 fuzz/crashes/stats.txt
+
+# ============================================================
+# Java / Gradle（qexed_protocol_test/headless_client）
+# ============================================================
+.gradle/
+build/
+**/build/
+.gradle-cache/
+**/.gradle/
+headless_client/**/build/
+headless_client/**/.gradle/
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+.gradle/
+.idea/
+out/
+
+# VanillaGradle / 映射版客户端下载缓存
+.mc-cache/
+.vanilla-gradle/
+**/minecraft/
+**/mappings/
+
+# ============================================================
+# Python（辅助脚本 / 测试工具，非核心工作流）
+# ============================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# 虚拟环境
+.env
+.envrc
+.venv/
+venv/
+ENV/
+env/
+env.bak/
+venv.bak/
+.pdm-python
+.pdm-build/
+__pypackages__/
+
+# 测试/覆盖率（若后续引入）
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.hypothesis/
+
+# PyInstaller
+*.manifest
+*.spec
+
+# ============================================================
+# IDE / 编辑器
+# ============================================================
+# JetBrains
+.idea/
+*.iws
+*.iml
+*.ipr
+out/
+
+# VSCode（保留共享配置，忽略其余）
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+!.vscode/*.code-snippets
+!*.code-workspace
+*.vsix
+tempCodeRunnerFile.py
+
+# Zed
+.zed/
+
+# ============================================================
+# 系统文件
+# ============================================================
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# ============================================================
+# 构建缓存 / 工具链
+# ============================================================
+.sccache/
+cross/
+.cargo/registry/
+.cargo/git/
+.cargo/.global-cache
+.cargo/.package-cache
+
+# 本地密钥/证书（Velocity secret、RCON 密码文件等）
+*.pem
+*.key
+*.p12
+*.jks
+secret.txt
+velocity-secret.txt
+
+# 文档构建
+site/
+docs/_build/
+
+# 压缩/临时
+*.swp
+*.swo
+*~

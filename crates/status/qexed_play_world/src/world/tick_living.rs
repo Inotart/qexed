@@ -5,9 +5,11 @@ use std::sync::Mutex;
 
 use super::*;
 use super::combat::{
-    DAMAGE_TYPE_ARROW, DAMAGE_TYPE_EXPLOSION, DAMAGE_TYPE_MOB_ATTACK, DAMAGE_TYPE_MOB_PROJECTILE,
-    DAMAGE_TYPE_PLAYER_EXPLOSION, ENTITY_EVENT_START_ATTACKING, ENTITY_EVENT_STOP_ATTACKING,
-    PACKET_DAMAGE_EVENT, damage_event_payload,
+    DAMAGE_TYPE_ARROW, DAMAGE_TYPE_EXPLOSION, DAMAGE_TYPE_IN_WALL, DAMAGE_TYPE_MOB_ATTACK,
+    DAMAGE_TYPE_MOB_PROJECTILE, DAMAGE_TYPE_ON_FIRE, DAMAGE_TYPE_PLAYER_EXPLOSION,
+    ENTITY_EVENT_POOF, ENTITY_EVENT_START_ATTACKING, ENTITY_EVENT_STOP_ATTACKING,
+    NATURAL_MOB_DEATH_TICKS, PACKET_DAMAGE_EVENT, damage_event_payload, natural_mob_death_frames,
+    natural_mob_hurt_sound_frames,
 };
 
 /// 生物挥臂动画状态：`(world_addr, entity_id) -> START_ATTACKING tick`。
@@ -21,8 +23,11 @@ pub const MOB_ATTACK_ANIM_TICKS: u64 = 5;
 struct PrimedTntEntity {
     dimension: String,
     x: i32,
-    y: i32,
+    /// 实体中心 Y（格）：原版 `PrimedTnt` 重力 0.04、空气阻力 0.98、落地反弹系数 -0.5。
+    center_y: f64,
     z: i32,
+    /// 垂直速度（格/tick）；终端速度 -1.96 格/tick。
+    vy: f64,
     fuse: u64,
 }
 
@@ -30,8 +35,41 @@ static PRIMED_TNT_ENTITIES: Mutex<BTreeMap<(usize, i32), PrimedTntEntity>> =
     Mutex::new(BTreeMap::new());
 static PRIMED_TNT_NEXT_ID: AtomicI32 = AtomicI32::new(0x7800_0000);
 
-/// 流体汇合生源/下界熔岩规则最近推进的世界 tick（每 tick 至多一次）。
-static LAST_FLUID_CONVERSION_TICK: AtomicU64 = AtomicU64::new(0);
+/// 玩家窒息计时：`(world_addr, uuid) -> (累计在墙内 tick, 上次处理 tick)`。
+static PLAYER_SUFFOCATION: Mutex<BTreeMap<(usize, Uuid), (u32, u64)>> = Mutex::new(BTreeMap::new());
+/// 自然生物窒息计时：`(world_addr, entity_id) -> (累计在墙内 tick, 上次处理 tick)`。
+static MOB_SUFFOCATION: Mutex<BTreeMap<(usize, i32), (u32, u64)>> = Mutex::new(BTreeMap::new());
+/// 原版 `LivingEntity.baseTick` 每个 tick 尝试 `in_wall` 1 点伤害；按任务验收以 20 tick 为周期结算。
+pub const SUFFOCATION_INTERVAL_TICKS: u32 = 20;
+
+/// 原版 `BlockState.isSuffocating`：`CAUSES_SUFFOCATION` 标签且碰撞形状为完整 1×1×1。
+/// 典型例外：玻璃/树叶/蜂蜜块/史莱姆/台阶/门/栅栏等不窒息；冰/信标/屏障窒息。
+pub(crate) fn is_suffocating_state(state_name: &str) -> bool {
+    let base = state_name.split('[').next().unwrap_or(state_name);
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    if matches!(
+        short,
+        "air" | "cave_air" | "void_air" | "water" | "lava" | "bubble_column"
+    ) {
+        return false;
+    }
+    if short == "glass"
+        || short.ends_with("_glass")
+        || short == "leaves"
+        || short.ends_with("_leaves")
+        || matches!(short, "honey_block" | "slime_block")
+        || short.ends_with("_carpet")
+    {
+        return false;
+    }
+    if matches!(
+        short,
+        "ice" | "packed_ice" | "blue_ice" | "beacon" | "barrier"
+    ) {
+        return true;
+    }
+    crate::tools::is_full_cube_block(base)
+}
 
 /// 按实体自身 `(维度, 16 格区块)` 分桶累积实体物理广播帧。
 /// 桶级复用 `broadcast_near_position`（保持 64 格/同维度兴趣裁剪），
@@ -279,15 +317,27 @@ impl PlayWorld {
         if buckets.is_empty() {
             return Vec::new();
         }
-        let (random_tick_speed, raining, seed) = {
+        let (random_tick_speed, do_fire_tick, raining, difficulty_id, seed) = {
             let rules = self.rules.lock().unwrap_or_else(|e| e.into_inner());
             let weather = self.weather.lock().unwrap_or_else(|e| e.into_inner());
+            let difficulty_id = match rules.difficulty_name() {
+                "peaceful" => 0,
+                "easy" => 1,
+                "hard" => 3,
+                _ => 2,
+            };
             (
                 rules.random_tick_speed,
+                rules.do_fire_tick,
                 weather.kind != weather::Weather::Clear,
+                difficulty_id,
                 self.seed,
             )
         };
+        // `doFireTick=false`：火焰不推进 age、不烧毁、不蔓延、也不因天气自然熄灭。
+        if !do_fire_tick {
+            return Vec::new();
+        }
         let interval = fire::interval_for(random_tick_speed);
         if !tick.is_multiple_of(interval) {
             return Vec::new();
@@ -295,6 +345,42 @@ impl PlayWorld {
         let positions: Vec<(String, i32, i32, i32)> = {
             let fires = self.fires.lock().unwrap_or_else(|e| e.into_inner());
             fires.iter().cloned().collect()
+        };
+        let name_at = |dim: &str, x: i32, y: i32, z: i32| -> Option<String> {
+            self.get_block_in(dim, x, y, z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .map(str::to_string)
+        };
+        let sky_exposed = |dim: &str, x: i32, y: i32, z: i32| -> bool {
+            let top = crate::codec::MIN_Y + crate::codec::CHUNK_HEIGHT;
+            for yy in (y + 1)..top {
+                if name_at(dim, x, yy, z).is_some_and(|n| !fire::is_air(&n)) {
+                    return false;
+                }
+            }
+            true
+        };
+        let is_near_rain = |dim: &str, x: i32, y: i32, z: i32| -> bool {
+            sky_exposed(dim, x, y, z)
+                || sky_exposed(dim, x - 1, y, z)
+                || sky_exposed(dim, x + 1, y, z)
+                || sky_exposed(dim, x, y, z - 1)
+                || sky_exposed(dim, x, y, z + 1)
+        };
+        let fire_state_at = |dim: &str, x: i32, y: i32, z: i32, age: u8| -> Option<u32> {
+            let burn = |dx: i32, dy: i32, dz: i32| {
+                name_at(dim, x + dx, y + dy, z + dz)
+                    .is_some_and(|n| fire::is_flammable(&n))
+            };
+            fire::fire_state_id(
+                self.registry,
+                age,
+                burn(1, 0, 0),
+                burn(0, 0, -1),
+                burn(0, 0, 1),
+                burn(0, 1, 0),
+                burn(-1, 0, 0),
+            )
         };
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
@@ -319,15 +405,15 @@ impl PlayWorld {
                     .remove(&(dim.clone(), x, y, z));
                 continue;
             };
-            let support = self
-                .get_block_in(&dim, x, y - 1, z)
-                .and_then(|id| self.registry.block_state_name(id))
-                .is_some_and(fire::is_flammable);
-            let covered = self
-                .get_block_in(&dim, x, y + 1, z)
-                .and_then(|id| self.registry.block_state_name(id))
-                .is_some_and(|above| !fire::is_air(above));
-            if !support || age >= fire::FIRE_AGE_MAX || (raining && !covered) {
+            let below_name = name_at(&dim, x, y - 1, z).unwrap_or_default();
+            let below_burn = fire::is_flammable(&below_name);
+            let below_sturdy = fire::is_sturdy_support(&below_name);
+            let infiniburn = fire::is_infiniburn(&dim, &below_name);
+            let valid_location = fire::NEIGHBOR_OFFSETS.iter().any(|&(dx, dy, dz)| {
+                name_at(&dim, x + dx, y + dy, z + dz)
+                    .is_some_and(|n| fire::is_flammable(&n))
+            });
+            let remove_fire = |frames: &mut ReplyFrames, broadcast: &mut ReplyFrames| {
                 if self
                     .set_block_in(&dim, x, y, z, u32::from(AIR_STATE_ID))
                     .is_some()
@@ -339,28 +425,24 @@ impl PlayWorld {
                     frames.push(frame.clone());
                     broadcast.push(frame);
                 }
+            };
+            // `FireBlock.canSurvive`：下方完整支撑面，或 6 邻域存在可燃方块。
+            if !(below_sturdy || valid_location) {
+                remove_fire(&mut frames, &mut broadcast);
+                continue;
+            }
+            // 露天降雨熄灭（Wiki：Fire#Extinguish；原版每 tick 0.2+age*0.03 概率，本实现确定性近似）。
+            if !infiniburn && raining && is_near_rain(&dim, x, y, z) {
+                remove_fire(&mut frames, &mut broadcast);
                 continue;
             }
             let roll = fire::roll(tick, seed, x, y, z);
-            let next_age = if roll < 334 { age + 1 } else { age };
-            let neighbors: Vec<bool> = fire::SPREAD_OFFSETS
-                .iter()
-                .map(|(dx, dy, dz, _)| {
-                    self.get_block_in(&dim, x + dx, y + dy, z + dz)
-                        .and_then(|id| self.registry.block_state_name(id))
-                        .is_some_and(fire::is_flammable)
-                })
-                .collect();
-            let next_state = fire::fire_state_id(
-                self.registry,
-                next_age,
-                neighbors[0],
-                neighbors[2],
-                neighbors[3],
-                neighbors[4],
-                neighbors[1],
-            );
-            if let Some(next_state) = next_state
+            // age 每 tick 以 2/3 概率 +0? 原版 `min(15, age + random.nextInt(3)/2)`：0 或 +1。
+            let age_inc =
+                ((fire::roll(tick, seed ^ 0x101, x, y + 1, z) % 3) as u8) / 2;
+            let next_age = age.saturating_add(age_inc).min(fire::FIRE_AGE_MAX);
+            if next_age != age
+                && let Some(next_state) = fire_state_at(&dim, x, y, z, next_age)
                 && next_state != state
                 && self.set_block_in(&dim, x, y, z, next_state).is_some()
             {
@@ -368,36 +450,103 @@ impl PlayWorld {
                 frames.push(frame.clone());
                 broadcast.push(frame);
             }
-            if roll >= 250 {
+            // 原版 `tick`：不在可燃位置时，下方 sturdy 且 age<=3 保留，否则移除；随后不再蔓延/烧毁。
+            if !infiniburn && !valid_location {
+                if !(below_sturdy && age <= 3) {
+                    remove_fire(&mut frames, &mut broadcast);
+                }
                 continue;
             }
-            for (dx, dy, dz, _) in fire::SPREAD_OFFSETS {
+            // age=15 且无可燃支撑：1/4 概率燃尽熄灭。
+            if !infiniburn && age == fire::FIRE_AGE_MAX && roll.is_multiple_of(4) && !below_burn {
+                remove_fire(&mut frames, &mut broadcast);
+                continue;
+            }
+            // 原版 `checkBurnOut`：6 邻域可燃方块按 burnOdds/300(水平) 或 /250(上下) 烧毁/点燃。
+            for (dx, dy, dz) in fire::BURN_OFFSETS {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                let flammable = self
-                    .get_block_in(&dim, nx, ny, nz)
-                    .and_then(|id| self.registry.block_state_name(id))
-                    .is_some_and(fire::is_flammable);
-                if !flammable || !self.player_can_place(&dim, nx, ny + 1, nz) {
+                let Some(nb_name) = name_at(&dim, nx, ny, nz) else {
+                    continue;
+                };
+                let odds = fire::burn_odds(&nb_name);
+                if odds <= 0 {
                     continue;
                 }
-                let (sx, sy, sz) = (nx, ny + 1, nz);
-                let air = self
-                    .get_block_in(&dim, sx, sy, sz)
-                    .and_then(|id| self.registry.block_state_name(id))
-                    .is_some_and(fire::is_air);
-                if air
-                    && fire::roll(tick, seed, sx, sy, sz) < 334
-                    && let Some(fire_state) =
-                        fire::fire_state_id(self.registry, 0, false, false, false, false, false)
-                    && self.set_block_in(&dim, sx, sy, sz, fire_state).is_some()
-                {
+                let denom = if dy != 0 { 250 } else { 300 };
+                if fire::roll(tick, seed ^ 0x201, nx, ny, nz) % denom >= odds as u64 {
+                    continue;
+                }
+                let rain_here = raining && is_near_rain(&dim, nx, ny, nz);
+                let burn_roll = fire::roll(tick, seed ^ 0x202, nx, ny, nz)
+                    % (age as u64 + 10).max(1);
+                let replacement = if burn_roll < 5 && !rain_here {
+                    let inc = ((fire::roll(tick, seed ^ 0x203, nx, ny, nz) % 5) as u8) / 4;
+                    let new_age = age.saturating_add(inc).min(fire::FIRE_AGE_MAX);
+                    fire_state_at(&dim, nx, ny, nz, new_age)
+                } else {
+                    Some(u32::from(AIR_STATE_ID))
+                };
+                let Some(replacement) = replacement else {
+                    continue;
+                };
+                if self.set_block_in(&dim, nx, ny, nz, replacement).is_some() {
                     let frame = (
                         PACKET_BLOCK_UPDATE,
-                        block_update_payload((sx, sy, sz), fire_state),
+                        block_update_payload((nx, ny, nz), replacement),
                     );
                     frames.push(frame.clone());
                     broadcast.push(frame);
-                    break;
+                }
+            }
+            // 原版 `tick` 空气引燃：3×3 水平、y=-1..=4 扫描；目标必须是空气且邻接可燃方块。
+            for dy in -1..=4_i32 {
+                let denom = if dy > 1 { 100 + (dy - 1) * 100 } else { 100 };
+                for dx in -1..=1_i32 {
+                    for dz in -1..=1_i32 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                        let Some(target_name) = name_at(&dim, nx, ny, nz) else {
+                            continue;
+                        };
+                        if !fire::is_air(&target_name) {
+                            continue;
+                        }
+                        let mut odds = 0;
+                        for (ox, oy, oz) in fire::NEIGHBOR_OFFSETS {
+                            if let Some(nb) = name_at(&dim, nx + ox, ny + oy, nz + oz) {
+                                odds = odds.max(fire::ignite_odds(&nb));
+                            }
+                        }
+                        if odds <= 0 {
+                            continue;
+                        }
+                        let spread = (odds + 40 + difficulty_id * 7 + age as i32)
+                            / (age as i32 + 30);
+                        if spread <= 0 {
+                            continue;
+                        }
+                        if fire::roll(tick, seed ^ 0x301, nx, ny, nz) % denom as u64
+                            <= spread as u64
+                            && !(raining && is_near_rain(&dim, nx, ny, nz))
+                        {
+                            let inc =
+                                ((fire::roll(tick, seed ^ 0x302, nx, ny, nz) % 5) as u8) / 4;
+                            let new_age = age.saturating_add(inc).min(fire::FIRE_AGE_MAX);
+                            if let Some(fire_state) =
+                                fire_state_at(&dim, nx, ny, nz, new_age)
+                                && self.set_block_in(&dim, nx, ny, nz, fire_state).is_some()
+                            {
+                                let frame = (
+                                    PACKET_BLOCK_UPDATE,
+                                    block_update_payload((nx, ny, nz), fire_state),
+                                );
+                                frames.push(frame.clone());
+                                broadcast.push(frame);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -445,10 +594,8 @@ impl PlayWorld {
             }
             let pick = spawning::roll(tick, self.seed, bucket, 23) % bucket_chunks.len() as u64;
             let (cx, cz) = &bucket_chunks[pick as usize];
-            let x = (*cx * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 31) % 12) as i32) as f64 + 0.5;
-            let z = (*cz * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 47) % 12) as i32) as f64 + 0.5;
-            let bx = x.floor() as i32;
-            let bz = z.floor() as i32;
+            let bx = *cx * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 31) % 12) as i32;
+            let bz = *cz * 16 + 2 + (spawning::roll(tick, self.seed, bucket, 47) % 12) as i32;
             let start_y = self.spawn_y_in(OVERWORLD, bx, bz);
             let mut placed = None;
             for y in (start_y..(start_y + 12).min(crate::codec::MIN_Y + crate::codec::CHUNK_HEIGHT - 3))
@@ -475,6 +622,7 @@ impl PlayWorld {
             if !self.player_can_place(OVERWORLD, bx, y, bz) {
                 continue;
             }
+            let (x, spawn_y, z) = spawning::centered_spawn_position(bx, y, bz);
             let Some((entity_type, hostile, max_health)) =
                 spawning::pick_mob_kind(tick, self.seed, bucket, hostile)
             else {
@@ -489,7 +637,7 @@ impl PlayWorld {
                 entity_type,
                 hostile,
                 x,
-                y: y as f64,
+                y: spawn_y,
                 z,
                 yaw,
                 pitch: 0.0,
@@ -500,107 +648,6 @@ impl PlayWorld {
             let spawn_frames = mob.spawn_frames();
             self.natural_mobs.insert(mob);
             self.broadcast_global_frames(actor, &spawn_frames, &mut frames);
-        }
-        frames
-    }
-
-    /// 流体汇合生源与下界熔岩水平扩散（Wiki `Fluid#Self-generation` / `Fluid#Spread`）：
-    /// 每 tick 有界扫描至多 512 个排队流体位置，避免 O(N²) 或随玩家数增长。
-    pub(super) fn tick_fluid_source_conversion_for(
-        &self,
-        actor: &Uuid,
-        tick: u64,
-    ) -> ReplyFrames {
-        if !tick.is_multiple_of(fluid::FluidKind::Water.tick_interval())
-            || LAST_FLUID_CONVERSION_TICK.swap(tick, Ordering::Relaxed) == tick
-        {
-            return Vec::new();
-        }
-        let batch: Vec<(String, i32, i32, i32)> = {
-            let queue = self.fluid_queue.lock().unwrap_or_else(|e| e.into_inner());
-            queue.iter().take(512).cloned().collect()
-        };
-        if batch.is_empty() {
-            return Vec::new();
-        }
-        let mut frames = ReplyFrames::new();
-        let mut out: std::collections::HashMap<String, ReplyFrames> = std::collections::HashMap::new();
-        let name_at = |world: &Self, dim: &str, x: i32, y: i32, z: i32| -> String {
-            world
-                .get_block_in(dim, x, y, z)
-                .and_then(|id| world.registry.block_state_name(id))
-                .unwrap_or("minecraft:air")
-                .to_string()
-        };
-        for (dim, x, y, z) in batch {
-            let current = name_at(self, &dim, x, y, z);
-            let Some((kind, level)) = fluid::fluid_at(&current) else {
-                continue;
-            };
-            // 两股及以上同高度/上方水流汇入且下方不可替换 → 生成 water[level=0]。
-            if kind == fluid::FluidKind::Water
-                && fluid::is_replaceable(&current, kind)
-                && !fluid::is_replaceable(&name_at(self, &dim, x, y - 1, z), kind)
-            {
-                let offsets = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-                let same: Vec<String> = offsets
-                    .iter()
-                    .map(|(dx, dz)| name_at(self, &dim, x + dx, y, z + dz))
-                    .collect();
-                let above: Vec<String> = offsets
-                    .iter()
-                    .map(|(dx, dz)| name_at(self, &dim, x + dx, y + 1, z + dz))
-                    .collect();
-                if fluid::should_form_source_from_neighbors(
-                    kind,
-                    &same.iter().map(String::as_str).collect::<Vec<_>>(),
-                    &above.iter().map(String::as_str).collect::<Vec<_>>(),
-                ) && let Some(source) = fluid::fluid_state_id(self.registry, kind, 0)
-                    && source != self.get_block_in(&dim, x, y, z).unwrap_or(0)
-                    && self.set_block_in(&dim, x, y, z, source).is_some()
-                {
-                    let frame = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), source));
-                    out.entry(dim.clone()).or_default().push(frame);
-                    self.enqueue_fluid(&dim, x, y, z);
-                }
-            }
-            // 下界熔岩：30 tick 节奏、水平 7 格（level=1..7）。
-            if kind == fluid::FluidKind::Lava
-                && fluid::FluidKind::is_nether(&dim)
-                && level == 0
-                && tick.is_multiple_of(fluid::FluidKind::Lava.tick_interval_for_dimension(&dim))
-            {
-                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                    for next_level in 1..=fluid::FluidKind::Lava
-                        .max_horizontal_level_for_dimension(&dim)
-                    {
-                        let (tx, ty, tz) = (
-                            x + dx * next_level as i32,
-                            y,
-                            z + dz * next_level as i32,
-                        );
-                        let target = name_at(self, &dim, tx, ty, tz);
-                        if !fluid::is_replaceable(&target, fluid::FluidKind::Lava) {
-                            break;
-                        }
-                        let Some(state) =
-                            fluid::fluid_state_id(self.registry, fluid::FluidKind::Lava, next_level)
-                        else {
-                            break;
-                        };
-                        if self.set_block_in(&dim, tx, ty, tz, state).is_some() {
-                            out.entry(dim.clone()).or_default().push((
-                                PACKET_BLOCK_UPDATE,
-                                block_update_payload((tx, ty, tz), state),
-                            ));
-                            self.enqueue_fluid(&dim, tx, ty, tz);
-                        }
-                    }
-                }
-            }
-        }
-        for (dimension, dim_frames) in out {
-            self.deliver_frames_in_dimension(actor, &dimension, &dim_frames, &mut frames);
         }
         frames
     }
@@ -766,7 +813,7 @@ impl PlayWorld {
     /// 推进物理掉落物实体：重力下落、原版拾取冷却（自然 10 / 抛出 40 tick）、
     /// 6000 tick 后广播 `remove_entities` 消失、每 40 tick 有界合并同类可堆叠物品。
     pub fn tick_dropped_items_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
-        let mut frames = self.tick_fluid_source_conversion_for(actor, tick);
+        let mut frames = ReplyFrames::new();
         if self.last_drop_tick.swap(tick, Ordering::Relaxed) == tick {
             return frames;
         }
@@ -810,7 +857,9 @@ impl PlayWorld {
                 );
                 continue;
             }
-            // 水平抛射：按初速度推进，受空气阻力衰减，撞到固体则停止。
+            // 原版 `ItemEntity`（26.4.1）：`applyGravity()`（0.04）+ `move(SELF, delta)` +
+            // 三轴乘 0.98 空气阻力；水中/岩浆走 `setUnderwaterMovement`/`setUnderLavaMovement`
+            // 跳过重力并改用 0.99/0.95 阻力。落地时 `motion.y` 归零并对齐支撑方块顶面。
             let solid_at = |world: &Self, x: f64, y: i32, z: f64| -> bool {
                 world
                     .get_block_in(&drop.dimension, x.floor() as i32, y, z.floor() as i32)
@@ -822,29 +871,36 @@ impl PlayWorld {
                         ) && crate::fluid::fluid_at(name).is_none()
                     })
             };
+            let fluid_at_pos = |world: &Self, x: f64, y: f64, z: f64| -> Option<fluid::FluidKind> {
+                world
+                    .get_block_in(
+                        &drop.dimension,
+                        x.floor() as i32,
+                        y.floor() as i32,
+                        z.floor() as i32,
+                    )
+                    .and_then(|id| world.registry.block_state_name(id))
+                    .and_then(crate::fluid::fluid_at)
+                    .map(|(kind, _)| kind)
+            };
+            // 掉落物 y 坐标约定为「方块顶面 + 0.5」（与既有拾取/合并/同步口径一致）。
+            let landing_y = |world: &Self, x: f64, z: f64, from_y: f64, to_y: f64| -> Option<f64> {
+                if to_y >= from_y {
+                    return None;
+                }
+                let mut sy = from_y.floor() as i32 - 1;
+                let end = to_y.floor() as i32 - 1;
+                while sy >= end {
+                    if solid_at(world, x, sy, z) && to_y <= sy as f64 + 1.5 {
+                        return Some(sy as f64 + 1.5);
+                    }
+                    sy -= 1;
+                }
+                None
+            };
             let before = (drop.x, drop.y, drop.z, drop.on_ground);
-            if !drop.on_ground && (drop.motion.0.abs() > 0.001 || drop.motion.2.abs() > 0.001) {
-                let nx = drop.x + drop.motion.0;
-                let nz = drop.z + drop.motion.2;
-                if !solid_at(self, nx, drop.y.floor() as i32, nz) {
-                    drop.x = nx;
-                    drop.z = nz;
-                } else {
-                    drop.motion.0 = 0.0;
-                    drop.motion.2 = 0.0;
-                }
-                drop.motion.0 *= 0.90;
-                drop.motion.2 *= 0.90;
-                if drop.motion.0.abs() < 0.005 {
-                    drop.motion.0 = 0.0;
-                }
-                if drop.motion.2.abs() < 0.005 {
-                    drop.motion.2 = 0.0;
-                }
-            }
             let below_y = drop.y.floor() as i32 - 1;
-            let solid = solid_at(self, drop.x, below_y, drop.z);
-            if solid {
+            if solid_at(self, drop.x, below_y, drop.z) {
                 let rest_y = below_y as f64 + 1.5;
                 if (drop.y - rest_y).abs() > 0.001 {
                     drop.y = rest_y;
@@ -852,9 +908,64 @@ impl PlayWorld {
                 drop.on_ground = true;
                 drop.motion = (0.0, 0.0, 0.0);
             } else {
-                drop.motion.1 = (drop.motion.1 - drops::GRAVITY_PER_TICK).max(-0.6);
-                drop.y += drop.motion.1;
                 drop.on_ground = false;
+                match fluid_at_pos(self, drop.x, drop.y, drop.z) {
+                    Some(fluid::FluidKind::Water) => {
+                        let drag = drops::WATER_DRAG;
+                        drop.motion.0 *= drag;
+                        drop.motion.2 *= drag;
+                        drop.motion.1 *= drag;
+                        if drop.motion.1 < 0.06 {
+                            drop.motion.1 += 0.0005;
+                        }
+                    }
+                    Some(fluid::FluidKind::Lava) => {
+                        let drag = drops::LAVA_DRAG;
+                        drop.motion.0 *= drag;
+                        drop.motion.2 *= drag;
+                        drop.motion.1 *= drag;
+                        if drop.motion.1 < 0.06 {
+                            drop.motion.1 += 0.0005;
+                        }
+                    }
+                    None => {
+                        drop.motion.1 -= drops::GRAVITY_PER_TICK;
+                    }
+                }
+                // 水平逐轴推进，撞到固体对应轴清零以允许沿墙滑行。
+                let nx = drop.x + drop.motion.0;
+                if solid_at(self, nx, drop.y.floor() as i32, drop.z) {
+                    drop.motion.0 = 0.0;
+                } else {
+                    drop.x = nx;
+                }
+                let nz = drop.z + drop.motion.2;
+                if solid_at(self, drop.x, drop.y.floor() as i32, nz) {
+                    drop.motion.2 = 0.0;
+                } else {
+                    drop.z = nz;
+                }
+                // 垂直扫掠落地，避免终端速度下穿过薄地面。
+                let new_y = drop.y + drop.motion.1;
+                if let Some(rest_y) = landing_y(self, drop.x, drop.z, drop.y, new_y) {
+                    drop.y = rest_y;
+                    drop.on_ground = true;
+                    drop.motion = (0.0, 0.0, 0.0);
+                } else {
+                    drop.y = new_y;
+                }
+                // 原版移动后空气阻力三轴 0.98（落地分支已清零速度）。
+                if !drop.on_ground {
+                    drop.motion.0 *= drops::AIR_DRAG;
+                    drop.motion.1 *= drops::AIR_DRAG;
+                    drop.motion.2 *= drops::AIR_DRAG;
+                }
+                if drop.motion.0.abs() < 0.005 {
+                    drop.motion.0 = 0.0;
+                }
+                if drop.motion.2.abs() < 0.005 {
+                    drop.motion.2 = 0.0;
+                }
             }
             let changed = (drop.x - before.0).abs() > 0.001
                 || (drop.y - before.1).abs() > 0.001
@@ -945,7 +1056,7 @@ impl PlayWorld {
     /// 循环外一次的投射物命中判定快照 + 整数格空间预筛索引。
     fn projectile_hit_snapshot(&self) -> ProjectileHitSnapshot {
         let pvp = self.rules_snapshot().pvp;
-        let mobs = self.natural_mobs.snapshot_all();
+        let mobs = self.natural_mobs.alive_snapshot_all();
         let mut mob_cells = CellIndex::new();
         for (idx, mob) in mobs.iter().enumerate() {
             mob_cells.insert(&mob.dimension, mob.x, mob.z, idx);
@@ -1200,50 +1311,67 @@ impl PlayWorld {
                         );
                         mob.health -= damage;
                         if mob.health <= 0.0 {
-                            self.natural_mobs.remove(&mob.dimension, mob.entity_id);
-                            tick_shared
-                                .killed_mobs
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(mob.entity_id);
-                            near.push(
-                                &mob.dimension,
-                                mob.x,
-                                mob.z,
-                                (
-                                    PACKET_REMOVE_ENTITIES,
-                                    remove_entities_payload(&[mob.entity_id]),
-                                ),
-                                &mut frames,
-                            );
-                            if let Some((drop, xp)) = spawning::mob_drop(
-                                self.registry,
-                                mob.entity_type,
-                                tick,
-                                self.seed,
-                            ) {
-                                {
-                                    let mut players =
-                                        self.players.lock_shard(&p.owner);
-                                    if let Some(session) = players.get_mut(&p.owner) {
-                                        session.inventory.add_item(drop.item, drop.count);
-                                        let inv = Self::inventory_frames(&session.inventory);
+                            if self.natural_mobs.mark_dead(&mob.dimension, mob.entity_id) {
+                                tick_shared
+                                    .killed_mobs
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(mob.entity_id);
+                                let death_frames = natural_mob_death_frames(&mob, tick);
+                                for frame in death_frames {
+                                    near.push(
+                                        &mob.dimension,
+                                        mob.x,
+                                        mob.z,
+                                        frame,
+                                        &mut frames,
+                                    );
+                                }
+                                if let Some((drop, xp)) = spawning::mob_drop(
+                                    self.registry,
+                                    mob.entity_type,
+                                    tick,
+                                    self.seed,
+                                ) {
+                                    let inv = {
+                                        let mut players = self.players.lock_shard(&p.owner);
+                                        players.get_mut(&p.owner).map(|session| {
+                                            session.inventory.add_item(drop.item, drop.count);
+                                            Self::inventory_frames(&session.inventory)
+                                        })
+                                    };
+                                    if let Some(inv) = inv {
                                         self.deliver_to_player(actor, &p.owner, &inv, &mut frames);
                                     }
+                                    self.spawn_xp_orb_for(
+                                        &p.owner,
+                                        &mob.dimension,
+                                        mob.x,
+                                        mob.y,
+                                        mob.z,
+                                        xp,
+                                        &mut frames,
+                                    );
                                 }
-                                self.spawn_xp_orb_for(
-                                    &p.owner,
-                                    &mob.dimension,
-                                    mob.x,
-                                    mob.y,
-                                    mob.z,
-                                    xp,
-                                    &mut frames,
-                                );
                             }
                         } else {
                             hit_world.mobs[mob_idx].health = mob.health;
                             self.natural_mobs.insert(mob.clone());
+                            // 原版 Projectile 击退沿投射物飞行方向（击中者远离射来方向）。
+                            self.apply_mob_knockback(
+                                &mob,
+                                Some((mob.x - p.vx, p.y, mob.z - p.vz)),
+                                0.4,
+                            );
+                            for frame in natural_mob_hurt_sound_frames(&mob, tick) {
+                                near.push(
+                                    &mob.dimension,
+                                    mob.x,
+                                    mob.z,
+                                    frame,
+                                    &mut frames,
+                                );
+                            }
                             near.push(
                                 &mob.dimension,
                                 mob.x,
@@ -1393,8 +1521,9 @@ impl PlayWorld {
                 PrimedTntEntity {
                     dimension: dimension.to_string(),
                     x,
-                    y,
+                    center_y: y as f64 + 0.5,
                     z,
+                    vy: 0.0,
                     fuse: explosions::FUSE_TICKS,
                 },
             );
@@ -1450,6 +1579,71 @@ impl PlayWorld {
             let Some(entity) = guard.get_mut(&key) else {
                 continue;
             };
+            let dim = entity.dimension.clone();
+            let solid_at = |world: &Self, x: i32, y: i32, z: i32| -> bool {
+                world
+                    .get_block_in(&dim, x, y, z)
+                    .and_then(|id| world.registry.block_state_name(id))
+                    .is_some_and(|name| {
+                        !matches!(
+                            name.split('[').next().unwrap_or(name),
+                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                        ) && crate::fluid::fluid_at(name).is_none()
+                    })
+            };
+            // 原版 `PrimedTnt.tick`：`applyGravity()`（0.04）→ move → `delta *= getAirDrag()`（0.98）。
+            let old_center = entity.center_y;
+            let below = old_center.floor() as i32 - 1;
+            let mut on_ground = false;
+            if solid_at(self, entity.x, below, entity.z) {
+                let rest = below as f64 + 1.5;
+                if old_center > rest {
+                    entity.center_y = rest;
+                }
+                entity.vy = 0.0;
+                on_ground = true;
+            } else {
+                entity.vy = (entity.vy - 0.04) * 0.98;
+                let candidate = entity.center_y + entity.vy;
+                let mut landed = None;
+                if entity.vy < 0.0 {
+                    let mut sy = entity.center_y.floor() as i32 - 1;
+                    let end = candidate.floor() as i32 - 1;
+                    while sy >= end {
+                        if solid_at(self, entity.x, sy, entity.z)
+                            && candidate <= sy as f64 + 1.5
+                        {
+                            landed = Some(sy as f64 + 1.5);
+                            break;
+                        }
+                        sy -= 1;
+                    }
+                }
+                match landed {
+                    Some(rest) => {
+                        entity.center_y = rest;
+                        entity.vy = 0.0;
+                        on_ground = true;
+                    }
+                    None => entity.center_y = candidate,
+                }
+            }
+            if (entity.center_y - old_center).abs() > 0.001 {
+                let tp = (
+                    PACKET_TELEPORT_ENTITY,
+                    teleport_entity_payload(
+                        key.1,
+                        entity.x as f64 + 0.5,
+                        entity.center_y,
+                        entity.z as f64 + 0.5,
+                        0.0,
+                        0.0,
+                        on_ground,
+                    ),
+                );
+                frames.push(tp.clone());
+                broadcast.push(tp);
+            }
             entity.fuse = entity.fuse.saturating_sub(1);
             if entity.fuse == 0 {
                 if let Some(removed) = guard.remove(&key) {
@@ -1476,7 +1670,7 @@ impl PlayWorld {
                 actor,
                 &entity.dimension,
                 entity.x,
-                entity.y,
+                entity.center_y.floor() as i32,
                 entity.z,
                 tick,
             );
@@ -1533,7 +1727,7 @@ impl PlayWorld {
                 broadcast.push(f);
             }
         }
-        for mut mob in self.natural_mobs.snapshot_all() {
+        for mut mob in self.natural_mobs.alive_snapshot_all() {
             if mob.dimension != dim {
                 continue;
             }
@@ -1559,24 +1753,37 @@ impl PlayWorld {
             broadcast.push(hit_event);
             mob.health -= dmg;
             if mob.health <= 0.0 {
-                self.natural_mobs.remove(&mob.dimension, mob.entity_id);
-                let rem = vec![(
-                    PACKET_REMOVE_ENTITIES,
-                    remove_entities_payload(&[mob.entity_id]),
-                )];
-                frames.extend(rem.iter().cloned());
-                broadcast.extend(rem);
-                if let Some((drop, xp)) =
-                    spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
-                {
-                    self.spawn_xp_orb_for(actor, dim, mob.x, mob.y, mob.z, xp, &mut frames);
-                    let mut players = self.players.lock_shard(actor);
-                    if let Some(session) = players.get_mut(actor) {
-                        session.inventory.add_item(drop.item, drop.count);
+                if self.natural_mobs.mark_dead(&mob.dimension, mob.entity_id) {
+                    let death_frames = natural_mob_death_frames(&mob, tick);
+                    for frame in death_frames {
+                        frames.push(frame.clone());
+                        broadcast.push(frame);
+                    }
+                    if let Some((drop, xp)) =
+                        spawning::mob_drop(self.registry, mob.entity_type, tick, self.seed)
+                    {
+                        self.spawn_xp_orb_for(actor, dim, mob.x, mob.y, mob.z, xp, &mut frames);
+                        let mut players = self.players.lock_shard(actor);
+                        if let Some(session) = players.get_mut(actor) {
+                            session.inventory.add_item(drop.item, drop.count);
+                        }
                     }
                 }
             } else {
                 self.natural_mobs.insert(mob.clone());
+                // 原版爆炸击退：沿爆炸中心向外，强度随距离衰减。
+                let falloff = (1.0 - dist / (explosions::EXPLOSION_RADIUS + 1.0)).clamp(0.0, 1.0);
+                if falloff > 0.0 {
+                    self.apply_mob_knockback(
+                        &mob,
+                        Some((x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5)),
+                        0.4 * falloff,
+                    );
+                }
+                for frame in natural_mob_hurt_sound_frames(&mob, tick) {
+                    frames.push(frame.clone());
+                    broadcast.push(frame);
+                }
                 let hp = (
                     PACKET_SET_ENTITY_DATA,
                     entity_health_payload(mob.entity_id, mob.health),
@@ -1684,18 +1891,61 @@ impl PlayWorld {
             orb.age_ticks = orb.age_ticks.saturating_add(1);
             let bx = orb.x.floor() as i32;
             let bz = orb.z.floor() as i32;
+            let solid_at = |world: &Self, x: i32, y: i32, z: i32| -> bool {
+                world
+                    .get_block_in(&orb.dimension, x, y, z)
+                    .and_then(|id| world.registry.block_state_name(id))
+                    .is_some_and(|name| {
+                        !matches!(
+                            name.split('[').next().unwrap_or(name),
+                            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                        ) && crate::fluid::fluid_at(name).is_none()
+                    })
+            };
+            // 经验球 y 坐标约定为「方块顶面 + 0.3」；落地对齐支撑方块顶面并清零 vy。
+            let landing_y = |world: &Self, x: i32, z: i32, from_y: f64, to_y: f64| -> Option<f64> {
+                if to_y >= from_y {
+                    return None;
+                }
+                let mut sy = from_y.floor() as i32 - 1;
+                let end = to_y.floor() as i32 - 1;
+                while sy >= end {
+                    if solid_at(world, x, sy, z) && to_y <= sy as f64 + 1.3 {
+                        return Some(sy as f64 + 1.3);
+                    }
+                    sy -= 1;
+                }
+                None
+            };
+            let before_y = orb.y;
             let below = orb.y.floor() as i32 - 1;
-            let solid = self
-                .get_block_in(&orb.dimension, bx, below, bz)
-                .and_then(|id| self.registry.block_state_name(id))
-                .is_some_and(|name| {
-                    !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
-                        && crate::fluid::fluid_at(name).is_none()
-                });
-            if solid {
+            let mut vy = self.xp_orbs.vertical_velocity(&orb.dimension, orb.entity_id);
+            let mut on_ground = false;
+            if solid_at(self, bx, below, bz) {
                 let rest = below as f64 + 1.3;
                 if (orb.y - rest).abs() > 0.001 {
                     orb.y = rest;
+                }
+                on_ground = true;
+                vy = 0.0;
+            } else {
+                // 原版 `ExperienceOrb.tick`：`applyGravity()`（0.03）→ move → `* getAirDrag()`（0.98），
+                // 终端速度 -1.47 格/tick。
+                vy -= orbs::GRAVITY_PER_TICK;
+                let new_y = orb.y + vy;
+                if let Some(rest) = landing_y(self, bx, bz, orb.y, new_y) {
+                    orb.y = rest;
+                    on_ground = true;
+                    vy = 0.0;
+                } else {
+                    orb.y = new_y;
+                    vy *= orbs::AIR_DRAG;
+                }
+            }
+            self.xp_orbs
+                .set_vertical_velocity(&orb.dimension, orb.entity_id, vy);
+            if on_ground {
+                if (orb.y - before_y).abs() > 0.001 {
                     let tp = (
                         PACKET_TELEPORT_ENTITY,
                         teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, true),
@@ -1710,7 +1960,6 @@ impl PlayWorld {
                     }
                 }
             } else {
-                orb.y -= orbs::GRAVITY_PER_TICK;
                 let tp = (
                     PACKET_TELEPORT_ENTITY,
                     teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, false),
@@ -1838,6 +2087,341 @@ impl PlayWorld {
         frames
     }
 
+    /// 视平线小盒（`Entity.isInWall`：宽 `width*0.8`、高 `1e-6`、深 `width*0.8`）是否与窒息方块相交。
+    pub(super) fn eye_in_suffocating_block(
+        &self,
+        dimension: &str,
+        eye_x: f64,
+        eye_y: f64,
+        eye_z: f64,
+        half_width: f64,
+    ) -> bool {
+        let min_x = (eye_x - half_width).floor() as i32;
+        let max_x = (eye_x + half_width).floor() as i32;
+        let min_z = (eye_z - half_width).floor() as i32;
+        let max_z = (eye_z + half_width).floor() as i32;
+        let y = eye_y.floor() as i32;
+        for x in min_x..=max_x {
+            for z in min_z..=max_z {
+                if self
+                    .get_block_in(dimension, x, y, z)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(is_suffocating_state)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 玩家窒息伤害（`in_wall`，1 点/20 tick）：仅在生存/冒险且存活时结算；
+    /// 走 `resolve_player_hit` 统一管线（血量同步、抗性倍率、damage_event、死亡处理）。
+    /// 注意：原版 `in_wall` 无视护甲、不随难度缩放（无生物攻击者），玩家抗性提升仍减伤。
+    pub fn tick_suffocation_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
+        let (dimension, position, survival_like, dead) = {
+            let players = self.players.lock_shard(actor);
+            let Some(session) = players.get(actor) else {
+                PLAYER_SUFFOCATION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(self.world_addr(), *actor));
+                return Vec::new();
+            };
+            (
+                session.dimension.clone(),
+                session.position,
+                session.game_mode.is_survival_like(),
+                session.survival.dead,
+            )
+        };
+        let in_wall = survival_like
+            && !dead
+            && self.eye_in_suffocating_block(
+                &dimension,
+                position.0,
+                position.1 + 1.62,
+                position.2,
+                0.6 * 0.8 / 2.0,
+            );
+        let key = (self.world_addr(), *actor);
+        let should_damage = {
+            let mut states = PLAYER_SUFFOCATION
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !in_wall {
+                states.remove(&key);
+                false
+            } else {
+                let entry = states.entry(key).or_insert((0, tick));
+                let ticks = if tick < entry.1 {
+                    entry.0 = 0;
+                    1
+                } else if entry.0 == 0 && entry.1 == tick {
+                    1
+                } else {
+                    entry.0
+                        .saturating_add(u32::try_from(tick - entry.1).unwrap_or(u32::MAX).max(1))
+                };
+                entry.1 = tick;
+                if ticks >= SUFFOCATION_INTERVAL_TICKS {
+                    entry.0 = 0;
+                    true
+                } else {
+                    entry.0 = ticks;
+                    false
+                }
+            }
+        };
+        if !should_damage {
+            return Vec::new();
+        }
+        let resist = self.incoming_damage_multiplier(actor);
+        let (actor_frames, broadcast_frames, death) = self.resolve_player_hit(
+            actor,
+            actor,
+            1.0 * resist,
+            None,
+            DAMAGE_TYPE_IN_WALL,
+            -1,
+            -1,
+            false,
+            tick,
+        );
+        let mut out = actor_frames;
+        self.broadcast_except(actor, &broadcast_frames);
+        self.apply_death_event(actor, death, &mut out);
+        out
+    }
+
+    /// 26.4.1 方块碰撞近似：空气/流体/花草/火把/红石/铁轨/地毯/门垫等无碰撞或可穿过；
+    /// 其余（含完整方块与台阶/楼梯/栅栏/门/墙等部分碰撞方块）保守按整格阻挡，避免生物卡入方块。
+    fn mob_block_collides(state_name: &str) -> bool {
+        let base = state_name.split('[').next().unwrap_or(state_name);
+        let short = base.strip_prefix("minecraft:").unwrap_or(base);
+        if crate::fluid::fluid_at(state_name).is_some() {
+            return false;
+        }
+        if matches!(
+            short,
+            "air"
+                | "cave_air"
+                | "void_air"
+                | "bubble_column"
+                | "fire"
+                | "soul_fire"
+                | "light"
+                | "structure_void"
+                | "short_grass"
+                | "tall_grass"
+                | "fern"
+                | "large_fern"
+                | "dead_bush"
+                | "seagrass"
+                | "tall_seagrass"
+                | "vine"
+                | "glow_lichen"
+                | "sculk_vein"
+                | "hanging_roots"
+                | "sugar_cane"
+                | "sweet_berry_bush"
+                | "cave_vines"
+                | "cave_vines_plant"
+                | "twisting_vines"
+                | "twisting_vines_plant"
+                | "weeping_vines"
+                | "weeping_vines_plant"
+                | "pink_petals"
+                | "wildflowers"
+                | "leaf_litter"
+                | "frogspawn"
+                | "turtle_egg"
+                | "sniffer_egg"
+                | "lily_pad"
+                | "redstone_wire"
+                | "tripwire"
+                | "tripwire_hook"
+                | "lever"
+                | "repeater"
+                | "comparator"
+                | "snow"
+                | "cobweb"
+                | "wheat"
+                | "carrots"
+                | "potatoes"
+                | "beetroots"
+                | "torchflower_crop"
+                | "pitcher_crop"
+                | "cocoa"
+                | "bamboo_sapling"
+                | "nether_wart"
+                | "crimson_fungus"
+                | "warped_fungus"
+                | "brown_mushroom"
+                | "red_mushroom"
+                | "nether_sprouts"
+                | "poppy"
+                | "dandelion"
+                | "golden_dandelion"
+                | "allium"
+                | "azure_bluet"
+                | "blue_orchid"
+                | "cornflower"
+                | "lily_of_the_valley"
+                | "oxeye_daisy"
+                | "wither_rose"
+                | "sunflower"
+                | "lilac"
+                | "rose_bush"
+                | "peony"
+                | "torchflower"
+                | "closed_eyeblossom"
+                | "open_eyeblossom"
+                | "potted_fern"
+                | "bush"
+                | "firefly_bush"
+                | "red_shrub"
+                | "mangrove_propagule"
+                | "azalea"
+                | "flowering_azalea"
+                | "crimson_roots"
+                | "warped_roots"
+        ) {
+            return false;
+        }
+        const NON_COLLIDING_SUFFIXES: &[&str] = &[
+            "_sapling",
+            "_tulip",
+            "_flower",
+            "_torch",
+            "_sign",
+            "_banner",
+            "_coral",
+            "_coral_fan",
+            "_wall_fan",
+            "_rail",
+            "_stem",
+            "_crop",
+            "_bud",
+            "_cluster",
+            "_petals",
+            "_roots",
+            "_carpet",
+            "_button",
+            "_pressure_plate",
+            "_vines",
+            "_vine",
+        ];
+        if short.starts_with("potted_")
+            || NON_COLLIDING_SUFFIXES
+                .iter()
+                .any(|suffix| short.ends_with(suffix))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// 生物 AABB（宽 `width`、高 `height`，坐标 `(x, y, z)` 为脚底中心）是否与碰撞方块相交。
+    pub(super) fn mob_aabb_collides(
+        &self,
+        dimension: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        width: f64,
+        height: f64,
+    ) -> bool {
+        let half = width / 2.0;
+        let min_x = (x - half).floor() as i32;
+        let max_x = (x + half - 1.0e-7).floor() as i32;
+        let min_z = (z - half).floor() as i32;
+        let max_z = (z + half - 1.0e-7).floor() as i32;
+        let min_y = y.floor() as i32;
+        let max_y = (y + height - 1.0e-7).floor() as i32;
+        for bx in min_x..=max_x {
+            for bz in min_z..=max_z {
+                for by in min_y..=max_y {
+                    if self
+                        .get_block_in(dimension, bx, by, bz)
+                        .and_then(|id| self.registry.block_state_name(id))
+                        .is_some_and(Self::mob_block_collides)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// 生物脚下是否有方块支撑（按 AABB 水平范围检查 `y.floor()-1` 层）。
+    pub(super) fn mob_has_support(
+        &self,
+        dimension: &str,
+        x: f64,
+        y: f64,
+        z: f64,
+        width: f64,
+    ) -> bool {
+        let half = width / 2.0;
+        let min_x = (x - half).floor() as i32;
+        let max_x = (x + half - 1.0e-7).floor() as i32;
+        let min_z = (z - half).floor() as i32;
+        let max_z = (z + half - 1.0e-7).floor() as i32;
+        let by = y.floor() as i32 - 1;
+        for bx in min_x..=max_x {
+            for bz in min_z..=max_z {
+                if self
+                    .get_block_in(dimension, bx, by, bz)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(Self::mob_block_collides)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 生物是否稳定站立在地面（脚底对齐方块顶面且脚下有支撑）。
+    pub(super) fn mob_on_ground(&self, mob: &spawning::NaturalMob) -> bool {
+        if (mob.y - mob.y.floor()).abs() > 1.0e-4 {
+            return false;
+        }
+        let (width, _) = spawning::mob_dimensions(mob.entity_type);
+        self.mob_has_support(&mob.dimension, mob.x, mob.y, mob.z, width)
+    }
+
+    /// 对自然生物施加原版默认击退（`knockback` + `dealDefaultKnockback`），写入水平/垂直速度。
+    pub(super) fn apply_mob_knockback(
+        &self,
+        mob: &spawning::NaturalMob,
+        source: Option<(f64, f64, f64)>,
+        strength: f64,
+    ) {
+        let resistance = f64::from(spawning::mob_knockback_resistance(mob.entity_type));
+        let (hx, hz) = self
+            .natural_mobs
+            .horizontal_velocity(&mob.dimension, mob.entity_id);
+        let vy = self
+            .natural_mobs
+            .vertical_velocity(&mob.dimension, mob.entity_id);
+        let on_ground = self.mob_on_ground(mob);
+        let (nx, ny, nz) = spawning::knockback_velocity(
+            (hx, vy, hz),
+            (mob.x, mob.y, mob.z),
+            source,
+            strength,
+            resistance,
+            on_ground,
+        );
+        self.natural_mobs
+            .set_horizontal_velocity(&mob.dimension, mob.entity_id, nx, nz);
+        self.natural_mobs
+            .set_vertical_velocity(&mob.dimension, mob.entity_id, ny);
+    }
+
     /// 按 Folia 区域桶推进自然生物 AI：敌对追击/攻击玩家、被动游荡、白天灼烧。
     pub fn tick_natural_mob_ai_for(
         &self,
@@ -1846,16 +2430,17 @@ impl PlayWorld {
         buckets: Option<Vec<usize>>,
     ) -> ReplyFrames {
         let bucket_list = buckets.unwrap_or_else(|| (0..TICK_BUCKETS).collect());
-        let (daytime, do_daylight_cycle, raining) = {
+        let (daytime, do_daylight_cycle, raining, difficulty_multiplier) = {
             let rules = self.rules_snapshot();
             let weather = self.weather.lock().unwrap_or_else(|e| e.into_inner());
             (
                 spawning::is_daytime(tick),
                 rules.do_daylight_cycle,
                 spawning::is_raining(weather.kind),
+                rules.damage_multiplier(),
             )
         };
-        let mut frames = ReplyFrames::new();
+        let mut frames = self.tick_suffocation_for(actor, tick);
         let mut broadcast = ReplyFrames::new();
         struct MobPlayerHit {
             uuid: Uuid,
@@ -1872,7 +2457,7 @@ impl PlayWorld {
             let addr = self.world_addr();
             let alive_ids: std::collections::HashSet<i32> = self
                 .natural_mobs
-                .snapshot_all()
+                .alive_snapshot_all()
                 .into_iter()
                 .map(|mob| mob.entity_id)
                 .collect();
@@ -1900,7 +2485,103 @@ impl PlayWorld {
                 continue;
             }
             for mut mob in self.natural_mobs.snapshot(bucket) {
-                let mut remove = false;
+                // 死亡动画保留期：对齐 `LivingEntity.tickDeath`——每 tick `deathTime++`，
+                // 达到 20 时广播 event 60（POOF 粒子）并发送 `remove_entities`、移出服务端存储。
+                if self
+                    .natural_mobs
+                    .death_time(&mob.dimension, mob.entity_id)
+                    .is_some()
+                {
+                    let death_time = self
+                        .natural_mobs
+                        .advance_death(&mob.dimension, mob.entity_id)
+                        .unwrap_or(NATURAL_MOB_DEATH_TICKS);
+                    if death_time >= NATURAL_MOB_DEATH_TICKS {
+                        let poof = (
+                            PACKET_ENTITY_EVENT,
+                            entity_event_payload(mob.entity_id, ENTITY_EVENT_POOF),
+                        );
+                        let rem = (
+                            PACKET_REMOVE_ENTITIES,
+                            remove_entities_payload(&[mob.entity_id]),
+                        );
+                        frames.push(poof.clone());
+                        frames.push(rem.clone());
+                        broadcast.push(poof);
+                        broadcast.push(rem);
+                        self.natural_mobs.remove(&mob.dimension, mob.entity_id);
+                    }
+                    continue;
+                }
+                // 自然生物窒息：视平线进入完整碰撞方块时每 20 tick 受 1 点 in_wall 伤害。
+                let mob_key = (self.world_addr(), mob.entity_id);
+                let mob_in_wall = self.eye_in_suffocating_block(
+                    &mob.dimension,
+                    mob.x,
+                    mob.y + spawning::mob_eye_height(mob.entity_type),
+                    mob.z,
+                    spawning::mob_dimensions(mob.entity_type).0 * 0.8 / 2.0,
+                );
+                let mob_suffocate = {
+                    let mut states = MOB_SUFFOCATION
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !mob_in_wall {
+                        states.remove(&mob_key);
+                        false
+                    } else {
+                        let entry = states.entry(mob_key).or_insert((0, tick));
+                        let ticks = if tick < entry.1 {
+                            entry.0 = 0;
+                            1
+                        } else if entry.0 == 0 && entry.1 == tick {
+                            1
+                        } else {
+                            entry.0.saturating_add(
+                                u32::try_from(tick - entry.1).unwrap_or(u32::MAX).max(1),
+                            )
+                        };
+                        entry.1 = tick;
+                        if ticks >= SUFFOCATION_INTERVAL_TICKS {
+                            entry.0 = 0;
+                            true
+                        } else {
+                            entry.0 = ticks;
+                            false
+                        }
+                    }
+                };
+                if mob_suffocate {
+                    mob.health -= 1.0;
+                    if mob.health <= 0.0 {
+                        if self.natural_mobs.mark_dead(&mob.dimension, mob.entity_id) {
+                            let death_frames = natural_mob_death_frames(&mob, tick);
+                            for frame in death_frames {
+                                frames.push(frame.clone());
+                                broadcast.push(frame);
+                            }
+                        }
+                        continue;
+                    }
+                    // 原版 `hurtServer` 对所有实际扣血路径（含窒息 in_wall）广播 damage_event
+                    // 触发客户端 `LivingEntity.handleDamageEvent` 受击红闪/抖动。
+                    let damage_event = (
+                        PACKET_DAMAGE_EVENT,
+                        damage_event_payload(
+                            mob.entity_id,
+                            DAMAGE_TYPE_IN_WALL,
+                            -1,
+                            -1,
+                            None,
+                        ),
+                    );
+                    frames.push(damage_event.clone());
+                    broadcast.push(damage_event);
+                    for frame in natural_mob_hurt_sound_frames(&mob, tick) {
+                        frames.push(frame.clone());
+                        broadcast.push(frame);
+                    }
+                }
                 // 白天露天灼烧（下雨与关闭昼夜循环时豁免）。
                 if mob.hostile
                     && tick.is_multiple_of(20)
@@ -1912,7 +2593,32 @@ impl PlayWorld {
                 {
                     mob.health -= 1.0;
                     if mob.health <= 0.0 {
-                        remove = true;
+                        if self.natural_mobs.mark_dead(&mob.dimension, mob.entity_id) {
+                            let death_frames = natural_mob_death_frames(&mob, tick);
+                            for frame in death_frames {
+                                frames.push(frame.clone());
+                                broadcast.push(frame);
+                            }
+                        }
+                        continue;
+                    }
+                    // 非致命火焰伤害：原版 LivingEntity.hurtServer → broadcastDamageEvent +
+                    // getHurtSound（damage_event 触发客户端受击红闪/抖动）。
+                    let damage_event = (
+                        PACKET_DAMAGE_EVENT,
+                        damage_event_payload(
+                            mob.entity_id,
+                            DAMAGE_TYPE_ON_FIRE,
+                            -1,
+                            -1,
+                            None,
+                        ),
+                    );
+                    frames.push(damage_event.clone());
+                    broadcast.push(damage_event);
+                    for frame in natural_mob_hurt_sound_frames(&mob, tick) {
+                        frames.push(frame.clone());
+                        broadcast.push(frame);
                     }
                 }
                 let target = if mob.hostile {
@@ -1967,7 +2673,9 @@ impl PlayWorld {
                         let resist = self.incoming_damage_multiplier(&uuid);
                         player_hits.push(MobPlayerHit {
                             uuid,
-                            damage: spawning::mob_attack_damage(mob.entity_type) * resist,
+                            damage: spawning::mob_attack_damage(mob.entity_type)
+                                * resist
+                                * difficulty_multiplier,
                             origin: (mob.x, mob.y + 0.9, mob.z),
                             disabling_axe: mob_attack_disables_shield(mob.entity_type),
                         });
@@ -1983,41 +2691,113 @@ impl PlayWorld {
                             .unwrap_or_else(|e| e.into_inner())
                             .insert((self.world_addr(), mob.entity_id), tick);
                     }
-                // 生物碰撞体高 2 格：逐轴移动并阻挡穿墙，允许沿墙滑行。
-                let solid_at = |world: &Self, x: f64, y: i32, z: f64| -> bool {
-                    world
-                        .get_block_in(&mob.dimension, x.floor() as i32, y, z.floor() as i32)
-                        .and_then(|id| world.registry.block_state_name(id))
-                        .is_some_and(|name| {
-                            !matches!(
-                                name.split('[').next().unwrap_or(name),
-                                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-                            ) && crate::fluid::fluid_at(name).is_none()
-                        })
-                };
+                // 生物碰撞箱按精确 (width, height) 做 AABB 逐轴阻挡：撞墙停在方块外沿，
+                // 允许沿墙滑行，且不会把草/花/火把等无碰撞方块误判为墙或让碰撞箱嵌入方块。
+                let (width, height) = spawning::mob_dimensions(mob.entity_type);
+                let (hx, hz) = self
+                    .natural_mobs
+                    .horizontal_velocity(&mob.dimension, mob.entity_id);
+                let desired_x = mob.x + (nx - mob.x) + hx;
+                let desired_z = mob.z + (nz - mob.z) + hz;
                 let by = mob.y.floor() as i32;
-                let can_stand = |world: &Self, x: f64, z: f64| {
-                    !solid_at(world, x, by, z) && !solid_at(world, x, by + 1, z)
-                };
                 let mut new_x = mob.x;
                 let mut new_z = mob.z;
-                if can_stand(self, nx, new_z) && self.player_can_place(&mob.dimension, nx.floor() as i32, by, new_z.floor() as i32) {
-                    new_x = nx;
-                }
-                if can_stand(self, new_x, nz) && self.player_can_place(&mob.dimension, new_x.floor() as i32, by, nz.floor() as i32) {
-                    new_z = nz;
-                }
-                // 重力与落地：脚下无支撑时下落，落到固体顶面停住。
-                let ground_below = solid_at(self, new_x, by - 1, new_z);
-                let mut new_y = mob.y;
-                if ground_below {
-                    let rest = (by - 1) as f64 + 1.0;
-                    if new_y > rest {
-                        new_y = rest;
+                let mut keep_hx = hx;
+                let mut keep_hz = hz;
+                if (desired_x - mob.x).abs() > 1.0e-9 {
+                    let clear = !self.mob_aabb_collides(
+                        &mob.dimension,
+                        desired_x,
+                        mob.y,
+                        mob.z,
+                        width,
+                        height,
+                    ) && self.player_can_place(
+                        &mob.dimension,
+                        desired_x.floor() as i32,
+                        by,
+                        mob.z.floor() as i32,
+                    );
+                    if clear {
+                        new_x = desired_x;
+                    } else {
+                        keep_hx = 0.0;
                     }
-                } else {
-                    new_y -= 0.08;
                 }
+                if (desired_z - mob.z).abs() > 1.0e-9 {
+                    let clear = !self.mob_aabb_collides(
+                        &mob.dimension,
+                        new_x,
+                        mob.y,
+                        desired_z,
+                        width,
+                        height,
+                    ) && self.player_can_place(
+                        &mob.dimension,
+                        new_x.floor() as i32,
+                        by,
+                        desired_z.floor() as i32,
+                    );
+                    if clear {
+                        new_z = desired_z;
+                    } else {
+                        keep_hz = 0.0;
+                    }
+                }
+                // 重力与落地：对齐原版 `LivingEntity.travelInAir`——每 tick
+                // `vy = (vy - 0.08) × 0.98`（终端速度 -3.92 格/tick）；落地 vy=0 并对齐脚底。
+                // 受击击退写入的正 vy 在离地前不会被落地分支清零。
+                let old_y = mob.y;
+                let vy_old = self
+                    .natural_mobs
+                    .vertical_velocity(&mob.dimension, mob.entity_id);
+                let ground_below =
+                    self.mob_has_support(&mob.dimension, new_x, old_y, new_z, width);
+                let (new_y, new_vy, on_ground) = if ground_below && vy_old <= 0.0 {
+                    let rest = old_y.floor();
+                    (if old_y > rest { rest } else { old_y }, 0.0, true)
+                } else {
+                    let vy = (vy_old - spawning::LIVING_GRAVITY)
+                        * spawning::LIVING_VERTICAL_DRAG;
+                    let candidate_y = old_y + vy;
+                    let mut landed = None;
+                    if vy < 0.0 {
+                        // 垂直扫掠，避免高速下落穿过薄地面。
+                        let mut sy = old_y.floor() as i32 - 1;
+                        let end = candidate_y.floor() as i32 - 1;
+                        while sy >= end {
+                            if candidate_y <= sy as f64 + 1.0
+                                && self.mob_has_support(
+                                    &mob.dimension,
+                                    new_x,
+                                    sy as f64 + 1.0,
+                                    new_z,
+                                    width,
+                                )
+                            {
+                                landed = Some(sy as f64 + 1.0);
+                                break;
+                            }
+                            sy -= 1;
+                        }
+                    }
+                    match landed {
+                        Some(rest) => (rest, 0.0, true),
+                        None => (candidate_y, vy, false),
+                    }
+                };
+                self.natural_mobs.set_vertical_velocity(
+                    &mob.dimension,
+                    mob.entity_id,
+                    new_vy,
+                );
+                let horizontal_drag = if on_ground { 0.6 } else { 0.91 };
+                self.natural_mobs.set_horizontal_velocity(
+                    &mob.dimension,
+                    mob.entity_id,
+                    keep_hx * horizontal_drag,
+                    keep_hz * horizontal_drag,
+                );
                 let moved = (new_x - mob.x).abs() > 0.001
                     || (new_y - mob.y).abs() > 0.001
                     || (new_z - mob.z).abs() > 0.001;
@@ -2036,7 +2816,7 @@ impl PlayWorld {
                             mob.z,
                             mob.yaw,
                             mob.pitch,
-                            true,
+                            on_ground,
                         ),
                     );
                     // 仅当驱动 tick 的玩家确实在实体追踪范围内时回传帧，避免给未知实体发更新。
@@ -2056,24 +2836,14 @@ impl PlayWorld {
                     }
                     self.broadcast_near_position(actor, &mob.dimension, mob.x, mob.z, &[tp]);
                 }
-                if remove {
-                    self.natural_mobs.remove(&mob.dimension, mob.entity_id);
-                    let rem = vec![(
-                        PACKET_REMOVE_ENTITIES,
-                        remove_entities_payload(&[mob.entity_id]),
-                    )];
-                    frames.extend(rem.iter().cloned());
-                    broadcast.extend(rem);
-                } else {
-                    self.natural_mobs.insert(mob.clone());
-                    if mob.health < mob.max_health {
-                        let hp = (
-                            PACKET_SET_ENTITY_DATA,
-                            entity_health_payload(mob.entity_id, mob.health),
-                        );
-                        frames.push(hp.clone());
-                        broadcast.push(hp);
-                    }
+                self.natural_mobs.insert(mob.clone());
+                if mob.health < mob.max_health {
+                    let hp = (
+                        PACKET_SET_ENTITY_DATA,
+                        entity_health_payload(mob.entity_id, mob.health),
+                    );
+                    frames.push(hp.clone());
+                    broadcast.push(hp);
                 }
             }
         }

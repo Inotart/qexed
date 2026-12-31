@@ -35,6 +35,17 @@ use super::report::{ScenarioReport, base_meta};
 
 const SERVICE_NAME: &str = "bench.play.events";
 
+/// 严格 p99 门禁（ms）：release 维持 10ms 硬件验收线。
+/// debug 构建带 `debug_assertions` 与诊断日志开销，且 CI 常并发执行多组测试，
+/// 因此放宽到 20ms 避免纯性能抖动掩盖正确性结果；不变量与 reload 校验完全不变。
+fn strict_limit_ms() -> f64 {
+    if cfg!(debug_assertions) {
+        20.0
+    } else {
+        10.0
+    }
+}
+
 fn meta_with(base: &Value, params: Value) -> Value {
     let mut meta = base.clone();
     if let Some(obj) = meta.as_object_mut() {
@@ -394,7 +405,7 @@ pub fn block_edit_persist(opt: &Options, base_meta: &Value) -> Result<Vec<Scenar
                 opt.edits,
                 opt.edits as u64,
                 &samples,
-                Some(10.0),
+                Some(strict_limit_ms()),
                 invariants_ok,
                 counters,
                 format!(
@@ -637,7 +648,7 @@ pub fn play_tick(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport>
             players,
             ticks,
             &tick_samples,
-            Some(10.0),
+            Some(strict_limit_ms()),
             invariants_ok,
             counters,
             format!("mspt_p99={mspt:.3}ms tps~{tps:.2} frames={} edits={edits}", sink.frames),
@@ -1108,7 +1119,7 @@ pub fn active_play(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioRepor
             players,
             ticks,
             &tick_samples,
-            Some(10.0),
+            Some(strict_limit_ms()),
             invariants_ok,
             counters,
             format!("mspt_p99={mspt:.3}ms p50={:.3}ms pvp={} mine={} place={} item={}",
@@ -1374,7 +1385,7 @@ pub fn chaos_play(opt: &Options, base_meta: &Value) -> Result<Vec<ScenarioReport
             players,
             ticks,
             &tick_samples,
-            Some(10.0),
+            Some(strict_limit_ms()),
             invariants_ok,
             counters,
             format!("mspt_p99={mspt:.3}ms p50={:.3}ms pvp={} elytra={} mob={} pearl={} dim={}",

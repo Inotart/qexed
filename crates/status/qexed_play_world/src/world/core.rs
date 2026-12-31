@@ -97,6 +97,7 @@ online_players: AtomicUsize::new(0),
             .collect(),
             active_block_entity_chunks: Mutex::new(HashSet::new()),
             sparse_chunks: sparse_cache::SparseChunkCache::default(),
+            chunk_source: Mutex::new(None),
             loading: Mutex::new(HashSet::new()),
             loading_cond: Condvar::new(),
             work: work.clone(),
@@ -166,7 +167,6 @@ online_players: AtomicUsize::new(0),
                 .collect(),
             fluid_queue: Mutex::new(HashSet::new()),
             last_fluid_tick: AtomicU64::new(u64::MAX),
-            dirty_chunks: Mutex::new(HashSet::new()),
             player_effects: (0..TICK_BUCKETS)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
@@ -192,7 +192,34 @@ online_players: AtomicUsize::new(0),
                 .spawn(move || Self::background_worker(weak, work))
                 .expect("spawn chunk worker");
         }
+        // 独立持久化线程：定时（默认 60s）与卸载时按区域批量刷盘，编辑热路径不碰 I/O。
+        {
+            let weak = Arc::downgrade(&world);
+            std::thread::Builder::new()
+                .name("qexed-play-persist".to_string())
+                .spawn(move || Self::persist_worker(weak))
+                .expect("spawn persist worker");
+        }
         world
+    }
+
+    /// 定时把内存脏区块刷到 `.mca`；仅在有脏区块时编码 NBT，退出或区块卸载时由调用方主动 flush。
+    pub(super) fn persist_worker(weak: Weak<Self>) {
+        let interval = std::time::Duration::from_secs(
+            std::env::var("QEXED_PLAY_PERSIST_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(60),
+        );
+        loop {
+            std::thread::sleep(interval);
+            let Some(world) = weak.upgrade() else {
+                return;
+            };
+            // 脏源已改为内存 ChunkData::dirty 标记，直接扫描；不再依赖已移除的标脏计数。
+            world.flush_dirty_chunks();
+            drop(world);
+        }
     }
 
     pub(super) fn background_worker(weak: Weak<Self>, shared: Arc<WorkQueueShared>) {
@@ -291,6 +318,78 @@ online_players: AtomicUsize::new(0),
         self.chunk_in(dimension, coord.0, coord.1).ok()?;
         let chunk = self.chunk_arc(dimension, coord.0, coord.1)?;
         Some(chunk.level_chunk_with_light_payload())
+    }
+
+    /// 测试/工具用：插入区块数据（`micro_world` 等无 TCP 夹具使用）。
+    pub fn insert_chunk_for_tests(&self, dimension: &str, cx: i32, cz: i32, data: ChunkData) -> bool {
+        self.insert_chunk(dimension, cx, cz, data);
+        true
+    }
+
+    /// 测试/工具用：卸载区块（先落盘再移除内存缓存），返回是否实际移除。
+    pub fn unload_chunk_for_tests(&self, dimension: &str, cx: i32, cz: i32) -> bool {
+        self.persist_chunk_now(dimension, cx, cz);
+        let guard_existed = self.chunk_cached_for_tests(dimension, cx, cz);
+        self.force_remove_chunk_for_tests(dimension, cx, cz);
+        guard_existed
+    }
+
+    /// 测试/工具用：区块是否已在内存缓存中。
+    pub fn chunk_cached_for_tests(&self, dimension: &str, cx: i32, cz: i32) -> bool {
+        self.chunk_arc(dimension, cx, cz).is_some()
+    }
+
+    /// 注入区块来源（测试/宿主扩展 API）：替换默认区块创建。传 `None` 清除。
+    /// 真实世界扩展：宿主可提供自己的区块工厂（如 flatworld/自定义生成），
+    /// 存档读写仍走原有 `save_dir` 链路。
+    pub fn set_chunk_source(&self, source: Option<ChunkSourceFn>) {
+        *self
+            .chunk_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = source;
+    }
+
+    /// 测试/工具用：无视 `sent`/脏标记直接移除内存区块缓存。
+    pub fn force_remove_chunk_for_tests(&self, dimension: &str, cx: i32, cz: i32) {
+        let key = (dimension.to_string(), cx, cz);
+        let mut guard = self
+            .chunk_shard(dimension, cx, cz)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.remove(&key).is_some() {
+            crate::world::CACHED_CHUNK_COUNT_FOR_TESTS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 测试/工具用：维度缓存超限淘汰（离中心最远、未发送给玩家的干净区块）。
+    pub fn prune_dimension_chunks_for_tests(
+        &self,
+        dimension: &str,
+        center: (i32, i32),
+        sent: &std::collections::HashSet<(i32, i32)>,
+        max_chunks: usize,
+    ) -> usize {
+        self.prune_dimension_chunks(dimension, center, sent, max_chunks);
+        // 淘汰数量由调用方通过 chunk_cached_for_tests 前后差值度量。
+        0
+    }
+
+    /// 测试/工具用：指定玩家的就绪区块队列长度（诊断流送投递问题）。
+    pub fn ready_len_for_tests(&self, uuid: &Uuid) -> usize {
+        self.ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uuid)
+            .map(Vec::len)
+            .unwrap_or(0)
+    }
+
+    /// 测试/工具用：锁住指定玩家的会话分片并返回守卫（`micro_world` 等无 TCP 夹具使用）。
+    pub fn players_table_lock(
+        &self,
+        uuid: &Uuid,
+    ) -> std::sync::MutexGuard<'_, HashMap<Uuid, PlayerSession>> {
+        self.players.lock_shard(uuid)
     }
 
     pub fn registry(&self) -> &'static Registry {

@@ -67,8 +67,9 @@ fn wiki_lever_right_click_toggles_powered_and_sends_exact_779_frames() {
     assert_eq!(r.block_state_name(world.get_block(4, 64, 4).unwrap()), Some(lever_on));
     assert_eq!(power_at(&world, 5, 64, 4), 15);
     let wire_props = props_at(&world, 5, 64, 4);
+    // getConnectionState 角规则：N/S 轴无连接时 E/W 补 side stub（孤立点连成线）。
     assert_eq!(wire_props.get("west").map(String::as_str), Some("side"));
-    assert_eq!(wire_props.get("east").map(String::as_str), Some("none"));
+    assert_eq!(wire_props.get("east").map(String::as_str), Some("side"));
 
     // 再次右键关闭：powered=false，红石粉失电。
     let off = world.handle_inbound_for(&alice, &use_item_on(0, (4, 64, 4), 1, 18));
@@ -102,11 +103,8 @@ fn wiki_redstone_wire_forms_connected_line_and_attenuates_15_to_0() {
             "x={x} power"
         );
         assert_eq!(props.get("west").map(String::as_str), Some("side"), "x={x} west");
-        assert_eq!(
-            props.get("east").map(String::as_str),
-            Some(if i == 15 { "none" } else { "side" }),
-            "x={x} east"
-        );
+        // 角规则：直线端点 E/W 轴向均有 side stub（孤立点连成线）。
+        assert_eq!(props.get("east").map(String::as_str), Some("side"), "x={x} east");
         assert_eq!(props.get("north").map(String::as_str), Some("none"));
         assert_eq!(props.get("south").map(String::as_str), Some("none"));
     }
@@ -136,11 +134,12 @@ fn wiki_trapped_chest_comparator_reads_container_fullness_and_2_tick_delay() {
         chest_pos.2,
         state("minecraft:trapped_chest[facing=south,type=single,waterlogged=false]"),
     );
+    // 比较器位于箱子南侧：facing=north 表示输入侧为箱子（北），输出朝南到红石粉。
     world.set_block(
         cmp_pos.0,
         cmp_pos.1,
         cmp_pos.2,
-        state("minecraft:comparator[facing=south,mode=compare,powered=false]"),
+        state("minecraft:comparator[facing=north,mode=compare,powered=false]"),
     );
     world.set_block(front_wire.0, front_wire.1, front_wire.2, state(dot));
 
@@ -227,7 +226,7 @@ fn wiki_comparator_mode_toggle_and_subtract_rule() {
         cmp.0,
         cmp.1,
         cmp.2,
-        state("minecraft:comparator[facing=south,mode=compare,powered=false]"),
+        state("minecraft:comparator[facing=north,mode=compare,powered=false]"),
     );
     world.set_block(wire.0, wire.1, wire.2, state(dot));
     // 右侧模拟信号 3（daylight_detector）：compare 模式输出 8（8 >= 3）。
@@ -248,7 +247,7 @@ fn wiki_comparator_mode_toggle_and_subtract_rule() {
         PACKET_BLOCK_UPDATE,
         block_update_payload(
             cmp,
-            state("minecraft:comparator[facing=south,mode=subtract,powered=true]")
+            state("minecraft:comparator[facing=north,mode=subtract,powered=true]")
         )
     )));
     world.on_tick_for(&alice, 4);

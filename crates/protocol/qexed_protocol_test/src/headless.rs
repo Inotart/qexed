@@ -318,7 +318,13 @@ pub fn ensure_headless_client_built_for(version: &str) -> Result<PathBuf, ProbeE
     let gradle = if cfg!(windows) { "gradle.bat" } else { "gradle" };
 
     let mut last_err = String::new();
-    for extra in [vec!["--offline"], Vec::new()] {
+    // 首次离线命中本机缓存；失败后在线拉取，并对短暂网络故障（如 Mojang version manifest）
+    // 做有限次重试，避免并行矩阵下偶发构建失败。
+    let mut attempts: Vec<Vec<&str>> = vec![vec!["--offline"]];
+    for _ in 0..3 {
+        attempts.push(Vec::new());
+    }
+    for extra in attempts {
         let output = Command::new(gradle)
             .arg("installRuntimeLibs")
             .args(&extra)
@@ -339,6 +345,9 @@ pub fn ensure_headless_client_built_for(version: &str) -> Result<PathBuf, ProbeE
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if extra.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(750));
+        }
     }
     Err(ProbeError::InvalidArgument(last_err))
 }

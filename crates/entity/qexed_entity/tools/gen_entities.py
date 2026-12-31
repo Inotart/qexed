@@ -46,7 +46,7 @@ HEADER = (
     "// Regenerate with: python crates/entity/qexed_entity/tools/gen_entities.py --apply\n"
     f"// Sources: 779 entity registry + joined-{GAME_VERSION}.jar (protocol {PROTOCOL}).\n"
 )
-GEN_ALLOW = "#![allow(clippy::large_const_arrays, clippy::approx_constant)]\n"
+GEN_ALLOW = "#![allow(clippy::large_const_arrays, clippy::approx_constant, clippy::excessive_precision)]\n"
 
 MOB_CATEGORY = {
     "MONSTER": "Monster",

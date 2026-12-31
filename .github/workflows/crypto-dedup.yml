@@ -1,0 +1,42 @@
+name: crypto-dependency-dedup
+
+on:
+  push:
+    branches: [r1]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  crypto-dedup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 检查加密哈希依赖重复版本
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo tree -d --edges normal > cargo-tree-duplicates.txt || true
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          # 仅对加密哈希/摘要原语做零重复门禁；
+          # `qexed_language` 的 reqwest/base64/getrandom 等属于刻意保留的应用层依赖，不在此门禁范围。
+          CRYPTO = {
+              "sha2", "sha1", "sha3", "md-5", "md5", "digest",
+              "block-buffer", "crypto-common", "hmac", "blake3", "blake2",
+          }
+          text = Path("cargo-tree-duplicates.txt").read_text(encoding="utf-8", errors="replace")
+          offenders = []
+          for line in text.splitlines():
+              m = re.match(r"^([a-zA-Z0-9_-]+) v([0-9][^\s]*)", line)
+              if m and m.group(1) in CRYPTO:
+                  offenders.append(line.strip())
+          if offenders:
+              print("发现重复加密依赖版本：")
+              for item in offenders:
+                  print(" -", item)
+              raise SystemExit(1)
+          print("加密哈希依赖版本唯一（ci gate pass）")
+          PY

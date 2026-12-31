@@ -176,6 +176,22 @@ impl PlayWorld {
             .sum()
     }
 
+    /// 流体调度队列剩余位置数（用于测试判定流体何时稳定）。
+    pub fn fluid_pending_count(&self) -> usize {
+        self.fluid_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// 测试/工具用：当前在线玩家 UUID 快照（`micro_world::tick` 逐玩家拉取就绪区块帧）。
+    pub fn online_uuids_for_tests(&self) -> Vec<Uuid> {
+        self.players.fold_shards(Vec::new(), |mut out, players| {
+            out.extend(players.keys().copied());
+            out
+        })
+    }
+
     /// 读取或惰性生成主世界区块：启用存档时优先读 `.mca`，否则经 `CoreSdk::generate_chunk_in`。
     pub fn chunk(&self, cx: i32, cz: i32) -> Result<(), String> {
         self.chunk_in(OVERWORLD, cx, cz)
@@ -313,6 +329,8 @@ impl PlayWorld {
         let excess = coords.len() - max_chunks;
         for (cx, cz) in coords.into_iter().take(excess) {
             if !sent.contains(&(cx, cz)) {
+                // 原版：区块卸载前先落盘，再释放内存缓存；内存表示可与 .mca 结构不同。
+                self.persist_chunk_now(dimension, cx, cz);
                 self.remove_unsent_chunk(dimension, cx, cz);
             }
         }
@@ -381,6 +399,24 @@ impl PlayWorld {
         if !dimension::is_vanilla(&dimension) {
             self.insert_chunk(&dimension, cx, cz, ChunkData::void(cx, cz, self.registry));
             return Ok(());
+        }
+        // 注入的区块来源（测试/宿主扩展 API）：优先于默认引擎；
+        // `Ok(None)` 表示该来源不处理，继续走默认链。
+        if let Some(source) = self
+            .chunk_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            match source(&dimension, cx, cz) {
+                Ok(Some(bytes)) => {
+                    let data = ChunkData::from_nbt(&bytes, self.registry)?;
+                    self.insert_chunk(&dimension, cx, cz, data);
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(err) => return Err(err),
+            }
         }
         let nbt = self.core.generate_chunk_in(&dimension, cx, cz)?;
         let data = ChunkData::from_nbt(&nbt, self.registry)?;
@@ -461,24 +497,6 @@ impl PlayWorld {
             .any(|r| !r.allow_plugin_write)
     }
 
-    /// 标记区块为待持久化（异步后台线程批量落盘，不阻塞玩家编辑热路径）。
-    pub(super) fn persist_chunk_in(&self, dimension: &str, cx: i32, cz: i32) {
-        if self.save_dir.is_none() {
-            return;
-        }
-        let Some(dimension) = dimension::normalize(dimension) else {
-            return;
-        };
-        let inserted = self
-            .dirty_chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((dimension.to_string(), (cx, cz)));
-        if inserted {
-            DIRTY_CHUNK_COUNT.fetch_add(1, Ordering::Release);
-        }
-    }
-
     /// 将一个标脏区块同步写回该维度 `.mca`（仅在 `flush_dirty_chunks` 中调用）。
     pub(super) fn persist_chunk_now(&self, dimension: &str, cx: i32, cz: i32) -> bool {
         if self.save_dir.is_none() {
@@ -520,20 +538,24 @@ impl PlayWorld {
         qexed_world::region::write_chunk(&region, local_x, local_z, bytes).is_ok()
     }
 
-    /// 刷出全部待持久化区块，返回实际写盘数量；`on_exit` 与后台线程均调用。
+    /// 扫描内存区块缓存中的 `dirty` 标记并批量刷盘；编辑热路径不触碰本函数。
+    /// 由定时持久化线程、区块卸载与 `on_exit` 调用；内存表示与 `.mca` 结构解耦。
     pub fn flush_dirty_chunks(&self) -> usize {
-        // 稳态 20-tick 分支下几乎无脏区块：原子计数为 0 时连空 set 锁都不必抢。
-        if DIRTY_CHUNK_COUNT.load(Ordering::Acquire) == 0 {
+        if self.save_dir.is_none() {
             return 0;
         }
-        let batch: Vec<(String, (i32, i32))> = {
-            let mut dirty = self.dirty_chunks.lock().unwrap_or_else(|e| e.into_inner());
-            dirty.drain().collect()
-        };
-        DIRTY_CHUNK_COUNT.fetch_sub(batch.len(), Ordering::Release);
-        if batch.len() <= 1 || self.save_dir.is_none() {
+        let mut batch: Vec<(String, i32, i32)> = Vec::new();
+        for shard in &self.chunks {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, data) in guard.iter() {
+                if data.dirty {
+                    batch.push(key.clone());
+                }
+            }
+        }
+        if batch.len() <= 1 {
             let mut written = 0;
-            for (dimension, (cx, cz)) in batch {
+            for (dimension, cx, cz) in batch {
                 if self.persist_chunk_now(&dimension, cx, cz) {
                     written += 1;
                 }
@@ -544,7 +566,7 @@ impl PlayWorld {
         let registry = self.registry;
         let tasks = batch
             .into_iter()
-            .filter_map(|(dimension, (cx, cz))| {
+            .filter_map(|(dimension, cx, cz)| {
                 let arc = self.chunk_arc(&dimension, cx, cz)?;
                 if !arc.dirty {
                     return None;
@@ -579,11 +601,14 @@ impl PlayWorld {
     }
 
     /// 当前待持久化区块数量（测试/观测使用）。
+    /// 当前内存中尚未落盘的区块数量（扫描 `ChunkData::dirty`）。
     pub fn dirty_chunk_count(&self) -> usize {
-        self.dirty_chunks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        let mut count = 0;
+        for shard in &self.chunks {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            count += guard.values().filter(|data| data.dirty).count();
+        }
+        count
     }
 
     /// 将尚未发送且未排队的区块交给后台工作线程生成。
@@ -651,7 +676,19 @@ impl PlayWorld {
     ) -> Option<u32> {
         let prev = self.set_block_in_inner(dimension, x, y, z, state_id, true);
         if prev.is_some() {
-            self.refresh_shape_neighbors(dimension, x, y, z);
+            // 仅当原方块被破坏（变为空气）时触发邻域支撑失效检查：
+            // 纯放置/同方块状态切换（如拉杆 powered 翻转）不做支撑检查，
+            // 保持既有 set_block 搭建语义；破坏支撑则按原版让附着方块掉落。
+            if prev != Some(AIR_STATE_ID as u32) && state_id == AIR_STATE_ID as u32 {
+                self.refresh_shape_neighbors_with_support_check(dimension, x, y, z);
+            } else {
+                self.refresh_shape_neighbors(dimension, x, y, z);
+            }
+            // 任何方块变化都可能改变邻域红石粉连接/功率与受电方块状态：
+            // 入队自身与 6 邻域（O(1) 有界去重队列），避免仅在新方块是信号源时才更新。
+            if prev != Some(state_id) {
+                self.enqueue_redstone(dimension, x, y, z);
+            }
             // 26.4.1 `DoorBlock` / `DoublePlantBlock.preventDropFromBottomPart`：
             // 门为双格方块，破坏任一半格时另一半格一并变为空气（仅下半格掉落门物品）。
             if let Some(prev_name) = prev.and_then(|id| self.registry.block_state_name(id))
@@ -714,7 +751,7 @@ impl PlayWorld {
                 let lx = x.rem_euclid(16);
                 let lz = z.rem_euclid(16);
                 let prev = chunk.block(lx, y, lz)?;
-                if chunk.set_block(lx, y, lz, state_id) {
+                if chunk.set_block_raw(lx, y, lz, state_id) {
                     if state_id == AIR_STATE_ID as u32 {
                         chunk.remove_block_entity(x, y, z);
                     } else if chunk.block_entity_at(x, y, z).is_none()
@@ -729,27 +766,40 @@ impl PlayWorld {
                 }
             })
         })?);
-        if prev.is_some() {
-            self.persist_chunk_in(&dimension, cx, cz);
+        if let Some(prev_state) = prev {
+            self.apply_block_light_update(&dimension, x, y, z, prev_state, state_id);
             if let Some(name) = self.registry.block_state_name(state_id) {
                 let (base, props) = redstone::parse_state_name(name);
                 if redstone::is_wire_or_source(base, &props) || redstone::is_powered_consumer(base) {
                     self.enqueue_redstone(&dimension, x, y, z);
                 }
             }
-            if fluid::fluid_at(
-                self.registry
-                    .block_state_name(state_id)
-                    .unwrap_or("minecraft:air"),
-            )
-            .is_some()
-            {
+            let new_fluid = self
+                .registry
+                .block_state_name(state_id)
+                .and_then(fluid::fluid_state_at)
+                .is_some();
+            let prev_fluid = prev
+                .and_then(|id| self.registry.block_state_name(id))
+                .and_then(fluid::fluid_state_at)
+                .is_some();
+            if new_fluid {
                 self.enqueue_fluid(&dimension, x, y, z);
-            } else if let Some(prev_name) = prev.and_then(|id| self.registry.block_state_name(id))
-                && fluid::fluid_at(prev_name).is_some()
-            {
+            } else if prev_fluid {
                 // 流体被移除：让相邻流动方块在下一 tick 重新评估是否消散。
                 self.enqueue_fluid_neighbors(&dimension, x, y, z);
+            } else {
+                // 非流体方块放置/破坏（阻挡、蓝冰、灵魂土等）会触发邻格 LiquidBlock
+                // 的 neighborChanged/updateShape：仅当附近确实存在流体时排队。
+                let adjacent_fluid = fluid::NEIGHBORS.iter().any(|&(dx, dy, dz)| {
+                    self.get_block_in(&dimension, x + dx, y + dy, z + dz)
+                        .and_then(|id| self.registry.block_state_name(id))
+                        .and_then(fluid::fluid_state_at)
+                        .is_some()
+                });
+                if adjacent_fluid {
+                    self.enqueue_fluid_neighbors(&dimension, x, y, z);
+                }
             }
             let fire_key = (dimension.to_string(), x, y, z);
             let is_fire = self
@@ -775,27 +825,326 @@ impl PlayWorld {
     }
 
 
-    /// 方块变更后刷新 6 邻域连接类方块（墙/栅栏/玻璃板/铁栏杆/红石粉），
-    /// 并广播 `block_update` 帧，避免客户端仍显示旧的连接形状。
+    /// 方块光照属性变化后按局部区域增量重算天空光/方块光，向已加载该区块的客户端广播
+    /// `light_update`；属性未变（如石头↔泥土）直接返回，避免编辑热路径无效计算。
+    fn apply_block_light_update(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        prev_state: u32,
+        next_state: u32,
+    ) {
+        if !crate::light::light_props_changed(prev_state, next_state) {
+            return;
+        }
+        let min_cx = (x - 16).div_euclid(16);
+        let max_cx = (x + 16).div_euclid(16);
+        let min_cz = (z - 16).div_euclid(16);
+        let max_cz = (z + 16).div_euclid(16);
+        let nx = (max_cx - min_cx + 1) as usize;
+        let nz = (max_cz - min_cz + 1) as usize;
+        let mut grid: Vec<Option<Arc<ChunkData>>> = Vec::with_capacity(nx * nz);
+        for cz in min_cz..=max_cz {
+            for cx in min_cx..=max_cx {
+                grid.push(self.chunk_arc(dimension, cx, cz));
+            }
+        }
+        let slot_of = |bx: i32, bz: i32| -> Option<usize> {
+            let cx = bx.div_euclid(16);
+            let cz = bz.div_euclid(16);
+            if cx < min_cx || cx > max_cx || cz < min_cz || cz > max_cz {
+                return None;
+            }
+            Some((cz - min_cz) as usize * nx + (cx - min_cx) as usize)
+        };
+        let get_block = |bx: i32, by: i32, bz: i32| -> u32 {
+            if !(MIN_Y..MIN_Y + crate::codec::CHUNK_HEIGHT).contains(&by) {
+                return AIR_STATE_ID as u32;
+            }
+            let Some(slot) = slot_of(bx, bz) else {
+                return crate::light::UNLOADED_STATE;
+            };
+            let Some(chunk) = grid[slot].as_deref() else {
+                return crate::light::UNLOADED_STATE;
+            };
+            chunk
+                .block(bx.rem_euclid(16), by, bz.rem_euclid(16))
+                .unwrap_or(crate::light::UNLOADED_STATE)
+        };
+        let get_sky = |bx: i32, by: i32, bz: i32| -> u8 {
+            if by >= MIN_Y + crate::codec::CHUNK_HEIGHT {
+                return crate::light::MAX_LIGHT;
+            }
+            if by < MIN_Y {
+                return 0;
+            }
+            let Some(slot) = slot_of(bx, bz) else {
+                return 0;
+            };
+            let Some(chunk) = grid[slot].as_deref() else {
+                return 0;
+            };
+            crate::codec::chunk_index(bx.rem_euclid(16), by, bz.rem_euclid(16))
+                .and_then(|index| chunk.sky_light.get(index).copied())
+                .unwrap_or(0)
+        };
+        let get_block_light = |bx: i32, by: i32, bz: i32| -> u8 {
+            if !(MIN_Y..MIN_Y + crate::codec::CHUNK_HEIGHT).contains(&by) {
+                return 0;
+            }
+            let Some(slot) = slot_of(bx, bz) else {
+                return 0;
+            };
+            let Some(chunk) = grid[slot].as_deref() else {
+                return 0;
+            };
+            crate::codec::chunk_index(bx.rem_euclid(16), by, bz.rem_euclid(16))
+                .and_then(|index| chunk.block_light.get(index).copied())
+                .unwrap_or(0)
+        };
+
+        let old_damp = crate::light::light_dampening(prev_state);
+        let new_damp = crate::light::light_dampening(next_state);
+        let sky_changes = if old_damp != new_damp {
+            crate::light::recompute_sky_light_edit(
+                x,
+                y,
+                z,
+                prev_state,
+                next_state,
+                get_block,
+                get_sky,
+            )
+        } else {
+            Vec::new()
+        };
+        let block_changes = crate::light::recompute_block_light_edit(
+            x,
+            y,
+            z,
+            prev_state,
+            next_state,
+            get_block,
+            get_block_light,
+        );
+        if sky_changes.is_empty() && block_changes.is_empty() {
+            return;
+        }
+        let mut per_slot: Vec<(Vec<crate::light::LightChange>, Vec<crate::light::LightChange>)> =
+            vec![(Vec::new(), Vec::new()); grid.len()];
+        for change in sky_changes {
+            if let Some(slot) = slot_of(change.x, change.z)
+                && grid[slot].is_some()
+            {
+                per_slot[slot].0.push(change);
+            }
+        }
+        for change in block_changes {
+            if let Some(slot) = slot_of(change.x, change.z)
+                && grid[slot].is_some()
+            {
+                per_slot[slot].1.push(change);
+            }
+        }
+        let mut updates: Vec<((i32, i32), Vec<u8>)> = Vec::new();
+        for (slot, (sky_list, block_list)) in per_slot.into_iter().enumerate() {
+            if sky_list.is_empty() && block_list.is_empty() {
+                continue;
+            }
+            let cx = min_cx + (slot % nx) as i32;
+            let cz = min_cz + (slot / nx) as i32;
+            let mut changed_sky = [false; crate::codec::SECTION_COUNT];
+            let mut changed_block = [false; crate::codec::SECTION_COUNT];
+            let applied = self
+                .with_chunk_mut(dimension, cx, cz, |chunk| {
+                    for change in &sky_list {
+                        let local_x = change.x.rem_euclid(16);
+                        let local_z = change.z.rem_euclid(16);
+                        let idx = crate::codec::chunk_index(local_x, change.y, local_z)?;
+                        chunk.sky_light[idx] = change.level;
+                        let section = ((change.y - MIN_Y) / 16) as usize;
+                        changed_sky[section] = true;
+                    }
+                    for change in &block_list {
+                        let local_x = change.x.rem_euclid(16);
+                        let local_z = change.z.rem_euclid(16);
+                        let idx = crate::codec::chunk_index(local_x, change.y, local_z)?;
+                        chunk.block_light[idx] = change.level;
+                        let section = ((change.y - MIN_Y) / 16) as usize;
+                        changed_block[section] = true;
+                    }
+                    Some(())
+                })
+                .is_some();
+            if !applied {
+                continue;
+            }
+            let Some(chunk) = self.chunk_arc(dimension, cx, cz) else {
+                continue;
+            };
+            if let Some(payload) = crate::codec::light_update_payload(
+                cx,
+                cz,
+                &chunk.sky_light,
+                &chunk.block_light,
+                &changed_sky,
+                &changed_block,
+            ) {
+                updates.push(((cx, cz), payload));
+            }
+        }
+        if !updates.is_empty() {
+            self.broadcast_light_updates(dimension, &updates);
+        }
+    }
+
+    /// 方块变更后刷新邻域（26.4.1 `updateShape` 语义）：
+    /// 1) 支撑失效的附着方块（红石粉/铁轨/火把/拉杆/花/门/床等）按原版移除并掉落
+    ///    （仅在原方块被移除/替换时检查，即 `support_check`；纯新增方块不破坏
+    ///    既有 set_block 搭建语义）；
+    /// 2) 连接类方块（墙/栅栏/玻璃板/栅栏门/红石粉）按邻域重算连接属性；
+    /// 3) BFS 有界扩散（上限 512 节点，红石粉优先），连锁支撑失效收敛且不递归/不死循环。
     fn refresh_shape_neighbors(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        self.refresh_shape_neighbors_inner(dimension, x, y, z, false)
+    }
+
+    fn refresh_shape_neighbors_with_support_check(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) {
+        self.refresh_shape_neighbors_inner(dimension, x, y, z, true)
+    }
+
+    fn refresh_shape_neighbors_inner(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        support_check: bool,
+    ) {
+        const MAX_NODES: usize = 512;
         let mut frames = ReplyFrames::new();
-        for (dx, dy, dz) in redstone::NEIGHBORS {
-            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-            let Some(state) = self.get_block_in(dimension, nx, ny, nz) else {
+        let getter = |gx: i32, gy: i32, gz: i32| -> Option<String> {
+            self.get_block_in(dimension, gx, gy, gz)
+                .and_then(|id| self.registry.block_state_name(id))
+                .map(str::to_string)
+        };
+        let is_wire_pos = |p: (i32, i32, i32)| -> bool {
+            self.get_block_in(dimension, p.0, p.1, p.2)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| {
+                    redstone::is_redstone_wire(redstone::parse_state_name(name).0)
+                })
+        };
+        let mut queue: std::collections::VecDeque<((i32, i32, i32), (i32, i32))> =
+            std::collections::VecDeque::new();
+        let mut queued: std::collections::HashSet<(i32, i32, i32)> =
+            std::collections::HashSet::new();
+        // 红石粉优先（连接重算必须先于支撑/其他节点被截断）。
+        let push = |queue: &mut std::collections::VecDeque<((i32, i32, i32), (i32, i32))>,
+                        queued: &mut std::collections::HashSet<(i32, i32, i32)>,
+                        p: (i32, i32, i32),
+                        from: (i32, i32)| {
+            if queued.insert(p) {
+                if is_wire_pos(p) {
+                    queue.push_front((p, from));
+                } else {
+                    queue.push_back((p, from));
+                }
+            }
+        };
+        push(&mut queue, &mut queued, (x, y, z), (x, z));
+        let mut processed = 0_usize;
+        while let Some(((cx, cy, cz), (fx, fz))) = queue.pop_front() {
+            if processed >= MAX_NODES {
+                break;
+            }
+            processed += 1;
+            let Some(state) = self.get_block_in(dimension, cx, cy, cz) else {
                 continue;
             };
             let Some(name) = self.registry.block_state_name(state) else {
                 continue;
             };
-            let Some(next) = self.recomputed_connection_state(dimension, nx, ny, nz, name) else {
-                continue;
-            };
-            if next != state
+            // 支撑失效 → 按原版移除并生成掉落物（`updateShape`/`canSurvive=false` → AIR）。
+            // 仅在原方块被移除/替换触发的刷新中检查（纯放置不破坏既有搭建语义）。
+            if support_check
+                && !tools::can_survive_at(&getter, (cx, cy, cz), name)
                 && self
-                    .set_block_in_inner(dimension, nx, ny, nz, next, false)
+                    .set_block_in_inner(dimension, cx, cy, cz, AIR_STATE_ID as u32, false)
                     .is_some()
             {
-                frames.push((PACKET_BLOCK_UPDATE, block_update_payload((nx, ny, nz), next)));
+                let prev_state = state;
+                self.apply_block_light_update(dimension, cx, cy, cz, prev_state, AIR_STATE_ID as u32);
+                self.enqueue_redstone(dimension, cx, cy, cz);
+                frames.push((
+                    PACKET_BLOCK_UPDATE,
+                    block_update_payload((cx, cy, cz), AIR_STATE_ID as u32),
+                ));
+                if let Some(item) =
+                    crate::player::drop_item_for_block_state(self.registry, prev_state)
+                {
+                    let entity_id = self.dropped_items.allocate_id();
+                    let drop = crate::drops::DroppedItem {
+                        entity_id,
+                        uuid: crate::drops::DropStore::stable_uuid(entity_id),
+                        dimension: dimension.to_string(),
+                        stack: {
+                            let mut stack = crate::player::ItemStack::empty();
+                            stack.item = item;
+                            stack.count = 1;
+                            stack
+                        },
+                        x: f64::from(cx) + 0.5,
+                        y: f64::from(cy) + 0.5,
+                        z: f64::from(cz) + 0.5,
+                        age_ticks: 0,
+                        on_ground: false,
+                        motion: (0.0, 0.05, 0.0),
+                    };
+                    let spawn = drop.spawn_frames();
+                    frames.extend(spawn.iter().cloned());
+                    self.dropped_items.insert(drop);
+                }
+                for (dx, dy, dz) in redstone::NEIGHBORS {
+                    push(&mut queue, &mut queued, (cx + dx, cy + dy, cz + dz), (cx, cz));
+                }
+                // 26.4.1 `updateNeighborsOfNeighboringWires`/`checkCornerChangeAt`：
+                // 红石粉变化还会影响水平邻居的上/下格红石粉（爬坡连接）。
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    push(&mut queue, &mut queued, (cx + dx, cy + 1, cz + dz), (cx, cz));
+                    push(&mut queue, &mut queued, (cx + dx, cy - 1, cz + dz), (cx, cz));
+                }
+                continue;
+            }
+            // 连接/附着属性重算（含红石粉四向连接与栅栏门 in_wall）。
+            let trigger = (cx - fx, cz - fz);
+            if let Some(next) =
+                self.recomputed_connection_state(dimension, cx, cy, cz, name, trigger)
+                && next != state
+                && self
+                    .set_block_in_inner(dimension, cx, cy, cz, next, false)
+                    .is_some()
+            {
+                frames.push((PACKET_BLOCK_UPDATE, block_update_payload((cx, cy, cz), next)));
+                // 连接属性变化会改变红石粉的定向输出（getSignal），
+                // 重新入队让邻域受电方块/红石粉在下一轮重算功率与 lit/powered。
+                self.enqueue_redstone(dimension, cx, cy, cz);
+            }
+            for (dx, dy, dz) in redstone::NEIGHBORS {
+                push(&mut queue, &mut queued, (cx + dx, cy + dy, cz + dz), (cx, cz));
+            }
+            if redstone::is_redstone_wire(redstone::parse_state_name(name).0) {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    push(&mut queue, &mut queued, (cx + dx, cy + 1, cz + dz), (cx, cz));
+                    push(&mut queue, &mut queued, (cx + dx, cy - 1, cz + dz), (cx, cz));
+                }
             }
         }
         if !frames.is_empty() {
@@ -811,6 +1160,7 @@ impl PlayWorld {
         y: i32,
         z: i32,
         name: &str,
+        trigger: (i32, i32),
     ) -> Option<u32> {
         let (base, props) = redstone::parse_state_name(name);
         let dirs = [
@@ -819,23 +1169,74 @@ impl PlayWorld {
             ("east", 1, 0, 0),
             ("west", -1, 0, 0),
         ];
-        let wall_self = is_wall(base);
-        let fence_self = is_fence(base);
-        let pane_self = is_bar_or_pane(base);
-        // 26.4.1 红石粉连接属性由 wire_state_from_getter 按 getConnectingSide 精确重算，
-        // 此处不可用 is_solid 近似覆盖，否则同层固体邻居会使 side↔up 无限震荡。
-        if base == "minecraft:redstone_wire" {
-            return None;
-        }
-        if !wall_self && !fence_self && !pane_self {
-            return None;
-        }
         let neighbor_state = |dim: &str, nx: i32, ny: i32, nz: i32| -> String {
             self.get_block_in(dim, nx, ny, nz)
                 .and_then(|id| self.registry.block_state_name(id))
                 .map(str::to_string)
                 .unwrap_or_default()
         };
+        // 26.4.1 红石粉连接属性按 `getConnectionState`/`getConnectingSide` 精确重算：
+        // 邻居（任何方块）变化时立即更新连接，与放置时的初始状态保持一致。
+        if base == "minecraft:redstone_wire" {
+            let power = props
+                .get("power")
+                .and_then(|value| value.parse::<u8>().ok())
+                .unwrap_or(0);
+            return redstone::wire_state_from_getter(
+                self.registry,
+                name,
+                power,
+                x,
+                y,
+                z,
+                |nx, ny, nz| {
+                    let state = neighbor_state(dimension, nx, ny, nz);
+                    (!state.is_empty()).then_some(state)
+                },
+            );
+        }
+        // 栅栏门 `in_wall`：26.4.1 `FenceGateBlock.updateShape` 仅在触发方向位于
+        // 门朝向的垂直轴（facing.getClockWise().getAxis()）时重算，取左右两侧墙。
+        if is_fence_gate(base) && props.contains_key("in_wall") {
+            let facing = props.get("facing").copied().unwrap_or("north");
+            let facing_axis = match facing {
+                "north" | "south" => "z",
+                _ => "x",
+            };
+            let trigger_axis = match trigger {
+                (0, 0) => return None, // 自身变化（如 open 切换）不重算 in_wall
+                (1, _) | (-1, _) => "x",
+                _ => "z",
+            };
+            if facing_axis == trigger_axis {
+                return None;
+            }
+            let in_wall = match facing {
+                "north" | "south" => {
+                    let west = neighbor_state(dimension, x - 1, y, z);
+                    let east = neighbor_state(dimension, x + 1, y, z);
+                    is_wall(redstone::parse_state_name(&west).0)
+                        || is_wall(redstone::parse_state_name(&east).0)
+                }
+                _ => {
+                    let north = neighbor_state(dimension, x, y, z - 1);
+                    let south = neighbor_state(dimension, x, y, z + 1);
+                    is_wall(redstone::parse_state_name(&north).0)
+                        || is_wall(redstone::parse_state_name(&south).0)
+                }
+            };
+            let value = if in_wall { "true" } else { "false" };
+            if props.get("in_wall").copied() == Some(value) {
+                return None;
+            }
+            return redstone::state_id_with_props(self.registry, name, &[("in_wall", value)]);
+        }
+        let wall_self = is_wall(base);
+        let fence_self = is_fence(base);
+        let pane_self = is_bar_or_pane(base);
+        if !wall_self && !fence_self && !pane_self {
+            return None;
+        }
         let above_name = if wall_self {
             neighbor_state(dimension, x, y + 1, z)
         } else {
