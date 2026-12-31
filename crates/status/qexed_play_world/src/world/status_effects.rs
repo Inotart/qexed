@@ -79,6 +79,19 @@ fn side_shard(uuid: &Uuid) -> usize {
     uuid.as_u128() as usize % SIDE_STATE_SHARDS
 }
 
+impl PlayWorld {
+    /// 状态效果分片锁：与 `PlayerTable` 同键（16 路 striped），消除全局 Mutex 争用。
+    #[inline]
+    pub(super) fn player_effects_map(
+        &self,
+        uuid: &Uuid,
+    ) -> std::sync::MutexGuard<'_, HashMap<Uuid, EffectSet>> {
+        self.player_effects[uuid_tick_bucket(uuid)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 fn absorption_map(uuid: &Uuid) -> &'static Mutex<HashMap<(usize, Uuid), AbsorptionState>> {
     &ABSORPTION_POOLS.get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())))[side_shard(uuid)]
 }
@@ -120,9 +133,7 @@ impl PlayWorld {
 
     /// 玩家当前活跃状态效果快照。
     pub fn effect_snapshot(&self, uuid: &Uuid) -> Vec<effects::ActiveEffect> {
-        self.player_effects
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.player_effects_map(uuid)
             .get(uuid)
             .map(|set| set.all().to_vec())
             .unwrap_or_default()
@@ -178,12 +189,16 @@ impl PlayWorld {
 
     /// 移除指定效果并返回 `remove_mob_effect` 帧（用于蜂蜜瓶清除中毒）。
     pub fn remove_effect(&self, uuid: &Uuid, effect_id: u32) -> ReplyFrames {
-        let removed = self
-            .player_effects
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(uuid)
-            .is_some_and(|set| set.remove(effect_id));
+        let removed = {
+            let mut map = self.player_effects_map(uuid);
+            let removed = map
+                .get_mut(uuid)
+                .is_some_and(|set| set.remove(effect_id));
+            if map.get(uuid).is_some_and(|set| set.all().is_empty()) {
+                map.remove(uuid);
+            }
+            removed
+        };
         if !removed {
             return Vec::new();
         }
@@ -299,9 +314,7 @@ impl PlayWorld {
     }
 
     fn effect_amplifier(&self, uuid: &Uuid, effect_id: u32) -> Option<i32> {
-        self.player_effects
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.player_effects_map(uuid)
             .get(uuid)
             .and_then(|set| set.get(effect_id))
             .map(|effect| effect.amplifier.max(0))
@@ -426,10 +439,7 @@ impl PlayWorld {
         let previous_bonus = self.health_boost_bonus(uuid);
         let entity_id = self.player_entity_id(uuid);
         {
-            let mut map = self
-                .player_effects
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.player_effects_map(uuid);
             let set = map.entry(*uuid).or_default();
             if let Some(existing) = set.get(effect_id)
                 && (existing.amplifier > amp
@@ -495,13 +505,17 @@ impl PlayWorld {
     pub fn clear_effects(&self, uuid: &Uuid) -> ReplyFrames {
         let previous_bonus = self.health_boost_bonus(uuid);
         let had_absorption = self.absorption_amount(uuid) > 0.0;
-        let ids = self
-            .player_effects
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(uuid)
-            .map(|set| set.clear())
-            .unwrap_or_default();
+        let ids = {
+            let mut map = self.player_effects_map(uuid);
+            let ids = map
+                .get_mut(uuid)
+                .map(|set| set.clear())
+                .unwrap_or_default();
+            if ids.is_empty() {
+                map.remove(uuid);
+            }
+            ids
+        };
         if ids.is_empty() {
             return Vec::new();
         }
@@ -538,11 +552,9 @@ impl PlayWorld {
         let mut out = self.reconcile_absorption(uuid);
         out.extend(self.tick_food_eating_for(uuid, tick));
         let (expired, periodic, previous_bonus) = {
-            let mut map = self
-                .player_effects
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut map = self.player_effects_map(uuid);
             let Some(set) = map.get_mut(uuid) else {
+                // 空效果快退：不触碰 player_entity_id 与 periodic_next_map 全局锁。
                 return out;
             };
             let previous_bonus = set.get(mob_effect::HEALTH_BOOST).map_or(0.0, |effect| {
@@ -561,6 +573,9 @@ impl PlayWorld {
                         )
                 })
                 .collect();
+            if set.all().is_empty() {
+                map.remove(uuid);
+            }
             (expired, periodic, previous_bonus)
         };
         let entity_id = self.player_entity_id(uuid);

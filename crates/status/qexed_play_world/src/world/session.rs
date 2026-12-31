@@ -299,12 +299,7 @@ impl PlayWorld {
         if tick.is_multiple_of(20) {
             self.flush_dirty_chunks();
         }
-        if let Ok(mut map) = self.broadcasts.lock()
-            && let Some(queue) = map.get_mut(uuid) {
-                while let Some(batch) = queue.pop_front() {
-                    frames.extend(batch);
-                }
-            }
+        frames.extend(self.broadcasts.drain_for(uuid));
         let mut broadcast_batch: ReplyFrames = Vec::new();
         let mut break_outcomes: Vec<BreakOutcome> = Vec::new();
         let mut death_event: Option<ExternalEvent> = None;
@@ -438,18 +433,14 @@ impl PlayWorld {
             let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
             ready.remove(uuid);
         }
-        if let Ok(mut map) = self.broadcasts.lock() {
-            map.remove(uuid);
-        }
+        self.broadcasts.remove(uuid);
         if let Ok(mut active) = self.active_menu.lock() {
             active.remove(uuid);
         }
         if let Ok(mut active) = self.active_container.lock() {
             active.remove(uuid);
         }
-        if let Ok(mut effects) = self.player_effects.lock() {
-            effects.remove(uuid);
-        }
+        self.player_effects_map(uuid).remove(uuid);
         if let Ok(mut hidden) = self.hidden_players.lock() {
             hidden.remove(uuid);
         }
@@ -535,16 +526,8 @@ impl PlayWorld {
         if viewers.is_empty() {
             return;
         }
-        let mut broadcasts = self
-            .broadcasts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for target in viewers {
-            broadcasts
-                .entry(target)
-                .or_default()
-                .push_back(frames.to_vec());
-        }
+        self.broadcasts
+            .broadcast_to_targets(&viewers, frames.to_vec());
     }
 
     /// 按实体所在坐标与 64 格追踪距离广播（而非按驱动 tick 的玩家位置），
@@ -578,13 +561,8 @@ impl PlayWorld {
         if targets.is_empty() {
             return;
         }
-        let mut broadcasts = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-        for target in targets {
-            broadcasts
-                .entry(target)
-                .or_default()
-                .push_back(frames.to_vec());
-        }
+        self.broadcasts
+            .broadcast_to_targets(&targets, frames.to_vec());
     }
 
     pub(super) fn broadcast_except(&self, actor: &Uuid, frames: &[(&'static str, Vec<u8>)]) {
@@ -642,11 +620,8 @@ impl PlayWorld {
         if targets.is_empty() {
             return;
         }
-        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-        for target in targets {
-            let queue = map.entry(target).or_default();
-            queue.push_back(frames.to_vec());
-        }
+        self.broadcasts
+            .broadcast_to_targets(&targets, frames.to_vec());
     }
 
     /// 把帧投递给同维度玩家：actor 若在该维度则直接追加到 `out`，其余玩家入广播队列。
@@ -691,12 +666,8 @@ impl PlayWorld {
         if targets.is_empty() {
             return;
         }
-        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-        for target in targets {
-            map.entry(target)
-                .or_default()
-                .push_back(frames.to_vec());
-        }
+        self.broadcasts
+            .broadcast_to_targets(&targets, frames.to_vec());
     }
 
     /// 把帧定向投递给单个在线玩家；目标为 `actor` 时直接追加到 `out`。
@@ -717,12 +688,9 @@ impl PlayWorld {
         let online = self
             .players.lock_shard(target)
             .contains_key(target);
-        if online
-            && let Ok(mut map) = self.broadcasts.lock() {
-                map.entry(*target)
-                    .or_default()
-                    .push_back(frames.to_vec());
-            }
+        if online {
+            self.broadcasts.push_broadcast(*target, frames.to_vec());
+        }
     }
 
     /// 把 `custom_payload` 帧投递给指定 `viewer`（UUID 字符串）；未解析成功时退化为广播。
@@ -753,12 +721,8 @@ impl PlayWorld {
         if others.is_empty() {
             return;
         }
-        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-        for target in others {
-            map.entry(target)
-                .or_default()
-                .push_back(frames.to_vec());
-        }
+        self.broadcasts
+            .broadcast_to_targets(&others, frames.to_vec());
     }
 
     pub(super) fn prepare_survival_sync(

@@ -27,12 +27,15 @@ impl PlayWorld {
         self.spawn_y_in(OVERWORLD, x, z)
     }
 
-    /// 指定维度出生点地面高度。
+    /// 指定维度出生点地面高度（384 层自顶向下扫描，逐坐标与方块状态一致）。
     pub fn spawn_y_in(&self, dimension: &str, x: i32, z: i32) -> i32 {
+        let Some(normalized) = dimension::normalize(dimension) else {
+            return MIN_Y + 1;
+        };
         let mut surface = MIN_Y + 1;
         for y in (MIN_Y..MIN_Y + 384).rev() {
             if self
-                .get_block_in(dimension, x, y, z)
+                .get_block_in(&normalized, x, y, z)
                 .is_some_and(|state| state != AIR_STATE_ID as u32)
             {
                 surface = y + 1;
@@ -299,8 +302,8 @@ impl PlayWorld {
             .collect();
         self.enqueue_for(uuid, &snap.dimension, &pending);
         frames.extend(self.join_tail_frames(&snap, spawn_y));
-        // 客户端 respawn 会清空实体表，因此入服/切维度/重生均补发当前维度已有实体。
-        frames.extend(self.entity_spawn_frames_in(&snap.dimension));
+        // 客户端 respawn 会清空实体表，因此入服/切维度/重生仅补发新位置 64 格追踪范围内已有实体。
+        frames.extend(self.entity_spawn_frames_in(&snap.dimension, snap.cx, snap.cz));
         if emit_join {
             // 兴趣管理：仅交换同维度 64 格追踪范围内的玩家实体（多玩家时避免 O(N²) 全网广播）。
             let (other_ids, targets) = {
@@ -416,41 +419,80 @@ impl PlayWorld {
         ]
     }
 
-    /// 玩家当前维度已有受管实体的 `add_entity` + `set_entity_data` 帧。
-    pub(super) fn entity_spawn_frames_in(&self, dimension: &str) -> ReplyFrames {
-        let entities = self
-            .entities
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut frames = ReplyFrames::new();
-        for record in entities.values().filter(|e| e.dimension == dimension) {
-            let type_id = self
-                .registry
-                .entity_type_id(&record.entity_type)
-                .unwrap_or(145);
-            frames.push((
-                PACKET_ADD_ENTITY,
-                add_entity_payload(
-                    record.entity_id,
-                    &record.uuid,
-                    type_id,
-                    record.x,
-                    record.y,
-                    record.z,
-                    record.yaw,
-                    record.pitch,
-                    record.yaw,
-                ),
-            ));
-            frames.push((
-                PACKET_SET_ENTITY_DATA,
-                entity_custom_name_payload(record.entity_id, &record.display_name),
-            ));
+    /// 实体坐标是否落在以 `(cx, cz)` 为中心、`PLAYER_TRACKING_CHUNKS` 区块为半径的追踪盒内。
+    /// 与 `spawn_frames_with` 中玩家间兴趣判定（session.rs:317-321）保持同一口径。
+    #[inline]
+    fn entity_in_tracking_box(
+        dimension: &str,
+        center_dimension: &str,
+        cx: i32,
+        cz: i32,
+        x: f64,
+        z: f64,
+    ) -> bool {
+        if dimension != center_dimension {
+            return false;
         }
-        let natural = self.natural_mobs.snapshot_all();
-        for mob in natural
+        let Ok(ecx) = i32::try_from((x.floor() as i64).div_euclid(16)) else {
+            return false;
+        };
+        let Ok(ecz) = i32::try_from((z.floor() as i64).div_euclid(16)) else {
+            return false;
+        };
+        ecx.abs_diff(cx) <= PLAYER_TRACKING_CHUNKS as u32
+            && ecz.abs_diff(cz) <= PLAYER_TRACKING_CHUNKS as u32
+    }
+
+    /// 玩家当前维度新中心 64 格追踪范围内已有受管实体的 `add_entity` + `set_entity_data` 帧。
+    /// 先做纯整数坐标预筛，避免为范围外实体编码 payload。
+    pub(super) fn entity_spawn_frames_in(
+        &self,
+        dimension: &str,
+        cx: i32,
+        cz: i32,
+    ) -> ReplyFrames {
+        let mut frames = ReplyFrames::new();
+        let in_range = |entity_dim: &str, x: f64, z: f64| {
+            Self::entity_in_tracking_box(entity_dim, dimension, cx, cz, x, z)
+        };
+        {
+            let entities = self
+                .entities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for record in entities
+                .values()
+                .filter(|e| in_range(&e.dimension, e.x, e.z))
+            {
+                let type_id = self
+                    .registry
+                    .entity_type_id(&record.entity_type)
+                    .unwrap_or(145);
+                frames.push((
+                    PACKET_ADD_ENTITY,
+                    add_entity_payload(
+                        record.entity_id,
+                        &record.uuid,
+                        type_id,
+                        record.x,
+                        record.y,
+                        record.z,
+                        record.yaw,
+                        record.pitch,
+                        record.yaw,
+                    ),
+                ));
+                frames.push((
+                    PACKET_SET_ENTITY_DATA,
+                    entity_custom_name_payload(record.entity_id, &record.display_name),
+                ));
+            }
+        }
+        for mob in self
+            .natural_mobs
+            .snapshot_all()
             .into_iter()
-            .filter(|mob| mob.dimension == dimension)
+            .filter(|mob| in_range(&mob.dimension, mob.x, mob.z))
         {
             frames.extend(mob.spawn_frames());
         }
@@ -458,7 +500,7 @@ impl PlayWorld {
             .dropped_items
             .snapshot()
             .into_iter()
-            .filter(|item| item.dimension == dimension)
+            .filter(|item| in_range(&item.dimension, item.x, item.z))
         {
             frames.extend(drop.spawn_frames());
         }
@@ -466,7 +508,7 @@ impl PlayWorld {
             .projectiles
             .snapshot()
             .into_iter()
-            .filter(|p| p.dimension == dimension)
+            .filter(|p| in_range(&p.dimension, p.x, p.z))
         {
             frames.extend(proj.spawn_frames());
         }
@@ -474,7 +516,7 @@ impl PlayWorld {
             .xp_orbs
             .snapshot()
             .into_iter()
-            .filter(|o| o.dimension == dimension)
+            .filter(|o| in_range(&o.dimension, o.x, o.z))
         {
             frames.extend(orb.spawn_frames());
         }
