@@ -10,6 +10,15 @@ impl PlayWorld {
 
     /// 取出指定玩家后台已生成的区块并批量下发；过滤已离开视距/已切换维度的区块。
     pub fn poll_ready_for(&self, uuid: &Uuid) -> ReplyFrames {
+        let mut out = self.poll_ready_chunks_for(uuid);
+        // 全局死亡聊天批次按水位拉取：保证每条死亡聊天每名玩家恰好 1 条（含死者/击杀者）。
+        if !uuid.is_nil() {
+            out.extend(self.broadcasts.drain_global_chat_for(uuid));
+        }
+        out
+    }
+
+    fn poll_ready_chunks_for(&self, uuid: &Uuid) -> ReplyFrames {
         let (center, dimension) = {
             let players = self.players.lock_shard(uuid);
             match players.get(uuid) {
@@ -17,15 +26,14 @@ impl PlayWorld {
                 None => return Vec::new(),
             }
         };
-        let target: HashSet<(i32, i32)> =
-            Self::surrounding(center.0, center.1, self.view_radius)
-                .into_iter()
-                .collect();
+        // 先取走本玩家的就绪区块，再按视距盒过滤；
+        // 视距盒直接用范围判断，消除每 tick 60K 次 surrounding Vec + HashSet 堆分配。
         let mut mine = {
             let mut ready = self.ready.lock().unwrap_or_else(|e| e.into_inner());
             ready.remove(uuid).unwrap_or_default()
         };
         mine.retain(|(ready_dimension, _, _)| ready_dimension == &dimension);
+        let radius = self.view_radius;
 
         let mut chunk_frames = ReplyFrames::new();
         let mut mine_payload_coords = Vec::new();
@@ -36,16 +44,27 @@ impl PlayWorld {
                 return Vec::new();
             };
             for (_, coord, payload) in mine {
-                if target.contains(&coord) && session.sent.insert(coord) {
+                if (coord.0 - center.0).abs() <= radius
+                    && (coord.1 - center.1).abs() <= radius
+                    && session.sent.insert(coord)
+                {
                     chunk_frames.push((PACKET_LEVEL_CHUNK_WITH_LIGHT, payload));
                     mine_payload_coords.push(coord);
                 }
             }
             // 并行区块 worker 下 ready 到达时刻可能早于玩家中心更新；
             // 未下发且未排队的视距区块重新入队，由后台 worker 编码（不阻塞 tick 线程）。
-            for &coord in &target {
-                if !session.sent.contains(&coord) {
-                    missing.push(coord);
+            // 与 `surrounding` 相同的切比雪夫环枚举顺序，保证入队顺序完全不变。
+            for r in 0..=radius {
+                for dz in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dz.abs()) == r {
+                            let coord = (center.0 + dx, center.1 + dz);
+                            if !session.sent.contains(&coord) {
+                                missing.push(coord);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -296,7 +315,7 @@ impl PlayWorld {
         frames.extend(self.tick_random_ticks_for_bucket(uuid, tick, Some(buckets)));
         frames.extend(self.tick_effects_for(uuid, tick));
         frames.extend(self.tick_air_for(uuid, tick));
-        if tick.is_multiple_of(20) {
+        if tick.is_multiple_of(20) && DIRTY_CHUNK_COUNT.load(Ordering::Acquire) > 0 {
             self.flush_dirty_chunks();
         }
         frames.extend(self.broadcasts.drain_for(uuid));
@@ -313,14 +332,12 @@ impl PlayWorld {
             block_dimension = Some(dimension.clone());
             if session.game_mode.is_survival_like() {
                 if !session.survival.dead {
-                    let (natural_regeneration, peaceful, damage_multiplier) = {
-                        let rules = self.rules_snapshot();
-                        (
-                            rules.natural_regeneration,
-                            rules.is_peaceful(),
-                            rules.damage_multiplier(),
-                        )
-                    };
+                    let rules = self.rules_snapshot_fast();
+                    let (natural_regeneration, peaceful, damage_multiplier) = (
+                        rules.natural_regeneration,
+                        rules.is_peaceful(),
+                        rules.damage_multiplier(),
+                    );
                     session.survival.tick_with_difficulty(
                         session.position.1,
                         natural_regeneration,
@@ -391,11 +408,7 @@ impl PlayWorld {
 
         // 时间同步：每 25 tick（约 1s）发送一次包含 overworld clock 的 set_time（20 tick/s）。
         if tick > 0 && tick.is_multiple_of(25) {
-            let daylight = self
-                .rules
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .do_daylight_cycle;
+            let daylight = self.rules_snapshot_fast().do_daylight_cycle;
             let time = if daylight {
                 self.world_time.fetch_add(20, Ordering::Relaxed) + 20
             } else {
@@ -434,6 +447,7 @@ impl PlayWorld {
             ready.remove(uuid);
         }
         self.broadcasts.remove(uuid);
+        remove_chat_seen(uuid, self.broadcasts.addr());
         if let Ok(mut active) = self.active_menu.lock() {
             active.remove(uuid);
         }
@@ -758,11 +772,7 @@ impl PlayWorld {
         let mut death_event = None;
         if session.survival.dead && !session.death_notified {
             session.death_notified = true;
-            let keep_inventory = self
-                .rules
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keep_inventory;
+            let keep_inventory = self.rules_snapshot_fast().keep_inventory;
             if !keep_inventory
                 && (session.inventory.slots.iter().any(|stack| !stack.is_empty())
                     || !session.inventory.cursor.is_empty())

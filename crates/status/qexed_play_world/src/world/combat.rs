@@ -4,12 +4,34 @@
 // 在接线落地前以 `allow(dead_code)` 避免未使用告警。
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::*;
 use crate::codec::{write_string, write_varint};
 use crate::sound::{SOURCE_BLOCK, SOURCE_PLAYER, sound_frame};
+
+thread_local! {
+    /// PvP 攻击者路径把死亡聊天交给全局聊天批次，避免受害者从 `sync` 与全服广播各收一份。
+    /// 仅作用于 `handle_attack_for` 内的 `resolve_player_hit` 调用，其他伤害来源语义不变。
+    static PVP_DEATH_CHAT_BATCHED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PvpChatBatchGuard;
+
+impl PvpChatBatchGuard {
+    fn enter() -> Self {
+        PVP_DEATH_CHAT_BATCHED.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for PvpChatBatchGuard {
+    fn drop(&mut self) {
+        PVP_DEATH_CHAT_BATCHED.with(|flag| flag.set(false));
+    }
+}
 
 /// 26.4.1 `EntityEvent` 常量（`net.minecraft.world.entity.EntityEvent`）。
 pub const ENTITY_EVENT_DEATH: u8 = 3;
@@ -116,7 +138,7 @@ impl PlayWorld {
         if let Some(target_uuid) = target_uuid {
             let (pvp, attack, attacker_dead, attacker_pos, attacker_entity_id, weapon_axe) = {
                 let players = self.players.lock_shard(uuid);
-                let pvp = self.rules_snapshot().pvp;
+                let pvp = self.rules_snapshot_fast().pvp;
                 let session = players.get(uuid);
                 let attack = session
                     .map(|session| {
@@ -143,20 +165,24 @@ impl PlayWorld {
             if pvp && !attacker_dead {
                 let damage = attack * self.incoming_damage_multiplier(&target_uuid);
                 let tick = self.world_tick.load(Ordering::Relaxed);
-                let (actor_frames, broadcast_frames, death_event) = self.resolve_player_hit(
-                    uuid,
-                    &target_uuid,
-                    damage,
-                    attacker_pos,
-                    DAMAGE_TYPE_PLAYER_ATTACK,
-                    attacker_entity_id,
-                    attacker_entity_id,
-                    weapon_axe,
-                    tick,
-                );
+                let (actor_frames, broadcast_frames, death_event) = {
+                    let _guard = PvpChatBatchGuard::enter();
+                    self.resolve_player_hit(
+                        uuid,
+                        &target_uuid,
+                        damage,
+                        attacker_pos,
+                        DAMAGE_TYPE_PLAYER_ATTACK,
+                        attacker_entity_id,
+                        attacker_entity_id,
+                        weapon_axe,
+                        tick,
+                    )
+                };
                 frames.extend(actor_frames);
-                frames.extend(broadcast_frames.iter().cloned());
-                // 方案 A：全服死亡聊天消息保持原版全服可见；其余广播帧（如小服 damage_event）
+                // 方案 4：全服死亡聊天消息保持原版全服可见；聊天帧由每 tick 全局批次
+                // 统一投递（每名在线玩家含死者/击杀者恰好 1 条），不再重复附加到击杀者帧或
+                // 再次 `broadcast_except` 给已收到 sync 的受害者。其余广播帧（如小服 damage_event）
                 // 只按受害者所在维度与 64 格追踪范围裁剪，禁止把死亡画面/game_mode/光标帧
                 // 越界扇出给全服在线玩家。
                 let mut chat_frames = ReplyFrames::new();
@@ -168,7 +194,8 @@ impl PlayWorld {
                         near_frames.push(frame.clone());
                     }
                 }
-                self.broadcast_except(uuid, &chat_frames);
+                self.broadcasts.enqueue_global_chat(&chat_frames);
+                frames.extend(near_frames.iter().cloned());
                 let victim_pos = self
                     .players
                     .lock_shard(&target_uuid)
@@ -924,7 +951,14 @@ impl PlayWorld {
             self.broadcasts.push_broadcast(*uuid, vec![damage_fx]);
         }
         broadcast_frames.extend(others);
-        self.deliver_to_player(actor, uuid, &sync, &mut actor_frames);
+        let sync_for_victim = if PVP_DEATH_CHAT_BATCHED.with(|flag| flag.get()) {
+            let mut filtered = sync.clone();
+            filtered.retain(|(name, _)| *name != PACKET_SYSTEM_CHAT);
+            filtered
+        } else {
+            sync.clone()
+        };
+        self.deliver_to_player(actor, uuid, &sync_for_victim, &mut actor_frames);
         if actor == uuid {
             actor_frames.extend(broadcast_frames.iter().cloned());
         }

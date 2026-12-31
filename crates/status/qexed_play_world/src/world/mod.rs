@@ -133,6 +133,61 @@ fn region_tick_bucket(dimension: &str, cx: i32, cz: i32) -> usize {
     (region::hash_coord(&coord.dimension, coord.rx, coord.rz) as usize) % TICK_BUCKETS
 }
 
+/// 游戏规则的无堆分配值快照：所有字段均为 `Copy`，热路径避免全局 Mutex + `String` 克隆。
+/// 字段与 `ServerRules` 一一对应，方法签名与语义保持一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RulesSnapshot {
+    pub difficulty: &'static str,
+    pub pvp: bool,
+    pub keep_inventory: bool,
+    pub natural_regeneration: bool,
+    pub fall_damage: bool,
+    pub do_daylight_cycle: bool,
+    pub do_mob_spawning: bool,
+    pub do_weather_cycle: bool,
+    pub random_tick_speed: i32,
+}
+
+impl RulesSnapshot {
+    #[inline]
+    pub fn difficulty_name(&self) -> &'static str {
+        self.difficulty
+    }
+
+    #[inline]
+    pub fn is_peaceful(&self) -> bool {
+        self.difficulty == "peaceful"
+    }
+
+    #[inline]
+    pub fn damage_multiplier(&self) -> f32 {
+        match self.difficulty {
+            "peaceful" => 0.0,
+            "easy" => 0.5,
+            "hard" => 1.5,
+            _ => 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn get_gamerule(&self, name: &str) -> Option<bool> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "keepinventory" => Some(self.keep_inventory),
+            "naturalregeneration" => Some(self.natural_regeneration),
+            "falldamage" => Some(self.fall_damage),
+            "dodaylightcycle" => Some(self.do_daylight_cycle),
+            "domobspawning" => Some(self.do_mob_spawning),
+            "doweathercycle" => Some(self.do_weather_cycle),
+            _ => None,
+        }
+    }
+}
+
+/// 全局待持久化区块数 / 缓存区块数：仅作无锁早退提示，多世界并存时计数取和，
+/// 不会漏刷（本世界有脏区块时全局计数必 > 0），只可能保守多锁一次。
+static DIRTY_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static CACHED_CHUNK_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// 每 tick 一次的观众倒排索引：按玩家中心 `(dimension, cx, cz)` 向 9×9 区块展开，
 /// 把实体位置广播的「逐桶 16 分片全表扫描」变为 O(1) 切片查询。
 /// `(start, end)` 指向 `viewers` 平面数组；追加顺序与原 `fold_shards` 一致（分片升序 +
@@ -358,6 +413,31 @@ struct BroadcastQueues {
     /// 生产路径全部走分片队列；仅当 compat 视图被直接写入时置位，
     /// 让 `drain_for` 的稳态快路径跳过 compat 全局锁。
     compat_dirty: AtomicBool,
+    /// 全局死亡聊天批次：每次死亡追加 1 条独立 `system_chat` 帧，
+    /// 由各玩家在 `on_tick_for` / `poll_ready_for` 时按水位拉取，避免 O(死亡数 × 在线数) 分片入队。
+    chat_batch: Mutex<Vec<(&'static str, Vec<u8>)>>,
+    chat_len: AtomicU64,
+}
+
+/// 每玩家已消费的全局聊天水位，按 `(broadcasts_addr, uuid)` 隔离，16 路分片。
+/// 首次访问登记当前水位，不回放入服前的历史聊天（与原版「仅在线玩家可见」一致）。
+static CHAT_SEEN: std::sync::OnceLock<[RwLock<HashMap<(usize, Uuid), u64>>; 16]> =
+    std::sync::OnceLock::new();
+
+fn chat_shards() -> &'static [RwLock<HashMap<(usize, Uuid), u64>>; 16] {
+    CHAT_SEEN.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())))
+}
+
+#[inline]
+fn chat_shard(uuid: &Uuid) -> &'static RwLock<HashMap<(usize, Uuid), u64>> {
+    &chat_shards()[uuid.as_u128() as usize % 16]
+}
+
+fn remove_chat_seen(uuid: &Uuid, broadcasts_addr: usize) {
+    let mut guard = chat_shard(uuid)
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.remove(&(broadcasts_addr, *uuid));
 }
 
 impl BroadcastQueues {
@@ -368,6 +448,57 @@ impl BroadcastQueues {
                 .collect(),
             compat: Mutex::new(HashMap::new()),
             compat_dirty: AtomicBool::new(false),
+            chat_batch: Mutex::new(Vec::new()),
+            chat_len: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn addr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// 追加全局聊天帧：保留每条独立帧及其产生顺序，不裁剪、不限频、不合并文本。
+    pub(super) fn enqueue_global_chat(&self, frames: &[(&'static str, Vec<u8>)]) {
+        if frames.is_empty() {
+            return;
+        }
+        let mut batch = self
+            .chat_batch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        batch.extend(frames.iter().cloned());
+        self.chat_len.store(batch.len() as u64, Ordering::Release);
+    }
+
+    /// 取出玩家尚未消费的全局聊天帧（按产生顺序）；快路径仅读锁 + 原子水位比较。
+    pub(super) fn drain_global_chat_for(&self, uuid: &Uuid) -> ReplyFrames {
+        let len = self.chat_len.load(Ordering::Acquire);
+        let addr = self.addr();
+        let key = (addr, *uuid);
+        let shard = chat_shard(uuid);
+        {
+            let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+            if guard.get(&key).is_some_and(|&seen| seen >= len) {
+                return Vec::new();
+            }
+        }
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        match guard.get(&key).copied() {
+            None => {
+                guard.insert(key, len);
+                Vec::new()
+            }
+            Some(seen) if seen >= len => Vec::new(),
+            Some(seen) => {
+                let batch = self
+                    .chat_batch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let frames = batch[seen as usize..len as usize].to_vec();
+                guard.insert(key, len);
+                frames
+            }
         }
     }
 
@@ -1062,8 +1193,36 @@ impl Drop for PlayWorld {
         if let Ok(mut ticks) = last_projectile_bucket_tick().write() {
             ticks.retain(|&(world_addr, _), _| world_addr != addr);
         }
+        let chat_addr = self.broadcasts.addr();
+        for shard in chat_shards() {
+            if let Ok(mut guard) = shard.write() {
+                guard.retain(|&(world_addr, _), _| world_addr != chat_addr);
+            }
+        }
         // 最后一个 Arc 释放时确保标脏区块全部落盘（兼容原同步持久化语义）。
         self.flush_dirty_chunks();
+    }
+}
+
+impl PlayWorld {
+    /// 无堆分配规则快照：仅拷贝原始字段，避免热路径的全局 Mutex + `String` 克隆。
+    #[inline]
+    pub fn rules_snapshot_fast(&self) -> RulesSnapshot {
+        let rules = self
+            .rules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        RulesSnapshot {
+            difficulty: rules.difficulty_name(),
+            pvp: rules.pvp,
+            keep_inventory: rules.keep_inventory,
+            natural_regeneration: rules.natural_regeneration,
+            fall_damage: rules.fall_damage,
+            do_daylight_cycle: rules.do_daylight_cycle,
+            do_mob_spawning: rules.do_mob_spawning,
+            do_weather_cycle: rules.do_weather_cycle,
+            random_tick_speed: rules.random_tick_speed,
+        }
     }
 }
 
@@ -1280,6 +1439,88 @@ mod broadcast_queue_tests {
         queues.push_broadcast(uuid, frame(7));
         let view = queues.lock().unwrap();
         assert_eq!(view[&uuid].front(), Some(&frame(7)));
+    }
+}
+
+#[cfg(test)]
+mod round2_optimization_tests {
+    use super::*;
+    use crate::codec::SERVERBOUND_ATTACK;
+    use super::tests_common::{TEST_LOCK, frame_count, inbound, system_texts, test_world};
+
+    #[test]
+    fn rules_snapshot_fast_matches_server_rules() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let check = |world: &PlayWorld| {
+            let full = world.rules_snapshot();
+            let fast = world.rules_snapshot_fast();
+            assert_eq!(fast.difficulty_name(), full.difficulty_name());
+            assert_eq!(fast.is_peaceful(), full.is_peaceful());
+            assert_eq!(fast.damage_multiplier(), full.damage_multiplier());
+            assert_eq!(fast.pvp, full.pvp);
+            assert_eq!(fast.keep_inventory, full.keep_inventory);
+            assert_eq!(fast.natural_regeneration, full.natural_regeneration);
+            assert_eq!(fast.fall_damage, full.fall_damage);
+            assert_eq!(fast.do_daylight_cycle, full.do_daylight_cycle);
+            assert_eq!(fast.do_mob_spawning, full.do_mob_spawning);
+            assert_eq!(fast.do_weather_cycle, full.do_weather_cycle);
+            assert_eq!(fast.random_tick_speed, full.random_tick_speed);
+        };
+        check(&world);
+        world.set_difficulty("hard").unwrap();
+        {
+            let mut rules = world.rules.lock().unwrap();
+            rules.pvp = false;
+            rules.natural_regeneration = false;
+            rules.random_tick_speed = 7;
+        }
+        check(&world);
+    }
+
+    #[test]
+    fn pvp_death_chat_delivered_exactly_once_to_all_online() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9001);
+        let bob = Uuid::from_u128(9002);
+        let carol = Uuid::from_u128(9003);
+        for (uuid, name) in [(alice, "Alice"), (bob, "Bob"), (carol, "Carol")] {
+            world.spawn_frames_for(&uuid, name);
+            let mut players = world.players.lock_shard(&uuid);
+            let session = players.get_mut(&uuid).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.survival.health = 20.0;
+        }
+        // 初始化所有玩家的全局聊天水位（等价于入服后的首次 poll_ready_for）。
+        for uuid in [alice, bob, carol] {
+            world.poll_ready_for(&uuid);
+        }
+        {
+            let mut players = world.players.lock_shard(&bob);
+            players.get_mut(&bob).unwrap().survival.health = 1.0;
+        }
+        let bob_id = world.player_entity_id(&bob);
+        let mut body = Vec::new();
+        crate::codec::write_varint(&mut body, bob_id);
+        let attack = inbound(SERVERBOUND_ATTACK, &body);
+        let attack_reply = world.handle_inbound_for(&alice, &attack);
+        // 死亡聊天走全局聊天批次，不在击杀者攻击回包中重复附加。
+        assert_eq!(frame_count(&attack_reply, PACKET_SYSTEM_CHAT), 0);
+
+        let mut collected: HashMap<Uuid, ReplyFrames> = HashMap::new();
+        collected.insert(alice, attack_reply);
+        for uuid in [alice, bob, carol] {
+            let mut frames = world.on_tick_for(&uuid, 1);
+            frames.extend(world.poll_ready_for(&uuid));
+            collected.entry(uuid).or_default().extend(frames);
+        }
+        for uuid in [alice, bob, carol] {
+            let texts = system_texts(&collected[&uuid]);
+            let died: Vec<&String> = texts.iter().filter(|text| text.contains("died")).collect();
+            assert_eq!(died.len(), 1, "uuid={uuid} texts={texts:?}");
+            assert!(died[0].contains("Bob died"), "uuid={uuid} text={}", died[0]);
+        }
     }
 }
 
