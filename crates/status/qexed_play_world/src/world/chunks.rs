@@ -231,9 +231,13 @@ impl PlayWorld {
             .chunk_shard(dimension, cx, cz)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .entry((dimension.to_string(), cx, cz))
-            .or_insert_with(|| Arc::new(data));
+        let entry = match guard.entry((dimension.to_string(), cx, cz)) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                CACHED_CHUNK_COUNT.fetch_add(1, Ordering::Relaxed);
+                slot.insert(Arc::new(data))
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
         self.note_block_entities(dimension, cx, cz, entry);
     }
 
@@ -265,6 +269,7 @@ impl PlayWorld {
             .unwrap_or_else(|e| e.into_inner());
         if guard.get(&key).is_some_and(|data| !data.dirty) {
             guard.remove(&key);
+            CACHED_CHUNK_COUNT.fetch_sub(1, Ordering::Relaxed);
             let mut active = self
                 .active_block_entity_chunks
                 .lock()
@@ -284,6 +289,10 @@ impl PlayWorld {
         // 每 20 tick 最多扫描一次全部分片：玩家移动热路径无需逐次遍历 64 把分片锁。
         let now = self.world_tick.load(Ordering::Relaxed);
         if now.saturating_sub(self.last_prune_tick.swap(now, Ordering::Relaxed)) < 20 {
+            return;
+        }
+        // 缓存区块总数不超过上限时无需扫描 64 把区块分片锁。
+        if CACHED_CHUNK_COUNT.load(Ordering::Relaxed) <= max_chunks {
             return;
         }
         let mut coords = Vec::new();
@@ -460,10 +469,14 @@ impl PlayWorld {
         let Some(dimension) = dimension::normalize(dimension) else {
             return;
         };
-        self.dirty_chunks
+        let inserted = self
+            .dirty_chunks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((dimension.to_string(), (cx, cz)));
+        if inserted {
+            DIRTY_CHUNK_COUNT.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// 将一个标脏区块同步写回该维度 `.mca`（仅在 `flush_dirty_chunks` 中调用）。
@@ -509,10 +522,15 @@ impl PlayWorld {
 
     /// 刷出全部待持久化区块，返回实际写盘数量；`on_exit` 与后台线程均调用。
     pub fn flush_dirty_chunks(&self) -> usize {
+        // 稳态 20-tick 分支下几乎无脏区块：原子计数为 0 时连空 set 锁都不必抢。
+        if DIRTY_CHUNK_COUNT.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         let batch: Vec<(String, (i32, i32))> = {
             let mut dirty = self.dirty_chunks.lock().unwrap_or_else(|e| e.into_inner());
             dirty.drain().collect()
         };
+        DIRTY_CHUNK_COUNT.fetch_sub(batch.len(), Ordering::Release);
         if batch.len() <= 1 || self.save_dir.is_none() {
             let mut written = 0;
             for (dimension, (cx, cz)) in batch {

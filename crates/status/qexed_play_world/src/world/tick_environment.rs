@@ -1,7 +1,7 @@
 //! 流体/氧气/随机刻/红石/受管实体行为 tick（`PlayWorld` 分片实现）。
 
 use std::cell::Cell;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 use super::*;
 use crate::codec::{ENTITY_DATA_INT, set_entity_data_payload, write_varint};
@@ -36,12 +36,13 @@ impl Default for AirState {
 }
 
 /// 氧气状态按 `(PlayWorld 实例地址, UUID)` 隔离，避免在 core.rs/session.rs 增字段。
-static PLAYER_AIR_STATES: OnceLock<[Mutex<HashMap<(usize, Uuid), AirState>>; 16]> =
+/// 使用 RwLock：稳态（非水下且空气已满）走共享读锁，消除每 tick 60K 次写锁争用。
+static PLAYER_AIR_STATES: OnceLock<[RwLock<HashMap<(usize, Uuid), AirState>>; 16]> =
     OnceLock::new();
 
-fn air_states(uuid: &Uuid) -> &'static Mutex<HashMap<(usize, Uuid), AirState>> {
+fn air_states(uuid: &Uuid) -> &'static RwLock<HashMap<(usize, Uuid), AirState>> {
     let shards = PLAYER_AIR_STATES
-        .get_or_init(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
+        .get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
     &shards[uuid.as_u128() as usize % 16]
 }
 
@@ -216,7 +217,7 @@ impl PlayWorld {
     pub fn player_air(&self, uuid: &Uuid) -> i32 {
         let key = (self as *const Self as usize, *uuid);
         air_states(uuid)
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .map_or(MAX_AIR, |state| state.air)
@@ -226,7 +227,9 @@ impl PlayWorld {
     pub fn air_sync_frame(&self, uuid: &Uuid) -> ReplyFrames {
         let key = (self as *const Self as usize, *uuid);
         {
-            let mut states = air_states(uuid).lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = air_states(uuid)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             states.insert(key, AirState::default());
         }
         vec![(
@@ -239,28 +242,52 @@ impl PlayWorld {
     /// 归零后每 20 tick 造成 2 点溺水伤害，氧气变化时发送 `set_entity_data` 同步气泡条。
     pub fn tick_air_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
         // 红石推进由 `tick_redstone_for`（每 tick 按分桶恰好一次）承担，避免 1000 玩家重复收敛。
-        let session_info = {
+        let (underwater, survival_like, dead) = {
             let players = self.players.lock_shard(actor);
             let Some(session) = players.get(actor) else {
                 air_states(actor)
-                    .lock()
+                    .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&(self as *const Self as usize, *actor));
                 return Vec::new();
             };
+            // 与 `is_underwater` 一致的 players -> chunk 锁序，避免克隆 dimension String。
             (
-                session.dimension.clone(),
-                session.position,
+                self.position_is_underwater(&session.dimension, session.position),
                 session.game_mode.is_survival_like(),
                 session.survival.dead,
             )
         };
-        let (dimension, position, survival_like, dead) = session_info;
-        let underwater = self.position_is_underwater(&dimension, position);
 
         let key = (self as *const Self as usize, *actor);
+        // 稳态快速路径：非水下且空气/溺水计数/死亡标记均无变化时不抢写锁，
+        // 仅保留每 20 tick 的气泡条同步帧（与原版 should_sync 判定一致）。
+        if !underwater {
+            let states = air_states(actor);
+            let steady = {
+                let guard = states.read().unwrap_or_else(|e| e.into_inner());
+                guard.get(&key).is_some_and(|state| {
+                    state.air == MAX_AIR
+                        && state.drown_ticks == 0
+                        && state.was_dead == dead
+                        && state.last_tick.is_none_or(|last| tick >= last)
+                })
+            };
+            if steady {
+                return if tick.is_multiple_of(20) {
+                    vec![(
+                        PACKET_SET_ENTITY_DATA,
+                        entity_air_payload(self.player_entity_id(actor), MAX_AIR),
+                    )]
+                } else {
+                    Vec::new()
+                };
+            }
+        }
         let (air, should_damage, should_sync) = {
-            let mut states = air_states(actor).lock().unwrap_or_else(|e| e.into_inner());
+            let mut states = air_states(actor)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let state = states.entry(key).or_default();
             if state.last_tick.is_none_or(|last| tick < last) || (state.was_dead && !dead) {
                 *state = AirState::default();
@@ -328,7 +355,7 @@ impl PlayWorld {
         if buckets.is_empty() {
             return Vec::new();
         }
-        let speed = self.rules_snapshot().random_tick_speed;
+        let speed = self.rules_snapshot_fast().random_tick_speed;
         if speed <= 0 {
             return Vec::new();
         }
