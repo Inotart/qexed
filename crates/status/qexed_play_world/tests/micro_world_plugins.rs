@@ -88,6 +88,47 @@ fn disabling_world_tick_makes_tick_noop() {
 }
 
 #[test]
+fn manual_tick_stream_20_ticks_within_5ms() {
+    let world = MicroWorld::with_plugins(MicroPluginSet::all());
+    world.load_chunk(0, 0);
+    world.set_block(0, 0, 0, "minecraft:stone");
+    let alice = world.spawn_player("Alice");
+    world.move_player(&alice, 8.5, 64.0, 8.5, 0.0, 0.0, true);
+
+    let mut stream = world.tick_stream();
+    // 预热首帧的区块流送/会话初始化一次性成本，再测稳定手动驱动。
+    let _ = stream.advance_20();
+    assert_eq!(stream.ticks_driven(), 20);
+
+    let mut samples = Vec::new();
+    for _ in 0..7 {
+        let start = std::time::Instant::now();
+        let frames = stream.advance_20();
+        samples.push(start.elapsed());
+        assert_eq!(stream.ticks_driven() % 20, 0);
+        let _ = frames;
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    let max = samples[samples.len() - 1];
+    assert!(
+        median <= std::time::Duration::from_millis(5),
+        "manual 20-tick stream median {median:?} (max {max:?}) exceeded 5ms budget"
+    );
+
+    // 流模式逐 tick 交付：20 次回调且 tick 序号连续递增。
+    let before = stream.ticks_driven();
+    let mut seen = Vec::new();
+    stream.drive(20, |tick, frames| {
+        seen.push((tick - before, frames.is_empty()));
+    });
+    assert_eq!(seen.len(), 20);
+    assert_eq!(seen[0].0, 1);
+    assert_eq!(seen[19].0, 20);
+    assert_eq!(stream.ticks_driven(), before + 20);
+}
+
+#[test]
 fn unload_roundtrip_without_save_dir_regenerates_void_chunk_and_forgets_it() {
     let world = MicroWorld::with_plugins(MicroPluginSet::all());
     world.load_chunk(0, 0);

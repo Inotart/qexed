@@ -35,7 +35,7 @@
 `qexed_play_world` 公开两个无 TCP 测试夹具模块（进程内直调 `PlayWorld`，纪律见根 `CONTRIBUTING.md` 与主 `readme.md`「测试基础设施」一节）：
 
 - `micro_plugins`：测试集插件集合（`MicroPluginSet::without([...])` 默认全启用、按 ID 选择不启用；`qexed.test.void_chunks` / `main_player` / `chunk_streaming` / `world_tick`）；
-- `micro_world`：`MicroWorld` 微型世界（`new` / `with_chunks` / `with_view_radius` / `with_chunk_source` / `with_void_chunks` / `with_plugins` / `with_plugins_and_save_dir`），`set_block` / `place` / `use_item_on` / `tick(s)` / `block` 与 `frames::block_updates` / `frames::acks` 帧断言；
+- `micro_world`：`MicroWorld` 微型世界（`new` / `with_chunks` / `with_view_radius` / `with_chunk_source` / `with_void_chunks` / `with_plugins` / `with_plugins_and_save_dir`），`set_block` / `place` / `use_item_on` / `tick(s)` / `tick_stream()`（`MicroTickStream` 手动驱动，20 tick ≤ 5ms）/ `block` 与 `frames::block_updates` / `frames::acks` 帧断言；
 - `micro_players`：`spawn_player` 虚拟玩家、`send_packet` 自造包、`load_chunk` / `unload_chunk` / `unload_chunk_with_frames` / `chunk_state_snapshot` / `unload_chunk_roundtrip` / `chunk_loaded` / `prune_chunks` 区块控制与卸载前后世界对比，以及 `level_chunk_headers` / `forget_chunk_coords` / `add_entities` / `removed_entities` 779 逐字段解码助手。
 
 示例：`tests/micro_world_demo.rs`、`tests/micro_players_demo.rs`、`tests/micro_world_plugins.rs`。

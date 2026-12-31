@@ -273,6 +273,15 @@ impl MicroWorld {
         TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
 
+    /// 创建手动 tick 流：由调用方按自己的节奏驱动（不绑定 20 TPS 实时循环），
+    /// 每次 `next()` / `advance(20)` 直接推进 `PlayWorld`，目标 20 tick 批 ≤ 5ms。
+    pub fn tick_stream(&self) -> MicroTickStream<'_> {
+        MicroTickStream {
+            world: self,
+            ticks_driven: 0,
+        }
+    }
+
     /// 推进 `n` 个 tick。
     pub fn ticks(&self, n: u64) -> crate::world::ReplyFrames {
         let mut all = crate::world::ReplyFrames::new();
@@ -388,6 +397,52 @@ impl MicroWorld {
     /// 广播队列中尚未投递给 `other` 的 `block_update`（模拟「另一个在线玩家」收到的更新）。
     pub fn broadcast_updates_for(&self, other: &Uuid) -> Vec<frames::BlockUpdate> {
         frames::block_updates(&self.world.on_tick_for(other, self.next_tick()))
+    }
+}
+
+/// 手动 tick 流（类似 stream 按需驱动，不依赖实时 20 TPS 定时器）。
+///
+/// 每调用一次 `next_tick()` 推进一帧世界 tick；`advance_20()` 驱动一批 20 tick。
+/// 性能基线：默认 void 微型世界（1 虚拟玩家，已预热）20 tick ≤ 5ms，
+/// 由 `tests/micro_world_plugins.rs::manual_tick_stream_20_ticks_within_5ms` 守护。
+pub struct MicroTickStream<'a> {
+    world: &'a MicroWorld,
+    ticks_driven: u64,
+}
+
+impl MicroTickStream<'_> {
+    /// 已手动驱动的 tick 数。
+    pub fn ticks_driven(&self) -> u64 {
+        self.ticks_driven
+    }
+
+    /// 推进 1 tick 并返回该 tick 的全部出站帧。
+    pub fn next_tick(&mut self) -> crate::world::ReplyFrames {
+        self.ticks_driven += 1;
+        self.world.tick()
+    }
+
+    /// 推进 `count` tick 并累积返回帧；`count == 20` 等价于模拟 1 秒 20 TPS 的手动流。
+    pub fn advance(&mut self, count: u32) -> crate::world::ReplyFrames {
+        let mut all = crate::world::ReplyFrames::new();
+        for _ in 0..count {
+            all.extend(self.next_tick());
+        }
+        all
+    }
+
+    /// 推进一批 20 tick（1 秒 20 TPS 手动流）。
+    pub fn advance_20(&mut self) -> crate::world::ReplyFrames {
+        self.advance(20)
+    }
+
+    /// 以流方式逐 tick 交付帧，避免把 20 tick 帧全部累积在内存中；
+    /// 回调参数为 `(tick_index_since_stream_start, frames)`。
+    pub fn drive(&mut self, count: u32, mut on_tick: impl FnMut(u64, crate::world::ReplyFrames)) {
+        for _ in 0..count {
+            let frames = self.next_tick();
+            on_tick(self.ticks_driven, frames);
+        }
     }
 }
 
