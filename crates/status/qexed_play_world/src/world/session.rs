@@ -284,7 +284,7 @@ impl PlayWorld {
         frames.extend(self.tick_natural_spawns_for(uuid, tick));
         frames.extend(self.tick_natural_mob_ai_for(uuid, tick, Some(buckets.clone())));
         frames.extend(self.tick_dropped_items_for(uuid, tick));
-        frames.extend(self.tick_projectiles_for(uuid, tick));
+        frames.extend(self.tick_projectiles_for_bucket(uuid, tick, Some(buckets.clone())));
         frames.extend(self.tick_xp_orbs_for(uuid, tick));
         frames.extend(self.tick_tnt_fuses_for(uuid, tick));
         frames.extend(self.tick_entity_behaviors_for(uuid, tick));
@@ -563,6 +563,30 @@ impl PlayWorld {
         }
         self.broadcasts
             .broadcast_to_targets(&targets, frames.to_vec());
+    }
+
+    /// 使用每 tick 一次构建的观众倒排索引按实体区块广播，逐桶 O(1) 查表，
+    /// 过滤条件与 `broadcast_near_position` 完全一致（同维度、4 区块盒、排除 actor）。
+    pub(super) fn broadcast_near_position_with_viewers(
+        &self,
+        actor: &Uuid,
+        viewers: &ViewerIndex,
+        dimension: &str,
+        x: f64,
+        z: f64,
+        frames: &[(&'static str, Vec<u8>)],
+    ) {
+        if frames.is_empty() {
+            return;
+        }
+        let bcx = (x.floor() as i32).div_euclid(16);
+        let bcz = (z.floor() as i32).div_euclid(16);
+        let targets = viewers.viewers_for(dimension, bcx, bcz, actor);
+        if targets.is_empty() {
+            return;
+        }
+        self.broadcasts
+            .broadcast_to_targets(targets.as_ref(), frames.to_vec());
     }
 
     pub(super) fn broadcast_except(&self, actor: &Uuid, frames: &[(&'static str, Vec<u8>)]) {

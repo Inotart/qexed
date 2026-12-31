@@ -116,10 +116,16 @@ impl EntityPositionBroadcast {
         }
     }
 
-    fn flush(self, world: &PlayWorld, actor: &Uuid) {
+    fn flush(self, world: &PlayWorld, actor: &Uuid, tick: u64) {
+        if self.buckets.is_empty() {
+            return;
+        }
+        // 每 tick 首次广播构建一次 16 路共享观众索引，后续逐桶 O(1) 查表。
+        let state = tick_state(world, tick);
         for ((dimension, bcx, bcz), bucket_frames) in self.buckets {
-            world.broadcast_near_position(
+            world.broadcast_near_position_with_viewers(
                 actor,
+                &state.viewers,
                 &dimension,
                 (bcx * 16) as f64,
                 (bcz * 16) as f64,
@@ -932,7 +938,7 @@ impl PlayWorld {
             Self::merge_dropped_items(&mut survivors, &mut frames, &mut near);
         }
         self.dropped_items.replace_all(survivors);
-        near.flush(self, actor);
+        near.flush(self, actor, tick);
         frames
     }
 
@@ -1021,18 +1027,43 @@ impl PlayWorld {
 
     /// 推进投射物弹道：重力、地形碰撞、命中生物/玩家与末影珍珠传送。
     pub fn tick_projectiles_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
-        if self.last_projectile_tick.swap(tick, Ordering::Relaxed) == tick {
+        self.tick_projectiles_for_bucket(actor, tick, None)
+    }
+
+    /// 按 Folia 区域 tick 桶并行推进投射物：每桶独立去重（`claim_projectile_buckets`），
+    /// 使 8 个 worker 可同时推进不同区域的弹道；`None` 表示一次推进全部桶（兼容直接调用）。
+    pub(super) fn tick_projectiles_for_bucket(
+        &self,
+        actor: &Uuid,
+        tick: u64,
+        buckets: Option<Vec<usize>>,
+    ) -> ReplyFrames {
+        let claimed = claim_projectile_buckets(self, tick, buckets);
+        if claimed.is_empty() {
             return Vec::new();
         }
-        let snapshots = self.projectiles.snapshot();
+        // 持锁原地按已认领桶筛选，只克隆本桶投射物，避免每个 on_tick_for 全量 snapshot。
+        let mut snapshots = Vec::new();
+        self.projectiles.for_each(|p| {
+            let cx = (p.x.floor() as i32).div_euclid(16);
+            let cz = (p.z.floor() as i32).div_euclid(16);
+            if claimed.contains(&region_tick_bucket(&p.dimension, cx, cz)) {
+                snapshots.push(p.clone());
+            }
+        });
         if snapshots.is_empty() {
             return Vec::new();
         }
+        let tick_shared = tick_state(self, tick);
+        let killed_mobs: HashSet<i32> = tick_shared
+            .killed_mobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut frames = ReplyFrames::new();
         let mut near = EntityPositionBroadcast::new(self, actor);
         // 循环外一次快照：避免每颗珍珠克隆自然生物并逐把遍历 16 路玩家分片锁。
         let mut hit_world = self.projectile_hit_snapshot();
-        let mut killed_mob_indices: HashSet<usize> = HashSet::new();
         struct ProjectilePlayerHit {
             uuid: Uuid,
             damage: f32,
@@ -1084,7 +1115,7 @@ impl PlayWorld {
                     .mob_cells
                     .nearby(&p.dimension, p.x, p.z)
                     .into_iter()
-                    .filter(|&idx| !killed_mob_indices.contains(&idx))
+                    .filter(|&idx| !killed_mobs.contains(&hit_world.mobs[idx].entity_id))
                     .find(|&idx| {
                         let mob = &hit_world.mobs[idx];
                         mob.dimension == p.dimension
@@ -1170,7 +1201,11 @@ impl PlayWorld {
                         mob.health -= damage;
                         if mob.health <= 0.0 {
                             self.natural_mobs.remove(&mob.dimension, mob.entity_id);
-                            killed_mob_indices.insert(mob_idx);
+                            tick_shared
+                                .killed_mobs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(mob.entity_id);
                             near.push(
                                 &mob.dimension,
                                 mob.x,
@@ -1267,7 +1302,7 @@ impl PlayWorld {
             self.broadcast_except(&hit.uuid, &broadcast_frames);
             self.apply_death_event(&hit.uuid, death, &mut frames);
         }
-        near.flush(self, actor);
+        near.flush(self, actor, tick);
         frames
     }
 
@@ -1799,7 +1834,7 @@ impl PlayWorld {
                 self.xp_orbs.insert(orb);
             }
         }
-        near.flush(self, actor);
+        near.flush(self, actor, tick);
         frames
     }
 
@@ -2206,6 +2241,142 @@ mod p2_tests {
         assert_eq!(
             frame_count(&drain_tick(&world, &dave, 2), PACKET_REMOVE_ENTITIES),
             0
+        );
+    }
+
+    #[test]
+    fn viewer_index_matches_direct_near_position_filter() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let actor = Uuid::from_u128(9500);
+        place_viewer(&world, actor, OVERWORLD, 0, 0);
+        place_viewer(&world, Uuid::from_u128(9501), OVERWORLD, 4, 0); // 4 区块边界
+        place_viewer(&world, Uuid::from_u128(9502), OVERWORLD, 5, 0); // 5 区块外
+        place_viewer(&world, Uuid::from_u128(9503), crate::dimension::THE_NETHER, 0, 0);
+        let index = ViewerIndex::build(&world);
+        for (dim, bcx, bcz) in [
+            (OVERWORLD, 0, 0),
+            (OVERWORLD, 4, 0),
+            (OVERWORLD, -4, 0),
+            (OVERWORLD, 5, 0),
+            (crate::dimension::THE_NETHER, 0, 0),
+        ] {
+            let mut expected: Vec<Uuid> = world.players.fold_shards(Vec::new(), |mut out, map| {
+                out.extend(
+                    map.iter()
+                        .filter(|(id, s)| {
+                            **id != actor
+                                && s.dimension == dim
+                                && (s.center.0 - bcx).abs() <= PLAYER_TRACKING_CHUNKS
+                                && (s.center.1 - bcz).abs() <= PLAYER_TRACKING_CHUNKS
+                        })
+                        .map(|(id, _)| *id),
+                );
+                out
+            });
+            expected.sort();
+            let mut actual: Vec<Uuid> = index.viewers_for(dim, bcx, bcz, &actor).into_owned();
+            actual.sort();
+            assert_eq!(actual, expected, "viewers for ({dim}, {bcx}, {bcz})");
+        }
+    }
+
+    #[test]
+    fn projectile_region_buckets_advance_independently_and_dedup_per_tick() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let actor = Uuid::from_u128(9600);
+        place_viewer(&world, actor, OVERWORLD, 0, 0);
+        let bucket_a = region_tick_bucket(OVERWORLD, 0, 0);
+        let (bucket_b, coord_b) = (1..64)
+            .map(|cx| (region_tick_bucket(OVERWORLD, cx, 0), cx))
+            .find(|(bucket, _)| *bucket != bucket_a)
+            .unwrap();
+        let id_a = world.projectiles.allocate_id();
+        let id_b = world.projectiles.allocate_id();
+        world.projectiles.insert(Projectile::launch(
+            id_a,
+            actor,
+            OVERWORLD,
+            ProjectileKind::EnderPearl,
+            8.5,
+            70.0,
+            8.5,
+            0.0,
+            0.0,
+        ));
+        world.projectiles.insert(Projectile::launch(
+            id_b,
+            actor,
+            OVERWORLD,
+            ProjectileKind::EnderPearl,
+            coord_b as f64 * 16.0 + 8.5,
+            70.0,
+            8.5,
+            0.0,
+            0.0,
+        ));
+        let age = |world: &Arc<PlayWorld>, id: i32| {
+            world
+                .projectiles
+                .snapshot()
+                .into_iter()
+                .find(|p| p.entity_id == id)
+                .unwrap()
+                .age_ticks
+        };
+        let before_a = age(&world, id_a);
+        let before_b = age(&world, id_b);
+        world.tick_projectiles_for_bucket(&actor, 1, Some(vec![bucket_a]));
+        assert_eq!(age(&world, id_a), before_a + 1);
+        assert_eq!(age(&world, id_b), before_b, "未认领桶不应推进");
+        // 同一 tick 重复认领同一桶不重复推进。
+        world.tick_projectiles_for_bucket(&actor, 1, Some(vec![bucket_a]));
+        assert_eq!(age(&world, id_a), before_a + 1);
+        // 另一区域桶在同一 tick 可由另一 worker 独立推进。
+        world.tick_projectiles_for_bucket(&actor, 1, Some(vec![bucket_b]));
+        assert_eq!(age(&world, id_b), before_b + 1);
+        assert_eq!(age(&world, id_a), before_a + 1);
+    }
+
+    #[test]
+    fn viewer_index_rebuilds_on_new_tick() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let actor = Uuid::from_u128(9700);
+        let bob = Uuid::from_u128(9701);
+        place_viewer(&world, actor, OVERWORLD, 0, 0);
+        place_viewer(&world, bob, OVERWORLD, 10, 0);
+        let id = world.projectiles.allocate_id();
+        let mut p = Projectile::launch(
+            id,
+            actor,
+            OVERWORLD,
+            ProjectileKind::EnderPearl,
+            8.5,
+            70.0,
+            8.5,
+            0.0,
+            0.0,
+        );
+        p.vx = 0.0;
+        p.vy = 0.0;
+        p.vz = 0.0;
+        world.projectiles.insert(p);
+        world.tick_projectiles_for(&actor, 1);
+        assert_eq!(
+            frame_count(&drain_tick(&world, &bob, 1), PACKET_TELEPORT_ENTITY),
+            0
+        );
+        {
+            let mut players = world.players.lock_shard(&bob);
+            players.get_mut(&bob).unwrap().center = (0, 0);
+        }
+        world.tick_projectiles_for(&actor, 2);
+        assert_eq!(
+            frame_count(&drain_tick(&world, &bob, 2), PACKET_TELEPORT_ENTITY),
+            1,
+            "新 tick 观众索引必须反映玩家中心变化"
         );
     }
 
