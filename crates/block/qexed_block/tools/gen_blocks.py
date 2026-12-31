@@ -592,10 +592,9 @@ def apply_props_chain(cf: ClassFile, ins: list[tuple[int, int]], base: PropFacts
                 elif name == "noSound":
                     f.sound = ""
                 elif name == "isRedstoneConductor":
-                    if f.redstone_conductor_never:
-                        pass
-            elif name == "never":
-                f.redstone_conductor_never = True
+                    v = pending[-1] if pending else None
+                    if isinstance(v, tuple) and v[0] == "indy" and (v[1] or "").startswith("never("):
+                        f.redstone_conductor_never = True
         if not (op in (0x12, 0x13, 0xBA, 0xB2) or 0x0B <= op <= 0x11 or 0x03 <= op <= 0x08):
             pending = []
     return f
@@ -1386,7 +1385,15 @@ def emit_props(reg: Registry, fams: list[Family]) -> str:
     for a, b in [("north", "east"), ("east", "south"), ("south", "west"), ("west", "north"), ("up", "up"), ("down", "down")]:
         out.append(f"            Facing::{value_ident(a)} => Facing::{value_ident(b)},")
     out += ["        }", "    }"]
-    out += ["    pub const fn counter_clockwise(self) -> Self {", "        self.clockwise().clockwise().clockwise()", "    }", "}"]
+    out += ["    pub const fn counter_clockwise(self) -> Self {", "        self.clockwise().clockwise().clockwise()", "    }"]
+    out += ["    /// 26.4.1 `Direction` step vector (matching `qexed_play_world::redstone::facing_offset`)."]
+    out += ["    #[inline]"]
+    out += ["    pub const fn offset(self) -> (i32, i32, i32) {"]
+    out += ["        match self {"]
+    for a, vec in [("down", "(0, -1, 0)"), ("up", "(0, 1, 0)"), ("north", "(0, 0, -1)"),
+                   ("south", "(0, 0, 1)"), ("west", "(-1, 0, 0)"), ("east", "(1, 0, 0)")]:
+        out.append(f"            Facing::{value_ident(a)} => {vec},")
+    out += ["        }", "    }", "}"]
     return "\n".join(out) + "\n"
 
 

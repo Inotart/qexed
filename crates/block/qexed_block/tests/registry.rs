@@ -398,3 +398,66 @@ fn redstone_semantics_and_invalid_numeric_values() {
     assert_eq!(redstone_signal_for_state(BlockState(comparator), Some(Facing::West)), Some(15));
     assert_eq!(redstone_signal_for_state(BlockState(comparator), Some(Facing::East)), Some(0));
 }
+
+struct MockWorld<'a>(&'a [(i32, i32, i32, u32)]);
+
+impl qexed_block::BlockWorldView for MockWorld<'_> {
+    fn get_state(&self, pos: (i32, i32, i32)) -> u32 {
+        self.0.iter().find(|(x, y, z, _)| (*x, *y, *z) == pos).map_or(0, |s| s.3)
+    }
+    fn set_state(&mut self, _pos: (i32, i32, i32), _state: u32, _flags: qexed_block::UpdateFlags) -> bool { false }
+    fn schedule_tick(&mut self, _pos: (i32, i32, i32), _delay: u32) {}
+}
+
+#[test]
+fn vanilla_block_properties_and_block_entities() {
+    use qexed_block::behavior::block_entities::{block_entity_for_state, is_valid_block_entity};
+    use qexed_block::behavior::redstone::RedstoneWireState;
+    use qexed_block::{BlockEntityBehavior, BlockWorldView, RedstoneSignal};
+
+    let (states, _) = registry_sections();
+    let by_name = state_by_name(&states);
+    let glass = BlockState(by_name["minecraft:glass"]);
+    let stairs = BlockState(by_name["minecraft:oak_stairs[facing=north,half=bottom,shape=straight,waterlogged=false]"]);
+    let stone = BlockState(by_name["minecraft:stone"]);
+    let leaves = BlockState(by_name["minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]"]);
+
+    // Glass: has collision, no occlusion, and 26.4.1 explicitly overrides
+    // `isRedstoneConductor(never)` -> not a conductor.
+    assert!(glass.has_collision() && !glass.is_opaque_full_cube() && !glass.is_redstone_conductor());
+    // Stone: opaque full cube + redstone conductor.
+    assert!(stone.is_opaque_full_cube() && stone.is_redstone_conductor());
+    // Stairs: non-full collision shape -> neither opaque full cube nor conductor.
+    assert!(!stairs.is_opaque_full_cube() && !stairs.is_redstone_conductor() && stairs.has_collision());
+    // Leaves: explicit `isRedstoneConductor(never)` override.
+    assert!(!leaves.is_redstone_conductor());
+    assert_eq!(glass.meta().collision, CollisionKind::FullCube);
+    assert_eq!(stairs.meta().collision, CollisionKind::Stairs);
+
+    let wire = RedstoneWireState::from_id(
+        by_name["minecraft:redstone_wire[east=up,north=up,power=15,south=up,west=up]"],
+    );
+    assert_eq!(wire.own_signal(), 15);
+    let world = MockWorld(&[(1, 0, 0, stone.to_id()), (0, 0, -1, stairs.to_id())]);
+    assert!(wire.should_connect_to(&world, (0, 0, 0), Facing::East));
+    assert!(!wire.should_connect_to(&world, (0, 0, 0), Facing::North));
+    assert_eq!(wire.get_signal(&world, (0, 0, 0), Facing::East), 15);
+    assert_eq!(wire.get_direct_signal(&world, (0, 0, 0), Facing::Down), 0);
+
+    assert_eq!(block_entity_for_state(BlockState(by_name["minecraft:furnace[facing=north,lit=false]"])),
+        Some(BlockEntityKind::Furnace));
+    assert_eq!(block_entity_for_state(stone), None);
+    assert!(is_valid_block_entity(BlockState(by_name["minecraft:furnace[facing=north,lit=false]"]),
+        BlockEntityKind::Furnace));
+    assert!(!is_valid_block_entity(stone, BlockEntityKind::Furnace));
+    assert_eq!(qexed_block::behavior::FurnaceBehavior.block_entity_kind(), Some(BlockEntityKind::Furnace));
+
+    // Direction offsets and neighbour lookup share one convention.
+    assert_eq!(Facing::North.offset(), (0, 0, -1));
+    assert_eq!(Facing::East.offset(), (1, 0, 0));
+    assert_eq!(Facing::Up.offset(), (0, 1, 0));
+    assert_eq!(world.neighbor_state((0, 0, 0), Facing::East), stone.to_id());
+    assert_eq!(world.neighbor_states((0, 0, 0))[
+        qexed_block::generated::Facing::ALL.iter().position(|f| *f == Facing::East).unwrap()
+    ], stone.to_id());
+}

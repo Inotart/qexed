@@ -41,16 +41,12 @@ impl RedstoneSignal for RedstoneWireState {
     }
 
     /// Vanilla `RedstoneWireBlock.shouldConnectTo`: connects to redstone
-    /// conductors (glass qualifies, stairs/leaves/ice do not) and signal sources.
+    /// conductors (stone qualifies; glass/leaves/stairs are excluded in 26.4.1)
+    /// and signal sources.
     fn should_connect_to<W: crate::traits::BlockWorldView>(
         &self, world: &W, pos: (i32, i32, i32), side: Facing,
     ) -> bool {
-        let (dx, dy, dz) = match side {
-            Facing::North => (0, 0, -1), Facing::South => (0, 0, 1),
-            Facing::West => (-1, 0, 0), Facing::East => (1, 0, 0),
-            Facing::Up => (0, 1, 0), Facing::Down => (0, -1, 0),
-        };
-        let neighbor = BlockState(world.get_state((pos.0 + dx, pos.1 + dy, pos.2 + dz)));
+        let neighbor = BlockState(world.neighbor_state(pos, side));
         neighbor.is_redstone_conductor()
             || neighbor.kind() == crate::generated::BlockKind::RedstoneWire
             || redstone_signal_for_state(neighbor, None).is_some()
@@ -105,7 +101,13 @@ impl<T: RedstoneSignal + crate::generated::StateView> RedstoneSignal for WireSig
 pub fn redstone_signal_for_state(state: BlockState, side: Option<Facing>) -> Option<u8> {
     use crate::generated::BlockKind;
     match state.kind() {
-        BlockKind::RedstoneWire => Some(RedstoneWireState::from_id(state.to_id()).emitted_signal(side)),
+        BlockKind::RedstoneWire => Some(match side {
+            Some(Facing::Down) | Some(Facing::Up) | None => 0,
+            Some(_) => match state.get(crate::generated::Prop::Power) {
+                Some(v) => v.as_u8().unwrap_or(0),
+                None => 0,
+            },
+        }),
         BlockKind::Repeater => Some(RepeaterState::from_id(state.to_id()).emitted_signal(side)),
         BlockKind::Comparator => Some(ComparatorState::from_id(state.to_id()).emitted_signal(side)),
         BlockKind::Lever => Some(LeverState::from_id(state.to_id()).emitted_signal(side)),

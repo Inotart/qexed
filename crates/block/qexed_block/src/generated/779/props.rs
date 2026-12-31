@@ -1519,4 +1519,16 @@ impl Facing {
     pub const fn counter_clockwise(self) -> Self {
         self.clockwise().clockwise().clockwise()
     }
+    /// 26.4.1 `Direction` step vector (matching `qexed_play_world::redstone::facing_offset`).
+    #[inline]
+    pub const fn offset(self) -> (i32, i32, i32) {
+        match self {
+            Facing::Down => (0, -1, 0),
+            Facing::Up => (0, 1, 0),
+            Facing::North => (0, 0, -1),
+            Facing::South => (0, 0, 1),
+            Facing::West => (-1, 0, 0),
+            Facing::East => (1, 0, 0),
+        }
+    }
 }

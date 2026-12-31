@@ -44,10 +44,35 @@ impl BlockType for BlockKind {
 
 /// Minimal host view over a block world, mirroring vanilla `LevelChunk.setBlockState`
 /// update flags without binding to any storage layout.
+///
+/// Hot paths query only the single direction they need via [`Self::neighbor_state`];
+/// hosts with chunk-based storage may override [`Self::neighbor_states`] to resolve
+/// the chunk(s) once instead of six independent lookups.
 pub trait BlockWorldView {
+    /// State ID at `pos`, or 0 (air) for unloaded/out-of-bounds positions.
     fn get_state(&self, pos: (i32, i32, i32)) -> u32;
     fn set_state(&mut self, pos: (i32, i32, i32), state: u32, flags: UpdateFlags) -> bool;
     fn schedule_tick(&mut self, pos: (i32, i32, i32), delay: u32);
+
+    /// Single-direction neighbour lookup; inlines to `get_state(pos + facing.offset())`.
+    #[inline]
+    fn neighbor_state(&self, pos: (i32, i32, i32), direction: crate::generated::Facing) -> u32 {
+        let (dx, dy, dz) = direction.offset();
+        self.get_state((pos.0 + dx, pos.1 + dy, pos.2 + dz))
+    }
+
+    /// Six direct neighbours ordered by `Facing::ALL`. Override in chunked
+    /// worlds to batch chunk lookups; avoid in single-direction redstone paths.
+    #[inline]
+    fn neighbor_states(&self, pos: (i32, i32, i32)) -> [u32; 6] {
+        let mut out = [0u32; 6];
+        let mut i = 0;
+        while i < 6 {
+            out[i] = self.neighbor_state(pos, crate::generated::Facing::ALL[i]);
+            i += 1;
+        }
+        out
+    }
 }
 
 /// Bit flags aligned with vanilla `LevelChunk.setBlockState` plus project-specific hints.
