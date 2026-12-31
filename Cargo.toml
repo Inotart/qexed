@@ -12,6 +12,7 @@ members = [
     "crates/world/*",
     "crates/kernel/*",
     "crates/plugin/*",
+    "crates/block/*",
 ]
 exclude = [
     "plugins/*",
