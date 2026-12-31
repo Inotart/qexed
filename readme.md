@@ -362,12 +362,26 @@ cargo test -p qexed_block_test --test block_behavior_world
 
 #### L2：真实服务端、无 TCP（`micro_world` / `micro_players`）
 
-`qexed_play_world::micro_world` 提供 `MicroWorld`：无 TCP、无插件、无存档的微型 `PlayWorld` 夹具，使用完整 779 注册表（37,840 方块状态）。常用 API：
+`qexed_play_world::micro_world` 提供 `MicroWorld`：无 TCP、无插件、无存档的微型 `PlayWorld` 夹具，使用完整 779 注册表（37,840 方块状态）。测试世界由一组**测试集插件**（`qexed_play_world::micro_plugins`，默认全启用）装配，可通过 opt-out 选择器按 ID **不启用**其中若干项：
+
+| 插件 ID | 默认行为 | 不启用后 |
+| --- | --- | --- |
+| `qexed.test.void_chunks` | 注入纯空气 void 区块 NBT 替换默认区块创建 | 走 `CoreSdk` 默认区块引擎 |
+| `qexed.test.main_player` | 生成默认 `MicroPlayer` 供 `place`/`use_item_on` 使用 | 需 `spawn_player` + `send_packet` 自造包 |
+| `qexed.test.chunk_streaming` | 预填充视距区块，卸载时同步 `sent` 并发 `forget_level_chunk` | 卸载仅移除内存缓存，不生成流送帧 |
+| `qexed.test.world_tick` | `tick()` 驱动全部在线玩家的世界 tick | `tick()` 为空操作，由测试自行驱动 `on_tick_for` |
+
+```rust
+let plugins = MicroPluginSet::without(["qexed.test.void_chunks"]);
+let world = MicroWorld::with_plugins(plugins);
+```
+
+常用 API：
 
 - 构造：`MicroWorld::new()`（1 区块空气世界）、`with_chunks(radius)`（`(2r+1)²` 方形空气世界）、`with_view_radius(radius)`（指定玩家视距，用于流送测试）、`with_chunk_source(view_radius, source)` 与 `with_void_chunks(view_radius)`（注入区块来源——真实世界扩展 API 替换默认区块创建，存档读写仍走原链路；返回 `None` 的坐标回退纯空气 void 区块）；
 - 方块交互：`set_block(x, y, z, state_name)`（服务端直写并自动推进 1 tick）、`place(clicked, face, hit, item_state_name)`（自造 `use_item_on` 放置包）、`use_item_on(...)`（右键交互）、`tick()` / `ticks(n)`（驱动红石/流体/随机刻/邻域更新）、`block(x, y, z)`（读状态名）；
 - 虚拟玩家（`micro_players`）：`spawn_player(name)` 返回 `VirtualPlayer` 句柄（移动/朝向/游戏模式/背包/退出），`send_packet(player, id, payload)` 直接造任意入站帧；
-- 区块加载/卸载：`load_chunk(cx, cz)` / `unload_chunk(cx, cz)` / `chunk_loaded(cx, cz)` / `prune_chunks(center, max_chunks)` / `insert_chunk_data(cx, cz, data)`；
+- 区块加载/卸载：`load_chunk(cx, cz)` / `unload_chunk(cx, cz)` / `unload_chunk_with_frames(cx, cz)` / `chunk_loaded(cx, cz)` / `prune_chunks(center, max_chunks)` / `insert_chunk_data(cx, cz, data)`；`chunk_state_snapshot(cx, cz)` 与 `unload_chunk_roundtrip(cx, cz)`（`ChunkUnloadReport` 含卸载前、卸载后、重载后的非空方块快照及 `forget_level_chunk` 帧）用于区块卸载前后世界断言；`with_plugins_and_save_dir(plugins, view_radius, Some(dir))` 可验证卸载落盘与重载恢复；
 - 帧断言助手：`micro_world::frames::block_updates` / `frames::acks`（`block_update` 与 `block_changed_ack`），以及 `micro_players` 模块的 `level_chunk_headers` / `forget_chunk_coords` / `add_entities` / `removed_entities`（`level_chunk_with_light`、`forget_level_chunk`、`add_entity`、`remove_entities` 的 779 逐字段解码摘要）。
 
 示例测试：
@@ -375,6 +389,7 @@ cargo test -p qexed_block_test --test block_behavior_world
 ```bash
 cargo test -p qexed_play_world --test micro_world_demo
 cargo test -p qexed_play_world --test micro_players_demo
+cargo test -p qexed_play_world --test micro_world_plugins
 ```
 
 #### 弱网模拟（`network_sim`）

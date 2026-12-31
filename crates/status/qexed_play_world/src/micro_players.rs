@@ -16,9 +16,34 @@ use uuid::Uuid;
 
 use super::micro_world::MicroWorld;
 use crate::codec::{
-    pack_block_pos, write_varint, SERVERBOUND_MOVE_PLAYER_POS_ROT,
+    forget_level_chunk_payload, pack_block_pos, write_varint, CHUNK_HEIGHT, MIN_Y,
+    SERVERBOUND_MOVE_PLAYER_POS_ROT,
 };
+use crate::micro_plugins::MicroTestPlugin;
 use crate::{ChunkData, OVERWORLD};
+
+/// 区块卸载前后世界对比（见 [`MicroWorld::unload_chunk_roundtrip`]）。
+#[derive(Debug)]
+pub struct ChunkUnloadReport {
+    pub before: Vec<(i32, i32, i32, String)>,
+    pub unloaded: bool,
+    pub forget_frames: crate::ReplyFrames,
+    pub after_unload: Vec<(i32, i32, i32, String)>,
+    pub reloaded: bool,
+    pub after_reload: Vec<(i32, i32, i32, String)>,
+}
+
+impl ChunkUnloadReport {
+    /// 卸载→重载后非空方块是否与卸载前完全一致。
+    pub fn preserved(&self) -> bool {
+        self.before == self.after_reload
+    }
+
+    /// 卸载帧中是否包含给定区块的 `forget_level_chunk`。
+    pub fn forgot(&self, cx: i32, cz: i32) -> bool {
+        forget_chunk_coords(&self.forget_frames).contains(&(cx, cz))
+    }
+}
 
 /// 虚拟玩家句柄：代替真玩家驱动服务端逻辑。
 #[derive(Clone, Copy)]
@@ -101,8 +126,77 @@ impl MicroWorld {
     }
 
     /// 卸载区块：同步落盘（如启用存档）并从内存缓存移除，返回是否实际移除。
+    /// `qexed.test.chunk_streaming` 插件启用时，同步从主玩家 `sent` 移除并生成
+    /// `forget_level_chunk` 出站帧（用于断言卸载前后世界与客户端视图）。
     pub fn unload_chunk(&self, cx: i32, cz: i32) -> bool {
-        self.world.unload_chunk_for_tests(OVERWORLD, cx, cz)
+        self.unload_chunk_with_frames(cx, cz).0
+    }
+
+    /// 卸载区块并回传客户端视角的卸载帧。
+    pub fn unload_chunk_with_frames(&self, cx: i32, cz: i32) -> (bool, crate::ReplyFrames) {
+        let existed = self.world.unload_chunk_for_tests(OVERWORLD, cx, cz);
+        let mut frames = crate::ReplyFrames::new();
+        if self.plugins.is_enabled(MicroTestPlugin::ChunkStreaming)
+            && let Some(uuid) = self.player
+        {
+            let removed_from_sent = {
+                let mut players = self.world.players_table_lock(&uuid);
+                players
+                    .get_mut(&uuid)
+                    .is_some_and(|session| session.sent.remove(&(cx, cz)))
+            };
+            if removed_from_sent {
+                frames.push((
+                    crate::codec::PACKET_FORGET_LEVEL_CHUNK,
+                    forget_level_chunk_payload(cx, cz),
+                ));
+            }
+        }
+        (existed, frames)
+    }
+
+    /// 只读取当前**已缓存**区块中的非空气方块（不触发加载/生成），
+    /// 返回按 `(x, y, z)` 排序的 `(绝对坐标, 状态名)` 快照，用于卸载前后对比。
+    pub fn chunk_state_snapshot(&self, cx: i32, cz: i32) -> Vec<(i32, i32, i32, String)> {
+        if !self.chunk_loaded(cx, cz) {
+            return Vec::new();
+        }
+        let registry = self.world.registry();
+        let mut out = Vec::new();
+        for y in MIN_Y..MIN_Y + CHUNK_HEIGHT {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let (x, z) = (cx * 16 + lx, cz * 16 + lz);
+                    if let Some(id) = self.world.get_block_cached(OVERWORLD, x, y, z)
+                        && id != u32::from(crate::registry::AIR_STATE_ID)
+                        && let Some(name) = registry.block_state_name(id)
+                    {
+                        out.push((x, y, z, name.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 卸载前后世界观察报告：包含卸载前、卸载后、重新加载后的非空方块快照与卸载帧。
+    ///
+    /// 有存档（`with_plugins_and_save_dir(..., Some(dir))`）时，卸载会先落盘，
+    /// 重载可恢复编辑；纯内存 + void 源时，重载按 void 区块重建，编辑不保留。
+    pub fn unload_chunk_roundtrip(&self, cx: i32, cz: i32) -> ChunkUnloadReport {
+        let before = self.chunk_state_snapshot(cx, cz);
+        let (unloaded, forget_frames) = self.unload_chunk_with_frames(cx, cz);
+        let after_unload = self.chunk_state_snapshot(cx, cz);
+        let reloaded = self.load_chunk(cx, cz);
+        let after_reload = self.chunk_state_snapshot(cx, cz);
+        ChunkUnloadReport {
+            before,
+            unloaded,
+            forget_frames,
+            after_unload,
+            reloaded,
+            after_reload,
+        }
     }
 
     /// 区块是否已在内存缓存中。
