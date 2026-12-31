@@ -47,6 +47,7 @@ pub mod tools;
 pub mod world;
 pub mod micro_world;
 pub mod micro_players;
+pub mod micro_plugins;
 pub mod network_sim;
 
 pub use qexed_play_admin as admin;

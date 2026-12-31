@@ -20,15 +20,20 @@
 //! assert!(updates.contains(&(0, 1, 0, "minecraft:redstone_wire[east=none,north=none,power=0,south=none,west=none]")));
 //! ```
 
+use std::path::PathBuf;
 use uuid::Uuid;
 
 use crate::codec::{pack_block_pos, write_varint};
+use crate::micro_plugins::{MicroPluginSet, MicroTestPlugin, MicroWorldPlugin};
 use crate::OVERWORLD;
 
 /// 一个玩家/世界的统一句柄：无 TCP、无插件引擎的微型测试世界。
+/// 由 `MicroPluginSet` 装配，默认启用全部测试集插件，可按 ID 选择不启用。
 pub struct MicroWorld {
     pub(crate) world: std::sync::Arc<crate::world::PlayWorld>,
-    pub(crate) player: Uuid,
+    /// 默认主玩家；不启用 `MainPlayer` 插件时为 `None`。
+    pub(crate) player: Option<Uuid>,
+    pub(crate) plugins: MicroPluginSet,
 }
 
 /// 出站帧集合的解析助手。
@@ -81,82 +86,113 @@ impl MicroWorld {
         Self::with_chunks(1)
     }
 
-    /// 创建注入了区块来源的微型世界：替换默认区块创建（真实世界扩展 API，
-    /// 存档读写仍走原链路）。`source(dimension, cx, cz) -> Option<NBT bytes>`；
-    /// 返回 `None` 的坐标回退纯空气 void 区块。
-    pub fn with_chunk_source(
+    /// 以指定插件集装配微型世界（默认视距 0、纯内存模式）。
+    pub fn with_plugins(plugins: MicroPluginSet) -> Self {
+        Self::with_plugins_and_save_dir(plugins, 0, None)
+    }
+
+    /// 以指定插件集、视距与存档目录装配微型世界。
+    ///
+    /// `save_dir = Some(...)` 时，`unload_chunk` 先将标脏区块落盘，随后重新加载
+    /// 可从存档恢复编辑；`None` 则卸载后由 void 源/默认引擎重建区块。
+    pub fn with_plugins_and_save_dir(
+        plugins: MicroPluginSet,
         view_radius: i32,
-        source: impl Fn(&str, i32, i32) -> Option<Vec<u8>> + Send + Sync + 'static,
+        save_dir: Option<PathBuf>,
     ) -> Self {
         let world = crate::world::PlayWorld::with_save_dir(
             qexed_sdk_core::CoreSdk::default(),
             view_radius,
-            None,
+            save_dir,
         );
-        world.set_chunk_source(Some(std::sync::Arc::new(
-            move |dimension: &str, cx: i32, cz: i32| {
-                Ok(source(dimension, cx, cz))
-            },
+        if plugins.is_enabled(MicroTestPlugin::VoidChunks) {
+            world.set_chunk_source(Some(std::sync::Arc::new(|dimension, cx, cz| {
+                let _ = dimension;
+                let registry = crate::registry::Registry::get();
+                Ok(Some(
+                    crate::ChunkData::void(cx, cz, registry)
+                        .to_nbt_bytes(registry)
+                        .unwrap_or_default(),
+                ))
+            })));
+        }
+        let player = if plugins.is_enabled(MicroTestPlugin::MainPlayer) {
+            let uuid = Uuid::from_u128(0xC0FF_EE00_0000_0001);
+            world.spawn_frames_for(&uuid, "MicroPlayer");
+            Some(uuid)
+        } else {
+            None
+        };
+        Self {
+            world,
+            player,
+            plugins,
+        }
+    }
+
+    /// 读取本微世界实际启用的插件集。
+    pub fn plugin_set(&self) -> &MicroPluginSet {
+        &self.plugins
+    }
+
+    /// 创建注入了区块来源的微型世界：替换默认区块创建（真实世界扩展 API，
+    /// 存档读写仍走原链路）。`source(dimension, cx, cz) -> Option<NBT bytes>`；
+    /// 注入源关闭 `qexed.test.void_chunks` 插件，`None` 交还默认区块引擎。
+    pub fn with_chunk_source(
+        view_radius: i32,
+        source: impl Fn(&str, i32, i32) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        let plugins = MicroPluginSet::without([crate::micro_plugins::VoidChunksPlugin::ID]);
+        let micro = Self::with_plugins_and_save_dir(plugins, view_radius, None);
+        micro.world.set_chunk_source(Some(std::sync::Arc::new(
+            move |dimension: &str, cx: i32, cz: i32| Ok(source(dimension, cx, cz)),
         )));
-        let player = Uuid::from_u128(0xC0FF_EE00_0000_0001);
-        world.spawn_frames_for(&player, "MicroPlayer");
-        Self { world, player }
+        micro
     }
 
     /// 全部区块为纯空气 void 的注入源（最轻量测试世界）。
     /// 注入源直接返回 void 区块 NBT（替换默认区块创建，而不是回退引擎）。
     pub fn with_void_chunks(view_radius: i32) -> Self {
-        Self::with_chunk_source(view_radius, |dimension, cx, cz| {
-            let _ = dimension;
-            let registry = crate::registry::Registry::get();
-            crate::ChunkData::void(cx, cz, registry)
-                .to_nbt_bytes(registry)
-                .ok()
-        })
+        Self::with_plugins_and_save_dir(MicroPluginSet::all(), view_radius, None)
     }
 
     /// 创建带指定玩家视距（0..=3）的微型世界，用于区块流送/卸载测试。
     pub fn with_view_radius(radius: i32) -> Self {
-        let world = crate::world::PlayWorld::with_save_dir(
-            qexed_sdk_core::CoreSdk::default(),
-            radius,
-            None,
-        );
-        let player = Uuid::from_u128(0xC0FF_EE00_0000_0001);
-        world.spawn_frames_for(&player, "MicroPlayer");
-        Self { world, player }
+        let plugins = MicroPluginSet::without([crate::micro_plugins::VoidChunksPlugin::ID]);
+        Self::with_plugins_and_save_dir(plugins, radius, None)
     }
 
     /// 创建 `(2*chunks-1)²` 区块的方形空气世界（0,0 为中心）。
     /// 区块经 `CoreSdk` 区块引擎惰性生成（平坦地形），无需手动插入。
     pub fn with_chunks(radius: i32) -> Self {
-        let world = crate::world::PlayWorld::with_save_dir(
-            qexed_sdk_core::CoreSdk::default(),
-            0,
-            None,
-        );
-        // 预热目标范围区块（并行后台预填充，不触碰客户端帧与会话）。
-        let mut coords = Vec::new();
-        for cx in -radius..=radius {
-            for cz in -radius..=radius {
-                coords.push((cx, cz));
+        let plugins = MicroPluginSet::without([crate::micro_plugins::VoidChunksPlugin::ID]);
+        let micro = Self::with_plugins_and_save_dir(plugins, 0, None);
+        if micro.plugins.is_enabled(MicroTestPlugin::ChunkStreaming) {
+            let mut coords = Vec::new();
+            for cx in -radius..=radius {
+                for cz in -radius..=radius {
+                    coords.push((cx, cz));
+                }
             }
+            micro.world.prewarm_chunks_parallel(OVERWORLD, &coords, 4);
         }
-        world.prewarm_chunks_parallel(OVERWORLD, &coords, 4);
-        let player = Uuid::from_u128(0xC0FF_EE00_0000_0001);
-        world.spawn_frames_for(&player, "MicroPlayer");
-        Self { world, player }
+        micro
     }
-
 
     /// 底层世界句柄（可调用 `PlayWorld` 的全部公开方法）。
     pub fn world(&self) -> &std::sync::Arc<crate::world::PlayWorld> {
         &self.world
     }
 
-    /// 测试玩家 UUID。
+    /// 默认主玩家 UUID；未启用 `qexed.test.main_player` 时返回 `Uuid::nil()`。
     pub fn player(&self) -> &Uuid {
-        &self.player
+        static NIL_PLAYER: Uuid = Uuid::nil();
+        self.player.as_ref().unwrap_or(&NIL_PLAYER)
+    }
+
+    /// 是否存在默认主玩家（`qexed.test.main_player` 是否启用）。
+    pub fn has_main_player(&self) -> bool {
+        self.player.is_some()
     }
 
     /// 读取坐标处方块状态名（`None` = 越界/未加载/空气?）。
@@ -216,7 +252,11 @@ impl MicroWorld {
     }
 
     /// 推进 1 个世界 tick（驱动红石/流体/随机刻/邻域更新），返回该 tick 帧。
+    /// 未启用 `qexed.test.world_tick` 时为空操作（由测试自行调用 `PlayWorld::on_tick_for`）。
     pub fn tick(&self) -> crate::world::ReplyFrames {
+        if !self.plugins.is_enabled(MicroTestPlugin::WorldTick) {
+            return Vec::new();
+        }
         // 推进全部在线虚拟玩家（每个玩家取自己的区块就绪队列/广播队列），
         // 保证 spawn_player 创建的玩家也能收到流送帧。
         let tick = self.next_tick();
@@ -243,9 +283,13 @@ impl MicroWorld {
     }
 
     /// 给测试玩家选中槽放入物品（公开 wrapper；测试无需触碰私有字段）。
+    /// 未启用 `qexed.test.main_player` 时为空操作，请改用 `set_selected_slot_item_by`。
     pub fn set_selected_slot_item(&self, item_id: u32) {
-        let mut players = self.world.players_table_lock(&self.player);
-        if let Some(session) = players.get_mut(&self.player) {
+        let Some(uuid) = self.player else {
+            return;
+        };
+        let mut players = self.world.players_table_lock(&uuid);
+        if let Some(session) = players.get_mut(&uuid) {
             let index = session.inventory.selected_index();
             session
                 .inventory
@@ -265,6 +309,10 @@ impl MicroWorld {
         hit: (f32, f32, f32),
         item_state_name: &str,
     ) -> crate::world::ReplyFrames {
+        let Some(uuid) = self.player else {
+            log::warn!("[micro_world] placement requires `qexed.test.main_player`; use spawn_player + send_packet instead");
+            return Vec::new();
+        };
         let short = item_state_name.strip_prefix("minecraft:").unwrap_or(item_state_name);
         let registry = self.world.registry();
         let item_id = registry
@@ -305,7 +353,7 @@ impl MicroWorld {
         write_varint(&mut frame, crate::codec::SERVERBOUND_USE_ITEM_ON);
         frame.extend_from_slice(&body);
         self.world
-            .handle_inbound_for(&self.player, &bytesmut(frame))
+            .handle_inbound_for(&uuid, &bytesmut(frame))
     }
 
     /// 模拟右键交互（不放置）：与 `place` 相同的帧入口，返回响应帧。
@@ -315,6 +363,10 @@ impl MicroWorld {
         face: u8,
         hit: (f32, f32, f32),
     ) -> crate::world::ReplyFrames {
+        let Some(uuid) = self.player else {
+            log::warn!("[micro_world] use_item_on requires `qexed.test.main_player`; use spawn_player + send_packet instead");
+            return Vec::new();
+        };
         let mut body = Vec::new();
         write_varint(&mut body, 0);
         body.extend_from_slice(&pack_block_pos(clicked.0, clicked.1, clicked.2).to_be_bytes());
@@ -330,7 +382,7 @@ impl MicroWorld {
         write_varint(&mut frame, crate::codec::SERVERBOUND_USE_ITEM_ON);
         frame.extend_from_slice(&body);
         self.world
-            .handle_inbound_for(&self.player, &bytesmut(frame))
+            .handle_inbound_for(&uuid, &bytesmut(frame))
     }
 
     /// 广播队列中尚未投递给 `other` 的 `block_update`（模拟「另一个在线玩家」收到的更新）。
