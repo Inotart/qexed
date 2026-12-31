@@ -105,6 +105,29 @@ impl MicroWorld {
             view_radius,
             save_dir,
         );
+        // 严格方块测试场景默认 64 次红石更新/tick，保障 ≤3ms/tick；
+        // 正常服务端仍为 256。
+        world.set_redstone_budget_for_tests(64);
+        // E1：运行时再校验一次 37,840 状态零漂移，防止「表对但运行时取错 ID」。
+        #[cfg(debug_assertions)]
+        {
+            assert_eq!(
+                world.registry().block_state_count(),
+                qexed_world::data::qexed_bridge::STATE_COUNT,
+                "micro_world runtime block state count drifted from qexed_block 37840"
+            );
+            assert_eq!(
+                world.registry().block_state_name(0),
+                Some("minecraft:air"),
+                "micro_world runtime state 0 must be minecraft:air"
+            );
+        }
+        // D1/D2：构造期校验插件组合并按显式拓扑序装配。
+        assert!(
+            plugins.validate().is_ok(),
+            "invalid micro plugin combination: {}",
+            plugins.validate().unwrap_err()
+        );
         if plugins.is_enabled(MicroTestPlugin::VoidChunks) {
             world.set_chunk_source(Some(std::sync::Arc::new(|dimension, cx, cz| {
                 let _ = dimension;
@@ -128,6 +151,17 @@ impl MicroWorld {
             player,
             plugins,
         }
+    }
+
+    /// C2：以确定性随机种子构造微世界（随机刻/刷怪/红石随机源同种子）。
+    pub fn with_seed(plugins: MicroPluginSet, seed: i64) -> Self {
+        let _guard = crate::world::PlayWorld::seed_override_for_tests(seed);
+        Self::with_plugins(plugins)
+    }
+
+    /// C2：读取构造时注入的随机种子。
+    pub fn seed(&self) -> i64 {
+        self.world.seed_for_tests()
     }
 
     /// 读取本微世界实际启用的插件集。
@@ -268,7 +302,7 @@ impl MicroWorld {
         all
     }
 
-    fn next_tick(&self) -> u64 {
+    pub(crate) fn next_tick(&self) -> u64 {
         static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
@@ -392,6 +426,33 @@ impl MicroWorld {
         frame.extend_from_slice(&body);
         self.world
             .handle_inbound_for(&uuid, &bytesmut(frame))
+    }
+
+    /// 录像机：按 tick 录制指定区域全部方块 state ID（真实 779 注册表 ID），
+    /// 可导出零依赖 `.rs` 供 `qexed_block_test` 等直接 include! 断言。
+    pub fn record_frames(
+        &self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        ticks: u32,
+    ) -> qexed_test_world_editer::FrameRecorder<u32> {
+        struct Field<'a>(&'a MicroWorld);
+        impl qexed_test_world_editer::BlockField<u32> for Field<'_> {
+            fn block_at(&self, x: i32, y: i32, z: i32) -> Option<u32> {
+                let cx = x.div_euclid(16);
+                let cz = z.div_euclid(16);
+                self.0.ensure_chunk(cx, cz);
+                self.0.world.get_block_in(OVERWORLD, x, y, z)
+            }
+        }
+        let field = Field(self);
+        let mut recorder = qexed_test_world_editer::FrameRecorder::<u32>::new(min, max);
+        recorder.record(1, &field);
+        for tick in 1..=ticks {
+            let _ = self.tick();
+            recorder.record(u64::from(tick) + 1, &field);
+        }
+        recorder
     }
 
     /// 广播队列中尚未投递给 `other` 的 `block_update`（模拟「另一个在线玩家」收到的更新）。

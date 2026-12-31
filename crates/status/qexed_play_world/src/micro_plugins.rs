@@ -74,6 +74,43 @@ impl Default for MicroPluginSet {
 }
 
 impl MicroPluginSet {
+    /// 拓扑加载顺序（D2）：区块源 → 区块流送 → 主玩家 → 世界 tick。
+    /// 插件装配必须按此顺序，不依赖代码书写顺序。
+    pub const LOAD_ORDER: [MicroTestPlugin; 4] = [
+        MicroTestPlugin::VoidChunks,
+        MicroTestPlugin::ChunkStreaming,
+        MicroTestPlugin::MainPlayer,
+        MicroTestPlugin::WorldTick,
+    ];
+
+    /// 显式依赖表（D1）：当前测试集插件互不强制依赖；
+    /// 新增插件依赖时在此登记，选择器在构造期即校验组合合法性。
+    pub fn requires(plugin: MicroTestPlugin) -> &'static [MicroTestPlugin] {
+        match plugin {
+            MicroTestPlugin::VoidChunks
+            | MicroTestPlugin::MainPlayer
+            | MicroTestPlugin::ChunkStreaming
+            | MicroTestPlugin::WorldTick => &[],
+        }
+    }
+
+    /// 校验启用组合是否合法；不合法返回缺失的依赖而非运行中途 panic。
+    pub fn validate(&self) -> Result<(), String> {
+        let mut missing = Vec::new();
+        for plugin in self.enabled_plugins() {
+            for dep in Self::requires(plugin) {
+                if !self.is_enabled(*dep) {
+                    missing.push(format!("{} requires {}", plugin.id(), dep.id()));
+                }
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing.join("; "))
+        }
+    }
+
     /// 启用全部测试集插件。
     pub fn all() -> Self {
         Self {

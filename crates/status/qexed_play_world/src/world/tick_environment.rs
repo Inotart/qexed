@@ -1693,7 +1693,11 @@ impl PlayWorld {
             return;
         }
         let mut out: HashMap<String, ReplyFrames> = HashMap::new();
-        self.step_redstone_queue(redstone::MAX_REDSTONE_UPDATES_PER_TICK, &mut out);
+        self.step_redstone_queue(
+            self.redstone_budget
+                .load(std::sync::atomic::Ordering::Relaxed),
+            &mut out,
+        );
         REDSTONE_PROPAGATING.with(|flag| flag.set(false));
         for (dimension, frames) in out {
             self.broadcast_except_in(&Uuid::nil(), Some(&dimension), &frames);
@@ -1767,7 +1771,11 @@ impl PlayWorld {
         if REDSTONE_PROPAGATING.with(|flag| flag.replace(true)) {
             return Vec::new();
         }
-        self.step_redstone_queue(redstone::MAX_REDSTONE_UPDATES_PER_TICK, &mut out);
+        self.step_redstone_queue(
+            self.redstone_budget
+                .load(std::sync::atomic::Ordering::Relaxed),
+            &mut out,
+        );
         REDSTONE_PROPAGATING.with(|flag| flag.set(false));
         if out.is_empty() {
             return Vec::new();

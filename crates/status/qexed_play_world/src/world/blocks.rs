@@ -971,11 +971,13 @@ impl PlayWorld {
     }
 
     pub(super) fn enqueue_redstone(&self, dimension: &str, x: i32, y: i32, z: i32) {
-        for (dx, dy, dz) in std::iter::once((0, 0, 0)).chain(redstone::NEIGHBORS) {
-            self.redstone_queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .enqueue(dimension, (x + dx, y + dy, z + dz));
+        let mut queue = self
+            .redstone_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queue.enqueue(dimension, (x, y, z));
+        for (dx, dy, dz) in redstone::NEIGHBORS {
+            queue.enqueue(dimension, (x + dx, y + dy, z + dz));
         }
     }
 

@@ -1289,6 +1289,7 @@ name = "qexed_block_test"
 version = "0.0.1"
 dependencies = [
  "qexed_block",
+ "qexed_test_world_editer",
  "qexed_world",
 ]
 
@@ -1613,6 +1614,7 @@ dependencies = [
  "qexed_properties",
  "qexed_sdk_core",
  "qexed_status",
+ "qexed_test_world_editer",
  "qexed_world",
  "qexed_world_plugin",
  "serde",
@@ -1780,6 +1782,10 @@ dependencies = [
  "thiserror",
  "tokio",
 ]
+
+[[package]]
+name = "qexed_test_world_editer"
+version = "0.0.1"
 
 [[package]]
 name = "qexed_toml"

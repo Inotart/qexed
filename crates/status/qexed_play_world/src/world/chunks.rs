@@ -132,6 +132,33 @@ fn pane_connects_to(nb_base: &str) -> bool {
         || is_wall(nb_base)
 }
 
+/// 红石功率/连接/受电状态切换：不改变碰撞形状、光照或方块实体。
+fn redstone_only_state_change(prev: &str, next: &str) -> bool {
+    let (pb, pp) = redstone::parse_state_name(prev);
+    let (nb, np) = redstone::parse_state_name(next);
+    if pb != nb {
+        return false;
+    }
+    if pb == "minecraft:redstone_wire" {
+        return true;
+    }
+    let redstone_family = matches!(
+        pb,
+        "minecraft:repeater"
+            | "minecraft:comparator"
+            | "minecraft:redstone_torch"
+            | "minecraft:redstone_wall_torch"
+            | "minecraft:lever"
+            | "minecraft:stone_button"
+            | "minecraft:oak_button"
+    );
+    redstone_family
+        && pp.iter().all(|(key, value)| {
+            matches!(*key, "powered" | "locked" | "lit" | "power")
+                || np.get(key) == Some(value)
+        })
+}
+
 impl PlayWorld {
     pub fn center(&self) -> (i32, i32) {
         self.center_for(&Uuid::nil())
@@ -676,13 +703,19 @@ impl PlayWorld {
     ) -> Option<u32> {
         let prev = self.set_block_in_inner(dimension, x, y, z, state_id, true);
         if prev.is_some() {
-            // 仅当原方块被破坏（变为空气）时触发邻域支撑失效检查：
-            // 纯放置/同方块状态切换（如拉杆 powered 翻转）不做支撑检查，
-            // 保持既有 set_block 搭建语义；破坏支撑则按原版让附着方块掉落。
-            if prev != Some(AIR_STATE_ID as u32) && state_id == AIR_STATE_ID as u32 {
-                self.refresh_shape_neighbors_with_support_check(dimension, x, y, z);
-            } else {
-                self.refresh_shape_neighbors(dimension, x, y, z);
+            let redstone_only = prev
+                .and_then(|id| self.registry.block_state_name(id))
+                .zip(self.registry.block_state_name(state_id))
+                .is_some_and(|(a, b)| redstone_only_state_change(a, b));
+            if !redstone_only {
+                // 仅当原方块被破坏（变为空气）时触发邻域支撑失效检查：
+                // 纯放置/同方块状态切换（如拉杆 powered 翻转）不做支撑检查，
+                // 保持既有 set_block 搭建语义；破坏支撑则按原版让附着方块掉落。
+                if prev != Some(AIR_STATE_ID as u32) && state_id == AIR_STATE_ID as u32 {
+                    self.refresh_shape_neighbors_with_support_check(dimension, x, y, z);
+                } else {
+                    self.refresh_shape_neighbors(dimension, x, y, z);
+                }
             }
             // 任何方块变化都可能改变邻域红石粉连接/功率与受电方块状态：
             // 入队自身与 6 邻域（O(1) 有界去重队列），避免仅在新方块是信号源时才更新。
@@ -767,7 +800,15 @@ impl PlayWorld {
             })
         })?);
         if let Some(prev_state) = prev {
-            self.apply_block_light_update(&dimension, x, y, z, prev_state, state_id);
+            // 红石功率/连接位变化不改变方块形状与光照，跳过逐次增量光重算（高频红石热路径）。
+            let redstone_only = self
+                .registry
+                .block_state_name(prev_state)
+                .zip(self.registry.block_state_name(state_id))
+                .is_some_and(|(a, b)| redstone_only_state_change(a, b));
+            if !redstone_only {
+                self.apply_block_light_update(&dimension, x, y, z, prev_state, state_id);
+            }
             if let Some(name) = self.registry.block_state_name(state_id) {
                 let (base, props) = redstone::parse_state_name(name);
                 if redstone::is_wire_or_source(base, &props) || redstone::is_powered_consumer(base) {

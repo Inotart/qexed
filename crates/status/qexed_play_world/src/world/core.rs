@@ -2,7 +2,31 @@
 
 use super::*;
 
+thread_local! {
+    static SEED_OVERRIDE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// 世界种子构造期覆盖守卫（Drop 自动恢复）。
+pub struct SeedOverrideGuard {
+    prev: Option<i64>,
+}
+
+impl Drop for SeedOverrideGuard {
+    fn drop(&mut self) {
+        SEED_OVERRIDE.with(|slot| slot.set(self.prev));
+    }
+}
+
 impl PlayWorld {
+    /// 临时覆盖本次构造的世界随机种子（C2：确定性用例）。
+    /// 守卫 Drop 时自动恢复，避免跨测试污染线程局部状态。
+    pub fn seed_override_for_tests(seed: i64) -> SeedOverrideGuard {
+        SEED_OVERRIDE.with(|slot| {
+            let prev = slot.replace(Some(seed));
+            SeedOverrideGuard { prev }
+        })
+    }
+
     pub fn new(core: CoreSdk) -> Arc<Self> {
         let raw = std::env::var("QEXED_PLAY_VIEW_RADIUS")
             .or_else(|_| std::env::var("QEXED_PLAY_SPAWN_RADIUS"))
@@ -72,10 +96,14 @@ impl PlayWorld {
         whitelist_enabled: bool,
     ) -> Arc<Self> {
         let registry = Registry::get();
-        let seed = std::env::var("QEXED_WORLD_SEED")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<i64>().ok())
-            .unwrap_or(0);
+        let seed = SEED_OVERRIDE
+            .with(|slot| slot.get())
+            .unwrap_or_else(|| {
+                std::env::var("QEXED_WORLD_SEED")
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    .unwrap_or(0)
+            });
         let rules = ServerRules::load(
             admin_dir.as_deref(),
             initial_difficulty(admin_dir.as_deref()).as_deref(),
@@ -160,6 +188,7 @@ online_players: AtomicUsize::new(0),
             region_scheduler: region::RegionScheduler::default(),
             world_tick: AtomicU64::new(0),
             redstone_queue: Mutex::new(RedstoneQueue::default()),
+            redstone_budget: AtomicUsize::new(redstone::MAX_REDSTONE_UPDATES_PER_TICK),
             button_releases: Mutex::new(Vec::new()),
             repeater_schedule: Mutex::new(Vec::new()),
             last_random_tick: (0..TICK_BUCKETS)

@@ -972,6 +972,19 @@ impl RedstoneQueue {
         Some(key)
     }
 
+    pub fn snapshot(&self) -> Vec<(String, i32, i32, i32)> {
+        self.pending.iter().cloned().collect()
+    }
+
+    /// 按谓词移除队列项（严格放置前清除残留）。
+    pub fn retain(&mut self, mut keep: impl FnMut(&(String, i32, i32, i32)) -> bool) {
+        let before = self.pending.len();
+        self.pending.retain(&mut keep);
+        if self.pending.len() != before {
+            self.queued = self.pending.iter().cloned().collect();
+        }
+    }
+
     pub fn clear(&mut self) {
         self.pending.clear();
         self.queued.clear();

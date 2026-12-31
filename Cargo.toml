@@ -15,6 +15,7 @@ members = [
     "crates/block/*",
     "crates/item/*",
     "crates/entity/*",
+    "crates/test_world/*",
 ]
 exclude = [
     "plugins/*",
@@ -102,6 +103,7 @@ qexed_world_plugin.path = "crates/plugin/qexed_world_plugin"
 qexed_block.path = "crates/block/qexed_block"
 qexed_item.path = "crates/item/qexed_item"
 qexed_entity.path = "crates/entity/qexed_entity"
+qexed_test_world_editer.path = "crates/test_world/qexed_test_world_editer"
 
 serde = { "version" = "1", features = ["derive"] }
 serde_json = { "version" = "1" }

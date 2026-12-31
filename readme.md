@@ -381,7 +381,8 @@ let world = MicroWorld::with_plugins(plugins);
 - 构造：`MicroWorld::new()`（1 区块空气世界）、`with_chunks(radius)`（`(2r+1)²` 方形空气世界）、`with_view_radius(radius)`（指定玩家视距，用于流送测试）、`with_chunk_source(view_radius, source)` 与 `with_void_chunks(view_radius)`（注入区块来源——真实世界扩展 API 替换默认区块创建，存档读写仍走原链路；返回 `None` 的坐标回退纯空气 void 区块）；
 - 方块交互：`set_block(x, y, z, state_name)`、`place(clicked, face, hit, item_state_name)`（自造 `use_item_on` 放置包）、`use_item_on(...)`、`tick()` / `ticks(n)`（驱动红石/流体/随机刻/邻域更新）、`block(x, y, z)`（读状态名）；手动 tick 流用 `tick_stream()` 返回 `MicroTickStream`（`next_tick()` / `advance(n)` / `advance_20()` / `drive(n, callback)`，不绑定 20 TPS 实时循环；默认 void 世界 1 虚拟玩家 20 tick 实测 median 0.80ms / max 0.95ms，5ms 门禁见 `tests/micro_world_plugins.rs`）；
 - 虚拟玩家（`micro_players`）：`spawn_player(name)` 返回 `VirtualPlayer` 句柄（移动/朝向/游戏模式/背包/退出），`send_packet(player, id, payload)` 直接造任意入站帧；
-- 区块加载/卸载：`load_chunk(cx, cz)` / `unload_chunk(cx, cz)` / `unload_chunk_with_frames(cx, cz)` / `chunk_loaded(cx, cz)` / `prune_chunks(center, max_chunks)` / `insert_chunk_data(cx, cz, data)`；`chunk_state_snapshot(cx, cz)` 与 `unload_chunk_roundtrip(cx, cz)`（`ChunkUnloadReport` 含卸载前、卸载后、重载后的非空方块快照及 `forget_level_chunk` 帧）用于区块卸载前后世界断言；`with_plugins_and_save_dir(plugins, view_radius, Some(dir))` 可验证卸载落盘与重载恢复；
+- 区块加载/卸载：`load_chunk(cx, cz)` / `unload_chunk(cx, cz)` / `unload_chunk_with_frames(cx, cz)` / `chunk_loaded(cx, cz)` / `prune_chunks(center, max_chunks)` / `insert_chunk_data(cx, cz, data)`；`chunk_state_snapshot(cx, cz)` 返回 `StrictChunkSnapshot`（全量逐坐标 `block_state_id` 含空气 + FNV-1a 全量哈希 + 区块内全部 BlockEntity 存在性/`id`/完整 NBT），`unload_chunk_roundtrip(cx, cz)` 的 `ChunkUnloadReport` 提供 `states_preserved()` / `block_entities_preserved()` / `preserved()` 共用严格对比函数；`with_plugins_and_save_dir(..., Some(dir))` 可验证卸载落盘与重载恢复；
+- 严格时间/场景：`tick_for(n)` / `tick_for_with(n, hook)`（逐 tick 断言钩子）、`place_structure_strict(min, max, build)`（清除区域实体/计划刻/方块事件后摆结构并收敛红石）、`scheduled_ticks()` / `block_events()` / `fluid_queue()` 计划刻与事件队列可观测、`with_seed(plugins, seed)` 确定性种子、`record_frames(min, max, ticks)` 区域按 tick 全量方块录像；
 - 帧断言助手：`micro_world::frames::block_updates` / `frames::acks`（`block_update` 与 `block_changed_ack`），以及 `micro_players` 模块的 `level_chunk_headers` / `forget_chunk_coords` / `add_entities` / `removed_entities`（`level_chunk_with_light`、`forget_level_chunk`、`add_entity`、`remove_entities` 的 779 逐字段解码摘要）。
 
 示例测试：
@@ -444,6 +445,17 @@ cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
 ---
 
 ## 测试工具与验证口径
+
+### `qexed_test_world_editer`：独立方块测试世界编辑器
+
+独立于标准 Play 世界的轻量 crate：摆放方块后导出零依赖 `.rs` 结构文件，`qexed_block_test` 等测试 crate 可直接 `include!`。内置 `FrameRecorder` 录像机：按 tick 保存指定区域全部方块信息（如 tick=1 泥土 → tick=55 草方块），`block_at(tick, pos)` / `changes(from, to)` 精确断言，也可 `to_rust_source()` / `write_rs()` 导出为 `.rs` 录像文件。
+
+```rust
+use qexed_test_world_editer::{BlockEditor, FrameRecorder};
+let mut editor = BlockEditor::new("clock");
+editor.set(0, 0, 0, "minecraft:stone");
+editor.write_rs("tests/structures/clock.rs", "&'static str")?;
+```
 
 ### `qexed_protocol_test`
 

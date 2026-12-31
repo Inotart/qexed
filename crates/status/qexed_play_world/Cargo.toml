@@ -20,6 +20,7 @@ qexed_properties.workspace = true
 qexed_sdk_core.workspace = true
 qexed_plugin_api.workspace = true
 qexed_world.workspace = true
+qexed_test_world_editer.workspace = true
 log.workspace = true
 qexed_log.workspace = true
 bytes.workspace = true

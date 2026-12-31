@@ -15,28 +15,48 @@
 use uuid::Uuid;
 
 use super::micro_world::MicroWorld;
-use crate::codec::{
-    forget_level_chunk_payload, pack_block_pos, write_varint, CHUNK_HEIGHT, MIN_Y,
-    SERVERBOUND_MOVE_PLAYER_POS_ROT,
-};
+use crate::codec::{forget_level_chunk_payload, pack_block_pos, write_varint, SERVERBOUND_MOVE_PLAYER_POS_ROT};
 use crate::micro_plugins::MicroTestPlugin;
 use crate::{ChunkData, OVERWORLD};
 
-/// 区块卸载前后世界对比（见 [`MicroWorld::unload_chunk_roundtrip`]）。
+/// 区块卸载前后严格对比报告（见 [`MicroWorld::unload_chunk_roundtrip`]）。
 #[derive(Debug)]
 pub struct ChunkUnloadReport {
-    pub before: Vec<(i32, i32, i32, String)>,
+    pub before: Option<crate::world::snapshot_support::StrictChunkSnapshot>,
     pub unloaded: bool,
     pub forget_frames: crate::ReplyFrames,
-    pub after_unload: Vec<(i32, i32, i32, String)>,
+    pub after_unload: Option<crate::world::snapshot_support::StrictChunkSnapshot>,
     pub reloaded: bool,
-    pub after_reload: Vec<(i32, i32, i32, String)>,
+    pub after_reload: Option<crate::world::snapshot_support::StrictChunkSnapshot>,
 }
 
 impl ChunkUnloadReport {
-    /// 卸载→重载后非空方块是否与卸载前完全一致。
+    /// 全量方块状态（含空气与 ID）卸载→重载后是否一致（A1）。
+    pub fn states_preserved(&self) -> bool {
+        match (&self.before, &self.after_reload) {
+            (Some(a), Some(b)) => a.states_equal(b),
+            _ => false,
+        }
+    }
+
+    /// BE 存在性、类型与完整 NBT 是否一致（A2/A3）。
+    pub fn block_entities_preserved(&self) -> bool {
+        match (&self.before, &self.after_reload) {
+            (Some(a), Some(b)) => {
+                a.block_entity_positions() == b.block_entity_positions()
+                    && a.block_entity_types() == b.block_entity_types()
+                    && a.block_entities_equal(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// 严格全量一致：状态 + BE 存在性 + BE 类型 + BE NBT（D3 共用对比函数）。
     pub fn preserved(&self) -> bool {
-        self.before == self.after_reload
+        match (&self.before, &self.after_reload) {
+            (Some(a), Some(b)) => a.strict_equal(b),
+            _ => false,
+        }
     }
 
     /// 卸载帧中是否包含给定区块的 `forget_level_chunk`。
@@ -116,8 +136,13 @@ impl MicroWorld {
 
     /// 显式加载区块：优先真实区块引擎/存档；无引擎（`CoreSdk::default()` 测试态）
     /// 时回退插入纯空气 void 区块，保证测试世界永远可用。
+    /// 重载后为区块内红石/流体方块重新入队（上限 64），保证待更新方块后续继续推进。
     pub fn load_chunk(&self, cx: i32, cz: i32) -> bool {
-        self.ensure_chunk(cx, cz)
+        let loaded = self.ensure_chunk(cx, cz);
+        if loaded {
+            self.world.requeue_updates_after_chunk_load(OVERWORLD, cx, cz);
+        }
+        loaded
     }
 
     /// 用指定的区块 NBT 原样插入一个区块（自定义地形测试）。
@@ -155,31 +180,17 @@ impl MicroWorld {
         (existed, frames)
     }
 
-    /// 只读取当前**已缓存**区块中的非空气方块（不触发加载/生成），
-    /// 返回按 `(x, y, z)` 排序的 `(绝对坐标, 状态名)` 快照，用于卸载前后对比。
-    pub fn chunk_state_snapshot(&self, cx: i32, cz: i32) -> Vec<(i32, i32, i32, String)> {
-        if !self.chunk_loaded(cx, cz) {
-            return Vec::new();
-        }
-        let registry = self.world.registry();
-        let mut out = Vec::new();
-        for y in MIN_Y..MIN_Y + CHUNK_HEIGHT {
-            for lz in 0..16 {
-                for lx in 0..16 {
-                    let (x, z) = (cx * 16 + lx, cz * 16 + lz);
-                    if let Some(id) = self.world.get_block_cached(OVERWORLD, x, y, z)
-                        && id != u32::from(crate::registry::AIR_STATE_ID)
-                        && let Some(name) = registry.block_state_name(id)
-                    {
-                        out.push((x, y, z, name.to_string()));
-                    }
-                }
-            }
-        }
-        out
+    /// 全量严格区块快照：逐坐标 `block_state_id`（含空气，FNV-1a 哈希）+ 区块内全部
+    /// BlockEntity 的存在性、`id` 类型与完整 NBT。区块未加载返回 `None`（A1/A2/A3）。
+    pub fn chunk_state_snapshot(
+        &self,
+        cx: i32,
+        cz: i32,
+    ) -> Option<crate::world::snapshot_support::StrictChunkSnapshot> {
+        self.world.strict_chunk_snapshot_for_tests(OVERWORLD, cx, cz)
     }
 
-    /// 卸载前后世界观察报告：包含卸载前、卸载后、重新加载后的非空方块快照与卸载帧。
+    /// 卸载前后世界观察报告：使用同一套严格快照对比函数（D3）。
     ///
     /// 有存档（`with_plugins_and_save_dir(..., Some(dir))`）时，卸载会先落盘，
     /// 重载可恢复编辑；纯内存 + void 源时，重载按 void 区块重建，编辑不保留。
@@ -197,6 +208,79 @@ impl MicroWorld {
             reloaded,
             after_reload,
         }
+    }
+
+    /// B1：推进 `n` tick 后返回累积帧（不绑定实时 20 TPS）。
+    pub fn tick_for(&self, n: u32) -> crate::ReplyFrames {
+        self.tick_for_with(n, |_, _| {})
+    }
+
+    /// B1：推进 `n` tick，每 tick 调用断言钩子 `(第几 tick, 本 tick 帧)`（0 起）。
+    pub fn tick_for_with(
+        &self,
+        n: u32,
+        mut on_tick: impl FnMut(u32, &crate::ReplyFrames),
+    ) -> crate::ReplyFrames {
+        let mut all = crate::ReplyFrames::new();
+        for index in 0..n {
+            let frames = self.tick();
+            on_tick(index, &frames);
+            all.extend(frames);
+        }
+        all
+    }
+
+    /// B2：当前中继器计划刻队列（含剩余 tick 数）。
+    pub fn scheduled_ticks(&self) -> Vec<crate::world::snapshot_support::ScheduledTickInfo> {
+        self.world.scheduled_ticks_for_tests()
+    }
+
+    /// B2：当前流体待处理队列。
+    pub fn fluid_queue(&self) -> Vec<(String, i32, i32, i32)> {
+        self.world.fluid_queue_for_tests()
+    }
+
+    /// B2：按钮自动释放计划刻。
+    pub fn button_releases(&self) -> Vec<(u64, String, i32, i32, i32)> {
+        self.world.button_releases_for_tests()
+    }
+
+    /// B3：当前方块事件队列（红石 PP/NC 级联位置）。
+    pub fn block_events(&self) -> Vec<(String, i32, i32, i32)> {
+        self.world.block_event_queue_for_tests()
+    }
+
+    /// C1：严格放置模式——先清除区域内的实体、计划刻、方块事件与流体队列项，
+    /// 再把区域内方块清空为空气，然后执行 `build` 构造结构，最后同步收敛红石队列。
+    /// 返回清理的队列项数；不推进世界 tick。
+    pub fn place_structure_strict(
+        &self,
+        min: (i32, i32, i32),
+        max: (i32, i32, i32),
+        build: impl FnOnce(&Self),
+    ) -> usize {
+        let cleared = self
+            .world
+            .clear_simulation_area_for_tests(OVERWORLD, min, max);
+        let air = crate::registry::AIR_STATE_ID as u32;
+        for x in min.0..=max.0 {
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    self.ensure_chunk(x.div_euclid(16), z.div_euclid(16));
+                    let _ = self.world.set_block_in(OVERWORLD, x, y, z, air);
+                }
+            }
+        }
+        build(self);
+        self.world.propagate_redstone_now_for_tests();
+        cleared
+    }
+
+    /// A4：实体（非方块实体）快照接口位。当前实体运行时仍在落地中，
+    /// 返回 `None` 表示运行时未提供实体列表；接口签名先行固定，
+    /// 后续实体运行时就绪后填充 `(坐标, 实体类型, NBT)` 往返快照。
+    pub fn entity_snapshot(&self, _cx: i32, _cz: i32) -> Option<Vec<crate::world::snapshot_support::EntitySnapshot>> {
+        None
     }
 
     /// 区块是否已在内存缓存中。
@@ -246,7 +330,7 @@ pub fn level_chunk_headers(frames: &crate::ReplyFrames) -> Vec<(i32, i32)> {
         .collect()
 }
 
-/// `forget_level_chunk` 出站帧摘要：卸载的区块坐标。
+/// `forget_level_chunk` 出站帧摘要：卸载的区块坐标（i64 BE `ChunkPos.pack()`）。
 pub fn forget_chunk_coords(frames: &crate::ReplyFrames) -> Vec<(i32, i32)> {
     frames
         .iter()
@@ -255,9 +339,8 @@ pub fn forget_chunk_coords(frames: &crate::ReplyFrames) -> Vec<(i32, i32)> {
             if payload.len() < 8 {
                 return None;
             }
-            let x = i32::from_be_bytes(payload[0..4].try_into().unwrap());
-            let z = i32::from_be_bytes(payload[4..8].try_into().unwrap());
-            Some((x, z))
+            let packed = i64::from_be_bytes(payload[0..8].try_into().unwrap());
+            Some(crate::codec::unpack_chunk_pos(packed))
         })
         .collect()
 }

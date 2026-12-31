@@ -1276,6 +1276,8 @@ pub struct PlayWorld {
     world_tick: AtomicU64,
     /// 红石待传播方块队列（按坐标去重）。
     redstone_queue: Mutex<RedstoneQueue>,
+    /// 每 tick 红石更新预算（默认 256；严格测试世界可下调以满足 3ms/tick）。
+    redstone_budget: AtomicUsize,
     /// 按钮自动复位计划：`(到期 tick, dimension, x, y, z)`。
     button_releases: Mutex<Vec<(u64, String, i32, i32, i32)>>,
     /// 中继器延时输出计划：`(到期 tick, dimension, x, y, z, powered)`。
@@ -1428,6 +1430,7 @@ impl PlayWorld {
 
 
 mod core;
+pub mod snapshot_support;
 mod tick_living;
 mod admin;
 mod chunks;
