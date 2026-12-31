@@ -1780,3 +1780,247 @@ use super::tests_common::*;
             }
         }
     }
+
+    /// 在世界中设置 5 类实体（每类：盒内近处、4 区块边界、盒外 5 区块、异维度）。
+    fn seed_plan_c_entities(world: &PlayWorld, dim: &str, alice: Uuid) {
+        let stone = Registry::get().item_id("minecraft:stone").unwrap();
+        let far_x = 5.0 * 16.0 + 8.5;
+        {
+            let mut entities = world.entities.lock().unwrap();
+            let mut insert_npc = |key: &str, entity_dim: &str, x: f64, entity_id: i32| {
+                entities.insert(
+                    key.to_string(),
+                    EntityRecord {
+                        entity_id,
+                        uuid: [entity_id as u8; 16],
+                        key: key.to_string(),
+                        dimension: entity_dim.to_string(),
+                        entity_type: "minecraft:villager".into(),
+                        x,
+                        y: 64.0,
+                        z: 8.5,
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        display_name: key.to_string(),
+                        main_hand_event: String::new(),
+                        off_hand_event: String::new(),
+                        attack_event: String::new(),
+                        health: 20.0,
+                        max_health: 20.0,
+                        attack_damage: 1.0,
+                        armor: 0.0,
+                        meta: BTreeMap::new(),
+                    },
+                );
+            };
+            insert_npc("npc_near", dim, 8.5, 0x4000_0001);
+            insert_npc("npc_edge", dim, 4.0 * 16.0 + 8.5, 0x4000_0002);
+            insert_npc("npc_far", dim, far_x, 0x4000_0003);
+            insert_npc("npc_other_dim", OVERWORLD, 8.5, 0x4000_0004);
+        }
+        let make_mob = |id: i32, entity_dim: &str, x: f64| spawning::NaturalMob {
+            entity_id: id,
+            uuid: spawning::NaturalMobStore::stable_uuid(id),
+            dimension: entity_dim.to_string(),
+            entity_type: spawning::ENTITY_PIG,
+            hostile: false,
+            x,
+            y: 64.0,
+            z: 8.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 10.0,
+            max_health: 10.0,
+            bucket: 0,
+        };
+        world.natural_mobs.insert(make_mob(0x5000_0001, dim, 8.5));
+        world.natural_mobs.insert(make_mob(0x5000_0002, dim, far_x));
+        world.natural_mobs.insert(make_mob(0x5000_0003, OVERWORLD, 8.5));
+
+        let make_drop = |id: i32, entity_dim: &str, x: f64| drops::DroppedItem {
+            entity_id: id,
+            uuid: drops::DropStore::stable_uuid(id),
+            dimension: entity_dim.to_string(),
+            stack: ItemStack::new(stone, 1),
+            x,
+            y: 64.0,
+            z: 8.5,
+            age_ticks: 0,
+            on_ground: true,
+            motion: (0.0, 0.0, 0.0),
+        };
+        world.dropped_items.insert(make_drop(0x6000_0001, dim, 8.5));
+        world.dropped_items.insert(make_drop(0x6000_0002, dim, far_x));
+        world.dropped_items.insert(make_drop(0x6000_0003, OVERWORLD, 8.5));
+
+        let make_proj = |id: i32, entity_dim: &str, x: f64| projectiles::Projectile::launch(
+            id,
+            alice,
+            entity_dim,
+            projectiles::ProjectileKind::EnderPearl,
+            x,
+            64.0,
+            8.5,
+            0.0,
+            0.0,
+        );
+        world.projectiles.insert(make_proj(0x7000_0001, dim, 8.5));
+        world.projectiles.insert(make_proj(0x7000_0002, dim, far_x));
+        world.projectiles.insert(make_proj(0x7000_0003, OVERWORLD, 8.5));
+
+        let make_orb = |id: i32, entity_dim: &str, x: f64| orbs::XpOrb {
+            entity_id: id,
+            uuid: orbs::OrbStore::stable_uuid(id),
+            dimension: entity_dim.to_string(),
+            amount: 5,
+            x,
+            y: 64.0,
+            z: 8.5,
+            age_ticks: 0,
+            claimant: None,
+        };
+        world.xp_orbs.insert(make_orb(0x7500_0001, dim, 8.5));
+        world.xp_orbs.insert(make_orb(0x7500_0002, dim, far_x));
+        world.xp_orbs.insert(make_orb(0x7500_0003, OVERWORLD, 8.5));
+    }
+
+    #[test]
+    fn switch_dimension_for_frames_byte_equal_to_legacy_double_scan() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let alice = Uuid::from_u128(633);
+        let dim = dimension::THE_NETHER;
+        let world = test_world(Menus::default());
+        world.spawn_frames_for(&alice, "Alice");
+        seed_plan_c_entities(&world, dim, alice);
+
+        let actual = world.switch_dimension_for(&alice, dim);
+
+        // 在同一世界实例上复现优化前的 switch_dimension_for（同一 HashMap 迭代序）：
+        // 还原切维前置会话状态后，两次 384 层 spawn_y_in 扫描 + 全量 snapshot 过滤。
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.dimension = OVERWORLD.to_string();
+            session.sent.clear();
+            session.center = (0, 0);
+            session.pending_dig = None;
+            session.survival.fall_start_y = None;
+        }
+        let spawn_y = world.spawn_y_in(dim, 8, 8);
+        let (mode, username) = {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.dimension = dim.to_string();
+            session.sent.clear();
+            session.center = (0, 0);
+            session.pending_dig = None;
+            session.survival.fall_start_y = None;
+            session.position = (8.5, spawn_y as f64, 8.5);
+            session.yaw = 0.0;
+            session.pitch = 0.0;
+            session.death_notified = false;
+            session.last_health_sent = session.survival.snapshot();
+            (session.game_mode, session.username.clone())
+        };
+        let mut expected = vec![(
+            PACKET_RESPAWN,
+            respawn_payload_in(dim, mode.as_u8(), 3),
+        )];
+        expected.extend(world.spawn_frames_with(&alice, &username, false, false));
+        assert_eq!(actual, expected, "switch_dimension_for frames diverged");
+        assert!(
+            actual.contains(&(
+                PACKET_SET_DEFAULT_SPAWN_POSITION,
+                set_default_spawn_position_payload(8, spawn_y, 8)
+            )),
+            "cached spawn_y must match the 384-layer scan"
+        );
+        assert_eq!(frame_count(&actual, PACKET_ADD_ENTITY), 6);
+    }
+
+    #[test]
+    fn entity_spawn_frames_in_for_each_matches_legacy_snapshot_frames() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(634);
+        world.spawn_frames_for(&alice, "Alice");
+        let dim = dimension::THE_NETHER;
+        seed_plan_c_entities(&world, dim, alice);
+
+        let (cx, cz) = (0, 0);
+        let in_range = |entity_dim: &str, x: f64, z: f64| {
+            if entity_dim != dim {
+                return false;
+            }
+            let ecx = (x.floor() as i64).div_euclid(16);
+            let ecz = (z.floor() as i64).div_euclid(16);
+            (ecx - cx as i64).abs() <= PLAYER_TRACKING_CHUNKS as i64
+                && (ecz - cz as i64).abs() <= PLAYER_TRACKING_CHUNKS as i64
+        };
+        let mut expected = ReplyFrames::new();
+        {
+            let entities = world.entities.lock().unwrap();
+            for record in entities
+                .values()
+                .filter(|e| in_range(&e.dimension, e.x, e.z))
+            {
+                let type_id = world
+                    .registry
+                    .entity_type_id(&record.entity_type)
+                    .unwrap_or(145);
+                expected.push((
+                    PACKET_ADD_ENTITY,
+                    add_entity_payload(
+                        record.entity_id,
+                        &record.uuid,
+                        type_id,
+                        record.x,
+                        record.y,
+                        record.z,
+                        record.yaw,
+                        record.pitch,
+                        record.yaw,
+                    ),
+                ));
+                expected.push((
+                    PACKET_SET_ENTITY_DATA,
+                    entity_custom_name_payload(record.entity_id, &record.display_name),
+                ));
+            }
+        }
+        for mob in world
+            .natural_mobs
+            .snapshot_all()
+            .into_iter()
+            .filter(|m| in_range(&m.dimension, m.x, m.z))
+        {
+            expected.extend(mob.spawn_frames());
+        }
+        for drop in world
+            .dropped_items
+            .snapshot()
+            .into_iter()
+            .filter(|d| in_range(&d.dimension, d.x, d.z))
+        {
+            expected.extend(drop.spawn_frames());
+        }
+        for proj in world
+            .projectiles
+            .snapshot()
+            .into_iter()
+            .filter(|p| in_range(&p.dimension, p.x, p.z))
+        {
+            expected.extend(proj.spawn_frames());
+        }
+        for orb in world
+            .xp_orbs
+            .snapshot()
+            .into_iter()
+            .filter(|o| in_range(&o.dimension, o.x, o.z))
+        {
+            expected.extend(orb.spawn_frames());
+        }
+        let actual = world.entity_spawn_frames_in(dim, cx, cz);
+        assert_eq!(actual, expected, "entity spawn frames diverged");
+        assert_eq!(frame_count(&actual, PACKET_ADD_ENTITY), 6);
+    }

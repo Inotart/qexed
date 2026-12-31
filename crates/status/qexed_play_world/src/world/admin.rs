@@ -20,10 +20,8 @@ impl PlayWorld {
         if targets.is_empty() {
             return;
         }
-        let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-        for target in targets {
-            map.entry(target).or_default().push_back(frames.clone());
-        }
+        self.broadcasts
+            .broadcast_to_targets(&targets, frames.to_vec());
     }
 
     pub(super) fn apply_world_border_action(

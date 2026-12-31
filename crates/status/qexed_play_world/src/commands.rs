@@ -4,6 +4,7 @@ use crate::codec::{write_string, write_varint};
 use crate::player::GameMode;
 use crate::weather::Weather;
 use crate::spawning;
+use std::sync::OnceLock;
 
 /// 控制台/无玩家会话时的命令坐标基准（世界出生点方块中心）。
 pub const CONSOLE_ORIGIN: (f64, f64, f64) = (8.5, 64.0, 8.5);
@@ -355,9 +356,19 @@ fn push_args_node(nodes: &mut Vec<CommandNode>) -> i32 {
     index
 }
 
+/// `COMMAND_SPECS` 为静态表，命令树字节序恒定；首次调用后缓存，
+/// 避免每次入服/切维重建约百个节点与字符串。
+static COMMAND_TREE_PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
+
 /// 26.4.1 `minecraft:commands` 包（Play/Clientbound）负载：
 /// `VarInt 节点数 + 节点… + VarInt rootIndex`；节点为 flags/children/redirect/stub。
 pub fn command_tree_payload() -> Vec<u8> {
+    COMMAND_TREE_PAYLOAD
+        .get_or_init(build_command_tree_payload)
+        .clone()
+}
+
+fn build_command_tree_payload() -> Vec<u8> {
     let mut nodes = vec![CommandNode {
         flags: NODE_ROOT,
         children: Vec::new(),
@@ -1211,6 +1222,14 @@ mod tests {
         let (start, length, matches) = suggestions_for("hello Al", &players);
         assert_eq!((start, length), (6, 2));
         assert_eq!(matches, vec!["Alice"]);
+    }
+
+    #[test]
+    fn command_tree_payload_is_cached_and_byte_stable() {
+        let first = command_tree_payload();
+        let second = command_tree_payload();
+        assert_eq!(first, second);
+        assert_eq!(first, build_command_tree_payload());
     }
 
     #[test]

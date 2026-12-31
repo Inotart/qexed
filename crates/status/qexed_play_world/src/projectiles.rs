@@ -181,6 +181,15 @@ impl ProjectileStore {
         let guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
         guard.values().cloned().collect()
     }
+
+    /// 持锁原地只读遍历（与 `snapshot` 相同顺序），供按坐标过滤时避免全量克隆。
+    /// 回调不得重入本 store 的任何加锁方法。
+    pub(crate) fn for_each<F: FnMut(&Projectile)>(&self, mut f: F) {
+        let guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        for p in guard.values() {
+            f(p);
+        }
+    }
 }
 
 /// 弓箭伤害（力量附魔每级 +2.5）。
