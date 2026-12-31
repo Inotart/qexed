@@ -328,8 +328,8 @@ impl PlayWorld {
             let Some(session) = players.get_mut(uuid) else {
                 return frames;
             };
-            let dimension = session.dimension.clone();
-            block_dimension = Some(dimension.clone());
+            block_dimension = Some(session.dimension.clone());
+            let dimension = block_dimension.as_deref().unwrap();
             if session.game_mode.is_survival_like() {
                 if !session.survival.dead {
                     let rules = self.rules_snapshot_fast();
@@ -363,13 +363,13 @@ impl PlayWorld {
                         && dig.can_finish(Instant::now()) {
                             session.pending_dig = None;
                             if self.player_can_break(
-                                &dimension,
+                                dimension,
                                 dig.position.0,
                                 dig.position.1,
                                 dig.position.2,
                             )
                                 && let Some(current) = self.get_block_in(
-                                    &dimension,
+                                    dimension,
                                     dig.position.0,
                                     dig.position.1,
                                     dig.position.2,
