@@ -894,7 +894,11 @@ pub fn drop_item_for_block_state(registry: &Registry, state_id: u32) -> Option<u
         return None;
     }
     let state_name = registry.block_state_name(state_id)?;
-    let name = state_name.split('[').next().unwrap_or(state_name);
+    let (name, props) = crate::redstone::parse_state_name(state_name);
+    // 26.4.1 DoorBlock.playerWillDestroy：破坏上半不掉落，仅下半掉落门物品。
+    if name.ends_with("_door") && props.get("half") == Some(&"upper") {
+        return None;
+    }
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     let drop_short = match short {
         "grass_block" | "mycelium" | "podzol" | "farmland" | "dirt_path" => "dirt",

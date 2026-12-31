@@ -629,14 +629,37 @@ impl PlayWorld {
             } else if redstone::is_repeater(base) {
                 let facing = props.get("facing").copied().unwrap_or("north");
                 let (dx, _, dz) = redstone::facing_offset(facing);
-                // Wiki "Redstone repeater § Signal locking"：左右侧由中继器/比较器直接强供即锁定。
+                // 26.4.1 `RepeaterBlock.isLocked` → `DiodeBlock.getAlternateSignal` →
+                // `SignalGetter.getControlInputSignal(pos, sideDir, true)`：
+                // 仅左右侧的输出中中继器/比较器（`DiodeBlock`，直接强供）可锁定。
+                // 注：qexed 红石状态中 `facing` 表示输出方向（见 `facing_offset`），
+                // 故侧向二极管的输出须指向本中继器（即 `facing == side_dir.getOpposite()`）。
+                let side_dir = |sx: i32, sz: i32| -> &'static str {
+                    match (sx - x, sz - z) {
+                        (1, 0) => "east",
+                        (-1, 0) => "west",
+                        (0, 1) => "south",
+                        _ => "north",
+                    }
+                };
                 let side_locked = [(x - dz, y, z + dx), (x + dz, y, z - dx)]
                     .into_iter()
-                    .filter_map(|(sx, sy, sz)| self.state_name_at(&dimension, sx, sy, sz))
-                    .any(|side_name| {
-                        let (side_base, side_props) = redstone::parse_state_name(&side_name);
-                        (redstone::is_repeater(side_base) || redstone::is_comparator(side_base))
-                            && side_props.get("powered") == Some(&"true")
+                    .any(|(sx, sy, sz)| {
+                        let side = side_dir(sx, sz);
+                        let expected_dir = match side {
+                            "north" => "south",
+                            "south" => "north",
+                            "east" => "west",
+                            _ => "east",
+                        };
+                        self.state_name_at(&dimension, sx, sy, sz)
+                            .is_some_and(|side_name| {
+                                let (side_base, side_props) = redstone::parse_state_name(&side_name);
+                                (redstone::is_repeater(side_base)
+                                    || redstone::is_comparator(side_base))
+                                    && side_props.get("facing") == Some(&expected_dir)
+                                    && side_props.get("powered") == Some(&"true")
+                            })
                     });
                 let current_locked = props.get("locked") == Some(&"true");
                 if current_locked != side_locked {
@@ -793,6 +816,8 @@ impl PlayWorld {
         for (dimension, x, y, z, powered) in due_repeaters {
             if let Some(state) = self.get_block_in(&dimension, x, y, z)
                 && let Some(name) = self.registry.block_state_name(state)
+                && let (_, props) = redstone::parse_state_name(name)
+                && props.get("locked") != Some(&"true")
                 && let Some(next) = redstone::set_bool_prop(self.registry, name, "powered", powered)
                 && next != state
                 && self.set_block_in(&dimension, x, y, z, next).is_some()
