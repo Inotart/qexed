@@ -1642,3 +1642,212 @@ use super::tests_common::*;
         assert_eq!(world.get_block(9, 65, 8), Some(air));
     }
 
+    #[test]
+    fn respawn_and_switch_dimension_resend_only_entities_in_tracking_box() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::clear_test_handler();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9101);
+        world.spawn_frames_for(&alice, "Alice");
+        let dim = "qexed:xiangqi_lobby";
+
+        let insert_npc = |key: &str, entity_dim: &str, x: f64, z: f64, entity_id: i32| {
+            world.entities.lock().unwrap().insert(
+                key.to_string(),
+                EntityRecord {
+                    entity_id,
+                    uuid: [entity_id as u8; 16],
+                    key: key.to_string(),
+                    dimension: entity_dim.to_string(),
+                    entity_type: "minecraft:villager".into(),
+                    x,
+                    y: 64.0,
+                    z,
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    display_name: key.to_string(),
+                    main_hand_event: String::new(),
+                    off_hand_event: String::new(),
+                    attack_event: String::new(),
+                    health: 20.0,
+                    max_health: 20.0,
+                    attack_damage: 1.0,
+                    armor: 0.0,
+                    meta: BTreeMap::new(),
+                },
+            );
+        };
+        // 新中心 (0,0)：chunk (0,0) 与边界 chunk (4,0) 在 4 区块追踪盒内；(5,0) 与异维度在盒外。
+        insert_npc("near", dim, 8.5, 8.5, 0x4000_0001);
+        insert_npc("edge", dim, 4.0 * 16.0 + 8.5, 8.5, 0x4000_0002);
+        insert_npc("far", dim, 5.0 * 16.0 + 8.5, 8.5, 0x4000_0003);
+        insert_npc("other_dim", OVERWORLD, 8.5, 8.5, 0x4000_0004);
+        world.projectiles.insert(projectiles::Projectile::launch(
+            0x7000_0001,
+            alice,
+            dim,
+            projectiles::ProjectileKind::EnderPearl,
+            8.5,
+            64.0,
+            8.5,
+            0.0,
+            0.0,
+        ));
+        world.projectiles.insert(projectiles::Projectile::launch(
+            0x7000_0002,
+            alice,
+            dim,
+            projectiles::ProjectileKind::EnderPearl,
+            5.0 * 16.0 + 8.5,
+            64.0,
+            8.5,
+            0.0,
+            0.0,
+        ));
+
+        let add_ids = |frames: &ReplyFrames| -> Vec<i32> {
+            frames
+                .iter()
+                .filter(|(name, _)| *name == PACKET_ADD_ENTITY)
+                .map(|(_, payload)| first_varint(payload))
+                .collect()
+        };
+        let switch = world.switch_dimension_for(&alice, dim);
+        let ids = add_ids(&switch);
+        assert_eq!(ids.len(), 3, "switch add_entity ids: {ids:?}");
+        assert!(ids.contains(&0x4000_0001), "missing near entity: {ids:?}");
+        assert!(ids.contains(&0x4000_0002), "missing boundary entity: {ids:?}");
+        assert!(ids.contains(&0x7000_0001), "missing near projectile: {ids:?}");
+        assert!(!ids.contains(&0x4000_0003), "out-of-range entity leaked: {ids:?}");
+        assert!(!ids.contains(&0x4000_0004), "other dimension leaked: {ids:?}");
+        assert!(!ids.contains(&0x7000_0002), "out-of-range projectile leaked: {ids:?}");
+
+        // 重生补发遵循同一兴趣盒；把范围外实体移入边界后应重新可见。
+        let respawn = world.spawn_frames_with(&alice, "Alice", false, false);
+        assert_eq!(add_ids(&respawn), ids);
+        world.entities.lock().unwrap().get_mut("far").unwrap().x = 4.0 * 16.0 + 8.5;
+        let respawn = world.spawn_frames_with(&alice, "Alice", false, false);
+        let ids = add_ids(&respawn);
+        assert_eq!(ids.len(), 4, "respawn add_entity ids: {ids:?}");
+        assert!(ids.contains(&0x4000_0003), "moved-in entity missing: {ids:?}");
+        world.entities.lock().unwrap().remove("far");
+        let respawn = world.spawn_frames_with(&alice, "Alice", false, false);
+        assert_eq!(add_ids(&respawn).len(), 3);
+        external_bridge::clear_test_handler();
+    }
+
+    #[test]
+    fn spawn_y_in_matches_full_column_scan() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = PlayWorld::with_menus(CoreSdk::default(), 0, None, Menus::default());
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+        // 区块构造与编辑均维护 WORLD_SURFACE 高度图，spawn_y_in 仍按 384 层扫描保证跨维度一致。
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                world.insert_chunk(OVERWORLD, cx, cz, ChunkData::void(cx, cz, world.registry()));
+            }
+        }
+        assert!(!world.chunk_arc(OVERWORLD, 0, 0).unwrap().heightmaps[1].is_empty());
+        let scan = |world: &PlayWorld, dim: &str, x: i32, z: i32| -> i32 {
+            let mut surface = MIN_Y + 1;
+            for y in (MIN_Y..MIN_Y + 384).rev() {
+                if world
+                    .get_block_in(dim, x, y, z)
+                    .is_some_and(|state| state != AIR_STATE_ID as u32)
+                {
+                    surface = y + 1;
+                    break;
+                }
+            }
+            surface
+        };
+        let mut seed = 0x9E37_79B9_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..1000 {
+            let x = (next() % 80) as i32 - 32;
+            let z = (next() % 80) as i32 - 32;
+            let y = MIN_Y + (next() % 384) as i32;
+            world.set_block_in(OVERWORLD, x, y, z, stone);
+            let expected = scan(&world, OVERWORLD, x, z);
+            assert_eq!(world.spawn_y_in(OVERWORLD, x, z), expected, "at ({x}, {z})");
+        }
+        for cx in -2..=2 {
+            for cz in -2..=2 {
+                for lx in [0, 7, 15] {
+                    for lz in [0, 7, 15] {
+                        let x = cx * 16 + lx;
+                        let z = cz * 16 + lz;
+                        assert_eq!(world.spawn_y_in(OVERWORLD, x, z), scan(&world, OVERWORLD, x, z));
+                        assert_eq!(world.spawn_y_in("overworld", x, z), scan(&world, OVERWORLD, x, z));
+                    }
+                }
+            }
+        }
+        // 清除顶部方块后高度图同步失效，仍与 384 层扫描一致。
+        for x in -32_i32..48 {
+            let z = (x * 7).rem_euclid(80) - 32;
+            let expected = scan(&world, OVERWORLD, x, z);
+            if expected > MIN_Y + 1 {
+                world.set_block_in(OVERWORLD, x, expected - 1, z, air);
+                assert_eq!(
+                    world.spawn_y_in(OVERWORLD, x, z),
+                    scan(&world, OVERWORLD, x, z),
+                    "after clearing ({x}, {z})"
+                );
+            }
+        }
+        // 高度图缺失的旧 NBT 区块回退到 384 层扫描，结果仍一致。
+        let fallback = test_world(Menus::default());
+        assert!(fallback.chunk_arc(OVERWORLD, 0, 0).unwrap().heightmaps[1].is_empty());
+        assert_eq!(fallback.spawn_y_in(OVERWORLD, 8, 8), scan(&fallback, OVERWORLD, 8, 8));
+        assert_eq!(fallback.spawn_y_in("", 8, 8), MIN_Y + 1);
+    }
+
+    #[test]
+    fn high_speed_center_update_fast_path_keeps_center_and_sent_consistent() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::clear_test_handler();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9102);
+        // >32 在线进入异步流送模式，触发高速跳格快路径。
+        for i in 0..33u128 {
+            world.spawn_frames_for(&Uuid::from_u128(9200 + i), "Peer");
+        }
+        world.spawn_frames_for(&alice, "Alice");
+        assert_eq!(world.session_snapshot(&alice).unwrap().center, (0, 0));
+
+        let fast = world.handle_inbound_for(&alice, &move_player(200.5, 64.0, 200.5, true));
+        assert_eq!(frame_count(&fast, PACKET_FORGET_LEVEL_CHUNK), 1);
+        assert!(fast.iter().any(|(name, payload)| {
+            *name == PACKET_FORGET_LEVEL_CHUNK && *payload == forget_level_chunk_payload(0, 0)
+        }));
+        assert!(fast.iter().any(|(name, payload)| {
+            *name == PACKET_SET_CHUNK_CACHE_CENTER
+                && *payload == set_chunk_cache_center_payload(12, 12)
+        }));
+        assert_eq!(frame_count(&fast, PACKET_LEVEL_CHUNK_WITH_LIGHT), 0);
+        assert_eq!(frame_count(&fast, PACKET_CHUNK_BATCH_START), 0);
+        assert_eq!(world.session_snapshot(&alice).unwrap().center, (12, 12));
+        {
+            let players = world.players.lock_shard(&alice);
+            assert!(players.get(&alice).unwrap().sent.is_empty());
+        }
+        // 中心不变时无流送帧；高速跳回时重新下发缓存中心且无多余卸载帧。
+        let same = world.handle_inbound_for(&alice, &move_player(205.5, 64.0, 200.5, true));
+        assert_eq!(frame_count(&same, PACKET_SET_CHUNK_CACHE_CENTER), 0);
+        let back = world.handle_inbound_for(&alice, &move_player(8.5, 64.0, 8.5, true));
+        assert_eq!(frame_count(&back, PACKET_FORGET_LEVEL_CHUNK), 0);
+        assert!(back.iter().any(|(name, payload)| {
+            *name == PACKET_SET_CHUNK_CACHE_CENTER
+                && *payload == set_chunk_cache_center_payload(0, 0)
+        }));
+        assert_eq!(world.session_snapshot(&alice).unwrap().center, (0, 0));
+        external_bridge::clear_test_handler();
+    }
+

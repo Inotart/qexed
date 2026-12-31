@@ -101,7 +101,7 @@ online_players: AtomicUsize::new(0),
             loading_cond: Condvar::new(),
             work: work.clone(),
             ready: Mutex::new(HashMap::new()),
-            broadcasts: Mutex::new(HashMap::new()),
+            broadcasts: BroadcastQueues::new(),
             world_time: AtomicI64::new(0),
             seed,
             menus,
@@ -167,7 +167,9 @@ online_players: AtomicUsize::new(0),
             fluid_queue: Mutex::new(HashSet::new()),
             last_fluid_tick: AtomicU64::new(u64::MAX),
             dirty_chunks: Mutex::new(HashSet::new()),
-            player_effects: Mutex::new(HashMap::new()),
+            player_effects: (0..TICK_BUCKETS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
         });
         // Folia 式多区域区块工作线程：共享单飞队列，不同区域并行生成/编码；

@@ -156,7 +156,41 @@ impl PlayWorld {
                 );
                 frames.extend(actor_frames);
                 frames.extend(broadcast_frames.iter().cloned());
-                self.broadcast_except(uuid, &broadcast_frames);
+                // 方案 A：全服死亡聊天消息保持原版全服可见；其余广播帧（如小服 damage_event）
+                // 只按受害者所在维度与 64 格追踪范围裁剪，禁止把死亡画面/game_mode/光标帧
+                // 越界扇出给全服在线玩家。
+                let mut chat_frames = ReplyFrames::new();
+                let mut near_frames = ReplyFrames::new();
+                for frame in &broadcast_frames {
+                    if frame.0 == PACKET_SYSTEM_CHAT {
+                        chat_frames.push(frame.clone());
+                    } else {
+                        near_frames.push(frame.clone());
+                    }
+                }
+                self.broadcast_except(uuid, &chat_frames);
+                let victim_pos = self
+                    .players
+                    .lock_shard(&target_uuid)
+                    .get(&target_uuid)
+                    .map(|session| {
+                        (
+                            session.dimension.clone(),
+                            session.position.0,
+                            session.position.2,
+                        )
+                    });
+                if !near_frames.is_empty()
+                    && let Some((victim_dim, victim_x, victim_z)) = victim_pos
+                {
+                    self.broadcast_near_position(
+                        uuid,
+                        &victim_dim,
+                        victim_x,
+                        victim_z,
+                        &near_frames,
+                    );
+                }
                 self.apply_death_event(&target_uuid, death_event, &mut frames);
             }
             let mut players = self.players.lock_shard(uuid);
@@ -865,7 +899,11 @@ impl PlayWorld {
         };
         let mut others = sync.clone();
         others.retain(|(name, _)| {
-            *name != PACKET_SET_HEALTH && *name != PACKET_CONTAINER_SET_CONTENT
+            *name != PACKET_SET_HEALTH
+                && *name != PACKET_CONTAINER_SET_CONTENT
+                && *name != PACKET_PLAYER_COMBAT_KILL
+                && *name != PACKET_GAME_EVENT
+                && *name != PACKET_SET_CURSOR_ITEM
         });
         // 原版 damage_event 是受伤者客户端的红闪/受伤方向反馈；
         // 小服（≤32 在线）保持原版对同维度玩家的完整广播，
@@ -883,14 +921,7 @@ impl PlayWorld {
         if self.online_players.load(Ordering::Relaxed) <= 32 {
             broadcast_frames.push(damage_fx);
         } else {
-            let mut broadcasts = self
-                .broadcasts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            broadcasts
-                .entry(*uuid)
-                .or_default()
-                .push_back(vec![damage_fx]);
+            self.broadcasts.push_broadcast(*uuid, vec![damage_fx]);
         }
         broadcast_frames.extend(others);
         self.deliver_to_player(actor, uuid, &sync, &mut actor_frames);

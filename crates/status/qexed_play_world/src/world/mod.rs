@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -128,6 +128,217 @@ fn uuid_tick_bucket(uuid: &Uuid) -> usize {
 fn region_tick_bucket(dimension: &str, cx: i32, cz: i32) -> usize {
     let coord = region::RegionCoord::of(dimension, cx, cz);
     (region::hash_coord(&coord.dimension, coord.rx, coord.rz) as usize) % TICK_BUCKETS
+}
+
+/// 共享广播批次：同一批帧扇出给 N 个目标时仅克隆 N 个 `Arc` 指针，
+/// 帧体深拷贝推迟到每个目标出队时（由各自 UUID 分片锁并行完成）。
+type BroadcastBatch = Arc<ReplyFrames>;
+
+fn next_broadcast_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 单目标广播队列；兼容 `VecDeque<ReplyFrames>` 的遍历与 `push_back(ReplyFrames)` 写入。
+/// 第三项标记是否为分片入队的测试镜像：出队时只消费分片与 compat 原生写入，避免重复投递。
+#[derive(Default)]
+pub(super) struct BroadcastQueue {
+    batches: VecDeque<(u64, BroadcastBatch, bool)>,
+}
+
+impl BroadcastQueue {
+    /// 供直接读取广播队列的测试与兼容视图使用（保持旧 `iter().flatten()` 语义）。
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &ReplyFrames> + '_ {
+        self.batches.iter().map(|(_, batch, _)| batch.as_ref())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn front(&self) -> Option<&ReplyFrames> {
+        self.batches.front().map(|(_, batch, _)| batch.as_ref())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn back(&self) -> Option<&ReplyFrames> {
+        self.batches.back().map(|(_, batch, _)| batch.as_ref())
+    }
+
+    #[inline]
+    fn push_shared(&mut self, seq: u64, batch: &BroadcastBatch, mirrored: bool) {
+        self.batches.push_back((seq, Arc::clone(batch), mirrored));
+    }
+
+    /// 兼容直接写入 `broadcasts` 锁的调用点（`admin.rs` / `streaming.rs`）。
+    pub(super) fn push_back(&mut self, frames: ReplyFrames) {
+        if frames.is_empty() {
+            return;
+        }
+        self.batches
+            .push_back((next_broadcast_seq(), Arc::new(frames), false));
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn push_mirror(&mut self, seq: u64, batch: &BroadcastBatch) {
+        self.push_shared(seq, batch, true);
+    }
+}
+
+impl IntoIterator for BroadcastQueue {
+    type Item = (u64, BroadcastBatch, bool);
+    type IntoIter = std::collections::vec_deque::IntoIter<(u64, BroadcastBatch, bool)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.batches.into_iter()
+    }
+}
+
+#[inline]
+fn push_batch(out: &mut ReplyFrames, batch: BroadcastBatch) {
+    match Arc::try_unwrap(batch) {
+        Ok(frames) => out.extend(frames),
+        Err(shared) => out.extend(shared.iter().cloned()),
+    }
+}
+
+/// 16 路分片广播队列：按目标 UUID 固定分片，消除单一全局 Mutex 的入队/出队争用。
+struct BroadcastQueues {
+    shards: Vec<Mutex<HashMap<Uuid, BroadcastQueue>>>,
+    /// 兼容直接访问 `broadcasts` 锁的调用方；出队时与分片按全局单调序号归并，
+    /// 保证两个来源交错的帧 FIFO 顺序与旧单队列完全一致。
+    compat: Mutex<HashMap<Uuid, BroadcastQueue>>,
+}
+
+impl BroadcastQueues {
+    fn new() -> Self {
+        Self {
+            shards: (0..TICK_BUCKETS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
+            compat: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, uuid: &Uuid) -> &Mutex<HashMap<Uuid, BroadcastQueue>> {
+        &self.shards[uuid_tick_bucket(uuid)]
+    }
+
+    /// 兼容 `.broadcasts.lock().unwrap()` / `.unwrap_or_else(|e| e.into_inner())`。
+    #[inline]
+    pub(super) fn lock(&self) -> LockResult<MutexGuard<'_, HashMap<Uuid, BroadcastQueue>>> {
+        self.compat.lock()
+    }
+
+    /// 单目标入队：只锁目标 UUID 所属分片。
+    pub(super) fn push_broadcast(&self, target: Uuid, frames: ReplyFrames) {
+        if frames.is_empty() {
+            return;
+        }
+        self.enqueue_shared(target, next_broadcast_seq(), Arc::new(frames));
+    }
+
+    /// 批量扇出：只构造 1 个 `Arc<ReplyFrames>`，对 V 个目标仅克隆 V 个指针。
+    pub(super) fn broadcast_to_targets(&self, targets: &[Uuid], frames: ReplyFrames) {
+        if frames.is_empty() || targets.is_empty() {
+            return;
+        }
+        let seq = next_broadcast_seq();
+        let batch = Arc::new(frames);
+        for &target in targets {
+            self.enqueue_shared(target, seq, Arc::clone(&batch));
+        }
+    }
+
+    fn enqueue_shared(&self, target: Uuid, seq: u64, batch: BroadcastBatch) {
+        {
+            let mut map = self
+                .shard(&target)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.entry(target)
+                .or_default()
+                .push_shared(seq, &batch, false);
+        }
+        // 测试镜像：既有测试直接读取 `world.broadcasts.lock()` 检查入队帧；
+        // 镜像带 `mirrored=true` 标记，出队时不会重复消费。
+        #[cfg(test)]
+        {
+            let mut map = self.compat.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(target).or_default().push_mirror(seq, &batch);
+        }
+    }
+
+    /// 出队指定玩家的全部待发批次，按序号归并 compat 原生写入；独占负载零拷贝移动。
+    pub(super) fn drain_for(&self, uuid: &Uuid) -> ReplyFrames {
+        let shard_queue = self
+            .shard(uuid)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid);
+        let compat_queue = self
+            .compat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid);
+        let explicit_compat = compat_queue.map(|queue| {
+            queue
+                .batches
+                .into_iter()
+                .filter(|(_, _, mirrored)| !*mirrored)
+                .map(|(seq, batch, _)| (seq, batch))
+                .collect::<Vec<_>>()
+        });
+        let mut out = ReplyFrames::new();
+        match (shard_queue, explicit_compat) {
+            (Some(shard), Some(compat)) if !compat.is_empty() => {
+                let mut a = shard
+                    .batches
+                    .into_iter()
+                    .map(|(seq, batch, _)| (seq, batch))
+                    .peekable();
+                let mut b = compat.into_iter().peekable();
+                while a.peek().is_some() || b.peek().is_some() {
+                    let take_a = match (a.peek(), b.peek()) {
+                        (Some(x), Some(y)) => x.0 <= y.0,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    let next = if take_a { a.next() } else { b.next() };
+                    if let Some((_, batch)) = next {
+                        push_batch(&mut out, batch);
+                    }
+                }
+            }
+            (Some(shard), _) => {
+                for (_, batch, _) in shard {
+                    push_batch(&mut out, batch);
+                }
+            }
+            (None, Some(compat)) => {
+                for (_, batch) in compat {
+                    push_batch(&mut out, batch);
+                }
+            }
+            (None, None) => {}
+        }
+        out
+    }
+
+    /// 玩家退出：清理两个来源的残留队列。
+    pub(super) fn remove(&self, uuid: &Uuid) {
+        self.shard(uuid)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid);
+        self.compat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid);
+    }
 }
 
 /// 稳定槽位分配：为在线玩家分配 `0..TICK_BUCKETS` 槽位，
@@ -480,7 +691,7 @@ pub struct PlayWorld {
     work: Arc<WorkQueueShared>,
     /// 后台就绪区块：按玩家 UUID 分桶，`poll_ready_for` 只取自己的队列（避免 O(玩家²) 全表扫描）。
     ready: Mutex<HashMap<Uuid, Vec<(String, (i32, i32), Vec<u8>)>>>,
-    broadcasts: Mutex<HashMap<Uuid, VecDeque<ReplyFrames>>>,
+    broadcasts: BroadcastQueues,
     world_time: AtomicI64,
     seed: i64,
     /// 配置驱动的箱子菜单（默认关闭，未配置时零行为变化）。
@@ -583,8 +794,8 @@ pub struct PlayWorld {
     last_fluid_tick: AtomicU64,
     /// 等待异步批持久化的区块键：`(dimension, (cx, cz))`。
     dirty_chunks: Mutex<HashSet<(String, (i32, i32))>>,
-    /// 玩家活跃状态效果（药水效果）。
-    player_effects: Mutex<HashMap<Uuid, EffectSet>>,
+    /// 玩家活跃状态效果（按 UUID 分片，与 `PlayerTable` 同键）。
+    player_effects: Vec<Mutex<HashMap<Uuid, EffectSet>>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
 }
@@ -851,6 +1062,55 @@ fn direction_offset(direction: u8) -> Option<(i32, i32, i32)> {
         4 => Some((-1, 0, 0)),
         5 => Some((1, 0, 0)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod broadcast_queue_tests {
+    use super::*;
+
+    fn frame(tag: u8) -> ReplyFrames {
+        vec![("minecraft:test", vec![tag])]
+    }
+
+    #[test]
+    fn sharded_broadcast_preserves_fifo_and_shared_payload() {
+        let queues = BroadcastQueues::new();
+        let alice = Uuid::from_u128(1);
+        let bob = Uuid::from_u128(2);
+        let targets = [alice, bob];
+        queues.broadcast_to_targets(&targets, frame(1));
+        queues.push_broadcast(alice, frame(2));
+        queues
+            .lock()
+            .unwrap()
+            .entry(bob)
+            .or_default()
+            .push_back(frame(3));
+        queues.broadcast_to_targets(&targets, frame(4));
+
+        let expected_alice = ReplyFrames::from([
+            ("minecraft:test", vec![1]),
+            ("minecraft:test", vec![2]),
+            ("minecraft:test", vec![4]),
+        ]);
+        let expected_bob = ReplyFrames::from([
+            ("minecraft:test", vec![1]),
+            ("minecraft:test", vec![3]),
+            ("minecraft:test", vec![4]),
+        ]);
+        assert_eq!(queues.drain_for(&alice), expected_alice);
+        assert_eq!(queues.drain_for(&bob), expected_bob);
+        assert!(queues.drain_for(&alice).is_empty());
+    }
+
+    #[test]
+    fn compat_view_reflects_sharded_enqueues() {
+        let queues = BroadcastQueues::new();
+        let uuid = Uuid::from_u128(42);
+        queues.push_broadcast(uuid, frame(7));
+        let view = queues.lock().unwrap();
+        assert_eq!(view[&uuid].front(), Some(&frame(7)));
     }
 }
 

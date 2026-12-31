@@ -1,6 +1,6 @@
 //! 天气/火焰/自然生成/掉落/投射物/经验球/TNT/生物 AI tick（`PlayWorld` 分片实现，零行为变更）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 use super::*;
@@ -32,6 +32,161 @@ static PRIMED_TNT_NEXT_ID: AtomicI32 = AtomicI32::new(0x7800_0000);
 
 /// 流体汇合生源/下界熔岩规则最近推进的世界 tick（每 tick 至多一次）。
 static LAST_FLUID_CONVERSION_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// 按实体自身 `(维度, 16 格区块)` 分桶累积实体物理广播帧。
+/// 桶级复用 `broadcast_near_position`（保持 64 格/同维度兴趣裁剪），
+/// actor 自身回传帧按同一 4 区块门禁判定，避免每颗实体各扫一次 16 路玩家分片锁。
+struct EntityPositionBroadcast {
+    actor_dim: Option<String>,
+    actor_center: Option<(i32, i32)>,
+    buckets: HashMap<(String, i32, i32), ReplyFrames>,
+}
+
+/// actor 是否追踪给定实体坐标（与 `broadcast_near_position` 的 4 区块同维度口径一致）。
+fn actor_tracks_position(
+    world: &PlayWorld,
+    actor: &Uuid,
+    dimension: &str,
+    x: f64,
+    z: f64,
+) -> bool {
+    let bcx = (x.floor() as i32).div_euclid(16);
+    let bcz = (z.floor() as i32).div_euclid(16);
+    world.players.lock_shard(actor).get(actor).is_some_and(|s| {
+        s.dimension == dimension
+            && (s.center.0 - bcx).abs() <= PLAYER_TRACKING_CHUNKS
+            && (s.center.1 - bcz).abs() <= PLAYER_TRACKING_CHUNKS
+    })
+}
+
+impl EntityPositionBroadcast {
+    fn new(world: &PlayWorld, actor: &Uuid) -> Self {
+        let (actor_dim, actor_center) = world
+            .players
+            .lock_shard(actor)
+            .get(actor)
+            .map(|s| (Some(s.dimension.clone()), Some(s.center)))
+            .unwrap_or((None, None));
+        Self {
+            actor_dim,
+            actor_center,
+            buckets: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn track_chunk(&self, dimension: &str, bcx: i32, bcz: i32) -> bool {
+        self.actor_dim.as_deref() == Some(dimension)
+            && self.actor_center.is_some_and(|(ax, az)| {
+                (ax - bcx).abs() <= PLAYER_TRACKING_CHUNKS
+                    && (az - bcz).abs() <= PLAYER_TRACKING_CHUNKS
+            })
+    }
+
+    /// 记录一帧：actor 可见则按原顺序追加到 `actor_out`，其他观众按实体区块入桶。
+    fn push(
+        &mut self,
+        dimension: &str,
+        x: f64,
+        z: f64,
+        frame: (&'static str, Vec<u8>),
+        actor_out: &mut ReplyFrames,
+    ) {
+        let bcx = (x.floor() as i32).div_euclid(16);
+        let bcz = (z.floor() as i32).div_euclid(16);
+        if self.track_chunk(dimension, bcx, bcz) {
+            actor_out.push(frame.clone());
+        }
+        self.buckets
+            .entry((dimension.to_string(), bcx, bcz))
+            .or_default()
+            .push(frame);
+    }
+
+    fn push_all(
+        &mut self,
+        dimension: &str,
+        x: f64,
+        z: f64,
+        frames: &ReplyFrames,
+        actor_out: &mut ReplyFrames,
+    ) {
+        for frame in frames {
+            self.push(dimension, x, z, frame.clone(), actor_out);
+        }
+    }
+
+    fn flush(self, world: &PlayWorld, actor: &Uuid) {
+        for ((dimension, bcx, bcz), bucket_frames) in self.buckets {
+            world.broadcast_near_position(
+                actor,
+                &dimension,
+                (bcx * 16) as f64,
+                (bcz * 16) as f64,
+                &bucket_frames,
+            );
+        }
+    }
+}
+
+/// 整数格候选索引：命中半径 1.2/1.5 格，floor 跨格最多 2 格，取 ±2 格窗口不漏候选。
+struct CellIndex {
+    cells: HashMap<String, HashMap<(i32, i32), Vec<usize>>>,
+}
+
+impl CellIndex {
+    fn new() -> Self {
+        Self {
+            cells: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, dimension: &str, x: f64, z: f64, idx: usize) {
+        self.cells
+            .entry(dimension.to_string())
+            .or_default()
+            .entry((x.floor() as i32, z.floor() as i32))
+            .or_default()
+            .push(idx);
+    }
+
+    /// 返回按原快照顺序排序的候选下标，保证「最近/首个」选择与线性扫描完全一致。
+    fn nearby(&self, dimension: &str, x: f64, z: f64) -> Vec<usize> {
+        let bx = x.floor() as i32;
+        let bz = z.floor() as i32;
+        let Some(map) = self.cells.get(dimension) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for dx in -2..=2 {
+            for dz in -2..=2 {
+                if let Some(bucket) = map.get(&(bx + dx, bz + dz)) {
+                    out.extend_from_slice(bucket);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
+#[derive(Clone)]
+struct ProjectilePlayerTarget {
+    uuid: Uuid,
+    dimension: String,
+    position: (f64, f64, f64),
+    dead: bool,
+}
+
+/// 循环外一次的投射物命中判定快照：避免每颗珍珠克隆全部自然生物并遍历 16 把玩家分片锁。
+struct ProjectileHitSnapshot {
+    pvp: bool,
+    mobs: Vec<spawning::NaturalMob>,
+    mob_cells: CellIndex,
+    players: Vec<ProjectilePlayerTarget>,
+    player_cells: CellIndex,
+    player_index: HashMap<Uuid, usize>,
+}
 
 /// 原版会禁用盾牌的近战生物（斧类/重击：vindicator、piglin brute、warden、zombie 系）。
 pub fn mob_attack_disables_shield(entity_type: i32) -> bool {
@@ -449,7 +604,7 @@ impl PlayWorld {
     fn merge_dropped_items(
         survivors: &mut Vec<(drops::DroppedItem, drops::DropMeta)>,
         frames: &mut ReplyFrames,
-        broadcast: &mut ReplyFrames,
+        near: &mut EntityPositionBroadcast,
     ) {
         let mut cells: std::collections::HashMap<(String, i32, i32, i32), Vec<usize>> =
             std::collections::HashMap::new();
@@ -492,12 +647,17 @@ impl PlayWorld {
                             survivors[target].0.age_ticks =
                                 survivors[target].0.age_ticks.min(survivors[source].0.age_ticks);
                             dead[source] = true;
-                            let rem = vec![(
+                            let rem = (
                                 PACKET_REMOVE_ENTITIES,
                                 remove_entities_payload(&[survivors[source].0.entity_id]),
-                            )];
-                            frames.extend(rem.iter().cloned());
-                            broadcast.extend(rem);
+                            );
+                            near.push(
+                                &survivors[source].0.dimension,
+                                survivors[source].0.x,
+                                survivors[source].0.z,
+                                rem,
+                                frames,
+                            );
                             let data = (
                                 PACKET_SET_ENTITY_DATA,
                                 crate::codec::entity_item_payload(
@@ -505,8 +665,13 @@ impl PlayWorld {
                                     &survivors[target].0.stack,
                                 ),
                             );
-                            frames.push(data.clone());
-                            broadcast.push(data);
+                            near.push(
+                                &survivors[target].0.dimension,
+                                survivors[target].0.x,
+                                survivors[target].0.z,
+                                data,
+                                frames,
+                            );
                             merged_into = Some(target);
                             break 'neighbors;
                         }
@@ -556,12 +721,17 @@ impl PlayWorld {
                     survivors[target].0.age_ticks =
                         survivors[target].0.age_ticks.min(survivors[source].0.age_ticks);
                     dead[source] = true;
-                    let rem = vec![(
+                    let rem = (
                         PACKET_REMOVE_ENTITIES,
                         remove_entities_payload(&[survivors[source].0.entity_id]),
-                    )];
-                    frames.extend(rem.iter().cloned());
-                    broadcast.extend(rem);
+                    );
+                    near.push(
+                        &survivors[source].0.dimension,
+                        survivors[source].0.x,
+                        survivors[source].0.z,
+                        rem,
+                        frames,
+                    );
                     let data = (
                         PACKET_SET_ENTITY_DATA,
                         crate::codec::entity_item_payload(
@@ -569,8 +739,13 @@ impl PlayWorld {
                             &survivors[target].0.stack,
                         ),
                     );
-                    frames.push(data.clone());
-                    broadcast.push(data);
+                    near.push(
+                        &survivors[target].0.dimension,
+                        survivors[target].0.x,
+                        survivors[target].0.z,
+                        data,
+                        frames,
+                    );
                 }
             }
         }
@@ -609,7 +784,7 @@ impl PlayWorld {
                     .push((*id, session.position.0, session.position.1, session.position.2));
             }
         });
-        let mut broadcast = ReplyFrames::new();
+        let mut near = EntityPositionBroadcast::new(self, actor);
         let mut survivors: Vec<(drops::DroppedItem, drops::DropMeta)> = Vec::with_capacity(entries.len());
         for (mut drop, meta) in entries {
             drop.age_ticks = drop.age_ticks.saturating_add(1);
@@ -617,12 +792,16 @@ impl PlayWorld {
             if drop.age_ticks >= drops::DESPAWN_TICKS
                 || drop.y < crate::codec::MIN_Y as f64 - 64.0
             {
-                let rem = vec![(
-                    PACKET_REMOVE_ENTITIES,
-                    remove_entities_payload(&[drop.entity_id]),
-                )];
-                frames.extend(rem.iter().cloned());
-                broadcast.extend(rem);
+                near.push(
+                    &drop.dimension,
+                    drop.x,
+                    drop.z,
+                    (
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[drop.entity_id]),
+                    ),
+                    &mut frames,
+                );
                 continue;
             }
             // 水平抛射：按初速度推进，受空气阻力衰减，撞到固体则停止。
@@ -676,20 +855,24 @@ impl PlayWorld {
                 || (drop.z - before.2).abs() > 0.001
                 || (drop.on_ground && !before.3);
             if changed {
-                let tp = (
-                    PACKET_TELEPORT_ENTITY,
-                    teleport_entity_payload(
-                        drop.entity_id,
-                        drop.x,
-                        drop.y,
-                        drop.z,
-                        0.0,
-                        0.0,
-                        drop.on_ground,
+                near.push(
+                    &drop.dimension,
+                    drop.x,
+                    drop.z,
+                    (
+                        PACKET_TELEPORT_ENTITY,
+                        teleport_entity_payload(
+                            drop.entity_id,
+                            drop.x,
+                            drop.y,
+                            drop.z,
+                            0.0,
+                            0.0,
+                            drop.on_ground,
+                        ),
                     ),
+                    &mut frames,
                 );
-                frames.push(tp.clone());
-                broadcast.push(tp);
             }
             let picker = if drop.age_ticks >= meta.pickup_delay_ticks {
                 let bx = drop.x.floor() as i32;
@@ -731,22 +914,109 @@ impl PlayWorld {
                 if let Some(inv) = inv {
                     self.deliver_to_player(actor, &picker_uuid, &inv, &mut frames);
                 }
-                let rem = vec![(
-                    PACKET_REMOVE_ENTITIES,
-                    remove_entities_payload(&[drop.entity_id]),
-                )];
-                frames.extend(rem.iter().cloned());
-                broadcast.extend(rem);
+                near.push(
+                    &drop.dimension,
+                    drop.x,
+                    drop.z,
+                    (
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[drop.entity_id]),
+                    ),
+                    &mut frames,
+                );
             } else {
                 survivors.push((drop, meta));
             }
         }
         if tick.is_multiple_of(drops::MERGE_INTERVAL_TICKS) && survivors.len() > 1 {
-            Self::merge_dropped_items(&mut survivors, &mut frames, &mut broadcast);
+            Self::merge_dropped_items(&mut survivors, &mut frames, &mut near);
         }
         self.dropped_items.replace_all(survivors);
-        self.broadcast_near_actor(actor, &broadcast);
+        near.flush(self, actor);
         frames
+    }
+
+    /// 循环外一次的投射物命中判定快照 + 整数格空间预筛索引。
+    fn projectile_hit_snapshot(&self) -> ProjectileHitSnapshot {
+        let pvp = self.rules_snapshot().pvp;
+        let mobs = self.natural_mobs.snapshot_all();
+        let mut mob_cells = CellIndex::new();
+        for (idx, mob) in mobs.iter().enumerate() {
+            mob_cells.insert(&mob.dimension, mob.x, mob.z, idx);
+        }
+        let mut players = Vec::new();
+        let mut player_cells = CellIndex::new();
+        let mut player_index = HashMap::new();
+        self.players.fold_shards((), |_, map| {
+            for (id, session) in map.iter() {
+                let idx = players.len();
+                player_index.insert(*id, idx);
+                player_cells.insert(
+                    &session.dimension,
+                    session.position.0,
+                    session.position.2,
+                    idx,
+                );
+                players.push(ProjectilePlayerTarget {
+                    uuid: *id,
+                    dimension: session.dimension.clone(),
+                    position: session.position,
+                    dead: session.survival.dead,
+                });
+            }
+        });
+        ProjectileHitSnapshot {
+            pvp,
+            mobs,
+            mob_cells,
+            players,
+            player_cells,
+            player_index,
+        }
+    }
+
+    /// 末影珍珠落点的有限向下探测：单次取得区块 `Arc` 后在连续方块列上操作。
+    /// 先排除 `ty` 上方更高的非空气，再从 `ty` 向下有限探测；探测窗口无固体时
+    /// 继续扫完剩余列，结果恒等于 `spawn_y_in` 的 384 层线性扫描（不漏地面）。
+    fn pearl_ground_y_in(&self, dimension: &str, tx: i32, tz: i32, ty: i32) -> i32 {
+        const PEARL_GROUND_PROBE: i32 = 16;
+        let Some(dim) = dimension::normalize(dimension) else {
+            return MIN_Y + 1;
+        };
+        let cx = tx.div_euclid(16);
+        let cz = tz.div_euclid(16);
+        if self.chunk_in(&dim, cx, cz).is_err() {
+            return MIN_Y + 1;
+        }
+        let Some(chunk) = self.chunk_arc(&dim, cx, cz) else {
+            return MIN_Y + 1;
+        };
+        let col = (tz.rem_euclid(16) as usize) * 16 + (tx.rem_euclid(16) as usize);
+        let blocks = &chunk.blocks;
+        let air = AIR_STATE_ID as u32;
+        let idx = |y: i32| ((y - MIN_Y) as usize) * 256 + col;
+        let top = MIN_Y + crate::codec::CHUNK_HEIGHT - 1;
+        let ty = ty.clamp(MIN_Y, top);
+        // 1) 自顶向下确认 ty 之上有无更高地面；命中即为全列最高非空气。
+        for y in (ty + 1..=top).rev() {
+            if blocks.get(idx(y)).copied().unwrap_or(air) != air {
+                return y + 1;
+            }
+        }
+        // 2) 有限向下探测：从 ty 起至多 16 层。
+        let probe_bottom = (ty - PEARL_GROUND_PROBE + 1).max(MIN_Y);
+        for y in (probe_bottom..=ty).rev() {
+            if blocks.get(idx(y)).copied().unwrap_or(air) != air {
+                return y + 1;
+            }
+        }
+        // 3) 探测窗口无固体时扫完剩余列，与 384 层线性扫描逐坐标一致。
+        for y in (MIN_Y..probe_bottom).rev() {
+            if blocks.get(idx(y)).copied().unwrap_or(air) != air {
+                return y + 1;
+            }
+        }
+        MIN_Y + 1
     }
 
     /// 推进投射物弹道：重力、地形碰撞、命中生物/玩家与末影珍珠传送。
@@ -759,7 +1029,10 @@ impl PlayWorld {
             return Vec::new();
         }
         let mut frames = ReplyFrames::new();
-        let mut broadcast = ReplyFrames::new();
+        let mut near = EntityPositionBroadcast::new(self, actor);
+        // 循环外一次快照：避免每颗珍珠克隆自然生物并逐把遍历 16 路玩家分片锁。
+        let mut hit_world = self.projectile_hit_snapshot();
+        let mut killed_mob_indices: HashSet<usize> = HashSet::new();
         struct ProjectilePlayerHit {
             uuid: Uuid,
             damage: f32,
@@ -807,60 +1080,68 @@ impl PlayWorld {
             let hit_mob = if solid || !alive {
                 None
             } else {
-                self.natural_mobs.snapshot_all().into_iter().find(|mob| {
-                    mob.dimension == p.dimension
-                        && mob.entity_id != p.entity_id
-                        && (mob.x - p.x).powi(2) + (mob.y + 0.9 - p.y).powi(2)
-                            + (mob.z - p.z).powi(2)
-                            <= 1.44
-                })
+                hit_world
+                    .mob_cells
+                    .nearby(&p.dimension, p.x, p.z)
+                    .into_iter()
+                    .filter(|&idx| !killed_mob_indices.contains(&idx))
+                    .find(|&idx| {
+                        let mob = &hit_world.mobs[idx];
+                        mob.dimension == p.dimension
+                            && mob.entity_id != p.entity_id
+                            && (mob.x - p.x).powi(2) + (mob.y + 0.9 - p.y).powi(2)
+                                + (mob.z - p.z).powi(2)
+                                <= 1.44
+                    })
+                    .map(|idx| (idx, hit_world.mobs[idx].clone()))
             };
-            let hit_player = if solid || !alive || hit_mob.is_some() {
+            let hit_player = if solid || !alive || hit_mob.is_some() || !hit_world.pvp {
                 None
             } else {
-                let pvp = self.rules_snapshot().pvp;
-                if !pvp {
-                    None
-                } else {
-                    self.players.fold_shards(None, |found, players| {
-                        found.or_else(|| {
-                            players
-                                .iter()
-                                .filter(|(id, s)| {
-                                    **id != p.owner
-                                        && s.dimension == p.dimension
-                                        && !s.survival.dead
-                                        && (s.position.0 - p.x).powi(2)
-                                            + (s.position.1 + 1.0 - p.y).powi(2)
-                                            + (s.position.2 - p.z).powi(2)
-                                            <= 2.25
-                                })
-                                .map(|(id, _)| *id)
-                                .next()
-                        })
+                hit_world
+                    .player_cells
+                    .nearby(&p.dimension, p.x, p.z)
+                    .into_iter()
+                    .find(|&idx| {
+                        let target = &hit_world.players[idx];
+                        target.uuid != p.owner
+                            && target.dimension == p.dimension
+                            && !target.dead
+                            && (target.position.0 - p.x).powi(2)
+                                + (target.position.1 + 1.0 - p.y).powi(2)
+                                + (target.position.2 - p.z).powi(2)
+                                <= 2.25
                     })
-                }
+                    .map(|idx| hit_world.players[idx].uuid)
             };
             let impact = !alive || solid || hit_mob.is_some() || hit_player.is_some();
             if impact {
                 self.projectiles.remove(&p.dimension, p.entity_id);
-                let rem = vec![(
-                    PACKET_REMOVE_ENTITIES,
-                    remove_entities_payload(&[p.entity_id]),
-                )];
-                frames.extend(rem.iter().cloned());
-                broadcast.extend(rem);
+                near.push(
+                    &p.dimension,
+                    p.x,
+                    p.z,
+                    (
+                        PACKET_REMOVE_ENTITIES,
+                        remove_entities_payload(&[p.entity_id]),
+                    ),
+                    &mut frames,
+                );
                 if p.kind == ProjectileKind::EnderPearl {
                     let (tx, ty, tz) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
-                    let ground_y = self.spawn_y_in(&p.dimension, tx, tz);
+                    let ground_y = self.pearl_ground_y_in(&p.dimension, tx, tz, ty);
                     let safe_y = if ty <= ground_y { ground_y } else { ty + 1 };
                     self.teleport_for(&p.owner, tx as f64 + 0.5, safe_y as f64, tz as f64 + 0.5);
                     let mut players = self.players.lock_shard(&p.owner);
                     if let Some(session) = players.get_mut(&p.owner) {
                         session.survival.damage(5.0);
+                        if let Some(&idx) = hit_world.player_index.get(&p.owner) {
+                            hit_world.players[idx].position = session.position;
+                            hit_world.players[idx].dead = session.survival.dead;
+                        }
                     }
                 }
-                if let Some(mut mob) = hit_mob {
+                if let Some((mob_idx, mut mob)) = hit_mob {
                     let damage = p.kind.damage();
                     if damage > 0.0 {
                         // 原版 ClientboundDamageEventPacket：投射物命中生物触发红闪与受伤音效。
@@ -870,27 +1151,36 @@ impl PlayWorld {
                             DAMAGE_TYPE_MOB_PROJECTILE
                         };
                         let cause_id = self.player_entity_id(&p.owner);
-                        let hit_event = (
-                            PACKET_DAMAGE_EVENT,
-                            damage_event_payload(
-                                mob.entity_id,
-                                damage_type,
-                                cause_id,
-                                p.entity_id,
-                                Some((p.x, p.y, p.z)),
+                        near.push(
+                            &mob.dimension,
+                            mob.x,
+                            mob.z,
+                            (
+                                PACKET_DAMAGE_EVENT,
+                                damage_event_payload(
+                                    mob.entity_id,
+                                    damage_type,
+                                    cause_id,
+                                    p.entity_id,
+                                    Some((p.x, p.y, p.z)),
+                                ),
                             ),
+                            &mut frames,
                         );
-                        frames.push(hit_event.clone());
-                        broadcast.push(hit_event);
                         mob.health -= damage;
                         if mob.health <= 0.0 {
                             self.natural_mobs.remove(&mob.dimension, mob.entity_id);
-                            let rem_mob = vec![(
-                                PACKET_REMOVE_ENTITIES,
-                                remove_entities_payload(&[mob.entity_id]),
-                            )];
-                            frames.extend(rem_mob.iter().cloned());
-                            broadcast.extend(rem_mob);
+                            killed_mob_indices.insert(mob_idx);
+                            near.push(
+                                &mob.dimension,
+                                mob.x,
+                                mob.z,
+                                (
+                                    PACKET_REMOVE_ENTITIES,
+                                    remove_entities_payload(&[mob.entity_id]),
+                                ),
+                                &mut frames,
+                            );
                             if let Some((drop, xp)) = spawning::mob_drop(
                                 self.registry,
                                 mob.entity_type,
@@ -917,13 +1207,18 @@ impl PlayWorld {
                                 );
                             }
                         } else {
+                            hit_world.mobs[mob_idx].health = mob.health;
                             self.natural_mobs.insert(mob.clone());
-                            let hp = (
-                                PACKET_SET_ENTITY_DATA,
-                                entity_health_payload(mob.entity_id, mob.health),
+                            near.push(
+                                &mob.dimension,
+                                mob.x,
+                                mob.z,
+                                (
+                                    PACKET_SET_ENTITY_DATA,
+                                    entity_health_payload(mob.entity_id, mob.health),
+                                ),
+                                &mut frames,
                             );
-                            frames.push(hp.clone());
-                            broadcast.push(hp);
                         }
                     }
                 }
@@ -943,12 +1238,16 @@ impl PlayWorld {
                 }
             } else {
                 self.projectiles.insert(p.clone());
-                let tp = (
-                    PACKET_TELEPORT_ENTITY,
-                    teleport_entity_payload(p.entity_id, p.x, p.y, p.z, 0.0, 0.0, false),
+                near.push(
+                    &p.dimension,
+                    p.x,
+                    p.z,
+                    (
+                        PACKET_TELEPORT_ENTITY,
+                        teleport_entity_payload(p.entity_id, p.x, p.y, p.z, 0.0, 0.0, false),
+                    ),
+                    &mut frames,
                 );
-                frames.push(tp.clone());
-                broadcast.push(tp);
             }
         }
         for hit in player_hits {
@@ -968,7 +1267,7 @@ impl PlayWorld {
             self.broadcast_except(&hit.uuid, &broadcast_frames);
             self.apply_death_event(&hit.uuid, death, &mut frames);
         }
-        self.broadcast_near_actor(actor, &broadcast);
+        near.flush(self, actor);
         frames
     }
 
@@ -1006,6 +1305,7 @@ impl PlayWorld {
             claimant,
         };
         let spawn = orb.spawn_frames();
+        let (orb_x, orb_z) = (orb.x, orb.z);
         self.xp_orbs.insert(orb);
         if let Some(claimer) = claimant {
             if claimer == *actor {
@@ -1013,8 +1313,10 @@ impl PlayWorld {
             }
             self.broadcast_orb_frames(&claimer, dimension, (claimer == *actor).then_some(actor), &spawn);
         } else {
-            out.extend(spawn.iter().cloned());
-            self.broadcast_except_in(actor, Some(dimension), &spawn);
+            if actor_tracks_position(self, actor, dimension, orb_x, orb_z) {
+                out.extend(spawn.iter().cloned());
+            }
+            self.broadcast_near_position(actor, dimension, orb_x, orb_z, &spawn);
         }
     }
 
@@ -1341,7 +1643,7 @@ impl PlayWorld {
             return Vec::new();
         }
         let mut frames = ReplyFrames::new();
-        let mut broadcast = ReplyFrames::new();
+        let mut near = EntityPositionBroadcast::new(self, actor);
         for mut orb in snapshots {
             let claimed = orb.claimant;
             orb.age_ticks = orb.age_ticks.saturating_add(1);
@@ -1363,13 +1665,13 @@ impl PlayWorld {
                         PACKET_TELEPORT_ENTITY,
                         teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, true),
                     );
-                    if claimed.is_none() || claimed == Some(*actor) {
-                        frames.push(tp.clone());
-                    }
                     if let Some(claimer) = claimed {
+                        if claimer == *actor {
+                            frames.push(tp.clone());
+                        }
                         self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &[tp]);
                     } else {
-                        broadcast.push(tp);
+                        near.push(&orb.dimension, orb.x, orb.z, tp, &mut frames);
                     }
                 }
             } else {
@@ -1378,13 +1680,13 @@ impl PlayWorld {
                     PACKET_TELEPORT_ENTITY,
                     teleport_entity_payload(orb.entity_id, orb.x, orb.y, orb.z, 0.0, 0.0, false),
                 );
-                if claimed.is_none() || claimed == Some(*actor) {
-                    frames.push(tp.clone());
-                }
                 if let Some(claimer) = claimed {
+                    if claimer == *actor {
+                        frames.push(tp.clone());
+                    }
                     self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &[tp]);
                 } else {
-                    broadcast.push(tp);
+                    near.push(&orb.dimension, orb.x, orb.z, tp, &mut frames);
                 }
             }
             let owner = if let Some(claimer) = claimed {
@@ -1444,7 +1746,7 @@ impl PlayWorld {
                 if let Some(claimer) = claimed {
                     self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &rem);
                 } else {
-                    broadcast.extend(rem);
+                    near.push_all(&orb.dimension, orb.x, orb.z, &rem, &mut frames);
                 }
             } else {
                 // 3 格内吸附靠近玩家。
@@ -1490,14 +1792,14 @@ impl PlayWorld {
                         if let Some(claimer) = claimed {
                             self.broadcast_orb_frames(&claimer, &orb.dimension, (claimer == *actor).then_some(actor), &[tp]);
                         } else {
-                            broadcast.push(tp);
+                            near.push(&orb.dimension, orb.x, orb.z, tp, &mut frames);
                         }
                     }
                 }
                 self.xp_orbs.insert(orb);
             }
         }
-        self.broadcast_near_actor(actor, &broadcast);
+        near.flush(self, actor);
         frames
     }
 
@@ -1797,4 +2099,211 @@ impl PlayWorld {
         frames
     }
 
+}
+
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+    use super::tests_common::*;
+
+    fn place_viewer(world: &Arc<PlayWorld>, uuid: Uuid, dimension: &str, cx: i32, cz: i32) {
+        world.spawn_frames_for(&uuid, &format!("p2_{}", uuid.as_u128()));
+        {
+            let mut players = world.players.lock_shard(&uuid);
+            let session = players.get_mut(&uuid).unwrap();
+            session.dimension = dimension.to_string();
+            session.center = (cx, cz);
+            session.position = ((cx * 16 + 8) as f64 + 0.5, 64.0, (cz * 16 + 8) as f64 + 0.5);
+        }
+        // 排空入服产生的广播，确保后续计数只来自被测 tick。
+        let _ = world.on_tick_for(&uuid, 0);
+    }
+
+    fn drain_tick(world: &Arc<PlayWorld>, uuid: &Uuid, tick: u64) -> ReplyFrames {
+        world.on_tick_for(uuid, tick)
+    }
+
+    #[test]
+    fn projectile_broadcasts_by_own_chunk_and_gates_actor_frames() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        world.insert_chunk(
+            OVERWORLD,
+            20,
+            0,
+            ChunkData::void(20, 0, world.registry()),
+        );
+        let alice = Uuid::from_u128(9101);
+        let bob = Uuid::from_u128(9102);
+        let near = Uuid::from_u128(9103);
+        let carol = Uuid::from_u128(9104);
+        let dave = Uuid::from_u128(9105);
+        let erin = Uuid::from_u128(9106);
+        place_viewer(&world, alice, OVERWORLD, 0, 0); // 驱动者：距珍珠 20 区块
+        place_viewer(&world, bob, OVERWORLD, 16, 0); // 恰好 4 区块边界：可见
+        place_viewer(&world, near, OVERWORLD, 20, 0); // 与珍珠同区块：可见
+        place_viewer(&world, carol, OVERWORLD, 1, 0); // 驱动者附近但距珍珠 19 区块：0 帧
+        place_viewer(&world, dave, OVERWORLD, 25, 0); // 距珍珠 5 区块：0 帧
+        place_viewer(&world, erin, crate::dimension::THE_NETHER, 20, 0); // 异维度：0 帧
+
+        let id = world.projectiles.allocate_id();
+        let mut p = Projectile::launch(
+            id,
+            alice,
+            OVERWORLD,
+            ProjectileKind::EnderPearl,
+            20.0 * 16.0 + 8.5,
+            70.0,
+            8.5,
+            0.0,
+            0.0,
+        );
+        p.vx = 0.0;
+        p.vy = 0.0;
+        p.vz = 0.0;
+        world.projectiles.insert(p.clone());
+
+        let own = world.tick_projectiles_for(&alice, 1);
+        assert_eq!(frame_count(&own, PACKET_TELEPORT_ENTITY), 0);
+        assert_eq!(
+            frame_count(&drain_tick(&world, &bob, 1), PACKET_TELEPORT_ENTITY),
+            1,
+            "4 区块边界上的同维度观众必须每 tick 收到 1 帧"
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &near, 1), PACKET_TELEPORT_ENTITY),
+            1
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &carol, 1), PACKET_TELEPORT_ENTITY),
+            0,
+            "驱动者附近但实体 64 格外必须 0 帧"
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &dave, 1), PACKET_TELEPORT_ENTITY),
+            0
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &erin, 1), PACKET_TELEPORT_ENTITY),
+            0,
+            "异维度观众必须 0 帧"
+        );
+
+        // 超时移除同样按珍珠自身坐标裁剪。
+        let mut aged = world.projectiles.remove(OVERWORLD, id).unwrap();
+        aged.age_ticks = 199;
+        world.projectiles.insert(aged);
+        let own2 = world.tick_projectiles_for(&alice, 2);
+        assert_eq!(frame_count(&own2, PACKET_REMOVE_ENTITIES), 0);
+        assert_eq!(
+            frame_count(&drain_tick(&world, &bob, 2), PACKET_REMOVE_ENTITIES),
+            1
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &carol, 2), PACKET_REMOVE_ENTITIES),
+            0
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &dave, 2), PACKET_REMOVE_ENTITIES),
+            0
+        );
+    }
+
+    #[test]
+    fn pearl_ground_probe_matches_full_384_layer_scan() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let stone = Registry::get().block_state_id("minecraft:stone").unwrap();
+        // 混合地形：低地面、缺失列、悬顶、高柱。
+        for x in 4..=12 {
+            for z in 4..=12 {
+                if (x + z) % 3 != 0 {
+                    world.set_block_in(OVERWORLD, x, 16, z, stone).unwrap();
+                }
+            }
+        }
+        world.set_block_in(OVERWORLD, 8, 40, 8, stone).unwrap();
+        world.set_block_in(OVERWORLD, 9, 63, 9, stone).unwrap();
+        world.set_block_in(OVERWORLD, 7, 30, 7, stone).unwrap();
+
+        for (tx, tz) in [(8, 8), (9, 9), (7, 7), (5, 5), (12, 12), (0, 0)] {
+            let full = (MIN_Y..MIN_Y + crate::codec::CHUNK_HEIGHT)
+                .rev()
+                .find(|&y| {
+                    world
+                        .get_block_in(OVERWORLD, tx, y, tz)
+                        .is_some_and(|state| state != AIR_STATE_ID as u32)
+                })
+                .map(|y| y + 1)
+                .unwrap_or(MIN_Y + 1);
+            assert_eq!(world.spawn_y_in(OVERWORLD, tx, tz), full);
+            for ty in [MIN_Y, -63, 15, 16, 17, 30, 40, 41, 63, 64, 70, 319] {
+                let probe = world.pearl_ground_y_in(OVERWORLD, tx, tz, ty);
+                assert_eq!(probe, full, "column ({tx},{tz}) ty={ty}");
+                let probe_safe = if ty <= probe { probe } else { ty + 1 };
+                let full_safe = if ty <= full { full } else { ty + 1 };
+                assert_eq!(probe_safe, full_safe, "safe_y ({tx},{tz}) ty={ty}");
+            }
+        }
+    }
+
+    #[test]
+    fn unclaimed_drops_and_xp_orbs_use_entity_chunk_broadcast() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        world.insert_chunk(
+            OVERWORLD,
+            20,
+            0,
+            ChunkData::void(20, 0, world.registry()),
+        );
+        let alice = Uuid::from_u128(9201);
+        let bob = Uuid::from_u128(9202);
+        let carol = Uuid::from_u128(9203);
+        place_viewer(&world, alice, OVERWORLD, 0, 0);
+        place_viewer(&world, bob, OVERWORLD, 16, 0);
+        place_viewer(&world, carol, OVERWORLD, 1, 0);
+
+        // 未认领经验球（在线 <32）。
+        world.spawn_xp_orb_for(&alice, OVERWORLD, 328.0, 70.0, 8.0, 5, &mut Vec::new());
+        let orb = world.xp_orbs.snapshot()[0].clone();
+        assert_eq!(orb.claimant, None);
+        let own = world.tick_xp_orbs_for(&alice, 1);
+        assert_eq!(frame_count(&own, PACKET_TELEPORT_ENTITY), 0);
+        assert_eq!(
+            frame_count(&drain_tick(&world, &bob, 1), PACKET_TELEPORT_ENTITY),
+            1
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &carol, 1), PACKET_TELEPORT_ENTITY),
+            0
+        );
+
+        // 普通掉落物沿用同一实体坐标裁剪（先移除经验球，避免叠加其下落帧）。
+        world.xp_orbs.remove(OVERWORLD, orb.entity_id);
+        let item = Registry::get().item_id("minecraft:apple").unwrap();
+        let drop_id = world.dropped_items.allocate_id();
+        world.dropped_items.insert(drops::DroppedItem {
+            entity_id: drop_id,
+            uuid: DropStore::stable_uuid(drop_id),
+            dimension: OVERWORLD.to_string(),
+            stack: ItemStack::new(item, 1),
+            x: 328.5,
+            y: 64.5,
+            z: 8.5,
+            age_ticks: 0,
+            on_ground: true,
+            motion: (0.0, 0.0, 0.0),
+        });
+        let own2 = world.tick_dropped_items_for(&alice, 2);
+        assert_eq!(frame_count(&own2, PACKET_TELEPORT_ENTITY), 0);
+        assert_eq!(
+            frame_count(&drain_tick(&world, &bob, 2), PACKET_TELEPORT_ENTITY),
+            1
+        );
+        assert_eq!(
+            frame_count(&drain_tick(&world, &carol, 2), PACKET_TELEPORT_ENTITY),
+            0
+        );
+    }
 }

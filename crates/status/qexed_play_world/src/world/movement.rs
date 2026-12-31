@@ -94,7 +94,7 @@ impl PlayWorld {
             }
         }
         self.apply_death_event(uuid, death_event, &mut out);
-        out.extend(self.update_center_for(uuid, cx, cz));
+        out.extend(self.update_center_fast_for(uuid, cx, cz));
         if external_bridge::has_sink()
             && let Some(player) = self.external_player(uuid)
         {
@@ -112,6 +112,69 @@ impl PlayWorld {
         if on_ground {
             self.dispatch_block_step_for(uuid, &mut out);
         }
+        out
+    }
+
+    /// 高速位移（鞘翅/末影珍珠/超远传送）的中心更新快路径。
+    /// 大服且单 tick 跨 >2 区块时，跳过 `surrounding`/`HashSet`/`load` 分配与瞬态区块流送，
+    /// 仅复用已有 `sent` 集合计算卸载差集、更新中心；其余情况完全复用 `update_center_for`。
+    pub(super) fn update_center_fast_for(&self, uuid: &Uuid, cx: i32, cz: i32) -> ReplyFrames {
+        if self.online_players.load(Ordering::Relaxed) <= 32 {
+            return self.update_center_for(uuid, cx, cz);
+        }
+        let jump = {
+            let players = self.players.lock_shard(uuid);
+            let Some(session) = players.get(uuid) else {
+                return Vec::new();
+            };
+            if session.center == (cx, cz) {
+                return Vec::new();
+            }
+            cx.abs_diff(session.center.0)
+                .max(cz.abs_diff(session.center.1))
+        };
+        // 与 `update_center_for` 的 `skip_stream = async_stream && jump > 2` 完全同口径。
+        if jump <= 2 {
+            return self.update_center_for(uuid, cx, cz);
+        }
+        let mut players = self.players.lock_shard(uuid);
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if session.center == (cx, cz) {
+            return Vec::new();
+        }
+        let dimension = session.dimension.clone();
+        let radius = self.view_radius;
+        let in_target = |x: i32, z: i32| {
+            radius >= 0
+                && x.abs_diff(cx) <= radius as u32
+                && z.abs_diff(cz) <= radius as u32
+        };
+        let mut unload: Vec<(i32, i32)> = Vec::new();
+        // 原地保留新视距盒内区块并收集卸载差集，避免构造 surrounding Vec/HashSet 与 load Vec。
+        let mut sent = std::mem::take(&mut session.sent);
+        sent.retain(|&(x, z)| {
+            if in_target(x, z) {
+                true
+            } else {
+                unload.push((x, z));
+                false
+            }
+        });
+        session.sent = sent;
+        // 先卸载离新中心最远的区块，与 `update_center_for` 顺序一致。
+        unload.sort_by_key(|&(x, z)| std::cmp::Reverse(x.abs_diff(cx).max(z.abs_diff(cz))));
+        let mut out = ReplyFrames::with_capacity(unload.len() + 1);
+        for (x, z) in unload {
+            out.push((PACKET_FORGET_LEVEL_CHUNK, forget_level_chunk_payload(x, z)));
+        }
+        self.prune_dimension_chunks(&dimension, (cx, cz), &session.sent, MAX_DIRTY_CHUNKS);
+        out.push((
+            PACKET_SET_CHUNK_CACHE_CENTER,
+            set_chunk_cache_center_payload(cx, cz),
+        ));
+        session.center = (cx, cz);
         out
     }
 
