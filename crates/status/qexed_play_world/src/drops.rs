@@ -28,6 +28,8 @@ pub struct DroppedItem {
     pub z: f64,
     pub age_ticks: u64,
     pub on_ground: bool,
+    /// 投掷初速度（格/tick），水平受摩擦衰减、垂直受重力加速。
+    pub motion: (f64, f64, f64),
 }
 
 impl DroppedItem {
@@ -114,6 +116,7 @@ mod tests {
             z: 8.5,
             age_ticks: 0,
             on_ground: false,
+            motion: (0.0, 0.0, 0.0),
         };
         let frames = drop.spawn_frames();
         assert_eq!(frames.len(), 2);

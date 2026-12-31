@@ -20,5 +20,20 @@ versioned! {
     pub struct AcceptTeleportation {
         /// minecraft-data: `teleportId`
         teleport_id: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：结果 X 坐标（Double）
+        #[packet(version(start = "26.3.0"))]
+        x: f64,
+        /// 26.3 Wiki / 26.4.1 官方：结果 Y 坐标（Double）
+        #[packet(version(start = "26.3.0"))]
+        y: f64,
+        /// 26.3 Wiki / 26.4.1 官方：结果 Z 坐标（Double）
+        #[packet(version(start = "26.3.0"))]
+        z: f64,
+        /// 26.3 Wiki / 26.4.1 官方：yRot（Float）
+        #[packet(version(start = "26.3.0"))]
+        yaw: f32,
+        /// 26.3 Wiki / 26.4.1 官方：xRot（Float）
+        #[packet(version(start = "26.3.0"))]
+        pitch: f32,
     }
 }

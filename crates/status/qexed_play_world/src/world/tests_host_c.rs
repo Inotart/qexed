@@ -1216,14 +1216,14 @@ use super::tests_common::*;
         ));
         let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
         assert_eq!(dig.position, (8, -64, 8));
-        assert!(dig.required >= MIN_BREAK_DURATION);
+        assert!(dig.required >= Duration::from_millis(50));
         assert!(
-            dig.required < Duration::from_millis(450),
-            "speed 4.0 should shorten 1.5s hardness dig: {:?}",
+            dig.required >= Duration::from_millis(500) && dig.required < Duration::from_millis(750),
+            "speed 4.0 should shorten 1.5s hardness dig to vanilla ~15 ticks: {:?}",
             dig.required
         );
 
-        std::thread::sleep(Duration::from_millis(420));
+        std::thread::sleep(Duration::from_millis(700));
         let broken = world.handle_inbound_for(&alice, &player_action(3, (8, -64, 8), 2));
         assert_eq!(frame_count(&broken, PACKET_BLOCK_UPDATE), 1);
         assert_eq!(world.get_block_in(OVERWORLD, 8, -64, 8), Some(air));
@@ -1276,7 +1276,7 @@ use super::tests_common::*;
                         ],
                         break_positions: vec![crate::external_bridge::BlockDropPosition {
                             x: 8,
-                            y: -64,
+                            y: 64,
                             z: 8,
                         }],
                     }]
@@ -1287,14 +1287,26 @@ use super::tests_common::*;
         let alice = Uuid::from_u128(322);
         world.spawn_frames_for(&alice, "Alice");
         make_survival_with_empty_inventory(&world, &alice);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            players.get_mut(&alice).unwrap().position = (8.5, 65.0, 8.5);
+        }
         events.lock().unwrap().clear();
         let air = u32::from(AIR_STATE_ID);
-        world.set_block_in(OVERWORLD, 8, -64, 8, stone).unwrap();
+        for gx in 7..=10 {
+            for gz in 7..=10 {
+                world.set_block_in(OVERWORLD, gx, 63, gz, stone).unwrap();
+            }
+        }
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone).unwrap();
 
-        // speed 100.0 使 1.5s 硬度夹到 MIN_BREAK_DURATION，配合容差即时完成挖掘。
-        let broken = world.handle_inbound_for(&alice, &player_action(0, (8, -64, 8), 1));
-        assert_eq!(frame_count(&broken, PACKET_CONTAINER_SET_CONTENT), 1);
-        assert_eq!(world.get_block_in(OVERWORLD, 8, -64, 8), Some(air));
+        // 生存模式按原版挖掘：START_DESTROY 仅开进度，完成后生成物理掉落物（不直接进背包）。
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 1));
+        std::thread::sleep(Duration::from_millis(700));
+        let broken = world.handle_inbound_for(&alice, &player_action(3, (8, 64, 8), 2));
+        assert_eq!(frame_count(&broken, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&broken, PACKET_SET_ENTITY_DATA), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
         let drops_events: Vec<_> = events
             .lock()
             .unwrap()
@@ -1307,7 +1319,7 @@ use super::tests_common::*;
             &drops_events[0],
             ExternalEvent::BlockDrops {
                 x: 8,
-                y: -64,
+                y: 64,
                 z: 8,
                 block_state,
                 block_name,
@@ -1319,6 +1331,16 @@ use super::tests_common::*;
                 && default_item == "minecraft:cobblestone"
                 && *default_item_id == Some(cobblestone as i32)
         ));
+        assert!(world
+            .session_snapshot(&alice)
+            .unwrap()
+            .inventory
+            .pairs()
+            .iter()
+            .all(|(id, _)| *id != diamond));
+        for tick in 1..=30 {
+            world.tick_dropped_items_for(&alice, tick);
+        }
         let pairs = world.session_snapshot(&alice).unwrap().inventory.pairs();
         assert_eq!(
             pairs
@@ -1332,8 +1354,13 @@ use super::tests_common::*;
 
         // cancel:false 时在内置掉落基础上追加插件物品。
         *cancel.lock().unwrap() = false;
-        world.set_block_in(OVERWORLD, 9, -64, 9, stone).unwrap();
-        let _ = world.handle_inbound_for(&alice, &player_action(0, (9, -64, 9), 2));
+        world.set_block_in(OVERWORLD, 9, 64, 9, stone).unwrap();
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (9, 64, 9), 3));
+        std::thread::sleep(Duration::from_millis(700));
+        let _ = world.handle_inbound_for(&alice, &player_action(3, (9, 64, 9), 4));
+        for tick in 31..=60 {
+            world.tick_dropped_items_for(&alice, tick);
+        }
         let pairs = world.session_snapshot(&alice).unwrap().inventory.pairs();
         assert_eq!(
             pairs
@@ -1363,22 +1390,34 @@ use super::tests_common::*;
         let alice = Uuid::from_u128(323);
         world.spawn_frames_for(&alice, "Alice");
         make_survival_with_empty_inventory(&world, &alice);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            players.get_mut(&alice).unwrap().position = (8.5, 65.0, 8.5);
+        }
         let dirt = world.registry.block_state_id("minecraft:dirt").unwrap();
         let dirt_item = world.registry.item_id("minecraft:dirt").unwrap();
         let air = u32::from(AIR_STATE_ID);
-        world.set_block_in(OVERWORLD, 8, -64, 8, dirt).unwrap();
+        for gx in 7..=10 {
+            for gz in 7..=10 {
+                world.set_block_in(OVERWORLD, gx, 63, gz, dirt).unwrap();
+            }
+        }
+        world.set_block_in(OVERWORLD, 8, 64, 8, dirt).unwrap();
 
-        let _ = world.handle_inbound_for(&alice, &player_action(0, (8, -64, 8), 1));
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 1));
         let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
         assert!(
             dig.required >= Duration::from_millis(450),
             "no-bridge dig must follow hardness: {:?}",
             dig.required
         );
-        std::thread::sleep(Duration::from_millis(450));
-        let broken = world.handle_inbound_for(&alice, &player_action(3, (8, -64, 8), 2));
-        assert_eq!(frame_count(&broken, PACKET_CONTAINER_SET_CONTENT), 1);
-        assert_eq!(world.get_block_in(OVERWORLD, 8, -64, 8), Some(air));
+        std::thread::sleep(Duration::from_millis(950));
+        let broken = world.handle_inbound_for(&alice, &player_action(3, (8, 64, 8), 2));
+        assert_eq!(frame_count(&broken, PACKET_ADD_ENTITY), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+        for tick in 1..=30 {
+            world.tick_dropped_items_for(&alice, tick);
+        }
         let pairs = world.session_snapshot(&alice).unwrap().inventory.pairs();
         assert_eq!(
             pairs
@@ -1461,3 +1500,283 @@ use super::tests_common::*;
         external_bridge::clear_test_handler();
     }
 
+
+    fn enchanting_data_map(frames: &ReplyFrames) -> std::collections::BTreeMap<i16, i16> {
+        let mut map = std::collections::BTreeMap::new();
+        for (id, payload) in frames {
+            if *id != crate::codec::PACKET_CONTAINER_SET_DATA {
+                continue;
+            }
+            let len = payload.len();
+            let property = i16::from_be_bytes([payload[len - 4], payload[len - 3]]);
+            let value = i16::from_be_bytes([payload[len - 2], payload[len - 1]]);
+            assert_eq!(map.insert(property, value), None, "duplicate property {property}");
+        }
+        map
+    }
+
+    fn enchant_button_frame(button: i32) -> bytes::BytesMut {
+        let mut body = Vec::new();
+        write_varint(&mut body, ENCHANTING_WINDOW_ID);
+        write_varint(&mut body, button);
+        inbound(SERVERBOUND_CONTAINER_BUTTON_CLICK, &body)
+    }
+
+    #[test]
+    fn enchanting_table_clues_respect_26_4_1_item_restrictions() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(1701);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let pickaxe = registry.item_id("minecraft:diamond_pickaxe").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.xp_level = 30;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(pickaxe, 1);
+        }
+        let opened = world.open_enchanting_table_for(&alice, OVERWORLD, 8, 63, 8);
+        let data = enchanting_data_map(&opened);
+        assert_eq!(data.len(), 10);
+        // 空槽与原版一致：等级需求和提示均为 0/-1。
+        for prop in 0..=2 {
+            assert_eq!(data[&prop], 0);
+        }
+        for prop in 4..=9 {
+            assert_eq!(data[&prop], -1);
+        }
+
+        let placed = world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+        let data = enchanting_data_map(&placed);
+        assert_eq!(data.len(), 10);
+        assert_eq!(data[&0], 5);
+        assert_eq!(data[&1], 15);
+        assert_eq!(data[&2], 25);
+
+        let ench = world.enchanting_sessions.lock().unwrap();
+        let ench = ench.get(&alice).unwrap();
+        for index in 0..enchanting::OPTION_COUNT {
+            let (registry_id, level) = ench.option_clue(index).expect("clue for pickaxe option");
+            assert_eq!(data[&(4 + index as i16)], registry_id as i16);
+            assert_eq!(data[&(7 + index as i16)], level as i16);
+            assert!((1..=5).contains(&level), "clue level must be 1-based");
+            let name = enchantment::REGISTRY_ORDER
+                .get(registry_id as usize)
+                .copied()
+                .expect("26.4.1 registry id");
+            assert!(
+                enchantment::enchantment_for_item(name, "minecraft:diamond_pickaxe").is_some(),
+                "pickaxe must not receive {name}"
+            );
+            assert!(!matches!(name, "sharpness" | "protection" | "luck_of_the_sea" | "mending"));
+            assert_ne!(registry_id, 33); // sharpness
+            assert_ne!(registry_id, 28); // protection
+            assert_ne!(registry_id, 20); // luck_of_the_sea
+
+            let rolled = ench.roll_option(index).expect("roll");
+            assert_eq!(rolled.enchantments[0].id, name);
+            assert_eq!(rolled.enchantments[0].level, level);
+            for e in &rolled.enchantments {
+                let def = enchantment::enchantment_for_item(&e.id, "minecraft:diamond_pickaxe")
+                    .unwrap_or_else(|| panic!("pickaxe got illegal {}", e.id));
+                assert!(!def.treasure);
+                assert!((1..=def.max_level).contains(&e.level));
+            }
+            for (i, a) in rolled.enchantments.iter().enumerate() {
+                for b in &rolled.enchantments[i + 1..] {
+                    assert_ne!(a.id, b.id);
+                    assert!(!enchantment::enchantments_conflict(&a.id, &b.id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enchanting_button_costs_exact_xp_levels_and_lapis_per_option() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        // 26.4.1 原版：第 1/2/3 档消耗 1/2/3 青金石与对应的等级需求；不足则整笔拒绝。
+        for &(button, cost_levels, lapis_cost, start_xp, start_lapis, expect_levels, expect_lapis) in &[
+            (0, 5, 1, 30, 3, Some(25), Some(2)),
+            (1, 15, 2, 15, 2, Some(0), Some(0)),
+            (1, 15, 2, 14, 2, None, None),
+            (1, 15, 2, 30, 1, None, None),
+            (2, 25, 3, 25, 3, Some(0), Some(0)),
+            (2, 25, 3, 24, 3, None, None),
+            (2, 25, 3, 30, 2, None, None),
+        ] {
+            let world = test_world(Menus::default());
+            let alice = Uuid::from_u128(1710 + button as u128 + start_xp as u128);
+            world.spawn_frames_for(&alice, "Alice");
+            let registry = Registry::get();
+            let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+            let lapis = registry.item_id("minecraft:lapis_lazuli").unwrap();
+            {
+                let mut players = world.players.lock_shard(&alice);
+                let session = players.get_mut(&alice).unwrap();
+                session.game_mode = GameMode::Survival;
+                session.xp_level = start_xp;
+                session.inventory = Inventory::empty();
+                session.inventory.cursor = ItemStack::new(sword, 1);
+            }
+            world.open_enchanting_table_for(&alice, OVERWORLD, 8, 63, 8);
+            world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+            world
+                .players
+                .lock_shard(&alice)
+                .get_mut(&alice)
+                .unwrap()
+                .inventory
+                .cursor = ItemStack::new(lapis, start_lapis);
+            world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 1, 0));
+            assert_eq!(
+                world.enchanting_sessions.lock().unwrap().get(&alice).unwrap().options[button as usize]
+                    .unwrap().cost_levels,
+                cost_levels
+            );
+            assert_eq!(
+                world.enchanting_sessions.lock().unwrap().get(&alice).unwrap().options[button as usize]
+                    .unwrap().lapis_cost,
+                lapis_cost
+            );
+
+            let reply = world.handle_inbound_for(&alice, &enchant_button_frame(button));
+            match (expect_levels, expect_lapis) {
+                (Some(xp), Some(left)) => {
+                    assert_eq!(frame_count(&reply, PACKET_SET_EXPERIENCE), 1);
+                    assert_eq!(world.session_snapshot(&alice).unwrap().xp_level, xp);
+                    let ench = world.enchanting_sessions.lock().unwrap();
+                    let ench = ench.get(&alice).unwrap();
+                    assert_eq!(ench.lapis.count, left);
+                    assert!(!ench.item.enchantments.is_empty());
+                    assert!(ench.used);
+                    assert_eq!(enchanting_data_map(&reply)[&4], -1);
+                    assert_eq!(enchanting_data_map(&reply)[&7], -1);
+                }
+                _ => {
+                    assert!(reply.is_empty(), "button {button} should be refused");
+                    assert_eq!(world.session_snapshot(&alice).unwrap().xp_level, start_xp);
+                    let ench = world.enchanting_sessions.lock().unwrap();
+                    let ench = ench.get(&alice).unwrap();
+                    assert_eq!(ench.lapis.count, start_lapis);
+                    assert!(ench.item.enchantments.is_empty());
+                    assert!(!ench.used);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enchanting_button_cannot_reapply_same_option_on_same_item() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(1702);
+        world.spawn_frames_for(&alice, "Alice");
+        let registry = Registry::get();
+        let sword = registry.item_id("minecraft:diamond_sword").unwrap();
+        let lapis = registry.item_id("minecraft:lapis_lazuli").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.xp_level = 30;
+            session.inventory = Inventory::empty();
+            session.inventory.cursor = ItemStack::new(sword, 1);
+        }
+        world.open_enchanting_table_for(&alice, OVERWORLD, 8, 63, 8);
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock_shard(&alice)
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = ItemStack::new(lapis, 3);
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 1, 0));
+
+        let first = world.handle_inbound_for(&alice, &enchant_button_frame(0));
+        assert_eq!(frame_count(&first, PACKET_SET_EXPERIENCE), 1);
+        let before = {
+            let sessions = world.enchanting_sessions.lock().unwrap();
+            let ench = sessions.get(&alice).unwrap();
+            assert!(ench.used);
+            assert!(ench.options.iter().all(Option::is_none));
+            assert!(!ench.item.enchantments.is_empty());
+            assert!(ench.item.enchantments.iter().all(|e| {
+                enchantment::enchantment_for_item(&e.id, "minecraft:diamond_sword").is_some()
+            }));
+            ench.item.enchantments.clone()
+        };
+        assert_eq!(world.session_snapshot(&alice).unwrap().xp_level, 25);
+        let data = enchanting_data_map(&first);
+        for prop in 0..=2 {
+            assert_eq!(data[&prop], 0);
+        }
+        for prop in 4..=9 {
+            assert_eq!(data[&prop], -1);
+        }
+
+        // 重复点击同一选项与切换其他选项都必须被拒绝（不扣经验、不扣青金石、不叠加附魔）。
+        for button in 0..enchanting::OPTION_COUNT as i32 {
+            let reply = world.handle_inbound_for(&alice, &enchant_button_frame(button));
+            assert!(reply.is_empty(), "button {button} must not reapply enchantment");
+        }
+        {
+            let sessions = world.enchanting_sessions.lock().unwrap();
+            let ench = sessions.get(&alice).unwrap();
+            assert_eq!(ench.item.enchantments, before);
+            assert_eq!(ench.lapis.count, 2);
+        }
+        assert_eq!(world.session_snapshot(&alice).unwrap().xp_level, 25);
+
+        // 取回物品后重新放入，开启新的一轮附魔：可再附魔但绝不重复/冲突叠加。
+        let enchanted_item = world.enchanting_sessions.lock().unwrap().get(&alice).unwrap().item.clone();
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+        world
+            .players
+            .lock_shard(&alice)
+            .get_mut(&alice)
+            .unwrap()
+            .inventory
+            .cursor = enchanted_item;
+        world.handle_inbound_for(&alice, &container_click(ENCHANTING_WINDOW_ID, 0, 0));
+        let (round2_button, round2_cost, round2_lapis) = {
+            let sessions = world.enchanting_sessions.lock().unwrap();
+            let ench = sessions.get(&alice).unwrap();
+            assert!(!ench.used);
+            let button = (0..enchanting::OPTION_COUNT)
+                .find(|&i| ench.roll_option(i).is_some())
+                .expect("at least one option can add new enchantments");
+            let option = ench.options[button].unwrap();
+            (button as i32, option.cost_levels, option.lapis_cost)
+        };
+        {
+            let mut players = world.players.lock_shard(&alice);
+            players.get_mut(&alice).unwrap().xp_level = round2_cost;
+            let mut sessions = world.enchanting_sessions.lock().unwrap();
+            sessions.get_mut(&alice).unwrap().lapis = ItemStack::new(lapis, round2_lapis);
+        }
+        let second = world.handle_inbound_for(&alice, &enchant_button_frame(round2_button));
+        assert_eq!(frame_count(&second, PACKET_SET_EXPERIENCE), 1);
+        assert_eq!(world.session_snapshot(&alice).unwrap().xp_level, 0);
+        {
+            let sessions = world.enchanting_sessions.lock().unwrap();
+            let ench = sessions.get(&alice).unwrap();
+            assert_eq!(ench.lapis.count, 0);
+            let enchants = &ench.item.enchantments;
+            for (i, a) in enchants.iter().enumerate() {
+                assert!(enchantment::enchantment_for_item(&a.id, "minecraft:diamond_sword").is_some());
+                for b in &enchants[i + 1..] {
+                    assert_ne!(a.id, b.id, "duplicate enchantment {}", a.id);
+                    assert!(
+                        !enchantment::enchantments_conflict(&a.id, &b.id),
+                        "conflicting enchantments {} and {}",
+                        a.id,
+                        b.id
+                    );
+                }
+            }
+        }
+    }

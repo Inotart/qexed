@@ -1,6 +1,8 @@
 //! PlayWorld 宿主行为单元测试分片 b（从原 `tests_host` 原样迁移）。
 
 use super::*;
+use super::breaking::{SERVER_TICK_DURATION, dig_complete, required_dig_ticks};
+use crate::player::BREAK_EARLY_TOLERANCE;
 use crate::codec::{PACKET_OPEN_SCREEN, pack_block_pos, write_varint};
 use crate::registry::AIR_STATE_ID;
 use super::tests_common::*;
@@ -1024,6 +1026,228 @@ use super::tests_common::*;
                 .get(snapshot.inventory.selected_index())
                 .damage,
             Some(1)
+        );
+    }
+
+    #[test]
+    fn survival_mining_uses_vanilla_tick_rates_and_creative_breaks_instantly() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::clear_test_handler();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(641);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+        let registry = Registry::get();
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        let air = u32::from(AIR_STATE_ID);
+
+        // 徒手挖石头：原版硬度 1.5 × 1.5 = 2.25s，按 25 TPS（40ms/tick）向上取整为 57 tick。
+        assert_eq!(required_dig_ticks(1.5, None, None), 57);
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone).unwrap();
+        let start = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 1));
+        assert_eq!(frame_count(&start, PACKET_BLOCK_CHANGED_ACK), 1);
+        assert_eq!(frame_count(&start, PACKET_BLOCK_UPDATE), 0);
+        let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
+        assert_eq!(dig.position, (8, 64, 8));
+        assert_eq!(
+            dig.required,
+            SERVER_TICK_DURATION * 57 + BREAK_EARLY_TOLERANCE
+        );
+        // 1~2 tick 内松开左键不能挖掉石头。
+        let early = world.handle_inbound_for(&alice, &player_action(3, (8, 64, 8), 2));
+        assert_eq!(frame_count(&early, PACKET_BLOCK_UPDATE), 0);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(stone));
+
+        // 石镐（速度 4.0）：15 tick = 600ms，同样不会一两帧瞬时破坏。
+        let pickaxe = registry.item_id("minecraft:stone_pickaxe").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            let slot = session.inventory.selected_index();
+            session.inventory.set(slot, ItemStack::new(pickaxe, 1));
+        }
+        assert_eq!(required_dig_ticks(1.5, Some(4.0), None), 15);
+        let start = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 3));
+        assert_eq!(frame_count(&start, PACKET_BLOCK_UPDATE), 0);
+        let dig = world.session_snapshot(&alice).unwrap().pending_dig.unwrap();
+        assert_eq!(
+            dig.required,
+            SERVER_TICK_DURATION * 15 + BREAK_EARLY_TOLERANCE
+        );
+        assert!(!dig_complete(&dig, dig.started + Duration::from_millis(560)));
+        assert!(dig_complete(&dig, dig.started + Duration::from_millis(600)));
+        let early = world.handle_inbound_for(&alice, &player_action(3, (8, 64, 8), 4));
+        assert_eq!(frame_count(&early, PACKET_BLOCK_UPDATE), 0);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(stone));
+
+        // 达到 15 tick（600ms）后由 tick 自然推进完成挖掘（重新按住左键）。
+        let _ = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 5));
+        std::thread::sleep(Duration::from_millis(620));
+        let frames = world.on_tick_for(&alice, 1);
+        assert!(frame_count(&frames, PACKET_BLOCK_UPDATE) >= 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+        assert!(world.session_snapshot(&alice).unwrap().pending_dig.is_none());
+
+        // 创造模式仍瞬时破坏。
+        let _ = world.set_game_mode_for(&alice, GameMode::Creative);
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone).unwrap();
+        let creative = world.handle_inbound_for(&alice, &player_action(0, (8, 64, 8), 6));
+        assert_eq!(frame_count(&creative, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(air));
+    }
+
+    #[test]
+    fn survival_block_break_spawns_physical_drop_with_pickup_cooldown() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        external_bridge::clear_test_handler();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(642);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+        let registry = Registry::get();
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        let dirt = registry.block_state_id("minecraft:dirt").unwrap();
+        let dirt_item = registry.item_id("minecraft:dirt").unwrap();
+        for x in 7..=9 {
+            for z in 7..=9 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone).unwrap();
+            }
+        }
+        world.set_block_in(OVERWORLD, 8, 64, 8, dirt).unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.position = (8.5, 64.0, 8.5);
+        }
+
+        let mut frames = Vec::new();
+        let outcome = {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            world.apply_break(&alice, session, 8, 64, 8, dirt, &mut frames)
+        };
+        world.finish_break(&alice, outcome, &mut frames);
+
+        // 掉落物实体帧（ADD_ENTITY + SET_ENTITY_DATA），冷却前不直接进背包。
+        assert_eq!(frame_count(&frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&frames, PACKET_SET_ENTITY_DATA), 1);
+        assert_eq!(frame_count(&frames, PACKET_CONTAINER_SET_CONTENT), 0);
+        assert_eq!(
+            world.get_block_in(OVERWORLD, 8, 64, 8),
+            Some(u32::from(AIR_STATE_ID))
+        );
+        let snapshot = world.dropped_items.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        let drop = &snapshot[0];
+        assert_eq!(drop.stack.item, dirt_item);
+        assert_eq!(drop.stack.count, 1);
+        assert_eq!(drop.age_ticks, 0);
+        assert!(!drop.on_ground);
+        assert!(
+            (drop.x - 8.5).abs() <= 0.1
+                && (drop.y - 64.5).abs() <= 0.1
+                && (drop.z - 8.5).abs() <= 0.1
+        );
+        assert_eq!(drop.uuid, DropStore::stable_uuid(drop.entity_id));
+        assert_eq!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .pairs()
+                .into_iter()
+                .filter(|(id, _)| *id != 0)
+                .count(),
+            0
+        );
+
+        for tick in 1..drops::PICKUP_DELAY_TICKS {
+            let tick_frames = world.tick_dropped_items_for(&alice, tick);
+            assert_eq!(frame_count(&tick_frames, PACKET_REMOVE_ENTITIES), 0);
+            assert_eq!(world.dropped_items.snapshot().len(), 1);
+            assert_eq!(
+                world
+                    .session_snapshot(&alice)
+                    .unwrap()
+                    .inventory
+                    .pairs()
+                    .into_iter()
+                    .filter(|(id, _)| *id != 0)
+                    .count(),
+                0
+            );
+        }
+        let mut picked = false;
+        for tick in drops::PICKUP_DELAY_TICKS..=drops::PICKUP_DELAY_TICKS + 10 {
+            let tick_frames = world.tick_dropped_items_for(&alice, tick);
+            if frame_count(&tick_frames, PACKET_REMOVE_ENTITIES) == 1 {
+                picked = true;
+                break;
+            }
+        }
+        assert!(picked, "block drop should be picked up after cooldown");
+        assert!(world.dropped_items.snapshot().is_empty());
+        assert_eq!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .pairs()
+                .into_iter()
+                .filter(|(id, _)| *id != 0)
+                .collect::<Vec<_>>(),
+            vec![(dirt_item, 1)]
+        );
+    }
+
+    #[test]
+    fn plugin_block_drops_result_spawns_resolved_physical_drop() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(643);
+        world.spawn_frames_for(&alice, "Alice");
+        make_survival_with_empty_inventory(&world, &alice);
+        let registry = Registry::get();
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        let diamond = registry.item_id("minecraft:diamond").unwrap();
+        external_bridge::install_test_handler(move |event| match event {
+            ExternalEvent::BlockDrops { .. } => vec![ExternalAction::BlockDropsResult {
+                cancel: true,
+                items: vec![crate::external_bridge::BlockDropItem {
+                    item_id: diamond as i32,
+                    item_name: "minecraft:diamond".into(),
+                    count: 3,
+                }],
+                break_positions: vec![],
+            }],
+            _ => Vec::new(),
+        });
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone).unwrap();
+        let mut frames = Vec::new();
+        let outcome = {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            world.apply_break(&alice, session, 8, 64, 8, stone, &mut frames)
+        };
+        world.finish_break(&alice, outcome, &mut frames);
+        external_bridge::clear_test_handler();
+
+        assert_eq!(frame_count(&frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&frames, PACKET_SET_ENTITY_DATA), 1);
+        let snapshot = world.dropped_items.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].stack.item, diamond);
+        assert_eq!(snapshot[0].stack.count, 3);
+        assert_eq!(
+            world
+                .session_snapshot(&alice)
+                .unwrap()
+                .inventory
+                .pairs()
+                .into_iter()
+                .filter(|(id, _)| *id != 0)
+                .count(),
+            0
         );
     }
 

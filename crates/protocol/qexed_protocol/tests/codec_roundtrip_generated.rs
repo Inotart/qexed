@@ -9,18 +9,20 @@
 use bytes::{Buf as _, Bytes, BytesMut};
 use qexed_nbt::Tag;
 use qexed_packet::net_types::{
-    AnyNbt, ByteArray, Bitset, Either, GameProfile, OptionalNbt, OptionalVarInt, Position,
-    ProfileProperty, RestBuffer, VarInt, VarLong,
+    AnyNbt, ByteArray, Bitset, Either, GameProfile, LengthPrefixed, OptionalNbt, OptionalVarInt,
+    Position, ProfileProperty, RestBuffer, VarInt, VarLong,
 };
 use qexed_packet::{PacketCodec, PacketReader, PacketWriter};
+use qexed_protocol::net_md_generated::*;
 use qexed_protocol::net_extra::{
     ChatSignature, ChunkBiomeEntry, CompressedNbt, GameRule, GameRuleById, GameRuleByKey,
     GlobalPos, I8PrefixedVec, KnownPack, LegacyPosition, LegacySignature, LegacyStatEntry,
-    LegacyVerifyToken, LowPrecisionVector, MinecartMoveStep, PackedChunkPos, PositionIbi,
-    PositionIsi, RecipeBookSetting, RegistryDataEntry, ReportDetail, ServerLink,
+    LegacyVerifyToken, LowPrecisionVector, MinecartMoveStep, MoveEntityDelta, MoveEntityDelta779,
+    OptionalVec3f64, PackedChunkPos, PositionIbi, PositionIsi, PositionPath, PositionPath779,
+    PositionStep, RecipeBookSetting, RegistryDataEntry, ReportDetail, ServerLink,
     ShortByteArray, StatEntry, StringMap, SuggestionMatch, SuggestionMatchNbt, TagEntry,
     TagGroup, TestInstanceBlockData, Vec2f, Vec3f, Vec3f64, Vec3i, Vec3i16, Vec3i32, Vec4f,
-    WorldClockUpdate, AddEntityObjectData,
+    VecDeltaStep, WorldClockUpdate, AddEntityObjectData,
 };
 use uuid::Uuid;
 
@@ -166,19 +168,32 @@ fn coverage_accept_teleportation_play_serverbound() {
     ].iter().map(|v| format!("{:?}", accept_teleportation_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.9.0",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", accept_teleportation_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:accept_teleportation/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_accept_teleportation_play_serverbound() {
-    // minecraft:accept_teleportation / play / serverbound, tier=typed, distinct layouts=1
+    // minecraft:accept_teleportation / play / serverbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.9.0
         type P = qexed_protocol::packets::accept_teleportation::AcceptTeleportation1_9_0PlayServerbound;
         let v = P {
             teleport_id: VarInt(300),
         };
         assert_roundtrip("minecraft:accept_teleportation/play/serverbound @1.9.0", &v);
+    }
+    { // layout #2 @ 26.3.0
+        type P = qexed_protocol::packets::accept_teleportation::AcceptTeleportation26_3_0PlayServerbound;
+        let v = P {
+            teleport_id: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: 1.5f32,
+            pitch: 1.5f32,
+        };
+        assert_roundtrip("minecraft:accept_teleportation/play/serverbound @26.3.0", &v);
     }
 }
 
@@ -1554,19 +1569,27 @@ fn coverage_boss_event_play_clientbound() {
     ].iter().map(|v| format!("{:?}", boss_event_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.9.0",
+        "1.20.3",
     ].iter().map(|v| format!("{:?}", boss_event_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:boss_event/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_boss_event_play_clientbound() {
-    // minecraft:boss_event / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:boss_event / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.9.0
         type P = qexed_protocol::packets::boss_event::BossEvent1_9_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:boss_event/play/clientbound @1.9.0", &v);
+    }
+    { // layout #2 @ 1.20.3
+        type P = qexed_protocol::packets::boss_event::BossEvent1_20_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:boss_event/play/clientbound @1.20.3", &v);
     }
 }
 
@@ -2090,19 +2113,72 @@ fn coverage_chat_play_serverbound() {
     ].iter().map(|v| format!("{:?}", chat_play_serverbound_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.19.0",
+        "1.19.1",
+        "1.19.3",
+        "1.21.5",
     ].iter().map(|v| format!("{:?}", chat_play_serverbound_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:chat/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_chat_play_serverbound() {
-    // minecraft:chat / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:chat / play / serverbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::chat::ChatPlayServerbound1_7_2PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            message: "中文abc".to_string(),
         };
         assert_roundtrip("minecraft:chat/play/serverbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.19.0
+        type P = qexed_protocol::packets::chat::ChatPlayServerbound1_19_0PlayServerbound;
+        let v = P {
+            message: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            signature_v2: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            signed_preview: true,
+        };
+        assert_roundtrip("minecraft:chat/play/serverbound @1.19.0", &v);
+    }
+    { // layout #3 @ 1.19.1
+        type P = qexed_protocol::packets::chat::ChatPlayServerbound1_19_1PlayServerbound;
+        let v = P {
+            message: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            signature_v2: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            signed_preview: true,
+            previous_messages: Box::default(),
+            last_rejected_message: Some(Default::default()),
+        };
+        assert_roundtrip("minecraft:chat/play/serverbound @1.19.1", &v);
+    }
+    { // layout #4 @ 1.19.3
+        type P = qexed_protocol::packets::chat::ChatPlayServerbound1_19_3PlayServerbound;
+        let v = P {
+            message: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            signature: Some(vec![0xDEu8, 0xAD, 0xBE, 0xEF]),
+            offset: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+        };
+        assert_roundtrip("minecraft:chat/play/serverbound @1.19.3", &v);
+    }
+    { // layout #5 @ 1.21.5
+        type P = qexed_protocol::packets::chat::ChatPlayServerbound1_21_5PlayServerbound;
+        let v = P {
+            message: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            signature: Some(vec![0xDEu8, 0xAD, 0xBE, 0xEF]),
+            offset: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+            checksum: 200u8,
+        };
+        assert_roundtrip("minecraft:chat/play/serverbound @1.21.5", &v);
     }
 }
 
@@ -2144,19 +2220,28 @@ fn coverage_chat_ack_play_serverbound() {
     ].iter().map(|v| format!("{:?}", chat_ack_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.19.1",
+        "1.19.3",
     ].iter().map(|v| format!("{:?}", chat_ack_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:chat_ack/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_chat_ack_play_serverbound() {
-    // minecraft:chat_ack / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:chat_ack / play / serverbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.19.1
         type P = qexed_protocol::packets::chat_ack::ChatAck1_19_1PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            previous_messages: Box::default(),
+            last_rejected_message: Some(Default::default()),
         };
         assert_roundtrip("minecraft:chat_ack/play/serverbound @1.19.1", &v);
+    }
+    { // layout #2 @ 1.19.3
+        type P = qexed_protocol::packets::chat_ack::ChatAck1_19_3PlayServerbound;
+        let v = P {
+            count: VarInt(300),
+        };
+        assert_roundtrip("minecraft:chat_ack/play/serverbound @1.19.3", &v);
     }
 }
 
@@ -2199,19 +2284,58 @@ fn coverage_chat_command_play_serverbound() {
     ].iter().map(|v| format!("{:?}", chat_command_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.19.0",
+        "1.19.1",
+        "1.19.3",
+        "1.20.5",
     ].iter().map(|v| format!("{:?}", chat_command_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:chat_command/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_chat_command_play_serverbound() {
-    // minecraft:chat_command / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:chat_command / play / serverbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.19.0
         type P = qexed_protocol::packets::chat_command::ChatCommand1_19_0PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures_v2: vec![Default::default()],
+            signed_preview: true,
         };
         assert_roundtrip("minecraft:chat_command/play/serverbound @1.19.0", &v);
+    }
+    { // layout #2 @ 1.19.1
+        type P = qexed_protocol::packets::chat_command::ChatCommand1_19_1PlayServerbound;
+        let v = P {
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures_v2: vec![Default::default()],
+            signed_preview: true,
+            previous_messages: Box::default(),
+            last_rejected_message: Some(Default::default()),
+        };
+        assert_roundtrip("minecraft:chat_command/play/serverbound @1.19.1", &v);
+    }
+    { // layout #3 @ 1.19.3
+        type P = qexed_protocol::packets::chat_command::ChatCommand1_19_3PlayServerbound;
+        let v = P {
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures: vec![Default::default()],
+            message_count: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+        };
+        assert_roundtrip("minecraft:chat_command/play/serverbound @1.19.3", &v);
+    }
+    { // layout #4 @ 1.20.5
+        type P = qexed_protocol::packets::chat_command::ChatCommand1_20_5PlayServerbound;
+        let v = P {
+            command: "中文abc".to_string(),
+        };
+        assert_roundtrip("minecraft:chat_command/play/serverbound @1.20.5", &v);
     }
 }
 
@@ -2244,19 +2368,66 @@ fn coverage_chat_command_signed_play_serverbound() {
     ].iter().map(|v| format!("{:?}", chat_command_signed_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.20.5",
+        "1.21.5",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", chat_command_signed_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:chat_command_signed/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_chat_command_signed_play_serverbound() {
-    // minecraft:chat_command_signed / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:chat_command_signed / play / serverbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.20.5
         type P = qexed_protocol::packets::chat_command_signed::ChatCommandSigned1_20_5PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures: vec![Default::default()],
+            message_count: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
         };
         assert_roundtrip("minecraft:chat_command_signed/play/serverbound @1.20.5", &v);
+    }
+    { // layout #2 @ 1.21.5
+        type P = qexed_protocol::packets::chat_command_signed::ChatCommandSigned1_21_5PlayServerbound;
+        let v = P {
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures: vec![Default::default()],
+            message_count: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+            checksum_v2: 200u8,
+        };
+        assert_roundtrip("minecraft:chat_command_signed/play/serverbound @1.21.5", &v);
+    }
+    { // layout #3 @ 1.21.11
+        type P = qexed_protocol::packets::chat_command_signed::ChatCommandSigned1_21_11PlayServerbound;
+        let v = P {
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures: vec![Default::default()],
+            message_count: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+            checksum_v3: -5i8,
+        };
+        assert_roundtrip("minecraft:chat_command_signed/play/serverbound @1.21.11", &v);
+    }
+    { // layout #4 @ 26.1.0
+        type P = qexed_protocol::packets::chat_command_signed::ChatCommandSigned26_1_0PlayServerbound;
+        let v = P {
+            command: "中文abc".to_string(),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            argument_signatures: vec![Default::default()],
+            message_count: VarInt(300),
+            acknowledged: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
+            checksum: 200u8,
+        };
+        assert_roundtrip("minecraft:chat_command_signed/play/serverbound @26.1.0", &v);
     }
 }
 
@@ -3206,11 +3377,11 @@ fn coverage_combat_event_play_clientbound() {
 
 #[test]
 fn roundtrip_combat_event_play_clientbound() {
-    // minecraft:combat_event / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:combat_event / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.8.0
         type P = qexed_protocol::packets::combat_event::CombatEvent1_8_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:combat_event/play/clientbound @1.8.0", &v);
     }
@@ -3500,11 +3671,11 @@ fn coverage_commands_configuration_clientbound() {
 
 #[test]
 fn roundtrip_commands_configuration_clientbound() {
-    // minecraft:commands / configuration / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:commands / configuration / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 26.4.0
         type P = qexed_protocol::packets::commands::CommandsConfigurationClientbound26_4_0ConfigurationClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:commands/configuration/clientbound @26.4.0", &v);
     }
@@ -3571,19 +3742,65 @@ fn coverage_commands_play_clientbound() {
     ].iter().map(|v| format!("{:?}", commands_play_clientbound_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.13.0",
+        "1.19.0",
+        "1.19.3",
+        "1.19.4",
+        "1.21.5",
+        "1.21.6",
     ].iter().map(|v| format!("{:?}", commands_play_clientbound_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:commands/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_commands_play_clientbound() {
-    // minecraft:commands / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:commands / play / clientbound, tier=typed, distinct layouts=6
     { // layout #1 @ 1.13.0
         type P = qexed_protocol::packets::commands::CommandsPlayClientbound1_13_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            nodes: vec![Default::default()],
+            root_index: VarInt(300),
         };
         assert_roundtrip("minecraft:commands/play/clientbound @1.13.0", &v);
+    }
+    { // layout #2 @ 1.19.0
+        type P = qexed_protocol::packets::commands::CommandsPlayClientbound1_19_0PlayClientbound;
+        let v = P {
+            nodes: vec![Default::default()],
+            root_index: VarInt(300),
+        };
+        assert_roundtrip("minecraft:commands/play/clientbound @1.19.0", &v);
+    }
+    { // layout #3 @ 1.19.3
+        type P = qexed_protocol::packets::commands::CommandsPlayClientbound1_19_3PlayClientbound;
+        let v = P {
+            nodes: vec![Default::default()],
+            root_index: VarInt(300),
+        };
+        assert_roundtrip("minecraft:commands/play/clientbound @1.19.3", &v);
+    }
+    { // layout #4 @ 1.19.4
+        type P = qexed_protocol::packets::commands::CommandsPlayClientbound1_19_4PlayClientbound;
+        let v = P {
+            nodes: vec![Default::default()],
+            root_index: VarInt(300),
+        };
+        assert_roundtrip("minecraft:commands/play/clientbound @1.19.4", &v);
+    }
+    { // layout #5 @ 1.21.5
+        type P = qexed_protocol::packets::commands::CommandsPlayClientbound1_21_5PlayClientbound;
+        let v = P {
+            nodes: vec![Default::default()],
+            root_index: VarInt(300),
+        };
+        assert_roundtrip("minecraft:commands/play/clientbound @1.21.5", &v);
+    }
+    { // layout #6 @ 1.21.6
+        type P = qexed_protocol::packets::commands::CommandsPlayClientbound1_21_6PlayClientbound;
+        let v = P {
+            nodes: vec![Default::default()],
+            root_index: VarInt(300),
+        };
+        assert_roundtrip("minecraft:commands/play/clientbound @1.21.6", &v);
     }
 }
 
@@ -3855,19 +4072,174 @@ fn coverage_container_click_play_serverbound() {
     ].iter().map(|v| format!("{:?}", container_click_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.13.0",
+        "1.13.2",
+        "1.17.0",
+        "1.17.1",
+        "1.20.2",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
     ].iter().map(|v| format!("{:?}", container_click_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:container_click/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_container_click_play_serverbound() {
-    // minecraft:container_click / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:container_click / play / serverbound, tier=typed, distinct layouts=12
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::container_click::ContainerClick1_7_2PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            window_id: -5i8,
+            slot: -1234i16,
+            mouse_button: -5i8,
+            action_v2: -1234i16,
+            mode: -5i8,
+            item_v2: Box::default(),
         };
         assert_roundtrip("minecraft:container_click/play/serverbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::container_click::ContainerClick1_8_0PlayServerbound;
+        let v = P {
+            window_id: 200u8,
+            slot: -1234i16,
+            mouse_button: -5i8,
+            action: -1234i16,
+            mode: -5i8,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.13.0
+        type P = qexed_protocol::packets::container_click::ContainerClick1_13_0PlayServerbound;
+        let v = P {
+            window_id: 200u8,
+            slot: -1234i16,
+            mouse_button: -5i8,
+            action: -1234i16,
+            mode: -5i8,
+            item_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.13.0", &v);
+    }
+    { // layout #4 @ 1.13.2
+        type P = qexed_protocol::packets::container_click::ContainerClick1_13_2PlayServerbound;
+        let v = P {
+            window_id: 200u8,
+            slot: -1234i16,
+            mouse_button: -5i8,
+            action: -1234i16,
+            mode: -5i8,
+            item_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.13.2", &v);
+    }
+    { // layout #5 @ 1.17.0
+        type P = qexed_protocol::packets::container_click::ContainerClick1_17_0PlayServerbound;
+        let v = P {
+            window_id: 200u8,
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: -5i8,
+            changed_slots_v2: vec![Default::default()],
+            cursor_item_v2: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.17.0", &v);
+    }
+    { // layout #6 @ 1.17.1
+        type P = qexed_protocol::packets::container_click::ContainerClick1_17_1PlayServerbound;
+        let v = P {
+            window_id: 200u8,
+            state_id_v2: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots_v3: vec![Default::default()],
+            cursor_item_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.17.1", &v);
+    }
+    { // layout #7 @ 1.20.2
+        type P = qexed_protocol::packets::container_click::ContainerClick1_20_2PlayServerbound;
+        let v = P {
+            window_id: 200u8,
+            state_id_v2: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots_v4: vec![Default::default()],
+            cursor_item_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.20.2", &v);
+    }
+    { // layout #8 @ 1.20.5
+        type P = qexed_protocol::packets::container_click::ContainerClick1_20_5PlayServerbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots_v5: vec![Default::default()],
+            cursor_item_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.20.5", &v);
+    }
+    { // layout #9 @ 1.21.0
+        type P = qexed_protocol::packets::container_click::ContainerClick1_21_0PlayServerbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots_v6: vec![Default::default()],
+            cursor_item_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.21.0", &v);
+    }
+    { // layout #10 @ 1.21.2
+        type P = qexed_protocol::packets::container_click::ContainerClick1_21_2PlayServerbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots_v7: vec![Default::default()],
+            cursor_item_v7: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.21.2", &v);
+    }
+    { // layout #11 @ 1.21.4
+        type P = qexed_protocol::packets::container_click::ContainerClick1_21_4PlayServerbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots_v8: vec![Default::default()],
+            cursor_item_v8: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.21.4", &v);
+    }
+    { // layout #12 @ 1.21.5
+        type P = qexed_protocol::packets::container_click::ContainerClick1_21_5PlayServerbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            mouse_button: -5i8,
+            mode: VarInt(300),
+            changed_slots: vec![Default::default()],
+            cursor_item: Some(Default::default()),
+        };
+        assert_roundtrip("minecraft:container_click/play/serverbound @1.21.5", &v);
     }
 }
 
@@ -4198,19 +4570,179 @@ fn coverage_container_set_content_play_clientbound() {
     ].iter().map(|v| format!("{:?}", container_set_content_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.13.0",
+        "1.13.2",
+        "1.17.1",
+        "1.20.2",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", container_set_content_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:container_set_content/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_container_set_content_play_clientbound() {
-    // minecraft:container_set_content / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:container_set_content / play / clientbound, tier=typed, distinct layouts=16
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            window_id: 200u8,
+            items: vec![Default::default()],
         };
         assert_roundtrip("minecraft:container_set_content/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_8_0PlayClientbound;
+        let v = P {
+            window_id: 200u8,
+            items: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.13.0
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_13_0PlayClientbound;
+        let v = P {
+            window_id: 200u8,
+            items: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.13.0", &v);
+    }
+    { // layout #4 @ 1.13.2
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_13_2PlayClientbound;
+        let v = P {
+            window_id: 200u8,
+            items: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.13.2", &v);
+    }
+    { // layout #5 @ 1.17.1
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_17_1PlayClientbound;
+        let v = P {
+            window_id: 200u8,
+            state_id_v2: VarInt(300),
+            items: vec![Default::default()],
+            carried_item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.17.1", &v);
+    }
+    { // layout #6 @ 1.20.2
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_20_2PlayClientbound;
+        let v = P {
+            window_id: 200u8,
+            state_id_v2: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.20.2", &v);
+    }
+    { // layout #7 @ 1.20.5
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_20_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.20.5", &v);
+    }
+    { // layout #8 @ 1.21.0
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.0", &v);
+    }
+    { // layout #9 @ 1.21.2
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_2PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.2", &v);
+    }
+    { // layout #10 @ 1.21.4
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_4PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.4", &v);
+    }
+    { // layout #11 @ 1.21.5
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v7: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.5", &v);
+    }
+    { // layout #12 @ 1.21.6
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_6PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v8: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.6", &v);
+    }
+    { // layout #13 @ 1.21.7
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_7PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v9: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.7", &v);
+    }
+    { // layout #14 @ 1.21.9
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_9PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v10: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.9", &v);
+    }
+    { // layout #15 @ 1.21.11
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent1_21_11PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v11: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @1.21.11", &v);
+    }
+    { // layout #16 @ 26.1.0
+        type P = qexed_protocol::packets::container_set_content::ContainerSetContent26_1_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            items: vec![Default::default()],
+            carried_item_v12: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_content/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -4428,19 +4960,183 @@ fn coverage_container_set_slot_play_clientbound() {
     ].iter().map(|v| format!("{:?}", container_set_slot_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.13.0",
+        "1.13.2",
+        "1.17.1",
+        "1.20.2",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", container_set_slot_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:container_set_slot/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_container_set_slot_play_clientbound() {
-    // minecraft:container_set_slot / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:container_set_slot / play / clientbound, tier=typed, distinct layouts=16
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            window_id: -5i8,
+            slot: -1234i16,
+            item: Box::default(),
         };
         assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_8_0PlayClientbound;
+        let v = P {
+            window_id: -5i8,
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.13.0
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_13_0PlayClientbound;
+        let v = P {
+            window_id: -5i8,
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.13.0", &v);
+    }
+    { // layout #4 @ 1.13.2
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_13_2PlayClientbound;
+        let v = P {
+            window_id: -5i8,
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.13.2", &v);
+    }
+    { // layout #5 @ 1.17.1
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_17_1PlayClientbound;
+        let v = P {
+            window_id: -5i8,
+            state_id_v2: VarInt(300),
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.17.1", &v);
+    }
+    { // layout #6 @ 1.20.2
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_20_2PlayClientbound;
+        let v = P {
+            window_id: -5i8,
+            state_id_v2: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.20.2", &v);
+    }
+    { // layout #7 @ 1.20.5
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_20_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.20.5", &v);
+    }
+    { // layout #8 @ 1.21.0
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.0", &v);
+    }
+    { // layout #9 @ 1.21.2
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_2PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.2", &v);
+    }
+    { // layout #10 @ 1.21.4
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_4PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.4", &v);
+    }
+    { // layout #11 @ 1.21.5
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.5", &v);
+    }
+    { // layout #12 @ 1.21.6
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_6PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.6", &v);
+    }
+    { // layout #13 @ 1.21.7
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_7PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.7", &v);
+    }
+    { // layout #14 @ 1.21.9
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_9PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.9", &v);
+    }
+    { // layout #15 @ 1.21.11
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot1_21_11PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @1.21.11", &v);
+    }
+    { // layout #16 @ 26.1.0
+        type P = qexed_protocol::packets::container_set_slot::ContainerSetSlot26_1_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            state_id: VarInt(300),
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:container_set_slot/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -4891,19 +5587,35 @@ fn coverage_crafting_book_data_play_serverbound() {
     ].iter().map(|v| format!("{:?}", crafting_book_data_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.12.0",
+        "1.13.0",
+        "1.14.0",
     ].iter().map(|v| format!("{:?}", crafting_book_data_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:crafting_book_data/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_crafting_book_data_play_serverbound() {
-    // minecraft:crafting_book_data / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:crafting_book_data / play / serverbound, tier=typed, distinct layouts=3
     { // layout #1 @ 1.12.0
         type P = qexed_protocol::packets::crafting_book_data::CraftingBookData1_12_0PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:crafting_book_data/play/serverbound @1.12.0", &v);
+    }
+    { // layout #2 @ 1.13.0
+        type P = qexed_protocol::packets::crafting_book_data::CraftingBookData1_13_0PlayServerbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:crafting_book_data/play/serverbound @1.13.0", &v);
+    }
+    { // layout #3 @ 1.14.0
+        type P = qexed_protocol::packets::crafting_book_data::CraftingBookData1_14_0PlayServerbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:crafting_book_data/play/serverbound @1.14.0", &v);
     }
 }
 
@@ -4983,13 +5695,14 @@ fn coverage_custom_click_action_configuration_serverbound() {
     ].iter().map(|v| format!("{:?}", custom_click_action_configuration_serverbound_layout(v, "configuration", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.6",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", custom_click_action_configuration_serverbound_layout(v, "configuration", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:custom_click_action/configuration/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_custom_click_action_configuration_serverbound() {
-    // minecraft:custom_click_action / configuration / serverbound, tier=typed, distinct layouts=1
+    // minecraft:custom_click_action / configuration / serverbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.21.6
         type P = qexed_protocol::packets::custom_click_action::CustomClickActionConfigurationServerbound1_21_6ConfigurationServerbound;
         let v = P {
@@ -4997,6 +5710,14 @@ fn roundtrip_custom_click_action_configuration_serverbound() {
             nbt: Some(Tag::Int(-42)),
         };
         assert_roundtrip("minecraft:custom_click_action/configuration/serverbound @1.21.6", &v);
+    }
+    { // layout #2 @ 26.3.0
+        type P = qexed_protocol::packets::custom_click_action::CustomClickActionConfigurationServerbound26_3_0ConfigurationServerbound;
+        let v = P {
+            id: "中文abc".to_string(),
+            payload: LengthPrefixed { value: OptionalNbt(Some(Tag::Int(-42))) },
+        };
+        assert_roundtrip("minecraft:custom_click_action/configuration/serverbound @26.3.0", &v);
     }
 }
 
@@ -5021,13 +5742,14 @@ fn coverage_custom_click_action_play_serverbound() {
     ].iter().map(|v| format!("{:?}", custom_click_action_play_serverbound_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.6",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", custom_click_action_play_serverbound_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:custom_click_action/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_custom_click_action_play_serverbound() {
-    // minecraft:custom_click_action / play / serverbound, tier=typed, distinct layouts=1
+    // minecraft:custom_click_action / play / serverbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.21.6
         type P = qexed_protocol::packets::custom_click_action::CustomClickActionPlayServerbound1_21_6PlayServerbound;
         let v = P {
@@ -5035,6 +5757,14 @@ fn roundtrip_custom_click_action_play_serverbound() {
             nbt: Some(Tag::Int(-42)),
         };
         assert_roundtrip("minecraft:custom_click_action/play/serverbound @1.21.6", &v);
+    }
+    { // layout #2 @ 26.3.0
+        type P = qexed_protocol::packets::custom_click_action::CustomClickActionPlayServerbound26_3_0PlayServerbound;
+        let v = P {
+            id: "中文abc".to_string(),
+            payload: LengthPrefixed { value: OptionalNbt(Some(Tag::Int(-42))) },
+        };
+        assert_roundtrip("minecraft:custom_click_action/play/serverbound @26.3.0", &v);
     }
 }
 
@@ -5726,11 +6456,12 @@ fn coverage_debug_block_value_play_clientbound() {
 
 #[test]
 fn roundtrip_debug_block_value_play_clientbound() {
-    // minecraft:debug/block_value / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:debug/block_value / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.21.9
         type P = qexed_protocol::packets::debug_block_value::DebugBlockValue1_21_9PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            block_pos: Position { x: 100, y: 200, z: 300 },
+            update: Box::default(),
         };
         assert_roundtrip("minecraft:debug/block_value/play/clientbound @1.21.9", &v);
     }
@@ -5760,11 +6491,12 @@ fn coverage_debug_chunk_value_play_clientbound() {
 
 #[test]
 fn roundtrip_debug_chunk_value_play_clientbound() {
-    // minecraft:debug/chunk_value / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:debug/chunk_value / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.21.9
         type P = qexed_protocol::packets::debug_chunk_value::DebugChunkValue1_21_9PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            chunk_pos: Box::default(),
+            update: Box::default(),
         };
         assert_roundtrip("minecraft:debug/chunk_value/play/clientbound @1.21.9", &v);
     }
@@ -5794,11 +6526,12 @@ fn coverage_debug_entity_value_play_clientbound() {
 
 #[test]
 fn roundtrip_debug_entity_value_play_clientbound() {
-    // minecraft:debug/entity_value / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:debug/entity_value / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.21.9
         type P = qexed_protocol::packets::debug_entity_value::DebugEntityValue1_21_9PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entity_id: VarInt(300),
+            update: Box::default(),
         };
         assert_roundtrip("minecraft:debug/entity_value/play/clientbound @1.21.9", &v);
     }
@@ -5828,11 +6561,11 @@ fn coverage_debug_event_play_clientbound() {
 
 #[test]
 fn roundtrip_debug_event_play_clientbound() {
-    // minecraft:debug/event / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:debug/event / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.21.9
         type P = qexed_protocol::packets::debug_event::DebugEvent1_21_9PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            event: Box::default(),
         };
         assert_roundtrip("minecraft:debug/event/play/clientbound @1.21.9", &v);
     }
@@ -5991,19 +6724,27 @@ fn coverage_delete_chat_play_clientbound() {
     ].iter().map(|v| format!("{:?}", delete_chat_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.19.1",
+        "1.19.3",
     ].iter().map(|v| format!("{:?}", delete_chat_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:delete_chat/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_delete_chat_play_clientbound() {
-    // minecraft:delete_chat / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:delete_chat / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.19.1
         type P = qexed_protocol::packets::delete_chat::DeleteChat1_19_1PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            signature: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
         };
         assert_roundtrip("minecraft:delete_chat/play/clientbound @1.19.1", &v);
+    }
+    { // layout #2 @ 1.19.3
+        type P = qexed_protocol::packets::delete_chat::DeleteChat1_19_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:delete_chat/play/clientbound @1.19.3", &v);
     }
 }
 
@@ -6241,19 +6982,44 @@ fn coverage_disguised_chat_play_clientbound() {
     ].iter().map(|v| format!("{:?}", disguised_chat_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.19.3",
+        "1.20.3",
+        "1.21.0",
     ].iter().map(|v| format!("{:?}", disguised_chat_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:disguised_chat/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_disguised_chat_play_clientbound() {
-    // minecraft:disguised_chat / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:disguised_chat / play / clientbound, tier=typed, distinct layouts=3
     { // layout #1 @ 1.19.3
         type P = qexed_protocol::packets::disguised_chat::DisguisedChat1_19_3PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            message: "中文abc".to_string(),
+            type_: VarInt(300),
+            name: "中文abc".to_string(),
+            target: Some("中文opt".to_string()),
         };
         assert_roundtrip("minecraft:disguised_chat/play/clientbound @1.19.3", &v);
+    }
+    { // layout #2 @ 1.20.3
+        type P = qexed_protocol::packets::disguised_chat::DisguisedChat1_20_3PlayClientbound;
+        let v = P {
+            message: Tag::Int(-42),
+            type_: VarInt(300),
+            name: Tag::Int(-42),
+            target: Some(Tag::Int(-42)),
+        };
+        assert_roundtrip("minecraft:disguised_chat/play/clientbound @1.20.3", &v);
+    }
+    { // layout #3 @ 1.21.0
+        type P = qexed_protocol::packets::disguised_chat::DisguisedChat1_21_0PlayClientbound;
+        let v = P {
+            message: Tag::Int(-42),
+            type_: Box::default(),
+            name: Tag::Int(-42),
+            target: Some(Tag::Int(-42)),
+        };
+        assert_roundtrip("minecraft:disguised_chat/play/clientbound @1.21.0", &v);
     }
 }
 
@@ -6318,19 +7084,50 @@ fn coverage_edit_book_play_serverbound() {
     ].iter().map(|v| format!("{:?}", edit_book_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.13.0",
+        "1.13.1",
+        "1.13.2",
+        "1.17.1",
     ].iter().map(|v| format!("{:?}", edit_book_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:edit_book/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_edit_book_play_serverbound() {
-    // minecraft:edit_book / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:edit_book / play / serverbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.13.0
         type P = qexed_protocol::packets::edit_book::EditBook1_13_0PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            new_book_v2: Default::default(),
+            signing_v2: true,
         };
         assert_roundtrip("minecraft:edit_book/play/serverbound @1.13.0", &v);
+    }
+    { // layout #2 @ 1.13.1
+        type P = qexed_protocol::packets::edit_book::EditBook1_13_1PlayServerbound;
+        let v = P {
+            new_book_v2: Default::default(),
+            signing_v2: true,
+            hand_v2: VarInt(300),
+        };
+        assert_roundtrip("minecraft:edit_book/play/serverbound @1.13.1", &v);
+    }
+    { // layout #3 @ 1.13.2
+        type P = qexed_protocol::packets::edit_book::EditBook1_13_2PlayServerbound;
+        let v = P {
+            new_book: Default::default(),
+            signing: true,
+            hand: VarInt(300),
+        };
+        assert_roundtrip("minecraft:edit_book/play/serverbound @1.13.2", &v);
+    }
+    { // layout #4 @ 1.17.1
+        type P = qexed_protocol::packets::edit_book::EditBook1_17_1PlayServerbound;
+        let v = P {
+            hand: VarInt(300),
+            pages: vec!["a".to_string(), "中文".to_string()],
+            title: Some("中文opt".to_string()),
+        };
+        assert_roundtrip("minecraft:edit_book/play/serverbound @1.17.1", &v);
     }
 }
 
@@ -6550,13 +7347,15 @@ fn coverage_entity_position_sync_play_clientbound() {
     ].iter().map(|v| format!("{:?}", entity_position_sync_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.2",
+        "26.3.0",
+        "26.4.1",
     ].iter().map(|v| format!("{:?}", entity_position_sync_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:entity_position_sync/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_entity_position_sync_play_clientbound() {
-    // minecraft:entity_position_sync / play / clientbound, tier=typed, distinct layouts=1
+    // minecraft:entity_position_sync / play / clientbound, tier=typed, distinct layouts=3
     { // layout #1 @ 1.21.2
         type P = qexed_protocol::packets::entity_position_sync::EntityPositionSync1_21_2PlayClientbound;
         let v = P {
@@ -6572,6 +7371,29 @@ fn roundtrip_entity_position_sync_play_clientbound() {
             on_ground: true,
         };
         assert_roundtrip("minecraft:entity_position_sync/play/clientbound @1.21.2", &v);
+    }
+    { // layout #2 @ 26.3.0
+        type P = qexed_protocol::packets::entity_position_sync::EntityPositionSync26_3_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            position: PositionPath { path_type: VarInt(1), linear: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, steps: vec![PositionStep { position: Vec3f64 { x: 4.5, y: -5.5, z: 6.5 }, tick_offset: VarInt(300) }] },
+            yaw: 1.5f32,
+            pitch: 1.5f32,
+            on_ground: true,
+        };
+        assert_roundtrip("minecraft:entity_position_sync/play/clientbound @26.3.0", &v);
+    }
+    { // layout #3 @ 26.4.1
+        type P = qexed_protocol::packets::entity_position_sync::EntityPositionSync26_4_1PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            position_v2: PositionPath779 { path_type: VarInt(1), linear: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, steps: vec![PositionStep { position: Vec3f64 { x: 4.5, y: -5.5, z: 6.5 }, tick_offset: VarInt(300) }], start_immediately: true },
+            yaw: 1.5f32,
+            pitch: 1.5f32,
+            head_yaw: 1.5f32,
+            on_ground: true,
+        };
+        assert_roundtrip("minecraft:entity_position_sync/play/clientbound @26.4.1", &v);
     }
 }
 
@@ -6746,19 +7568,213 @@ fn coverage_explode_play_clientbound() {
     ].iter().map(|v| format!("{:?}", explode_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.19.3",
+        "1.20.3",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
+        "26.4.0",
     ].iter().map(|v| format!("{:?}", explode_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:explode/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_explode_play_clientbound() {
-    // minecraft:explode / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:explode / play / clientbound, tier=typed, distinct layouts=14
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::explode::Explode1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            x: 1.5f32,
+            y: 1.5f32,
+            z: 1.5f32,
+            radius: 1.5f32,
+            affected_block_offsets: vec![Default::default()],
+            player_motion_x: 1.5f32,
+            player_motion_y: 1.5f32,
+            player_motion_z: 1.5f32,
         };
         assert_roundtrip("minecraft:explode/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.19.3
+        type P = qexed_protocol::packets::explode::Explode1_19_3PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            radius_v2: 1.5f32,
+            affected_block_offsets_v2: vec![Default::default()],
+            player_motion_x_v2: 1.5f32,
+            player_motion_y_v2: 1.5f32,
+            player_motion_z_v2: 1.5f32,
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.19.3", &v);
+    }
+    { // layout #3 @ 1.20.3
+        type P = qexed_protocol::packets::explode::Explode1_20_3PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            radius_v2: 1.5f32,
+            affected_block_offsets_v2: vec![Default::default()],
+            player_motion_x_v2: 1.5f32,
+            player_motion_y_v2: 1.5f32,
+            player_motion_z_v2: 1.5f32,
+            block_interaction_type: VarInt(300),
+            small_explosion_particle: Box::default(),
+            large_explosion_particle: Box::default(),
+            sound_v2: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.20.3", &v);
+    }
+    { // layout #4 @ 1.20.5
+        type P = qexed_protocol::packets::explode::Explode1_20_5PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            radius_v2: 1.5f32,
+            affected_block_offsets_v2: vec![Default::default()],
+            player_motion_x_v2: 1.5f32,
+            player_motion_y_v2: 1.5f32,
+            player_motion_z_v2: 1.5f32,
+            block_interaction_type: VarInt(300),
+            small_explosion_particle_v2: Box::default(),
+            large_explosion_particle_v2: Box::default(),
+            sound_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.20.5", &v);
+    }
+    { // layout #5 @ 1.21.0
+        type P = qexed_protocol::packets::explode::Explode1_21_0PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            radius_v2: 1.5f32,
+            affected_block_offsets_v2: vec![Default::default()],
+            player_motion_x_v2: 1.5f32,
+            player_motion_y_v2: 1.5f32,
+            player_motion_z_v2: 1.5f32,
+            block_interaction_type: VarInt(300),
+            small_explosion_particle_v3: Box::default(),
+            large_explosion_particle_v3: Box::default(),
+            sound_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.0", &v);
+    }
+    { // layout #6 @ 1.21.2
+        type P = qexed_protocol::packets::explode::Explode1_21_2PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            player_knockback_v2: Some(Default::default()),
+            explosion_particle_v2: Box::default(),
+            sound_v5: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.2", &v);
+    }
+    { // layout #7 @ 1.21.4
+        type P = qexed_protocol::packets::explode::Explode1_21_4PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            player_knockback_v3: Some(Default::default()),
+            explosion_particle_v3: Box::default(),
+            sound_v6: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.4", &v);
+    }
+    { // layout #8 @ 1.21.5
+        type P = qexed_protocol::packets::explode::Explode1_21_5PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            player_knockback_v3: Some(Default::default()),
+            explosion_particle_v4: Box::default(),
+            sound_v7: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.5", &v);
+    }
+    { // layout #9 @ 1.21.6
+        type P = qexed_protocol::packets::explode::Explode1_21_6PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            player_knockback_v3: Some(Default::default()),
+            explosion_particle_v5: Box::default(),
+            sound_v8: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.6", &v);
+    }
+    { // layout #10 @ 1.21.7
+        type P = qexed_protocol::packets::explode::Explode1_21_7PlayClientbound;
+        let v = P {
+            x_v2: -3.25f64,
+            y_v2: -3.25f64,
+            z_v2: -3.25f64,
+            player_knockback_v3: Some(Default::default()),
+            explosion_particle_v6: Box::default(),
+            sound_v9: Box::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.7", &v);
+    }
+    { // layout #11 @ 1.21.9
+        type P = qexed_protocol::packets::explode::Explode1_21_9PlayClientbound;
+        let v = P {
+            center: Box::default(),
+            radius_v3: 1.5f32,
+            block_count: -123456i32,
+            player_knockback: Some(Default::default()),
+            explosion_particle_v7: Box::default(),
+            sound_v10: Box::default(),
+            block_particles_v2: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.9", &v);
+    }
+    { // layout #12 @ 1.21.11
+        type P = qexed_protocol::packets::explode::Explode1_21_11PlayClientbound;
+        let v = P {
+            center: Box::default(),
+            radius_v3: 1.5f32,
+            block_count: -123456i32,
+            player_knockback: Some(Default::default()),
+            explosion_particle_v8: Box::default(),
+            sound_v11: Box::default(),
+            block_particles_v3: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @1.21.11", &v);
+    }
+    { // layout #13 @ 26.1.0
+        type P = qexed_protocol::packets::explode::Explode26_1_0PlayClientbound;
+        let v = P {
+            center: Box::default(),
+            radius_v3: 1.5f32,
+            block_count: -123456i32,
+            player_knockback: Some(Default::default()),
+            explosion_particle: Box::default(),
+            sound: Box::default(),
+            block_particles: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @26.1.0", &v);
+    }
+    { // layout #14 @ 26.4.0
+        type P = qexed_protocol::packets::explode::Explode26_4_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:explode/play/clientbound @26.4.0", &v);
     }
 }
 
@@ -7748,19 +8764,54 @@ fn coverage_interact_play_serverbound() {
     ].iter().map(|v| format!("{:?}", interact_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.16.0",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", interact_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:interact/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_interact_play_serverbound() {
-    // minecraft:interact / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:interact / play / serverbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::interact::Interact1_7_2PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body_v2: Default::default(),
         };
         assert_roundtrip("minecraft:interact/play/serverbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::interact::Interact1_8_0PlayServerbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:interact/play/serverbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::interact::Interact1_9_0PlayServerbound;
+        let v = P {
+            body_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:interact/play/serverbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.16.0
+        type P = qexed_protocol::packets::interact::Interact1_16_0PlayServerbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:interact/play/serverbound @1.16.0", &v);
+    }
+    { // layout #5 @ 26.1.0
+        type P = qexed_protocol::packets::interact::Interact26_1_0PlayServerbound;
+        let v = P {
+            target: VarInt(300),
+            hand: VarInt(300),
+            location: LowPrecisionVector(vec![0x03, 0x12, 0x34, 0x56, 0x78, 0x9A]),
+            sneaking: true,
+        };
+        assert_roundtrip("minecraft:interact/play/serverbound @26.1.0", &v);
     }
 }
 
@@ -8551,19 +9602,204 @@ fn coverage_level_chunk_with_light_play_clientbound() {
     ].iter().map(|v| format!("{:?}", level_chunk_with_light_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.9.3",
+        "1.14.0",
+        "1.15.0",
+        "1.16.0",
+        "1.16.2",
+        "1.17.0",
+        "1.18.0",
+        "1.20.0",
+        "1.20.2",
+        "1.21.5",
+        "1.21.6",
     ].iter().map(|v| format!("{:?}", level_chunk_with_light_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:level_chunk_with_light/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_level_chunk_with_light_play_clientbound() {
-    // minecraft:level_chunk_with_light / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:level_chunk_with_light / play / clientbound, tier=typed, distinct layouts=14
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            x: -123456i32,
+            z: -123456i32,
+            ground_up: true,
+            bit_map_v2: 60000u16,
+            add_bit_map: 60000u16,
+            compressed_chunk_data: vec![0xDEu8, 0xAD, 0xBE, 0xEF],
         };
         assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_8_0PlayClientbound;
+        let v = P {
+            x: -123456i32,
+            z: -123456i32,
+            ground_up: true,
+            bit_map_v2: 60000u16,
+            chunk_data_v2: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_9_0PlayClientbound;
+        let v = P {
+            x: -123456i32,
+            z: -123456i32,
+            ground_up: true,
+            bit_map: VarInt(300),
+            chunk_data_v3: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.9.3
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_9_3PlayClientbound;
+        let v = P {
+            x: -123456i32,
+            z: -123456i32,
+            ground_up: true,
+            bit_map: VarInt(300),
+            chunk_data_v3: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            block_entities: vec![Tag::Int(-42)],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.9.3", &v);
+    }
+    { // layout #5 @ 1.14.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_14_0PlayClientbound;
+        let v = P {
+            x: -123456i32,
+            z: -123456i32,
+            ground_up: true,
+            bit_map: VarInt(300),
+            heightmaps_v2: Tag::Int(-42),
+            chunk_data_v4: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            block_entities_v2: vec![Tag::Int(-42)],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.14.0", &v);
+    }
+    { // layout #6 @ 1.15.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_15_0PlayClientbound;
+        let v = P {
+            body_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.15.0", &v);
+    }
+    { // layout #7 @ 1.16.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_16_0PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.16.0", &v);
+    }
+    { // layout #8 @ 1.16.2
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_16_2PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.16.2", &v);
+    }
+    { // layout #9 @ 1.17.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_17_0PlayClientbound;
+        let v = P {
+            x_v2: -123456i32,
+            z_v2: -123456i32,
+            bit_map_v3: vec![-1i64, 123456789],
+            heightmaps: Tag::Int(-42),
+            biomes: vec![VarInt(300), VarInt(-1), VarInt(0)],
+            chunk_data: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            block_entities_v3: vec![Tag::Int(-42)],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.17.0", &v);
+    }
+    { // layout #10 @ 1.18.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_18_0PlayClientbound;
+        let v = P {
+            x_v2: -123456i32,
+            z_v2: -123456i32,
+            heightmaps: Tag::Int(-42),
+            chunk_data: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            block_entities_v4: vec![Default::default()],
+            trust_edges: true,
+            sky_light_mask_v2: vec![-1i64, 123456789],
+            block_light_mask_v2: vec![-1i64, 123456789],
+            empty_sky_light_mask_v2: vec![-1i64, 123456789],
+            empty_block_light_mask_v2: vec![-1i64, 123456789],
+            sky_light_v2: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+            block_light_v2: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.18.0", &v);
+    }
+    { // layout #11 @ 1.20.0
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_20_0PlayClientbound;
+        let v = P {
+            x_v2: -123456i32,
+            z_v2: -123456i32,
+            heightmaps: Tag::Int(-42),
+            chunk_data: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            block_entities_v4: vec![Default::default()],
+            sky_light_mask_v2: vec![-1i64, 123456789],
+            block_light_mask_v2: vec![-1i64, 123456789],
+            empty_sky_light_mask_v2: vec![-1i64, 123456789],
+            empty_block_light_mask_v2: vec![-1i64, 123456789],
+            sky_light_v2: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+            block_light_v2: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.20.0", &v);
+    }
+    { // layout #12 @ 1.20.2
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_20_2PlayClientbound;
+        let v = P {
+            x_v2: -123456i32,
+            z_v2: -123456i32,
+            heightmaps: Tag::Int(-42),
+            chunk_data: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            block_entities_v5: vec![Default::default()],
+            sky_light_mask_v3: vec![-1i64, 123456789],
+            block_light_mask_v3: vec![-1i64, 123456789],
+            empty_sky_light_mask_v3: vec![-1i64, 123456789],
+            empty_block_light_mask_v3: vec![-1i64, 123456789],
+            sky_light_v3: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+            block_light_v3: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.20.2", &v);
+    }
+    { // layout #13 @ 1.21.5
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_21_5PlayClientbound;
+        let v = P {
+            x_v2: -123456i32,
+            z_v2: -123456i32,
+            heightmaps_v3: vec![Default::default()],
+            chunk_data_v5: Box::default(),
+            block_entities_v6: vec![Default::default()],
+            sky_light_mask_v4: vec![-1i64, 123456789],
+            block_light_mask_v4: vec![-1i64, 123456789],
+            empty_sky_light_mask_v4: vec![-1i64, 123456789],
+            empty_block_light_mask_v4: vec![-1i64, 123456789],
+            sky_light_v4: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+            block_light_v4: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.21.5", &v);
+    }
+    { // layout #14 @ 1.21.6
+        type P = qexed_protocol::packets::level_chunk_with_light::LevelChunkWithLight1_21_6PlayClientbound;
+        let v = P {
+            x_v2: -123456i32,
+            z_v2: -123456i32,
+            heightmaps_v4: vec![Default::default()],
+            chunk_data_v6: Box::default(),
+            block_entities_v7: vec![Default::default()],
+            sky_light_mask: vec![-1i64, 123456789],
+            block_light_mask: vec![-1i64, 123456789],
+            empty_sky_light_mask: vec![-1i64, 123456789],
+            empty_block_light_mask: vec![-1i64, 123456789],
+            sky_light: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+            block_light: vec![vec![1u8, 2, 3], vec![0xDE, 0xAD]],
+        };
+        assert_roundtrip("minecraft:level_chunk_with_light/play/clientbound @1.21.6", &v);
     }
 }
 
@@ -8794,19 +10030,308 @@ fn coverage_level_particles_play_clientbound() {
     ].iter().map(|v| format!("{:?}", level_particles_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.13.0",
+        "1.13.2",
+        "1.14.0",
+        "1.15.0",
+        "1.16.0",
+        "1.17.0",
+        "1.18.0",
+        "1.19.0",
+        "1.19.4",
+        "1.20.0",
+        "1.20.2",
+        "1.20.3",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", level_particles_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:level_particles/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_level_particles_play_clientbound() {
-    // minecraft:level_particles / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:level_particles / play / clientbound, tier=typed, distinct layouts=24
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::level_particles::LevelParticles1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            particle_name: "中文abc".to_string(),
+            x_v2: 1.5f32,
+            y_v2: 1.5f32,
+            z_v2: 1.5f32,
+            offset_x_v2: 1.5f32,
+            offset_y_v2: 1.5f32,
+            offset_z_v2: 1.5f32,
+            particle_data: 1.5f32,
+            particles: -123456i32,
         };
         assert_roundtrip("minecraft:level_particles/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_8_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.13.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_13_0PlayClientbound;
+        let v = P {
+            body_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.13.0", &v);
+    }
+    { // layout #4 @ 1.13.2
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_13_2PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.13.2", &v);
+    }
+    { // layout #5 @ 1.14.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_14_0PlayClientbound;
+        let v = P {
+            body_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.14.0", &v);
+    }
+    { // layout #6 @ 1.15.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_15_0PlayClientbound;
+        let v = P {
+            body_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.15.0", &v);
+    }
+    { // layout #7 @ 1.16.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_16_0PlayClientbound;
+        let v = P {
+            body_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.16.0", &v);
+    }
+    { // layout #8 @ 1.17.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_17_0PlayClientbound;
+        let v = P {
+            body_v7: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.17.0", &v);
+    }
+    { // layout #9 @ 1.18.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_18_0PlayClientbound;
+        let v = P {
+            body_v8: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.18.0", &v);
+    }
+    { // layout #10 @ 1.19.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_19_0PlayClientbound;
+        let v = P {
+            body_v9: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.19.0", &v);
+    }
+    { // layout #11 @ 1.19.4
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_19_4PlayClientbound;
+        let v = P {
+            body_v10: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.19.4", &v);
+    }
+    { // layout #12 @ 1.20.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_20_0PlayClientbound;
+        let v = P {
+            body_v11: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.20.0", &v);
+    }
+    { // layout #13 @ 1.20.2
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_20_2PlayClientbound;
+        let v = P {
+            body_v12: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.20.2", &v);
+    }
+    { // layout #14 @ 1.20.3
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_20_3PlayClientbound;
+        let v = P {
+            body_v13: Default::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.20.3", &v);
+    }
+    { // layout #15 @ 1.20.5
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_20_5PlayClientbound;
+        let v = P {
+            long_distance: true,
+            x_v3: -3.25f64,
+            y_v3: -3.25f64,
+            z_v3: -3.25f64,
+            offset_x_v3: 1.5f32,
+            offset_y_v3: 1.5f32,
+            offset_z_v3: 1.5f32,
+            velocity_offset_v2: 1.5f32,
+            amount_v2: -123456i32,
+            particle_v2: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.20.5", &v);
+    }
+    { // layout #16 @ 1.21.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_0PlayClientbound;
+        let v = P {
+            long_distance: true,
+            x_v3: -3.25f64,
+            y_v3: -3.25f64,
+            z_v3: -3.25f64,
+            offset_x_v3: 1.5f32,
+            offset_y_v3: 1.5f32,
+            offset_z_v3: 1.5f32,
+            velocity_offset_v2: 1.5f32,
+            amount_v2: -123456i32,
+            particle_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.0", &v);
+    }
+    { // layout #17 @ 1.21.2
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_2PlayClientbound;
+        let v = P {
+            long_distance: true,
+            x_v3: -3.25f64,
+            y_v3: -3.25f64,
+            z_v3: -3.25f64,
+            offset_x_v3: 1.5f32,
+            offset_y_v3: 1.5f32,
+            offset_z_v3: 1.5f32,
+            velocity_offset_v2: 1.5f32,
+            amount_v2: -123456i32,
+            particle_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.2", &v);
+    }
+    { // layout #18 @ 1.21.4
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_4PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle_v5: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.4", &v);
+    }
+    { // layout #19 @ 1.21.5
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_5PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle_v6: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.5", &v);
+    }
+    { // layout #20 @ 1.21.6
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_6PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle_v7: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.6", &v);
+    }
+    { // layout #21 @ 1.21.7
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_7PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle_v8: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.7", &v);
+    }
+    { // layout #22 @ 1.21.9
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_9PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle_v9: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.9", &v);
+    }
+    { // layout #23 @ 1.21.11
+        type P = qexed_protocol::packets::level_particles::LevelParticles1_21_11PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle_v10: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @1.21.11", &v);
+    }
+    { // layout #24 @ 26.1.0
+        type P = qexed_protocol::packets::level_particles::LevelParticles26_1_0PlayClientbound;
+        let v = P {
+            long_distance: true,
+            always_show: true,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            offset_x: 1.5f32,
+            offset_y: 1.5f32,
+            offset_z: 1.5f32,
+            velocity_offset: 1.5f32,
+            amount: -123456i32,
+            particle: Box::default(),
+        };
+        assert_roundtrip("minecraft:level_particles/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -9945,19 +11470,29 @@ fn coverage_map_chunk_bulk_play_clientbound() {
     ].iter().map(|v| format!("{:?}", map_chunk_bulk_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
     ].iter().map(|v| format!("{:?}", map_chunk_bulk_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:map_chunk_bulk/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_map_chunk_bulk_play_clientbound() {
-    // minecraft:map_chunk_bulk / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:map_chunk_bulk / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::map_chunk_bulk::MapChunkBulk1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:map_chunk_bulk/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::map_chunk_bulk::MapChunkBulk1_8_0PlayClientbound;
+        let v = P {
+            sky_light_sent: true,
+            meta: vec![Default::default()],
+            data: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+        };
+        assert_roundtrip("minecraft:map_chunk_bulk/play/clientbound @1.8.0", &v);
     }
 }
 
@@ -10054,19 +11589,68 @@ fn coverage_map_item_data_play_clientbound() {
     ].iter().map(|v| format!("{:?}", map_item_data_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.13.0",
+        "1.14.0",
+        "1.17.0",
+        "1.20.3",
     ].iter().map(|v| format!("{:?}", map_item_data_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:map_item_data/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_map_item_data_play_clientbound() {
-    // minecraft:map_item_data / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:map_item_data / play / clientbound, tier=typed, distinct layouts=7
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::map_item_data::MapItemData1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            item_damage: VarInt(300),
+            data: ShortByteArray(vec![0x01, 0x02, 0x03]),
         };
         assert_roundtrip("minecraft:map_item_data/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::map_item_data::MapItemData1_8_0PlayClientbound;
+        let v = P {
+            body_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:map_item_data/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::map_item_data::MapItemData1_9_0PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:map_item_data/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.13.0
+        type P = qexed_protocol::packets::map_item_data::MapItemData1_13_0PlayClientbound;
+        let v = P {
+            body_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:map_item_data/play/clientbound @1.13.0", &v);
+    }
+    { // layout #5 @ 1.14.0
+        type P = qexed_protocol::packets::map_item_data::MapItemData1_14_0PlayClientbound;
+        let v = P {
+            body_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:map_item_data/play/clientbound @1.14.0", &v);
+    }
+    { // layout #6 @ 1.17.0
+        type P = qexed_protocol::packets::map_item_data::MapItemData1_17_0PlayClientbound;
+        let v = P {
+            body_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:map_item_data/play/clientbound @1.17.0", &v);
+    }
+    { // layout #7 @ 1.20.3
+        type P = qexed_protocol::packets::map_item_data::MapItemData1_20_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:map_item_data/play/clientbound @1.20.3", &v);
     }
 }
 
@@ -10128,19 +11712,205 @@ fn coverage_merchant_offers_play_clientbound() {
     ].iter().map(|v| format!("{:?}", merchant_offers_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.14.0",
+        "1.14.3",
+        "1.14.4",
+        "1.19.0",
+        "1.20.2",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", merchant_offers_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:merchant_offers/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_merchant_offers_play_clientbound() {
-    // minecraft:merchant_offers / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:merchant_offers / play / clientbound, tier=typed, distinct layouts=15
     { // layout #1 @ 1.14.0
         type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_14_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
         };
         assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.14.0", &v);
+    }
+    { // layout #2 @ 1.14.3
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_14_3PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v2: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.14.3", &v);
+    }
+    { // layout #3 @ 1.14.4
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_14_4PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.14.4", &v);
+    }
+    { // layout #4 @ 1.19.0
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_19_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v3: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.19.0", &v);
+    }
+    { // layout #5 @ 1.20.2
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_20_2PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v4: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.20.2", &v);
+    }
+    { // layout #6 @ 1.20.5
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_20_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v5: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.20.5", &v);
+    }
+    { // layout #7 @ 1.21.0
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v6: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.0", &v);
+    }
+    { // layout #8 @ 1.21.2
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_2PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v7: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.2", &v);
+    }
+    { // layout #9 @ 1.21.4
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_4PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v8: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.4", &v);
+    }
+    { // layout #10 @ 1.21.5
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v9: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.5", &v);
+    }
+    { // layout #11 @ 1.21.6
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_6PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v10: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.6", &v);
+    }
+    { // layout #12 @ 1.21.7
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_7PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v11: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.7", &v);
+    }
+    { // layout #13 @ 1.21.9
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_9PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v12: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.9", &v);
+    }
+    { // layout #14 @ 1.21.11
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers1_21_11PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v13: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @1.21.11", &v);
+    }
+    { // layout #15 @ 26.1.0
+        type P = qexed_protocol::packets::merchant_offers::MerchantOffers26_1_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            trades: vec![Default::default()],
+            villager_level: VarInt(300),
+            experience: VarInt(300),
+            is_regular_villager: true,
+            can_restock_v14: true,
+        };
+        assert_roundtrip("minecraft:merchant_offers/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -10354,20 +12124,22 @@ fn coverage_move_entity_pos_play_clientbound() {
         "1.7.2",
         "1.8.0",
         "1.9.0",
+        "26.3.0",
+        "26.4.1",
     ].iter().map(|v| format!("{:?}", move_entity_pos_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:move_entity_pos/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_move_entity_pos_play_clientbound() {
-    // minecraft:move_entity_pos / play / clientbound, tier=typed, distinct layouts=3
+    // minecraft:move_entity_pos / play / clientbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::move_entity_pos::MoveEntityPos1_7_2PlayClientbound;
         let v = P {
             entity_id: -123456i32,
-            d_x: -5i8,
-            d_y: -5i8,
-            d_z: -5i8,
+            d_x_v2: -5i8,
+            d_y_v2: -5i8,
+            d_z_v2: -5i8,
         };
         assert_roundtrip("minecraft:move_entity_pos/play/clientbound @1.7.2", &v);
     }
@@ -10375,9 +12147,9 @@ fn roundtrip_move_entity_pos_play_clientbound() {
         type P = qexed_protocol::packets::move_entity_pos::MoveEntityPos1_8_0PlayClientbound;
         let v = P {
             entity_id: VarInt(300),
-            d_x: -5i8,
-            d_y: -5i8,
-            d_z: -5i8,
+            d_x_v3: -5i8,
+            d_y_v3: -5i8,
+            d_z_v3: -5i8,
             on_ground_v2: true,
         };
         assert_roundtrip("minecraft:move_entity_pos/play/clientbound @1.8.0", &v);
@@ -10392,6 +12164,22 @@ fn roundtrip_move_entity_pos_play_clientbound() {
             on_ground: true,
         };
         assert_roundtrip("minecraft:move_entity_pos/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 26.3.0
+        type P = qexed_protocol::packets::move_entity_pos::MoveEntityPos26_3_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            delta: MoveEntityDelta { on_ground: true, linear: Vec3i16 { x: -1, y: 2, z: -3 }, steps: vec![VecDeltaStep { tick_offset: VarInt(300), delta: Vec3i16 { x: 10, y: -20, z: 30 } }] },
+        };
+        assert_roundtrip("minecraft:move_entity_pos/play/clientbound @26.3.0", &v);
+    }
+    { // layout #5 @ 26.4.1
+        type P = qexed_protocol::packets::move_entity_pos::MoveEntityPos26_4_1PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            delta_v2: MoveEntityDelta779 { on_ground: true, start_immediately: true, linear: Vec3i16 { x: -1, y: 2, z: -3 }, steps: vec![VecDeltaStep { tick_offset: VarInt(300), delta: Vec3i16 { x: 10, y: -20, z: 30 } }] },
+        };
+        assert_roundtrip("minecraft:move_entity_pos/play/clientbound @26.4.1", &v);
     }
 }
 
@@ -10490,20 +12278,22 @@ fn coverage_move_entity_pos_rot_play_clientbound() {
         "1.7.2",
         "1.8.0",
         "1.9.0",
+        "26.3.0",
+        "26.4.1",
     ].iter().map(|v| format!("{:?}", move_entity_pos_rot_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:move_entity_pos_rot/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_move_entity_pos_rot_play_clientbound() {
-    // minecraft:move_entity_pos_rot / play / clientbound, tier=typed, distinct layouts=3
+    // minecraft:move_entity_pos_rot / play / clientbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::move_entity_pos_rot::MoveEntityPosRot1_7_2PlayClientbound;
         let v = P {
             entity_id: -123456i32,
-            d_x: -5i8,
-            d_y: -5i8,
-            d_z: -5i8,
+            d_x_v2: -5i8,
+            d_y_v2: -5i8,
+            d_z_v2: -5i8,
             yaw: -5i8,
             pitch: -5i8,
         };
@@ -10513,9 +12303,9 @@ fn roundtrip_move_entity_pos_rot_play_clientbound() {
         type P = qexed_protocol::packets::move_entity_pos_rot::MoveEntityPosRot1_8_0PlayClientbound;
         let v = P {
             entity_id: VarInt(300),
-            d_x: -5i8,
-            d_y: -5i8,
-            d_z: -5i8,
+            d_x_v3: -5i8,
+            d_y_v3: -5i8,
+            d_z_v3: -5i8,
             yaw: -5i8,
             pitch: -5i8,
             on_ground_v2: true,
@@ -10534,6 +12324,26 @@ fn roundtrip_move_entity_pos_rot_play_clientbound() {
             on_ground: true,
         };
         assert_roundtrip("minecraft:move_entity_pos_rot/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 26.3.0
+        type P = qexed_protocol::packets::move_entity_pos_rot::MoveEntityPosRot26_3_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            delta: MoveEntityDelta { on_ground: true, linear: Vec3i16 { x: -1, y: 2, z: -3 }, steps: vec![VecDeltaStep { tick_offset: VarInt(300), delta: Vec3i16 { x: 10, y: -20, z: 30 } }] },
+            yaw: -5i8,
+            pitch: -5i8,
+        };
+        assert_roundtrip("minecraft:move_entity_pos_rot/play/clientbound @26.3.0", &v);
+    }
+    { // layout #5 @ 26.4.1
+        type P = qexed_protocol::packets::move_entity_pos_rot::MoveEntityPosRot26_4_1PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            delta_v2: MoveEntityDelta779 { on_ground: true, start_immediately: true, linear: Vec3i16 { x: -1, y: 2, z: -3 }, steps: vec![VecDeltaStep { tick_offset: VarInt(300), delta: Vec3i16 { x: 10, y: -20, z: 30 } }] },
+            yaw: -5i8,
+            pitch: -5i8,
+        };
+        assert_roundtrip("minecraft:move_entity_pos_rot/play/clientbound @26.4.1", &v);
     }
 }
 
@@ -10631,13 +12441,14 @@ fn coverage_move_entity_rot_play_clientbound() {
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
         "1.8.0",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", move_entity_rot_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:move_entity_rot/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_move_entity_rot_play_clientbound() {
-    // minecraft:move_entity_rot / play / clientbound, tier=typed, distinct layouts=2
+    // minecraft:move_entity_rot / play / clientbound, tier=typed, distinct layouts=3
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::move_entity_rot::MoveEntityRot1_7_2PlayClientbound;
         let v = P {
@@ -10656,6 +12467,16 @@ fn roundtrip_move_entity_rot_play_clientbound() {
             on_ground: true,
         };
         assert_roundtrip("minecraft:move_entity_rot/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 26.3.0
+        type P = qexed_protocol::packets::move_entity_rot::MoveEntityRot26_3_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            on_ground: true,
+            yaw: -5i8,
+            pitch: -5i8,
+        };
+        assert_roundtrip("minecraft:move_entity_rot/play/clientbound @26.3.0", &v);
     }
 }
 
@@ -10695,7 +12516,7 @@ fn roundtrip_move_minecart_along_track_play_clientbound() {
         type P = qexed_protocol::packets::move_minecart_along_track::MoveMinecartAlongTrack1_21_2PlayClientbound;
         let v = P {
             entity_id: VarInt(300),
-            steps: vec![MinecartMoveStep { position: Vec3f { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f { x: 0.5, y: 0.25, z: -0.75 }, yaw: 90.0, pitch: -15.5, weight: 2.0 }],
+            steps: vec![MinecartMoveStep { position: Vec3f64 { x: 1.5, y: -2.5, z: 3.5 }, velocity: Vec3f64 { x: 0.5, y: 0.25, z: -0.75 }, yaw: -5i8, pitch: 12i8, weight: 2.0 }],
         };
         assert_roundtrip("minecraft:move_minecart_along_track/play/clientbound @1.21.2", &v);
     }
@@ -11487,19 +13308,134 @@ fn coverage_named_entity_spawn_play_clientbound() {
     ].iter().map(|v| format!("{:?}", named_entity_spawn_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.12.0",
+        "1.13.0",
+        "1.13.2",
+        "1.14.0",
+        "1.15.0",
     ].iter().map(|v| format!("{:?}", named_entity_spawn_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:named_entity_spawn/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_named_entity_spawn_play_clientbound() {
-    // minecraft:named_entity_spawn / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:named_entity_spawn / play / clientbound, tier=typed, distinct layouts=8
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entity_id: VarInt(300),
+            player_uuid: "中文abc".to_string(),
+            player_name: "中文abc".to_string(),
+            data: vec![Default::default()],
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            yaw: -5i8,
+            pitch: -5i8,
+            current_item_v2: -1234i16,
+            metadata_v2: Box::default(),
         };
         assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_8_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            yaw: -5i8,
+            pitch: -5i8,
+            current_item: -1234i16,
+            metadata_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_9_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.12.0
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_12_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            metadata_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.12.0", &v);
+    }
+    { // layout #5 @ 1.13.0
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_13_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            metadata_v5: Box::default(),
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.13.0", &v);
+    }
+    { // layout #6 @ 1.13.2
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_13_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            metadata_v6: Box::default(),
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.13.2", &v);
+    }
+    { // layout #7 @ 1.14.0
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_14_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            metadata_v7: Box::default(),
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.14.0", &v);
+    }
+    { // layout #8 @ 1.15.0
+        type P = qexed_protocol::packets::named_entity_spawn::NamedEntitySpawn1_15_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            player_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+        };
+        assert_roundtrip("minecraft:named_entity_spawn/play/clientbound @1.15.0", &v);
     }
 }
 
@@ -11799,19 +13735,47 @@ fn coverage_open_screen_play_clientbound() {
     ].iter().map(|v| format!("{:?}", open_screen_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.14.0",
+        "1.20.3",
     ].iter().map(|v| format!("{:?}", open_screen_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:open_screen/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_open_screen_play_clientbound() {
-    // minecraft:open_screen / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:open_screen / play / clientbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::open_screen::OpenScreen1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body_v2: Default::default(),
         };
         assert_roundtrip("minecraft:open_screen/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::open_screen::OpenScreen1_8_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:open_screen/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.14.0
+        type P = qexed_protocol::packets::open_screen::OpenScreen1_14_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            inventory_type: VarInt(300),
+            window_title: "中文abc".to_string(),
+        };
+        assert_roundtrip("minecraft:open_screen/play/clientbound @1.14.0", &v);
+    }
+    { // layout #4 @ 1.20.3
+        type P = qexed_protocol::packets::open_screen::OpenScreen1_20_3PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            inventory_type: VarInt(300),
+            window_title_v2: Tag::Int(-42),
+        };
+        assert_roundtrip("minecraft:open_screen/play/clientbound @1.20.3", &v);
     }
 }
 
@@ -11911,13 +13875,14 @@ fn coverage_open_sign_editor_play_clientbound() {
         "1.8.0",
         "1.14.0",
         "1.20.0",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", open_sign_editor_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:open_sign_editor/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_open_sign_editor_play_clientbound() {
-    // minecraft:open_sign_editor / play / clientbound, tier=typed, distinct layouts=4
+    // minecraft:open_sign_editor / play / clientbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::open_sign_editor::OpenSignEditor1_7_2PlayClientbound;
         let v = P {
@@ -11946,6 +13911,14 @@ fn roundtrip_open_sign_editor_play_clientbound() {
             is_front_text: true,
         };
         assert_roundtrip("minecraft:open_sign_editor/play/clientbound @1.20.0", &v);
+    }
+    { // layout #5 @ 26.3.0
+        type P = qexed_protocol::packets::open_sign_editor::OpenSignEditor26_3_0PlayClientbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+            text_slot: VarInt(300),
+        };
+        assert_roundtrip("minecraft:open_sign_editor/play/clientbound @26.3.0", &v);
     }
 }
 
@@ -12536,19 +14509,110 @@ fn coverage_place_ghost_recipe_play_clientbound() {
     ].iter().map(|v| format!("{:?}", place_ghost_recipe_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.12.1",
+        "1.13.0",
+        "1.20.5",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", place_ghost_recipe_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:place_ghost_recipe/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_place_ghost_recipe_play_clientbound() {
-    // minecraft:place_ghost_recipe / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:place_ghost_recipe / play / clientbound, tier=typed, distinct layouts=11
     { // layout #1 @ 1.12.1
         type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_12_1PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            window_id: -5i8,
+            recipe_v2: VarInt(300),
         };
         assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.12.1", &v);
+    }
+    { // layout #2 @ 1.13.0
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_13_0PlayClientbound;
+        let v = P {
+            window_id: -5i8,
+            recipe: "中文abc".to_string(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.13.0", &v);
+    }
+    { // layout #3 @ 1.20.5
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_20_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_v3: "中文abc".to_string(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.20.5", &v);
+    }
+    { // layout #4 @ 1.21.2
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_2PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v2: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.2", &v);
+    }
+    { // layout #5 @ 1.21.4
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_4PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.4", &v);
+    }
+    { // layout #6 @ 1.21.5
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_5PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.5", &v);
+    }
+    { // layout #7 @ 1.21.6
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_6PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v5: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.6", &v);
+    }
+    { // layout #8 @ 1.21.7
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_7PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v6: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.7", &v);
+    }
+    { // layout #9 @ 1.21.9
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_9PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v7: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.9", &v);
+    }
+    { // layout #10 @ 1.21.11
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe1_21_11PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display_v8: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @1.21.11", &v);
+    }
+    { // layout #11 @ 26.1.0
+        type P = qexed_protocol::packets::place_ghost_recipe::PlaceGhostRecipe26_1_0PlayClientbound;
+        let v = P {
+            window_id: VarInt(300),
+            recipe_display: Box::default(),
+        };
+        assert_roundtrip("minecraft:place_ghost_recipe/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -13074,19 +15138,67 @@ fn coverage_player_chat_play_clientbound() {
     ].iter().map(|v| format!("{:?}", player_chat_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.19.0",
+        "1.19.1",
+        "1.19.3",
+        "1.20.3",
+        "1.21.0",
+        "1.21.5",
     ].iter().map(|v| format!("{:?}", player_chat_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:player_chat/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_player_chat_play_clientbound() {
-    // minecraft:player_chat / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:player_chat / play / clientbound, tier=typed, distinct layouts=6
     { // layout #1 @ 1.19.0
         type P = qexed_protocol::packets::player_chat::PlayerChat1_19_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            signed_chat_content: "中文abc".to_string(),
+            unsigned_chat_content: Some("中文opt".to_string()),
+            type_: VarInt(300),
+            sender_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            sender_name: "中文abc".to_string(),
+            sender_team: Some("中文opt".to_string()),
+            timestamp: -1234567890123i64,
+            salt: -1234567890123i64,
+            signature: ByteArray(vec![0xDE, 0xAD, 0xBE, 0xEF]),
         };
         assert_roundtrip("minecraft:player_chat/play/clientbound @1.19.0", &v);
+    }
+    { // layout #2 @ 1.19.1
+        type P = qexed_protocol::packets::player_chat::PlayerChat1_19_1PlayClientbound;
+        let v = P {
+            body_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_chat/play/clientbound @1.19.1", &v);
+    }
+    { // layout #3 @ 1.19.3
+        type P = qexed_protocol::packets::player_chat::PlayerChat1_19_3PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_chat/play/clientbound @1.19.3", &v);
+    }
+    { // layout #4 @ 1.20.3
+        type P = qexed_protocol::packets::player_chat::PlayerChat1_20_3PlayClientbound;
+        let v = P {
+            body_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_chat/play/clientbound @1.20.3", &v);
+    }
+    { // layout #5 @ 1.21.0
+        type P = qexed_protocol::packets::player_chat::PlayerChat1_21_0PlayClientbound;
+        let v = P {
+            body_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_chat/play/clientbound @1.21.0", &v);
+    }
+    { // layout #6 @ 1.21.5
+        type P = qexed_protocol::packets::player_chat::PlayerChat1_21_5PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_chat/play/clientbound @1.21.5", &v);
     }
 }
 
@@ -13564,19 +15676,77 @@ fn coverage_player_info_update_play_clientbound() {
     ].iter().map(|v| format!("{:?}", player_info_update_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.19.0",
+        "1.19.3",
+        "1.20.3",
+        "1.21.2",
+        "1.21.4",
+        "1.21.9",
     ].iter().map(|v| format!("{:?}", player_info_update_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:player_info_update/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_player_info_update_play_clientbound() {
-    // minecraft:player_info_update / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:player_info_update / play / clientbound, tier=typed, distinct layouts=8
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            player_name: "中文abc".to_string(),
+            online: true,
+            ping: -1234i16,
         };
         assert_roundtrip("minecraft:player_info_update/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_8_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.19.0
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_19_0PlayClientbound;
+        let v = P {
+            body_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.19.0", &v);
+    }
+    { // layout #4 @ 1.19.3
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_19_3PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.19.3", &v);
+    }
+    { // layout #5 @ 1.20.3
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_20_3PlayClientbound;
+        let v = P {
+            body_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.20.3", &v);
+    }
+    { // layout #6 @ 1.21.2
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_21_2PlayClientbound;
+        let v = P {
+            body_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.21.2", &v);
+    }
+    { // layout #7 @ 1.21.4
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_21_4PlayClientbound;
+        let v = P {
+            body_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.21.4", &v);
+    }
+    { // layout #8 @ 1.21.9
+        type P = qexed_protocol::packets::player_info_update::PlayerInfoUpdate1_21_9PlayClientbound;
+        let v = P {
+            body_v7: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_info_update/play/clientbound @1.21.9", &v);
     }
 }
 
@@ -13720,19 +15890,27 @@ fn coverage_player_look_at_play_clientbound() {
     ].iter().map(|v| format!("{:?}", player_look_at_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.13.0",
+        "1.20.3",
     ].iter().map(|v| format!("{:?}", player_look_at_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:player_look_at/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_player_look_at_play_clientbound() {
-    // minecraft:player_look_at / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:player_look_at / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.13.0
         type P = qexed_protocol::packets::player_look_at::PlayerLookAt1_13_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:player_look_at/play/clientbound @1.13.0", &v);
+    }
+    { // layout #2 @ 1.20.3
+        type P = qexed_protocol::packets::player_look_at::PlayerLookAt1_20_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:player_look_at/play/clientbound @1.20.3", &v);
     }
 }
 
@@ -14310,11 +16488,14 @@ fn coverage_prepare_crafting_grid_play_serverbound() {
 
 #[test]
 fn roundtrip_prepare_crafting_grid_play_serverbound() {
-    // minecraft:prepare_crafting_grid / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:prepare_crafting_grid / play / serverbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.12.0
         type P = qexed_protocol::packets::prepare_crafting_grid::PrepareCraftingGrid1_12_0PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            window_id: 200u8,
+            action_number: 60000u16,
+            return_entry: vec![Default::default()],
+            prepare_entry: vec![Default::default()],
         };
         assert_roundtrip("minecraft:prepare_crafting_grid/play/serverbound @1.12.0", &v);
     }
@@ -14426,19 +16607,83 @@ fn coverage_recipe_book_add_play_clientbound() {
     ].iter().map(|v| format!("{:?}", recipe_book_add_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", recipe_book_add_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:recipe_book_add/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_recipe_book_add_play_clientbound() {
-    // minecraft:recipe_book_add / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:recipe_book_add / play / clientbound, tier=typed, distinct layouts=8
     { // layout #1 @ 1.21.2
         type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entries: vec![Default::default()],
+            replace: true,
         };
         assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.2", &v);
+    }
+    { // layout #2 @ 1.21.4
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_4PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.4", &v);
+    }
+    { // layout #3 @ 1.21.5
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_5PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.5", &v);
+    }
+    { // layout #4 @ 1.21.6
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_6PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.6", &v);
+    }
+    { // layout #5 @ 1.21.7
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_7PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.7", &v);
+    }
+    { // layout #6 @ 1.21.9
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_9PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.9", &v);
+    }
+    { // layout #7 @ 1.21.11
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd1_21_11PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @1.21.11", &v);
+    }
+    { // layout #8 @ 26.1.0
+        type P = qexed_protocol::packets::recipe_book_add::RecipeBookAdd26_1_0PlayClientbound;
+        let v = P {
+            entries: vec![Default::default()],
+            replace: true,
+        };
+        assert_roundtrip("minecraft:recipe_book_add/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -16083,19 +18328,27 @@ fn coverage_scoreboard_team_play_clientbound() {
     ].iter().map(|v| format!("{:?}", scoreboard_team_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
     ].iter().map(|v| format!("{:?}", scoreboard_team_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:scoreboard_team/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_scoreboard_team_play_clientbound() {
-    // minecraft:scoreboard_team / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:scoreboard_team / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::scoreboard_team::ScoreboardTeam1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:scoreboard_team/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::scoreboard_team::ScoreboardTeam1_8_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:scoreboard_team/play/clientbound @1.8.0", &v);
     }
 }
 
@@ -16118,11 +18371,11 @@ fn coverage_sculk_vibration_signal_play_clientbound() {
 
 #[test]
 fn roundtrip_sculk_vibration_signal_play_clientbound() {
-    // minecraft:sculk_vibration_signal / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:sculk_vibration_signal / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.17.0
         type P = qexed_protocol::packets::sculk_vibration_signal::SculkVibrationSignal1_17_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:sculk_vibration_signal/play/clientbound @1.17.0", &v);
     }
@@ -16221,19 +18474,68 @@ fn coverage_section_blocks_update_play_clientbound() {
     ].iter().map(|v| format!("{:?}", section_blocks_update_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.16.2",
+        "1.19.0",
+        "1.19.1",
+        "1.20.0",
     ].iter().map(|v| format!("{:?}", section_blocks_update_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:section_blocks_update/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_section_blocks_update_play_clientbound() {
-    // minecraft:section_blocks_update / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:section_blocks_update / play / clientbound, tier=typed, distinct layouts=6
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::section_blocks_update::SectionBlocksUpdate1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:section_blocks_update/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::section_blocks_update::SectionBlocksUpdate1_8_0PlayClientbound;
+        let v = P {
+            chunk_x: -123456i32,
+            chunk_z: -123456i32,
+            records: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:section_blocks_update/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.16.2
+        type P = qexed_protocol::packets::section_blocks_update::SectionBlocksUpdate1_16_2PlayClientbound;
+        let v = P {
+            chunk_coordinates: 4000000000u64,
+            not_trust_edges: true,
+            records_v2: vec![VarLong(-1234567890123)],
+        };
+        assert_roundtrip("minecraft:section_blocks_update/play/clientbound @1.16.2", &v);
+    }
+    { // layout #4 @ 1.19.0
+        type P = qexed_protocol::packets::section_blocks_update::SectionBlocksUpdate1_19_0PlayClientbound;
+        let v = P {
+            chunk_coordinates: 4000000000u64,
+            not_trust_edges: true,
+            records_v3: vec![VarInt(300), VarInt(-1), VarInt(0)],
+        };
+        assert_roundtrip("minecraft:section_blocks_update/play/clientbound @1.19.0", &v);
+    }
+    { // layout #5 @ 1.19.1
+        type P = qexed_protocol::packets::section_blocks_update::SectionBlocksUpdate1_19_1PlayClientbound;
+        let v = P {
+            chunk_coordinates: 4000000000u64,
+            suppress_light_updates: true,
+            records_v4: vec![VarInt(300), VarInt(-1), VarInt(0)],
+        };
+        assert_roundtrip("minecraft:section_blocks_update/play/clientbound @1.19.1", &v);
+    }
+    { // layout #6 @ 1.20.0
+        type P = qexed_protocol::packets::section_blocks_update::SectionBlocksUpdate1_20_0PlayClientbound;
+        let v = P {
+            chunk_coordinates: 4000000000u64,
+            records_v4: vec![VarInt(300), VarInt(-1), VarInt(0)],
+        };
+        assert_roundtrip("minecraft:section_blocks_update/play/clientbound @1.20.0", &v);
     }
 }
 
@@ -16307,11 +18609,11 @@ fn coverage_seen_advancements_play_serverbound() {
 
 #[test]
 fn roundtrip_seen_advancements_play_serverbound() {
-    // minecraft:seen_advancements / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:seen_advancements / play / serverbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.12.0
         type P = qexed_protocol::packets::seen_advancements::SeenAdvancements1_12_0PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:seen_advancements/play/serverbound @1.12.0", &v);
     }
@@ -17911,19 +20213,101 @@ fn coverage_set_creative_mode_slot_play_serverbound() {
     ].iter().map(|v| format!("{:?}", set_creative_mode_slot_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.13.0",
+        "1.13.2",
+        "1.20.2",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
     ].iter().map(|v| format!("{:?}", set_creative_mode_slot_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_creative_mode_slot/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_creative_mode_slot_play_serverbound() {
-    // minecraft:set_creative_mode_slot / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:set_creative_mode_slot / play / serverbound, tier=typed, distinct layouts=10
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_7_2PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            slot: -1234i16,
+            item: Box::default(),
         };
         assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_8_0PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.13.0
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_13_0PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.13.0", &v);
+    }
+    { // layout #4 @ 1.13.2
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_13_2PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.13.2", &v);
+    }
+    { // layout #5 @ 1.20.2
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_20_2PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.20.2", &v);
+    }
+    { // layout #6 @ 1.20.5
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_20_5PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.20.5", &v);
+    }
+    { // layout #7 @ 1.21.0
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_21_0PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.21.0", &v);
+    }
+    { // layout #8 @ 1.21.2
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_21_2PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.21.2", &v);
+    }
+    { // layout #9 @ 1.21.4
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_21_4PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.21.4", &v);
+    }
+    { // layout #10 @ 1.21.5
+        type P = qexed_protocol::packets::set_creative_mode_slot::SetCreativeModeSlot1_21_5PlayServerbound;
+        let v = P {
+            slot: -1234i16,
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_creative_mode_slot/play/serverbound @1.21.5", &v);
     }
 }
 
@@ -17952,19 +20336,75 @@ fn coverage_set_cursor_item_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_cursor_item_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", set_cursor_item_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_cursor_item/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_cursor_item_play_clientbound() {
-    // minecraft:set_cursor_item / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_cursor_item / play / clientbound, tier=typed, distinct layouts=8
     { // layout #1 @ 1.21.2
         type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            contents: Default::default(),
         };
         assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.2", &v);
+    }
+    { // layout #2 @ 1.21.4
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_4PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.4", &v);
+    }
+    { // layout #3 @ 1.21.5
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_5PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.5", &v);
+    }
+    { // layout #4 @ 1.21.6
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_6PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.6", &v);
+    }
+    { // layout #5 @ 1.21.7
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_7PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.7", &v);
+    }
+    { // layout #6 @ 1.21.9
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_9PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.9", &v);
+    }
+    { // layout #7 @ 1.21.11
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem1_21_11PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @1.21.11", &v);
+    }
+    { // layout #8 @ 26.1.0
+        type P = qexed_protocol::packets::set_cursor_item::SetCursorItem26_1_0PlayClientbound;
+        let v = P {
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_cursor_item/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -18324,19 +20764,254 @@ fn coverage_set_entity_data_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_entity_data_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.12.0",
+        "1.13.0",
+        "1.13.2",
+        "1.14.0",
+        "1.16.0",
+        "1.17.0",
+        "1.18.0",
+        "1.19.0",
+        "1.19.1",
+        "1.19.3",
+        "1.19.4",
+        "1.20.0",
+        "1.20.2",
+        "1.20.3",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", set_entity_data_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_entity_data/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_entity_data_play_clientbound() {
-    // minecraft:set_entity_data / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_entity_data / play / clientbound, tier=typed, distinct layouts=27
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::set_entity_data::SetEntityData1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entity_id: -123456i32,
+            metadata: Box::default(),
         };
         assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_8_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_9_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.12.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_12_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.12.0", &v);
+    }
+    { // layout #5 @ 1.13.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_13_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.13.0", &v);
+    }
+    { // layout #6 @ 1.13.2
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_13_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.13.2", &v);
+    }
+    { // layout #7 @ 1.14.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_14_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.14.0", &v);
+    }
+    { // layout #8 @ 1.16.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_16_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.16.0", &v);
+    }
+    { // layout #9 @ 1.17.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_17_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.17.0", &v);
+    }
+    { // layout #10 @ 1.18.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_18_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.18.0", &v);
+    }
+    { // layout #11 @ 1.19.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_19_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.19.0", &v);
+    }
+    { // layout #12 @ 1.19.1
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_19_1PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.19.1", &v);
+    }
+    { // layout #13 @ 1.19.3
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_19_3PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.19.3", &v);
+    }
+    { // layout #14 @ 1.19.4
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_19_4PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.19.4", &v);
+    }
+    { // layout #15 @ 1.20.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_20_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.20.0", &v);
+    }
+    { // layout #16 @ 1.20.2
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_20_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.20.2", &v);
+    }
+    { // layout #17 @ 1.20.3
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_20_3PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.20.3", &v);
+    }
+    { // layout #18 @ 1.20.5
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_20_5PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.20.5", &v);
+    }
+    { // layout #19 @ 1.21.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.0", &v);
+    }
+    { // layout #20 @ 1.21.2
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.2", &v);
+    }
+    { // layout #21 @ 1.21.4
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_4PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.4", &v);
+    }
+    { // layout #22 @ 1.21.5
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_5PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.5", &v);
+    }
+    { // layout #23 @ 1.21.6
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_6PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.6", &v);
+    }
+    { // layout #24 @ 1.21.7
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_7PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.7", &v);
+    }
+    { // layout #25 @ 1.21.9
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_9PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.9", &v);
+    }
+    { // layout #26 @ 1.21.11
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData1_21_11PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @1.21.11", &v);
+    }
+    { // layout #27 @ 26.1.0
+        type P = qexed_protocol::packets::set_entity_data::SetEntityData26_1_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_entity_data/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -18681,19 +21356,169 @@ fn coverage_set_equipment_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_equipment_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.13.0",
+        "1.13.2",
+        "1.16.0",
+        "1.20.2",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", set_equipment_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_equipment/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_equipment_play_clientbound() {
-    // minecraft:set_equipment / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_equipment / play / clientbound, tier=typed, distinct layouts=17
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::set_equipment::SetEquipment1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entity_id: -123456i32,
+            slot_v2: -1234i16,
+            item_v2: Box::default(),
         };
         assert_roundtrip("minecraft:set_equipment/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_8_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            slot_v3: -1234i16,
+            item_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_9_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            slot: VarInt(300),
+            item: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.13.0
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_13_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            slot: VarInt(300),
+            item_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.13.0", &v);
+    }
+    { // layout #5 @ 1.13.2
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_13_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            slot: VarInt(300),
+            item_v5: Box::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.13.2", &v);
+    }
+    { // layout #6 @ 1.16.0
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_16_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.16.0", &v);
+    }
+    { // layout #7 @ 1.20.2
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_20_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.20.2", &v);
+    }
+    { // layout #8 @ 1.20.5
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_20_5PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.20.5", &v);
+    }
+    { // layout #9 @ 1.21.0
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.0", &v);
+    }
+    { // layout #10 @ 1.21.2
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.2", &v);
+    }
+    { // layout #11 @ 1.21.4
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_4PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.4", &v);
+    }
+    { // layout #12 @ 1.21.5
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_5PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v7: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.5", &v);
+    }
+    { // layout #13 @ 1.21.6
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_6PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v8: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.6", &v);
+    }
+    { // layout #14 @ 1.21.7
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_7PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v9: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.7", &v);
+    }
+    { // layout #15 @ 1.21.9
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_9PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v10: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.9", &v);
+    }
+    { // layout #16 @ 1.21.11
+        type P = qexed_protocol::packets::set_equipment::SetEquipment1_21_11PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v11: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @1.21.11", &v);
+    }
+    { // layout #17 @ 26.1.0
+        type P = qexed_protocol::packets::set_equipment::SetEquipment26_1_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            equipments_v12: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_equipment/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -19301,19 +22126,45 @@ fn coverage_set_objective_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_objective_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.13.0",
+        "1.20.3",
     ].iter().map(|v| format!("{:?}", set_objective_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_objective/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_objective_play_clientbound() {
-    // minecraft:set_objective / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_objective / play / clientbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::set_objective::SetObjective1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            name: "中文abc".to_string(),
+            display_text: "中文abc".to_string(),
+            action: -5i8,
         };
         assert_roundtrip("minecraft:set_objective/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::set_objective::SetObjective1_8_0PlayClientbound;
+        let v = P {
+            body_v2: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_objective/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.13.0
+        type P = qexed_protocol::packets::set_objective::SetObjective1_13_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_objective/play/clientbound @1.13.0", &v);
+    }
+    { // layout #4 @ 1.20.3
+        type P = qexed_protocol::packets::set_objective::SetObjective1_20_3PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_objective/play/clientbound @1.20.3", &v);
     }
 }
 
@@ -19434,19 +22285,83 @@ fn coverage_set_player_inventory_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_player_inventory_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", set_player_inventory_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_player_inventory/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_player_inventory_play_clientbound() {
-    // minecraft:set_player_inventory / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_player_inventory / play / clientbound, tier=typed, distinct layouts=8
     { // layout #1 @ 1.21.2
         type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            slot_id: VarInt(300),
+            contents: Default::default(),
         };
         assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.2", &v);
+    }
+    { // layout #2 @ 1.21.4
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_4PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.4", &v);
+    }
+    { // layout #3 @ 1.21.5
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_5PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.5", &v);
+    }
+    { // layout #4 @ 1.21.6
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_6PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.6", &v);
+    }
+    { // layout #5 @ 1.21.7
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_7PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.7", &v);
+    }
+    { // layout #6 @ 1.21.9
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_9PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.9", &v);
+    }
+    { // layout #7 @ 1.21.11
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory1_21_11PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @1.21.11", &v);
+    }
+    { // layout #8 @ 26.1.0
+        type P = qexed_protocol::packets::set_player_inventory::SetPlayerInventory26_1_0PlayClientbound;
+        let v = P {
+            slot_id: VarInt(300),
+            contents: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_inventory/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -19525,19 +22440,59 @@ fn coverage_set_player_team_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_player_team_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.9.0",
+        "1.13.0",
+        "1.20.3",
+        "1.21.5",
+        "1.21.6",
+        "26.2.0",
     ].iter().map(|v| format!("{:?}", set_player_team_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_player_team/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_player_team_play_clientbound() {
-    // minecraft:set_player_team / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_player_team / play / clientbound, tier=typed, distinct layouts=6
     { // layout #1 @ 1.9.0
         type P = qexed_protocol::packets::set_player_team::SetPlayerTeam1_9_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:set_player_team/play/clientbound @1.9.0", &v);
+    }
+    { // layout #2 @ 1.13.0
+        type P = qexed_protocol::packets::set_player_team::SetPlayerTeam1_13_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_team/play/clientbound @1.13.0", &v);
+    }
+    { // layout #3 @ 1.20.3
+        type P = qexed_protocol::packets::set_player_team::SetPlayerTeam1_20_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_team/play/clientbound @1.20.3", &v);
+    }
+    { // layout #4 @ 1.21.5
+        type P = qexed_protocol::packets::set_player_team::SetPlayerTeam1_21_5PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_team/play/clientbound @1.21.5", &v);
+    }
+    { // layout #5 @ 1.21.6
+        type P = qexed_protocol::packets::set_player_team::SetPlayerTeam1_21_6PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_team/play/clientbound @1.21.6", &v);
+    }
+    { // layout #6 @ 26.2.0
+        type P = qexed_protocol::packets::set_player_team::SetPlayerTeam26_2_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_player_team/play/clientbound @26.2.0", &v);
     }
 }
 
@@ -19634,19 +22589,35 @@ fn coverage_set_score_play_clientbound() {
     ].iter().map(|v| format!("{:?}", set_score_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.20.3",
     ].iter().map(|v| format!("{:?}", set_score_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:set_score/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_set_score_play_clientbound() {
-    // minecraft:set_score / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:set_score / play / clientbound, tier=typed, distinct layouts=3
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::set_score::SetScore1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:set_score/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::set_score::SetScore1_8_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_score/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.20.3
+        type P = qexed_protocol::packets::set_score::SetScore1_20_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:set_score/play/clientbound @1.20.3", &v);
     }
 }
 
@@ -20330,11 +23301,11 @@ fn coverage_show_dialog_play_clientbound() {
 
 #[test]
 fn roundtrip_show_dialog_play_clientbound() {
-    // minecraft:show_dialog / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:show_dialog / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.21.6
         type P = qexed_protocol::packets::show_dialog::ShowDialogPlayClientbound1_21_6PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            dialog: Default::default(),
         };
         assert_roundtrip("minecraft:show_dialog/play/clientbound @1.21.6", &v);
     }
@@ -20497,13 +23468,14 @@ fn coverage_sign_update_play_serverbound() {
         "1.8.0",
         "1.14.0",
         "1.20.0",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", sign_update_play_serverbound_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:sign_update/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_sign_update_play_serverbound() {
-    // minecraft:sign_update / play / serverbound, tier=typed, distinct layouts=4
+    // minecraft:sign_update / play / serverbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::sign_update::SignUpdatePlayServerbound1_7_2PlayServerbound;
         let v = P {
@@ -20548,6 +23520,18 @@ fn roundtrip_sign_update_play_serverbound() {
             text4: "中文abc".to_string(),
         };
         assert_roundtrip("minecraft:sign_update/play/serverbound @1.20.0", &v);
+    }
+    { // layout #5 @ 26.3.0
+        type P = qexed_protocol::packets::sign_update::SignUpdatePlayServerbound26_3_0PlayServerbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+            text1: "中文abc".to_string(),
+            text2: "中文abc".to_string(),
+            text3: "中文abc".to_string(),
+            text4: "中文abc".to_string(),
+            text_slot: VarInt(300),
+        };
+        assert_roundtrip("minecraft:sign_update/play/serverbound @26.3.0", &v);
     }
 }
 
@@ -20626,19 +23610,69 @@ fn coverage_sound_play_clientbound() {
     ].iter().map(|v| format!("{:?}", sound_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.9.0",
+        "1.10.0",
+        "1.19.0",
+        "1.19.3",
     ].iter().map(|v| format!("{:?}", sound_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:sound/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_sound_play_clientbound() {
-    // minecraft:sound / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:sound / play / clientbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.9.0
         type P = qexed_protocol::packets::sound::Sound1_9_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            sound_id: VarInt(300),
+            sound_category: VarInt(300),
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            volume: 1.5f32,
+            pitch: 200u8,
         };
         assert_roundtrip("minecraft:sound/play/clientbound @1.9.0", &v);
+    }
+    { // layout #2 @ 1.10.0
+        type P = qexed_protocol::packets::sound::Sound1_10_0PlayClientbound;
+        let v = P {
+            sound_id: VarInt(300),
+            sound_category: VarInt(300),
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            volume: 1.5f32,
+            pitch: 1.5f32,
+        };
+        assert_roundtrip("minecraft:sound/play/clientbound @1.10.0", &v);
+    }
+    { // layout #3 @ 1.19.0
+        type P = qexed_protocol::packets::sound::Sound1_19_0PlayClientbound;
+        let v = P {
+            sound_id: VarInt(300),
+            sound_category: VarInt(300),
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            volume: 1.5f32,
+            pitch: 1.5f32,
+            seed_v2: -1234567890123i64,
+        };
+        assert_roundtrip("minecraft:sound/play/clientbound @1.19.0", &v);
+    }
+    { // layout #4 @ 1.19.3
+        type P = qexed_protocol::packets::sound::Sound1_19_3PlayClientbound;
+        let v = P {
+            sound: Box::default(),
+            sound_category: Box::default(),
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            volume: 1.5f32,
+            pitch: 1.5f32,
+            seed: -1234567890123i64,
+        };
+        assert_roundtrip("minecraft:sound/play/clientbound @1.19.3", &v);
     }
 }
 
@@ -20700,19 +23734,57 @@ fn coverage_sound_entity_play_clientbound() {
     ].iter().map(|v| format!("{:?}", sound_entity_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.14.0",
+        "1.19.0",
+        "1.19.3",
+        "1.20.5",
     ].iter().map(|v| format!("{:?}", sound_entity_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:sound_entity/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_sound_entity_play_clientbound() {
-    // minecraft:sound_entity / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:sound_entity / play / clientbound, tier=typed, distinct layouts=4
     { // layout #1 @ 1.14.0
         type P = qexed_protocol::packets::sound_entity::SoundEntity1_14_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            sound_id: VarInt(300),
+            sound_category: VarInt(300),
+            entity_id: VarInt(300),
+            volume: 1.5f32,
+            pitch: 1.5f32,
         };
         assert_roundtrip("minecraft:sound_entity/play/clientbound @1.14.0", &v);
+    }
+    { // layout #2 @ 1.19.0
+        type P = qexed_protocol::packets::sound_entity::SoundEntity1_19_0PlayClientbound;
+        let v = P {
+            sound_id: VarInt(300),
+            sound_category: VarInt(300),
+            entity_id: VarInt(300),
+            volume: 1.5f32,
+            pitch: 1.5f32,
+            seed_v2: -1234567890123i64,
+        };
+        assert_roundtrip("minecraft:sound_entity/play/clientbound @1.19.0", &v);
+    }
+    { // layout #3 @ 1.19.3
+        type P = qexed_protocol::packets::sound_entity::SoundEntity1_19_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:sound_entity/play/clientbound @1.19.3", &v);
+    }
+    { // layout #4 @ 1.20.5
+        type P = qexed_protocol::packets::sound_entity::SoundEntity1_20_5PlayClientbound;
+        let v = P {
+            sound: Box::default(),
+            sound_category_v2: Box::default(),
+            entity_id_v2: VarInt(300),
+            volume_v2: 1.5f32,
+            pitch_v2: 1.5f32,
+            seed: -1234567890123i64,
+        };
+        assert_roundtrip("minecraft:sound_entity/play/clientbound @1.20.5", &v);
     }
 }
 
@@ -20889,19 +23961,170 @@ fn coverage_spawn_entity_living_play_clientbound() {
     ].iter().map(|v| format!("{:?}", spawn_entity_living_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.11.0",
+        "1.12.0",
+        "1.13.0",
+        "1.13.2",
+        "1.14.0",
+        "1.15.0",
     ].iter().map(|v| format!("{:?}", spawn_entity_living_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:spawn_entity_living/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_spawn_entity_living_play_clientbound() {
-    // minecraft:spawn_entity_living / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:spawn_entity_living / play / clientbound, tier=typed, distinct layouts=9
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entity_id: VarInt(300),
+            type_: 200u8,
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v2: Box::default(),
         };
         assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_8_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            type_: 200u8,
+            x: -123456i32,
+            y: -123456i32,
+            z: -123456i32,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_9_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: 200u8,
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v3: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.11.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_11_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v4: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.11.0", &v);
+    }
+    { // layout #5 @ 1.12.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_12_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v5: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.12.0", &v);
+    }
+    { // layout #6 @ 1.13.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_13_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v6: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.13.0", &v);
+    }
+    { // layout #7 @ 1.13.2
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_13_2PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v7: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.13.2", &v);
+    }
+    { // layout #8 @ 1.14.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_14_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+            metadata_v8: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.14.0", &v);
+    }
+    { // layout #9 @ 1.15.0
+        type P = qexed_protocol::packets::spawn_entity_living::SpawnEntityLiving1_15_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            entity_uuid: Uuid::from_u128(0x0102030405060708090a0b0c0d0e0f10),
+            type_: VarInt(300),
+            x: -3.25f64,
+            y: -3.25f64,
+            z: -3.25f64,
+            yaw: -5i8,
+            pitch: -5i8,
+            head_pitch: -5i8,
+            velocity: Box::default(),
+        };
+        assert_roundtrip("minecraft:spawn_entity_living/play/clientbound @1.15.0", &v);
     }
 }
 
@@ -21607,11 +24830,11 @@ fn coverage_stop_sound_play_clientbound() {
 
 #[test]
 fn roundtrip_stop_sound_play_clientbound() {
-    // minecraft:stop_sound / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:stop_sound / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.13.0
         type P = qexed_protocol::packets::stop_sound::StopSound1_13_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:stop_sound/play/clientbound @1.13.0", &v);
     }
@@ -21853,7 +25076,8 @@ fn roundtrip_swing_animation_play_clientbound() {
         let v = P {
             entity_id: VarInt(300),
             hand: VarInt(300),
-            animation: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            animation_type: VarInt(300),
+            duration: VarInt(300),
         };
         assert_roundtrip("minecraft:swing_animation/play/clientbound @26.3.0", &v);
     }
@@ -22574,13 +25798,14 @@ fn coverage_test_instance_block_status_play_clientbound() {
     ].iter().map(|v| format!("{:?}", test_instance_block_status_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.21.5",
+        "26.3.0",
     ].iter().map(|v| format!("{:?}", test_instance_block_status_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:test_instance_block_status/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_test_instance_block_status_play_clientbound() {
-    // minecraft:test_instance_block_status / play / clientbound, tier=typed, distinct layouts=1
+    // minecraft:test_instance_block_status / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.21.5
         type P = qexed_protocol::packets::test_instance_block_status::TestInstanceBlockStatus1_21_5PlayClientbound;
         let v = P {
@@ -22588,6 +25813,14 @@ fn roundtrip_test_instance_block_status_play_clientbound() {
             size: Some(Vec3i { x: VarInt(300), y: VarInt(-1), z: VarInt(7) }),
         };
         assert_roundtrip("minecraft:test_instance_block_status/play/clientbound @1.21.5", &v);
+    }
+    { // layout #2 @ 26.3.0
+        type P = qexed_protocol::packets::test_instance_block_status::TestInstanceBlockStatus26_3_0PlayClientbound;
+        let v = P {
+            status: Tag::Int(-42),
+            size: OptionalVec3f64(Some(Vec3f64 { x: 1.5, y: -2.5, z: 3.5 })),
+        };
+        assert_roundtrip("minecraft:test_instance_block_status/play/clientbound @26.3.0", &v);
     }
 }
 
@@ -22735,19 +25968,27 @@ fn coverage_title_play_clientbound() {
     ].iter().map(|v| format!("{:?}", title_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.8.0",
+        "1.11.0",
     ].iter().map(|v| format!("{:?}", title_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:title/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_title_play_clientbound() {
-    // minecraft:title / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:title / play / clientbound, tier=typed, distinct layouts=2
     { // layout #1 @ 1.8.0
         type P = qexed_protocol::packets::title::Title1_8_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:title/play/clientbound @1.8.0", &v);
+    }
+    { // layout #2 @ 1.11.0
+        type P = qexed_protocol::packets::title::Title1_11_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:title/play/clientbound @1.11.0", &v);
     }
 }
 
@@ -23070,19 +26311,35 @@ fn coverage_unlock_recipes_play_clientbound() {
     ].iter().map(|v| format!("{:?}", unlock_recipes_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.12.0",
+        "1.13.0",
+        "1.16.2",
     ].iter().map(|v| format!("{:?}", unlock_recipes_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:unlock_recipes/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_unlock_recipes_play_clientbound() {
-    // minecraft:unlock_recipes / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:unlock_recipes / play / clientbound, tier=typed, distinct layouts=3
     { // layout #1 @ 1.12.0
         type P = qexed_protocol::packets::unlock_recipes::UnlockRecipes1_12_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:unlock_recipes/play/clientbound @1.12.0", &v);
+    }
+    { // layout #2 @ 1.13.0
+        type P = qexed_protocol::packets::unlock_recipes::UnlockRecipes1_13_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:unlock_recipes/play/clientbound @1.13.0", &v);
+    }
+    { // layout #3 @ 1.16.2
+        type P = qexed_protocol::packets::unlock_recipes::UnlockRecipes1_16_2PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:unlock_recipes/play/clientbound @1.16.2", &v);
     }
 }
 
@@ -23150,19 +26407,67 @@ fn coverage_update_advancements_play_clientbound() {
     ].iter().map(|v| format!("{:?}", update_advancements_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.12.0",
+        "1.20.0",
+        "1.20.2",
+        "1.20.3",
+        "1.20.5",
+        "1.21.5",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", update_advancements_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:update_advancements/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_update_advancements_play_clientbound() {
-    // minecraft:update_advancements / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:update_advancements / play / clientbound, tier=typed, distinct layouts=7
     { // layout #1 @ 1.12.0
         type P = qexed_protocol::packets::update_advancements::UpdateAdvancements1_12_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:update_advancements/play/clientbound @1.12.0", &v);
+    }
+    { // layout #2 @ 1.20.0
+        type P = qexed_protocol::packets::update_advancements::UpdateAdvancements1_20_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_advancements/play/clientbound @1.20.0", &v);
+    }
+    { // layout #3 @ 1.20.2
+        type P = qexed_protocol::packets::update_advancements::UpdateAdvancements1_20_2PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_advancements/play/clientbound @1.20.2", &v);
+    }
+    { // layout #4 @ 1.20.3
+        type P = qexed_protocol::packets::update_advancements::UpdateAdvancements1_20_3PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_advancements/play/clientbound @1.20.3", &v);
+    }
+    { // layout #5 @ 1.20.5
+        type P = qexed_protocol::packets::update_advancements::UpdateAdvancements1_20_5PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_advancements/play/clientbound @1.20.5", &v);
+    }
+    { // layout #6 @ 1.21.5
+        type P = qexed_protocol::packets::update_advancements::UpdateAdvancements1_21_5PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_advancements/play/clientbound @1.21.5", &v);
+    }
+    { // layout #7 @ 26.1.0
+        type P = qexed_protocol::packets::update_advancements::UpdateAdvancements26_1_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_advancements/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -23259,19 +26564,56 @@ fn coverage_update_attributes_play_clientbound() {
     ].iter().map(|v| format!("{:?}", update_attributes_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.17.0",
+        "1.20.5",
+        "1.21.0",
     ].iter().map(|v| format!("{:?}", update_attributes_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:update_attributes/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_update_attributes_play_clientbound() {
-    // minecraft:update_attributes / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:update_attributes / play / clientbound, tier=typed, distinct layouts=5
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::update_attributes::UpdateAttributes1_7_2PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            entity_id: -123456i32,
+            properties: vec![Default::default()],
         };
         assert_roundtrip("minecraft:update_attributes/play/clientbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::update_attributes::UpdateAttributes1_8_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            properties: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_attributes/play/clientbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.17.0
+        type P = qexed_protocol::packets::update_attributes::UpdateAttributes1_17_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            properties: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_attributes/play/clientbound @1.17.0", &v);
+    }
+    { // layout #4 @ 1.20.5
+        type P = qexed_protocol::packets::update_attributes::UpdateAttributes1_20_5PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            properties: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_attributes/play/clientbound @1.20.5", &v);
+    }
+    { // layout #5 @ 1.21.0
+        type P = qexed_protocol::packets::update_attributes::UpdateAttributes1_21_0PlayClientbound;
+        let v = P {
+            entity_id: VarInt(300),
+            properties: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_attributes/play/clientbound @1.21.0", &v);
     }
 }
 
@@ -23620,19 +26962,187 @@ fn coverage_update_recipes_play_clientbound() {
     ].iter().map(|v| format!("{:?}", update_recipes_layout(v, "play", "clientbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.13.0",
+        "1.13.2",
+        "1.14.0",
+        "1.16.0",
+        "1.16.2",
+        "1.17.0",
+        "1.19.3",
+        "1.19.4",
+        "1.20.0",
+        "1.20.2",
+        "1.20.3",
+        "1.20.5",
+        "1.21.0",
+        "1.21.2",
+        "1.21.4",
+        "1.21.5",
+        "1.21.6",
+        "1.21.7",
+        "1.21.9",
+        "1.21.11",
+        "26.1.0",
     ].iter().map(|v| format!("{:?}", update_recipes_layout(v, "play", "clientbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:update_recipes/play/clientbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_update_recipes_play_clientbound() {
-    // minecraft:update_recipes / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:update_recipes / play / clientbound, tier=typed, distinct layouts=21
     { // layout #1 @ 1.13.0
         type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_13_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body_v2: Default::default(),
         };
         assert_roundtrip("minecraft:update_recipes/play/clientbound @1.13.0", &v);
+    }
+    { // layout #2 @ 1.13.2
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_13_2PlayClientbound;
+        let v = P {
+            body_v3: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.13.2", &v);
+    }
+    { // layout #3 @ 1.14.0
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_14_0PlayClientbound;
+        let v = P {
+            body: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.14.0", &v);
+    }
+    { // layout #4 @ 1.16.0
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_16_0PlayClientbound;
+        let v = P {
+            body_v4: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.16.0", &v);
+    }
+    { // layout #5 @ 1.16.2
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_16_2PlayClientbound;
+        let v = P {
+            body_v5: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.16.2", &v);
+    }
+    { // layout #6 @ 1.17.0
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_17_0PlayClientbound;
+        let v = P {
+            body_v6: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.17.0", &v);
+    }
+    { // layout #7 @ 1.19.3
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_19_3PlayClientbound;
+        let v = P {
+            body_v7: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.19.3", &v);
+    }
+    { // layout #8 @ 1.19.4
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_19_4PlayClientbound;
+        let v = P {
+            body_v8: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.19.4", &v);
+    }
+    { // layout #9 @ 1.20.0
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_20_0PlayClientbound;
+        let v = P {
+            body_v9: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.20.0", &v);
+    }
+    { // layout #10 @ 1.20.2
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_20_2PlayClientbound;
+        let v = P {
+            body_v10: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.20.2", &v);
+    }
+    { // layout #11 @ 1.20.3
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_20_3PlayClientbound;
+        let v = P {
+            body_v11: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.20.3", &v);
+    }
+    { // layout #12 @ 1.20.5
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_20_5PlayClientbound;
+        let v = P {
+            body_v12: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.20.5", &v);
+    }
+    { // layout #13 @ 1.21.0
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_0PlayClientbound;
+        let v = P {
+            body_v13: Default::default(),
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.0", &v);
+    }
+    { // layout #14 @ 1.21.2
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_2PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v2: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.2", &v);
+    }
+    { // layout #15 @ 1.21.4
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_4PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v3: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.4", &v);
+    }
+    { // layout #16 @ 1.21.5
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_5PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v4: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.5", &v);
+    }
+    { // layout #17 @ 1.21.6
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_6PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v5: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.6", &v);
+    }
+    { // layout #18 @ 1.21.7
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_7PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v6: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.7", &v);
+    }
+    { // layout #19 @ 1.21.9
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_9PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v7: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.9", &v);
+    }
+    { // layout #20 @ 1.21.11
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes1_21_11PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes_v8: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @1.21.11", &v);
+    }
+    { // layout #21 @ 26.1.0
+        type P = qexed_protocol::packets::update_recipes::UpdateRecipes26_1_0PlayClientbound;
+        let v = P {
+            recipes: vec![Default::default()],
+            stone_cutter_recipes: vec![Default::default()],
+        };
+        assert_roundtrip("minecraft:update_recipes/play/clientbound @26.1.0", &v);
     }
 }
 
@@ -23985,19 +27495,108 @@ fn coverage_use_item_on_play_serverbound() {
     ].iter().map(|v| format!("{:?}", use_item_on_layout(v, "play", "serverbound").unwrap())).collect();
     let reps: std::collections::BTreeSet<String> = [
         "1.7.2",
+        "1.8.0",
+        "1.9.0",
+        "1.11.0",
+        "1.14.0",
+        "1.19.0",
+        "1.21.2",
     ].iter().map(|v| format!("{:?}", use_item_on_layout(v, "play", "serverbound").unwrap())).collect();
     assert_eq!(all, reps, "minecraft:use_item_on/play/serverbound: 代表版本未覆盖全部 distinct 布局");
 }
 
 #[test]
 fn roundtrip_use_item_on_play_serverbound() {
-    // minecraft:use_item_on / play / serverbound, tier=opaque, distinct layouts=1
+    // minecraft:use_item_on / play / serverbound, tier=typed, distinct layouts=7
     { // layout #1 @ 1.7.2
         type P = qexed_protocol::packets::use_item_on::UseItemOn1_7_2PlayServerbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            location: Box::default(),
+            direction: -5i8,
+            held_item_v2: Default::default(),
+            cursor_x: -5i8,
+            cursor_y: -5i8,
+            cursor_z: -5i8,
         };
         assert_roundtrip("minecraft:use_item_on/play/serverbound @1.7.2", &v);
+    }
+    { // layout #2 @ 1.8.0
+        type P = qexed_protocol::packets::use_item_on::UseItemOn1_8_0PlayServerbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+            direction: -5i8,
+            held_item: Default::default(),
+            cursor_x: -5i8,
+            cursor_y: -5i8,
+            cursor_z: -5i8,
+        };
+        assert_roundtrip("minecraft:use_item_on/play/serverbound @1.8.0", &v);
+    }
+    { // layout #3 @ 1.9.0
+        type P = qexed_protocol::packets::use_item_on::UseItemOn1_9_0PlayServerbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+            direction: VarInt(300),
+            hand: VarInt(300),
+            cursor_x: -5i8,
+            cursor_y: -5i8,
+            cursor_z: -5i8,
+        };
+        assert_roundtrip("minecraft:use_item_on/play/serverbound @1.9.0", &v);
+    }
+    { // layout #4 @ 1.11.0
+        type P = qexed_protocol::packets::use_item_on::UseItemOn1_11_0PlayServerbound;
+        let v = P {
+            location: Position { x: 100, y: 200, z: 300 },
+            direction: VarInt(300),
+            hand: VarInt(300),
+            cursor_x: 1.5f32,
+            cursor_y: 1.5f32,
+            cursor_z: 1.5f32,
+        };
+        assert_roundtrip("minecraft:use_item_on/play/serverbound @1.11.0", &v);
+    }
+    { // layout #5 @ 1.14.0
+        type P = qexed_protocol::packets::use_item_on::UseItemOn1_14_0PlayServerbound;
+        let v = P {
+            hand: VarInt(300),
+            location: Position { x: 100, y: 200, z: 300 },
+            direction: VarInt(300),
+            cursor_x: 1.5f32,
+            cursor_y: 1.5f32,
+            cursor_z: 1.5f32,
+            inside_block: true,
+        };
+        assert_roundtrip("minecraft:use_item_on/play/serverbound @1.14.0", &v);
+    }
+    { // layout #6 @ 1.19.0
+        type P = qexed_protocol::packets::use_item_on::UseItemOn1_19_0PlayServerbound;
+        let v = P {
+            hand: VarInt(300),
+            location: Position { x: 100, y: 200, z: 300 },
+            direction: VarInt(300),
+            cursor_x: 1.5f32,
+            cursor_y: 1.5f32,
+            cursor_z: 1.5f32,
+            inside_block: true,
+            sequence_v2: VarInt(300),
+        };
+        assert_roundtrip("minecraft:use_item_on/play/serverbound @1.19.0", &v);
+    }
+    { // layout #7 @ 1.21.2
+        type P = qexed_protocol::packets::use_item_on::UseItemOn1_21_2PlayServerbound;
+        let v = P {
+            hand: VarInt(300),
+            location: Position { x: 100, y: 200, z: 300 },
+            direction: VarInt(300),
+            cursor_x: 1.5f32,
+            cursor_y: 1.5f32,
+            cursor_z: 1.5f32,
+            inside_block: true,
+            world_border_hit: true,
+            sequence: VarInt(300),
+        };
+        assert_roundtrip("minecraft:use_item_on/play/serverbound @1.21.2", &v);
     }
 }
 
@@ -24028,11 +27627,11 @@ fn coverage_waypoint_play_clientbound() {
 
 #[test]
 fn roundtrip_waypoint_play_clientbound() {
-    // minecraft:waypoint / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:waypoint / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.21.6
         type P = qexed_protocol::packets::waypoint::Waypoint1_21_6PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:waypoint/play/clientbound @1.21.6", &v);
     }
@@ -24093,11 +27692,11 @@ fn coverage_world_border_play_clientbound() {
 
 #[test]
 fn roundtrip_world_border_play_clientbound() {
-    // minecraft:world_border / play / clientbound, tier=opaque, distinct layouts=1
+    // minecraft:world_border / play / clientbound, tier=typed, distinct layouts=1
     { // layout #1 @ 1.8.0
         type P = qexed_protocol::packets::world_border::WorldBorder1_8_0PlayClientbound;
         let v = P {
-            payload: RestBuffer(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]),
+            body: Default::default(),
         };
         assert_roundtrip("minecraft:world_border/play/clientbound @1.8.0", &v);
     }

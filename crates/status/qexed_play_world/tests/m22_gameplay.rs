@@ -9,7 +9,8 @@ use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
 use qexed_play_world::codec::{
     self, pack_block_pos, read_varint, write_string, write_varint, PACKET_BLOCK_CHANGED_ACK,
-    PACKET_BLOCK_UPDATE, PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_SLOT,
+    PACKET_BLOCK_UPDATE, PACKET_ADD_ENTITY, PACKET_CONTAINER_SET_CONTENT,
+    PACKET_CONTAINER_SET_SLOT, PACKET_REMOVE_ENTITIES, PACKET_SET_ENTITY_DATA,
     PACKET_CUSTOM_PAYLOAD,
     PACKET_GAME_EVENT, PACKET_PLAYER_ABILITIES, PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_POSITION,
     PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER, PACKET_SET_CURSOR_ITEM, PACKET_SET_EXPERIENCE,
@@ -332,6 +333,9 @@ fn survival_timed_mining_drops_and_fall_damage() {
     let spawn_y = world.spawn_y(8, 8);
     let y = spawn_y - 1;
     assert!(world.set_block(8, y, 8, dirt).is_some());
+    // 物理掉落物需要固体地面才能停在拾取范围内。
+    assert!(world.set_block(8, y - 1, 8, dirt).is_some());
+    assert!(world.set_block(9, y - 1, 8, dirt).is_some());
 
     // 立即释放（STOP 早于挖掘时长）：只 ACK，不破坏。
     let reply = world.handle_inbound_for(&player.uuid, &player_action(0, (8, y, 8), 1));
@@ -342,18 +346,32 @@ fn survival_timed_mining_drops_and_fall_damage() {
     assert!(!has(&reply, PACKET_BLOCK_UPDATE));
     assert_eq!(world.get_block(8, y, 8), Some(dirt));
 
-    // 正常计时：START -> 等待超过硬度 0.5s -> STOP 破坏并掉落 dirt 进背包。
+    // 原版生存挖掘：dirt 硬度 0.5 -> 19 tick × 40ms = 760ms（+75ms 容差），
+    // STOP 破坏后生成物理掉落物，20 tick 拾取冷却后才进入背包。
     world.handle_inbound_for(&player.uuid, &player_action(0, (8, y, 8), 3));
     assert_eq!(world.get_block(8, y, 8), Some(dirt));
-    std::thread::sleep(Duration::from_millis(650));
+    std::thread::sleep(Duration::from_millis(950));
     let reply = world.handle_inbound_for(&player.uuid, &player_action(3, (8, y, 8), 4));
     dump_frames("survival_break", &reply);
     assert!(has(&reply, PACKET_BLOCK_UPDATE));
     assert!(reply
         .iter()
         .any(|(n, p)| *n == PACKET_BLOCK_CHANGED_ACK && p == &[4]));
-    assert!(has(&reply, PACKET_CONTAINER_SET_CONTENT));
+    assert!(has(&reply, PACKET_ADD_ENTITY), "physical drop entity");
+    assert!(has(&reply, PACKET_SET_ENTITY_DATA), "drop item stack data");
+    assert!(
+        !has(&reply, PACKET_CONTAINER_SET_CONTENT),
+        "no direct inventory grant"
+    );
     assert_eq!(world.get_block(8, y, 8), Some(air));
+    let mut picked = false;
+    for tick in 1..=30 {
+        if has(&world.tick_dropped_items_for(&player.uuid, tick), PACKET_REMOVE_ENTITIES) {
+            picked = true;
+            break;
+        }
+    }
+    assert!(picked, "dropped dirt should be picked up after cooldown");
     let snapshot = world.session_snapshot(&player.uuid).unwrap();
     assert!(snapshot
         .inventory
@@ -371,7 +389,7 @@ fn survival_timed_mining_drops_and_fall_damage() {
     assert_eq!(world.get_block(9, y, 8), Some(dirt));
 
     world.handle_inbound_for(&player.uuid, &player_action(0, (9, y, 8), 7));
-    std::thread::sleep(Duration::from_millis(650));
+    std::thread::sleep(Duration::from_millis(950));
     let tick = world.on_tick_for(&player.uuid, 2);
     assert!(has(&tick, PACKET_BLOCK_UPDATE));
     assert_eq!(world.get_block(9, y, 8), Some(air));

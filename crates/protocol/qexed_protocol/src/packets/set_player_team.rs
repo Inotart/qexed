@@ -1,7 +1,7 @@
 //! `minecraft:set_player_team`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 107..779（1.9.0..26.4.1），tier = opaque；OPAQUE 原因：协议 107：字段 `name` 无法自动映射：switch 分支结构；协议 776 补丁：26.2（ViaVersion Protocol26_1To26_2 :84-103）改布局：color 改为 BOOL_OPTIONAL_VAR_INT、flags(u8) 挪到末尾、prefix/suffix 仍紧随 display_name；以 mode 为判别值的 switch 结构在 26.1 已判 OPAQUE，整个组合（含 776+）以 payload 承载
+//!   - Play / Clientbound：协议 107..779（1.9.0..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,29 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use crate::net_md_generated::{MdP0843, MdP0844, MdP0846, MdP0848, MdP0849, MdP0853};
 
 versioned! {
-    // ── SetPlayerTeam：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 107：字段 `name` 无法自动映射：switch 分支结构；协议 776 补丁：26.2（ViaVersion Protocol26_1To26_2 :84-103）改布局：color 改为 BOOL_OPTIONAL_VAR_INT、flags(u8) 挪到末尾、prefix/suffix 仍紧随 display_name；以 mode 为判别值的 switch 结构在 26.1 已判 OPAQUE，整个组合（含 776+）以 payload 承载
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SetPlayerTeam：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:set_player_team", stage = Play, direction = Clientbound)]
     pub struct SetPlayerTeam {
-        payload: RestBuffer,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(end = "1.12.2"))]
+        body: MdP0843,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.13.0", end = "1.20.2"))]
+        body: MdP0844,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.20.3", end = "1.21.4"))]
+        body: MdP0846,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.21.5", end = "1.21.5"))]
+        body: MdP0848,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.21.6", end = "26.1.2"))]
+        body: MdP0849,
+        /// Wiki 26.3/777 + 26.4.1 官方字节码类型化包体（776 为推导；color 为 bool 前缀 Option<VarInt>，flags 位于 Parameters 末尾）
+        #[packet(version(start = "26.2.0"))]
+        body: MdP0853,
     }
 }

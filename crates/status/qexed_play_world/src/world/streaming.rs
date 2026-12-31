@@ -166,6 +166,30 @@ impl PlayWorld {
         self.spawn_frames_with(uuid, username, true, true)
     }
 
+    /// 携带正版 GameProfile 属性（皮肤 textures 等）的入服帧。
+    pub fn spawn_frames_with_properties_for(
+        &self,
+        uuid: &Uuid,
+        username: &str,
+        properties: &[qexed_packet::net_types::ProfileProperty],
+    ) -> ReplyFrames {
+        {
+            let mut players = self.players.lock_shard(uuid);
+            if let Some(session) = players.get_mut(uuid) {
+                session.profile_properties = properties.to_vec();
+            }
+        }
+        let frames = self.spawn_frames_with(uuid, username, true, true);
+        // 新插入的 session 在 spawn_frames_with 内创建，此处再补一次属性。
+        {
+            let mut players = self.players.lock_shard(uuid);
+            if let Some(session) = players.get_mut(uuid) {
+                session.profile_properties = properties.to_vec();
+            }
+        }
+        frames
+    }
+
     pub(super) fn spawn_frames_with(
         &self,
         uuid: &Uuid,
@@ -369,7 +393,7 @@ impl PlayWorld {
         vec![
             (
                 PACKET_PLAYER_INFO_UPDATE,
-                player_info_latency_payload(&bytes, name, 0),
+                player_info_update_payload(&bytes, name, &session.profile_properties, 0),
             ),
             (
                 PACKET_ADD_ENTITY,

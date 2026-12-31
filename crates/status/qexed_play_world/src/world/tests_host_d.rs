@@ -461,10 +461,6 @@ use super::tests_common::*;
             .registry
             .block_state_id("minecraft:tnt[unstable=false]")
             .unwrap();
-        let unstable = world
-            .registry
-            .block_state_id(explosions::TNT_UNSTABLE_STATE)
-            .unwrap();
         let stone = world.registry.block_state_id("minecraft:stone").unwrap();
         let flint = world
             .registry
@@ -484,27 +480,22 @@ use super::tests_common::*;
             session.inventory.selected = 0;
             session.position = (8.5, 64.0, 13.5);
         }
+        // 原版 Java：点燃 TNT 立即把方块变为空气并生成 primed TNT 实体（fuse=80 tick）。
         let resp = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 9));
-        assert!(resp.iter().any(|(n, _)| *n == PACKET_BLOCK_UPDATE));
-        let names: Vec<&str> = resp.iter().map(|(n, _)| *n).collect();
-        assert_eq!(
-            world.get_block_in(OVERWORLD, 8, 64, 8),
-            Some(unstable),
-            "frames={names:?} fuses={}",
-            world.tnt_fuses.lock().unwrap().len()
-        );
-        assert_eq!(world.tnt_fuses.lock().unwrap().len(), 1);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(AIR_STATE_ID as u32));
+        assert_eq!(frame_count(&resp, PACKET_BLOCK_UPDATE), 1);
+        assert_eq!(frame_count(&resp, PACKET_ADD_ENTITY), 1, "primed TNT entity");
+        assert_eq!(frame_count(&resp, PACKET_SET_ENTITY_DATA), 1, "fuse + block_state metadata");
+        assert_eq!(frame_count(&resp, crate::codec::PACKET_SOUND), 1, "entity.tnt.primed");
         let mut detonated = false;
         for tick in 1..=explosions::FUSE_TICKS {
-            let frames = world.tick_tnt_fuses_for(&alice, tick);
-            if !frames.is_empty() {
+            let frames = world.on_tick_for(&alice, tick);
+            if frames.iter().any(|(name, _)| *name == explosions::PACKET_EXPLODE) {
                 detonated = true;
                 break;
             }
         }
-        assert!(detonated);
-        assert!(world.tnt_fuses.lock().unwrap().is_empty());
-        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 8), Some(AIR_STATE_ID as u32));
+        assert!(detonated, "primed TNT must explode at fuse=0");
         assert_eq!(world.get_block_in(OVERWORLD, 9, 63, 8), Some(AIR_STATE_ID as u32));
         assert_eq!(world.get_block_in(OVERWORLD, 5, 63, 5), Some(stone));
     }
@@ -793,6 +784,225 @@ use super::tests_common::*;
     }
 
     #[test]
+    fn repeater_right_click_cycles_delay_one_to_four() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(832);
+        world.spawn_frames_for(&alice, "Alice");
+        let r1 = world
+            .registry
+            .block_state_id("minecraft:repeater[delay=1,facing=north,locked=false,powered=false]")
+            .unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, r1).unwrap();
+        for expected in [2, 3, 4, 1] {
+            let frames = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, expected));
+            assert_eq!(frame_count(&frames, PACKET_BLOCK_UPDATE), 1);
+            let name = world
+                .get_block_in(OVERWORLD, 8, 64, 8)
+                .and_then(|id| world.registry.block_state_name(id))
+                .unwrap()
+                .to_string();
+            assert!(
+                name.contains(&format!("delay={expected}")),
+                "repeater delay should cycle to {expected}: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn thrown_item_follows_vanilla_parabola() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(830);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 7..=11 {
+            for z in 7..=12 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        world.spawn_frames_for(&alice, "Alice");
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, ItemStack::new(stone, 2));
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 8.5);
+            session.yaw = 0.0; // 面向 +Z
+            session.pitch = 0.0;
+        }
+        let _ = world.handle_inbound_for(&alice, &player_action(5, (0, 0, 0), 1));
+        let drop = world.dropped_items.snapshot().pop().unwrap();
+        // 原版：yaw=0 面向 +Z，初速 look*0.24 + 向上 0.08，生成在眼睛前方 0.6 格。
+        assert!((drop.x - 8.5).abs() < 0.001);
+        assert!((drop.y - 65.2).abs() < 0.001);
+        assert!((drop.z - 9.1).abs() < 0.001);
+        assert_eq!(drop.motion, (0.0, 0.08, 0.24));
+        let z0 = drop.z;
+        let _ = world.tick_dropped_items_for(&alice, 1);
+        let drop = world.dropped_items.snapshot().pop().unwrap();
+        assert!((drop.z - (z0 + 0.24)).abs() < 0.001, "first tick advances by initial speed");
+        assert!((drop.motion.2 - 0.216).abs() < 0.001, "horizontal drag is 0.90 per tick");
+        let z1 = drop.z;
+        let _ = world.tick_dropped_items_for(&alice, 2);
+        let drop = world.dropped_items.snapshot().pop().unwrap();
+        assert!(drop.z > z1 + 0.2, "item keeps flying forward");
+        assert!(drop.motion.2 < 0.216, "horizontal speed decays");
+    }
+
+    #[test]
+    fn oriented_placement_matches_player_facing_and_places_full_door() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(831);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone).unwrap();
+        world.spawn_frames_for(&alice, "Alice");
+        let furnace_item = world.registry.item_id("minecraft:furnace").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, ItemStack::new(furnace_item, 1));
+            session.inventory.selected = 0;
+            session.position = (8.5, 65.0, 11.5);
+            session.yaw = 180.0; // 面向 -Z(north)
+        }
+        // direction=1 → +Y，放置于 (8,65,8)
+        let _ = world.handle_inbound_for(&alice, &use_item_on(0, (8, 64, 8), 1, 1));
+        let placed = world
+            .get_block_in(OVERWORLD, 8, 65, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap()
+            .to_string();
+        assert!(placed.starts_with("minecraft:furnace["), "placed furnace: {placed}");
+        assert!(placed.contains("facing=south"), "furnace front faces player at north: {placed}");
+
+        let door_item = world.registry.item_id("minecraft:oak_door").unwrap();
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, ItemStack::new(door_item, 1));
+            session.inventory.selected = 0;
+        }
+        world.set_block_in(OVERWORLD, 10, 64, 8, stone).unwrap();
+        let _ = world.handle_inbound_for(&alice, &use_item_on(0, (10, 64, 8), 1, 2));
+        let lower = world
+            .get_block_in(OVERWORLD, 10, 65, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap()
+            .to_string();
+        let upper = world
+            .get_block_in(OVERWORLD, 10, 66, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap()
+            .to_string();
+        assert!(lower.contains("half=lower") && lower.contains("facing=south"), "door bottom: {lower}");
+        assert!(upper.contains("half=upper") && upper.contains("facing=south"), "door top: {upper}");
+    }
+
+    #[test]
+    fn walls_and_fences_update_connection_shape_on_neighbor_change() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let stone_wall = world
+            .registry
+            .block_state_id("minecraft:cobblestone_wall[east=none,north=none,south=none,up=false,waterlogged=false,west=none]")
+            .unwrap();
+        let cobble_wall = world
+            .registry
+            .block_state_id("minecraft:mossy_cobblestone_wall[east=none,north=none,south=none,up=false,waterlogged=false,west=none]")
+            .unwrap_or(stone_wall);
+        world.set_block_in(OVERWORLD, 8, 64, 8, stone_wall).unwrap();
+        world.set_block_in(OVERWORLD, 9, 64, 8, cobble_wall).unwrap();
+        let updated = world
+            .get_block_in(OVERWORLD, 8, 64, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap()
+            .to_string();
+        assert!(updated.contains("east=tall"), "wall should connect to adjacent wall: {updated}");
+
+        let fence = world
+            .registry
+            .block_state_id("minecraft:oak_fence[east=false,north=false,south=false,waterlogged=false,west=false]")
+            .unwrap();
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        world.set_block_in(OVERWORLD, 8, 65, 8, fence).unwrap();
+        world.set_block_in(OVERWORLD, 9, 65, 8, stone).unwrap();
+        let updated_fence = world
+            .get_block_in(OVERWORLD, 8, 65, 8)
+            .and_then(|id| world.registry.block_state_name(id))
+            .unwrap()
+            .to_string();
+        assert!(updated_fence.contains("east=true"), "fence should connect to solid neighbor: {updated_fence}");
+    }
+
+    #[test]
+    fn player_info_update_includes_skin_properties() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(828);
+        let bob = Uuid::from_u128(829);
+        let prop = qexed_packet::net_types::ProfileProperty {
+            name: "textures".into(),
+            value: "eyJ0ZXh0dXJlcyI6e319".into(),
+            signature: Some("c2lnbmF0dXJl".into()),
+        };
+        world.spawn_frames_with_properties_for(&alice, "Alice", &[prop]);
+        world.spawn_frames_for(&bob, "Bob");
+        let frames = world.player_spawn_entity_frames(&alice);
+        let info = frames
+            .iter()
+            .map(|(name, payload)| (name, payload.as_slice()))
+            .find(|(name, payload)| {
+                **name == PACKET_PLAYER_INFO_UPDATE
+                    && payload.len() >= 18
+                    && &payload[2..18] == alice.as_bytes()
+            })
+            .map(|(_, payload)| payload)
+            .expect("Alice PlayerInfoUpdate should be emitted to Bob");
+        // 1 字节 actions 位集 + VarInt entries=1 + 16B UUID + String("Alice") + VarInt properties=1
+        let mut pos = 1 + 1 + 16;
+        assert_eq!(crate::codec::read_string(info, &mut pos).as_deref(), Some("Alice"));
+        assert_eq!(crate::codec::read_varint(info, &mut pos), Some(1));
+        assert_eq!(crate::codec::read_string(info, &mut pos).as_deref(), Some("textures"));
+        assert_eq!(
+            crate::codec::read_string(info, &mut pos).as_deref(),
+            Some("eyJ0ZXh0dXJlcyI6e319")
+        );
+        assert_eq!(crate::codec::read_u8(info, &mut pos), Some(1));
+        assert_eq!(
+            crate::codec::read_string(info, &mut pos).as_deref(),
+            Some("c2lnbmF0dXJl")
+        );
+    }
+
+    #[test]
+    fn falling_into_water_cancels_fall_damage() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(827);
+        world.spawn_frames_for(&alice, "Alice");
+        let water = world
+            .registry
+            .block_state_id("minecraft:water[level=0]")
+            .or_else(|| world.registry.block_state_id("minecraft:water"))
+            .unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 8, water);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.game_mode = GameMode::Survival;
+            session.position = (8.5, 75.0, 8.5);
+            session.survival.fall_start_y = Some(75.0);
+        }
+        let frames = world.handle_inbound_for(&alice, &move_player(8.5, 64.5, 8.5, false));
+        assert!(
+            !frames.iter().any(|(name, _)| *name == PACKET_SET_HEALTH),
+            "landing in water should not apply fall damage"
+        );
+        assert_eq!(world.session_snapshot(&alice).unwrap().survival.health, 20.0);
+    }
+
+    #[test]
     fn right_click_toggles_door_trapdoor_and_fence_gate_open_state() {
         let _guard = TEST_LOCK.lock().unwrap();
         let world = test_world(Menus::default());
@@ -1031,4 +1241,106 @@ use super::tests_common::*;
         assert_eq!(world.projectiles.snapshot().len(), 1);
         world.tick_projectiles_for(&alice, 2);
         assert_eq!(world.projectiles.snapshot().len(), 1, "visible snowball should survive");
+    }
+
+    #[test]
+    fn claimed_xp_orb_pickup_does_not_deadlock_and_grants_experience() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(724);
+        world.spawn_frames_for(&alice, "Alice");
+        for i in 100..145 {
+            world.spawn_frames_for(&Uuid::from_u128(i), &format!("bulk_{i}"));
+        }
+        world.spawn_xp_orb_for(&alice, OVERWORLD, 8.0, 64.0, 8.0, 7, &mut Vec::new());
+        assert_eq!(world.xp_orbs.snapshot().len(), 1);
+        assert_eq!(world.xp_orbs.snapshot()[0].claimant, Some(alice));
+        // 由非 claimant 驱动 tick，确保拾取分支持锁顺序不会自死锁。
+        for tick in 1..=14 {
+            world.tick_xp_orbs_for(&Uuid::from_u128(100), tick);
+        }
+        assert!(world.xp_orbs.snapshot().is_empty());
+        assert_eq!(world.session_snapshot(&alice).unwrap().xp_total, 7);
+    }
+
+    #[test]
+    fn mob_ai_faces_target_and_falls_under_gravity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(725);
+        world.spawn_frames_for(&alice, "Alice");
+        let zombie = spawning::NaturalMob {
+            entity_id: 0x5000_0100,
+            uuid: [0u8; 16],
+            dimension: OVERWORLD.to_string(),
+            entity_type: spawning::ENTITY_ZOMBIE,
+            hostile: true,
+            x: 8.5,
+            y: 70.0,
+            z: 12.5,
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 20.0,
+            max_health: 20.0,
+            bucket: 0,
+        };
+        world.natural_mobs.insert(zombie);
+        // 每 tick AI 推进重力与追击朝向，而非每 20 tick 才动一次。
+        world.tick_natural_mob_ai_for(&alice, 1, Some(vec![0]));
+        let mob = world.natural_mobs.get(OVERWORLD, 0x5000_0100).unwrap();
+        assert!(mob.y < 70.0, "mob should fall under gravity");
+        assert!(mob.yaw.abs() > 1.0, "hostile mob should face target");
+    }
+
+    #[test]
+    fn dropped_item_pickup_preserves_item_components() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(726);
+        let stone = world.registry.block_state_id("minecraft:stone").unwrap();
+        for x in 7..=10 {
+            for z in 7..=10 {
+                world.set_block_in(OVERWORLD, x, 63, z, stone);
+            }
+        }
+        world.spawn_frames_for(&alice, "Alice");
+        let mut enchanted = ItemStack::new(stone, 1);
+        enchanted.name = "Excalibur".into();
+        enchanted.lore = vec!["Legendary".into()];
+        enchanted.enchantments.push(qexed_plugin_api::ItemEnchantment {
+            id: "minecraft:sharpness".into(),
+            level: 5,
+        });
+        enchanted.custom_model_data = Some(1234);
+        enchanted.damage = Some(7);
+        {
+            let mut players = world.players.lock_shard(&alice);
+            let session = players.get_mut(&alice).unwrap();
+            session.inventory.set(0, enchanted.clone());
+            session.inventory.selected = 0;
+            session.position = (8.5, 64.0, 8.5);
+            session.yaw = 0.0;
+        }
+        let frames = world.handle_inbound_for(&alice, &player_action(5, (0, 0, 0), 1));
+        assert_eq!(frame_count(&frames, PACKET_ADD_ENTITY), 1);
+        assert_eq!(frame_count(&frames, PACKET_SET_ENTITY_DATA), 1);
+        assert_eq!(world.dropped_items.snapshot().len(), 1);
+        assert_eq!(world.dropped_items.snapshot()[0].stack.name, "Excalibur");
+        let mut picked = false;
+        for tick in 1..=40 {
+            let frames = world.tick_dropped_items_for(&alice, tick);
+            if frames.iter().any(|(name, _)| *name == PACKET_REMOVE_ENTITIES) {
+                picked = true;
+                break;
+            }
+        }
+        assert!(picked, "dropped item should be picked up");
+        let restored = world.session_snapshot(&alice).unwrap().inventory.slots[0].clone();
+        assert_eq!(restored.item, enchanted.item);
+        assert_eq!(restored.count, 1);
+        assert_eq!(restored.name, "Excalibur");
+        assert_eq!(restored.lore, vec!["Legendary".to_string()]);
+        assert_eq!(restored.enchantments, enchanted.enchantments);
+        assert_eq!(restored.custom_model_data, Some(1234));
+        assert_eq!(restored.damage, Some(7));
     }

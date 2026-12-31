@@ -26,6 +26,8 @@
 //! ```
 
 #![allow(non_camel_case_types, dead_code)]
+// md_codegen 生成的条件分支类型嵌套较深（Slot/SlotComponent/RecipeDisplay 等），提高编译期递归上限。
+#![recursion_limit = "4096"]
 
 use qexed_packet::packet_glue;
 
@@ -35,6 +37,12 @@ packet_glue!();
 
 /// 线格式小类型（`qexed_packet::net_types` 之外的补充 codec 类型）。
 pub mod net_extra;
+
+/// 由 `tools/md_codegen.py` 从 minecraft-data 类型表达式生成的具名结构/条件分支 codec。
+pub mod net_md_generated;
+
+/// 深层递归 md 类型的有界 schema 解释器（`MdDynamic` / `MdValue`）。
+pub mod md_dynamic;
 
 /// 全量包声明模块（`src/packets/<包名>.rs`；模块清单在 `src/packets/mod.rs`，build.rs 校验同步）。
 pub mod packets;

@@ -41,6 +41,12 @@ impl PlayWorld {
             Some(())
         });
         self.persist_chunk_in(&dimension, cx, cz);
+        if redstone::is_comparator_readable_container(
+            redstone::parse_state_name(entity.id).0,
+        ) {
+            self.enqueue_redstone(&dimension, entity.x, entity.y, entity.z);
+            self.propagate_redstone_now();
+        }
         vec![block_entity_data_frame(&entity)]
     }
 
@@ -609,15 +615,31 @@ impl PlayWorld {
                     .push((tick + 10, dimension.to_string(), x, y, z));
             }
             pressed
+        } else if redstone::is_repeater(base) {
+            // 原版：右键未锁定的中继器循环切换延迟 1→2→3→4→1 tick。
+            let (_, props) = redstone::parse_state_name(name);
+            (props.get("locked").copied().unwrap_or("false") == "false")
+                .then(|| redstone::next_repeater_delay_state(self.registry, name))
+                .flatten()
+        } else if redstone::is_comparator(base) {
+            // Wiki "Redstone comparator"：右键切换 compare ↔ subtract 模式。
+            let (_, props) = redstone::parse_state_name(name);
+            let next_mode = if props.get("mode").copied().unwrap_or("compare") == "subtract" {
+                "compare"
+            } else {
+                "subtract"
+            };
+            redstone::state_id_with_props(self.registry, name, &[("mode", next_mode)])
         } else {
             None
         }?;
         self.set_block_in(dimension, x, y, z, next)?;
         self.enqueue_redstone(dimension, x, y, z);
-        Some(vec![(
-            PACKET_BLOCK_UPDATE,
-            block_update_payload((x, y, z), next),
-        )])
+        // Wiki "Lever § Behavior"：其他同维度玩家也需收到权威 block_update（actor 由 interact.rs 返回）。
+        let frame = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next));
+        self.broadcast_except_in(&Uuid::nil(), Some(dimension), std::slice::from_ref(&frame));
+        self.propagate_redstone_now();
+        Some(vec![frame])
     }
 
     pub(super) fn enqueue_redstone(&self, dimension: &str, x: i32, y: i32, z: i32) {
@@ -629,14 +651,34 @@ impl PlayWorld {
         }
     }
 
+    /// 仅入队 6 邻域（不含自身），用于比较器模拟输出变化时驱动下游而不造成自循环重入。
+    pub(super) fn enqueue_redstone_neighbors(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        let mut queue = self
+            .redstone_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (dx, dy, dz) in redstone::NEIGHBORS {
+            queue.enqueue(dimension, (x + dx, y + dy, z + dz));
+        }
+    }
+
     pub(super) fn schedule_repeater(&self, dimension: &str, x: i32, y: i32, z: i32, at_tick: u64, powered: bool) {
         let mut schedule = self
             .repeater_schedule
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        schedule.retain(|entry| {
-            !(entry.1 == dimension && entry.2 == x && entry.3 == y && entry.4 == z)
-        });
+        if let Some(entry) = schedule
+            .iter_mut()
+            .find(|entry| entry.1 == dimension && entry.2 == x && entry.3 == y && entry.4 == z)
+        {
+            // 输入未变化时保留既有到期 tick，避免重复入队导致计时器反复后移而永不收敛。
+            if entry.5 == powered {
+                return;
+            }
+            entry.0 = at_tick;
+            entry.5 = powered;
+            return;
+        }
         schedule.push((at_tick, dimension.to_string(), x, y, z, powered));
     }
 

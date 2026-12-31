@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 
+use uuid::Uuid;
+
 use crate::codec::{
     add_entity_payload, set_entity_data_payload, ENTITY_DATA_INT, PACKET_ADD_ENTITY,
     PACKET_SET_ENTITY_DATA,
@@ -31,6 +33,8 @@ pub struct XpOrb {
     pub y: f64,
     pub z: f64,
     pub age_ticks: u64,
+    /// 大服死亡经验球的唯一拾取者；其余玩家无法拾取，也看不到实体动画。
+    pub claimant: Option<Uuid>,
 }
 
 impl XpOrb {
@@ -119,6 +123,7 @@ mod tests {
             y: 64.5,
             z: 8.5,
             age_ticks: 0,
+            claimant: None,
         };
         let frames = orb.spawn_frames();
         assert_eq!(frames[0].0, PACKET_ADD_ENTITY);

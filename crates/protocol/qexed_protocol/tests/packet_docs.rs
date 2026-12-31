@@ -118,8 +118,24 @@ fn packet_docs_json_matches_manifest_and_id_table() {
                 && p.direction == "clientbound"
         })
         .expect("commands");
-    assert_eq!(commands.tier, "opaque");
-    assert!(commands.reason.is_some());
+    assert_eq!(commands.tier, "typed");
+    assert!(commands.reason.is_none());
+
+    let boss = catalog
+        .packets
+        .iter()
+        .find(|p| {
+            p.name == "minecraft:boss_event"
+                && p.stage == "play"
+                && p.direction == "clientbound"
+        })
+        .expect("boss_event");
+    assert_eq!(boss.tier, "typed");
+    assert!(boss.reason.is_none());
+    assert!(
+        catalog.packets.iter().all(|p| p.tier != "opaque"),
+        "all previously opaque combinations are typed"
+    );
 
     // Markdown 渲染端到端：概览/协议表/每包章节/多页面 slug 唯一。
     let markdown = catalog.render_markdown();

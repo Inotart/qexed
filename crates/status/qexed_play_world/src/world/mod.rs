@@ -28,7 +28,7 @@ use crate::codec::{
     PACKET_COMMAND_SUGGESTIONS, PACKET_COMMANDS, PACKET_CONTAINER_CLOSE, PACKET_CONTAINER_SET_CONTENT,
     PACKET_CONTAINER_SET_SLOT,
     PACKET_CUSTOM_PAYLOAD, PACKET_DISCONNECT, PACKET_FORGET_LEVEL_CHUNK, PACKET_GAME_EVENT,
-    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_LEVEL_EVENT, PACKET_OPEN_SIGN_EDITOR,
+    PACKET_LEVEL_CHUNK_WITH_LIGHT, PACKET_ENTITY_EVENT, PACKET_LEVEL_EVENT, PACKET_OPEN_SIGN_EDITOR,
     PACKET_PLAYER_ABILITIES, PACKET_SET_ACTION_BAR_TEXT,
     PACKET_PLAYER_COMBAT_KILL, PACKET_PLAYER_INFO_REMOVE, PACKET_PLAYER_INFO_UPDATE,
     PACKET_PLAYER_POSITION, PACKET_REMOVE_ENTITIES, PACKET_RESPAWN, PACKET_SET_CHUNK_CACHE_CENTER,
@@ -54,11 +54,12 @@ use crate::codec::{
     container_set_content_payload,
     container_set_slot_payload, container_set_slot_payload_for, custom_payload_payload,
     disconnect_payload,
-    entity_custom_name_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
+    entity_custom_name_payload, entity_event_payload, entity_health_payload, forget_level_chunk_payload, game_event_payload,
     level_event_payload,
     inventory_to_menu_slot, menu_slot_to_inventory, open_sign_editor_payload, parse_custom_payload,
     player_abilities_payload_for, player_combat_kill_payload,
-    player_info_latency_payload, player_info_remove_payload, player_position_payload, read_f32_be,
+    player_info_remove_payload, player_info_update_payload,
+    player_position_payload, read_f32_be,
     read_f64_be, read_i16_be, read_i64_be, read_string, read_u8, read_varint, remove_entities_payload,
     remove_mob_effect_payload,
     respawn_payload_in, set_action_bar_text_payload, set_chunk_cache_center_payload,
@@ -94,7 +95,7 @@ use crate::nbt_chunk::ChunkData;
 use crate::orbs::{self, OrbStore};
 use crate::projectiles::{self, Projectile, ProjectileKind, ProjectileStore};
 use crate::player::{
-    GameMode, Inventory, ItemStack, MAX_HEALTH, MIN_BREAK_DURATION, PendingDig, PlayerSession,
+    GameMode, Inventory, ItemStack, MAX_HEALTH, PendingDig, PlayerSession,
     block_hardness, drop_item_for_block_state, load_player_data, save_player_data,
     xp_needed_for_level, xp_state_for_total, xp_total_for_level_progress,
 };
@@ -721,20 +722,14 @@ mod tests_host_c;
 mod tests_host_d;
 #[cfg(test)]
 mod tests_save_dir;
+
+#[cfg(test)]
+mod tests_redstone_wiki;
 /// 破坏方块的锁内结果：事件收集与掉落查询留待释放 `players` 锁后派发/结算。
 struct BreakOutcome {
     block_break_event: Option<ExternalEvent>,
     drops_event: Option<ExternalEvent>,
     default_drop_item: Option<u32>,
-}
-
-/// 插件挖掘速度（有限正数）作用于 r1 的“硬度即秒数”模型；无插件结果时保持原公式。
-fn required_dig_duration(hardness: f32, speed: Option<f32>) -> Duration {
-    let base = Duration::from_secs_f64(hardness.max(0.0) as f64);
-    let Some(speed) = speed.filter(|value| value.is_finite() && *value > 0.0) else {
-        return base.max(MIN_BREAK_DURATION);
-    };
-    Duration::from_secs_f64((hardness.max(0.0) as f64) / speed as f64).max(MIN_BREAK_DURATION)
 }
 
 /// 把插件返回的单件掉落解析为宿主物品 ID；未知项返回 `None` 由调用方告警并忽略。

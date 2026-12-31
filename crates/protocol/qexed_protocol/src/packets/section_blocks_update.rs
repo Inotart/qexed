@@ -1,7 +1,7 @@
 //! `minecraft:section_blocks_update`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `recordCount` 无法自动映射：未知类型算子 `count`
+//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,41 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::{VarInt, VarLong};
+use crate::net_md_generated::{MdP0780, MdS0782};
 
 versioned! {
-    // ── SectionBlocksUpdate：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `recordCount` 无法自动映射：未知类型算子 `count`
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SectionBlocksUpdate：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:section_blocks_update", stage = Play, direction = Clientbound)]
     pub struct SectionBlocksUpdate {
-        payload: RestBuffer,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(end = "1.7.10"))]
+        body: MdP0780,
+        /// minecraft-data: `chunkX`
+        #[packet(version(start = "1.8.0", end = "1.16.1"))]
+        chunk_x: i32,
+        /// minecraft-data: `chunkZ`
+        #[packet(version(start = "1.8.0", end = "1.16.1"))]
+        chunk_z: i32,
+        #[packet(version(start = "1.8.0", end = "1.16.1"))]
+        records: Vec<MdS0782>,
+        /// minecraft-data: `chunkCoordinates`
+        #[packet(version(start = "1.16.2"))]
+        chunk_coordinates: u64,
+        /// minecraft-data: `notTrustEdges`
+        #[packet(version(start = "1.16.2", end = "1.19.0"))]
+        not_trust_edges: bool,
+        /// 同一 wire 槽位的另一版本段声明（原名 `records`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.16.2", end = "1.18.2"))]
+        records_v2: Vec<VarLong>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `records`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.19.0", end = "1.19.0"))]
+        records_v3: Vec<VarInt>,
+        /// minecraft-data: `suppressLightUpdates`
+        #[packet(version(start = "1.19.1", end = "1.19.4"))]
+        suppress_light_updates: bool,
+        /// 同一 wire 槽位的另一版本段声明（原名 `records`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.19.1"))]
+        records_v4: Vec<VarInt>,
     }
 }

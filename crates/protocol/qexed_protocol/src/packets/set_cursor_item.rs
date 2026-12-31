@@ -1,7 +1,7 @@
 //! `minecraft:set_cursor_item`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 768..779（1.21.2..26.4.1），tier = opaque；OPAQUE 原因：协议 768：字段 `contents` 无法自动映射：container 内联结构
+//!   - Play / Clientbound：协议 768..779（1.21.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,28 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use crate::net_extra::MdDynamic;
+use crate::net_md_generated::{MdSchema0391, MdSchema0392, MdSchema0393, MdSchema0394, MdSchema0395, MdSchema0396, MdSchema0397, MdSchema0398};
 
 versioned! {
-    // ── SetCursorItem：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 768：字段 `contents` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SetCursorItem：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:set_cursor_item", stage = Play, direction = Clientbound)]
     pub struct SetCursorItem {
-        payload: RestBuffer,
+        #[packet(version(end = "1.21.3"))]
+        contents: MdDynamic<MdSchema0391>,
+        #[packet(version(start = "1.21.4", end = "1.21.4"))]
+        contents: MdDynamic<MdSchema0392>,
+        #[packet(version(start = "1.21.5", end = "1.21.5"))]
+        contents: MdDynamic<MdSchema0393>,
+        #[packet(version(start = "1.21.6", end = "1.21.6"))]
+        contents: MdDynamic<MdSchema0394>,
+        #[packet(version(start = "1.21.7", end = "1.21.8"))]
+        contents: MdDynamic<MdSchema0395>,
+        #[packet(version(start = "1.21.9", end = "1.21.10"))]
+        contents: MdDynamic<MdSchema0396>,
+        #[packet(version(start = "1.21.11", end = "1.21.11"))]
+        contents: MdDynamic<MdSchema0397>,
+        #[packet(version(start = "26.1.0"))]
+        contents: MdDynamic<MdSchema0398>,
     }
 }

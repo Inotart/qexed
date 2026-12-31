@@ -11,7 +11,8 @@
 use std::sync::OnceLock;
 
 use crate::codec::{
-    PACKET_OPEN_SCREEN, container_set_content_window_payload, open_screen_payload,
+    PACKET_OPEN_SCREEN, container_set_content_window_payload, open_screen_payload, write_string,
+    write_varint,
 };
 use crate::player::{Inventory, ItemStack};
 use crate::registry::Registry;
@@ -20,6 +21,36 @@ use crate::registry::Registry;
 pub const CRAFTING_TABLE_WINDOW_ID: i32 = 21;
 /// 26.4.1 `minecraft:crafting` 菜单注册表 ID。
 pub const CRAFTING_MENU_TYPE: i32 = 13;
+
+/// 779 Play Serverbound `minecraft:place_recipe`（配方书点击填充网格）。
+pub const SERVERBOUND_PLACE_RECIPE: i32 = 39;
+/// 779 `ClientboundUpdateRecipesPacket`：itemSets 与切石机配方集。
+pub const PACKET_UPDATE_RECIPES: &str = "minecraft:update_recipes";
+/// 779 `ClientboundRecipeBookSettingsPacket`：配方书四组开关。
+pub const PACKET_RECIPE_BOOK_SETTINGS: &str = "minecraft:recipe_book_settings";
+/// 779 `ClientboundRecipeBookAddPacket`：配方书条目（26.4.1 的配方声明包）。
+pub const PACKET_RECIPE_BOOK_ADD: &str = "minecraft:recipe_book_add";
+
+// 26.4.1 `Registries.RECIPE_DISPLAY` 顺序（official/26.4.1.json）。
+const RECIPE_DISPLAY_SHAPELESS: i32 = 0;
+const RECIPE_DISPLAY_SHAPED: i32 = 1;
+const RECIPE_DISPLAY_FURNACE: i32 = 2;
+
+// 26.4.1 `Registries.RECIPE_BOOK_CATEGORY` 顺序（official/26.4.1.json）。
+const CATEGORY_CRAFTING_BUILDING_BLOCKS: i32 = 0;
+const CATEGORY_CRAFTING_REDSTONE: i32 = 1;
+const CATEGORY_CRAFTING_EQUIPMENT: i32 = 2;
+const CATEGORY_CRAFTING_MISC: i32 = 3;
+const CATEGORY_FURNACE_FOOD: i32 = 4;
+const CATEGORY_FURNACE_BLOCKS: i32 = 5;
+const CATEGORY_FURNACE_MISC: i32 = 6;
+
+// 26.4.1 `Registries.SLOT_DISPLAY` 顺序（official/26.4.1.json）。
+const SLOT_DISPLAY_EMPTY: i32 = 0;
+const SLOT_DISPLAY_ANY_FUEL: i32 = 1;
+const SLOT_DISPLAY_ITEM: i32 = 4;
+const SLOT_DISPLAY_ITEM_STACK: i32 = 5;
+const SLOT_DISPLAY_TAG: i32 = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngredientTag {
@@ -343,6 +374,11 @@ pub(crate) fn recipe_registry() -> &'static RecipeRegistry {
     REGISTRY.get_or_init(build_recipes)
 }
 
+/// 配方书条目测试/桥接用的配方 ID 查询。
+pub fn recipe_id_at(index: usize) -> Option<&'static str> {
+    recipe_registry().recipes.get(index).map(|r| r.id)
+}
+
 fn build_recipes() -> RecipeRegistry {
     let registry = Registry::get();
     let mut recipes = Vec::with_capacity(RECIPE_DEFS.len());
@@ -613,6 +649,351 @@ pub fn table_slot_to_inventory(slot: i16) -> Option<usize> {
     }
 }
 
+/// 配方书条目索引到实际配方表的映射；索引与 26.4.1 `RecipeDisplayId.index` 一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipeBookEntry {
+    Crafting(usize),
+    Smelting(usize),
+}
+
+/// 与 [`declare_recipes_payload`] 完全一致的配方书条目顺序。
+pub fn recipe_book_entries() -> Vec<RecipeBookEntry> {
+    let crafting = recipe_registry().recipes.len();
+    let smelting = crate::furnace::smelting_recipes().len();
+    (0..crafting)
+        .map(RecipeBookEntry::Crafting)
+        .chain((0..smelting).map(RecipeBookEntry::Smelting))
+        .collect()
+}
+
+/// 配方书点击填充工作台/背包网格时使用的原料布局：
+/// shaped 为 `(width, height, 行优先 Option<Ingredient>)`；
+/// shapeless 为 `(1, 1, 原料列表)`，调用方按序填入网格前 N 格。
+pub fn recipe_book_ingredients(
+    entry: RecipeBookEntry,
+) -> Option<(usize, usize, Vec<Option<Ingredient>>)> {
+    match entry {
+        RecipeBookEntry::Crafting(idx) => {
+            let recipe = recipe_registry().recipes.get(idx)?;
+            if recipe.shapeless.is_empty() {
+                Some((recipe.width, recipe.height, recipe.ingredients.clone()))
+            } else {
+                Some((
+                    1,
+                    1,
+                    recipe.shapeless.iter().copied().map(Some).collect(),
+                ))
+            }
+        }
+        RecipeBookEntry::Smelting(_) => None,
+    }
+}
+
+/// 配方书点击填充熔炉输入槽时使用的输入物品名。
+pub fn recipe_book_smelting_input(entry: RecipeBookEntry) -> Option<&'static str> {
+    match entry {
+        RecipeBookEntry::Smelting(idx) => {
+            crate::furnace::smelting_recipes().get(idx).map(|r| r.input)
+        }
+        RecipeBookEntry::Crafting(_) => None,
+    }
+}
+
+fn tag_display_name(tag: IngredientTag) -> Option<&'static str> {
+    match tag {
+        IngredientTag::Planks => Some("minecraft:planks"),
+        IngredientTag::Logs => Some("minecraft:logs"),
+        IngredientTag::WoodenSlabs => Some("minecraft:wooden_slabs"),
+        IngredientTag::Wool => Some("minecraft:wool"),
+        IngredientTag::Cobblestone => None,
+    }
+}
+
+/// `ByteBufCodecs.holderSet(Registries.ITEM)`：0 + Identifier 表示标签，
+/// `size + 1` + `size` 个 VarInt 物品注册表 ID 表示直接列表。
+fn write_holder_set(out: &mut Vec<u8>, registry: &Registry, ingredient: Ingredient) {
+    match ingredient {
+        Ingredient::Tag(tag) => {
+            if let Some(name) = tag_display_name(tag) {
+                write_varint(out, 0);
+                write_string(out, name);
+            } else {
+                write_item_holder_set(
+                    out,
+                    ["minecraft:cobblestone", "minecraft:cobbled_deepslate"]
+                        .into_iter()
+                        .filter_map(|name| registry.item_id(name)),
+                );
+            }
+        }
+        Ingredient::Item(name) => {
+            write_item_holder_set(out, registry.item_id(name));
+        }
+    }
+}
+
+fn write_item_holder_set(out: &mut Vec<u8>, ids: impl IntoIterator<Item = u32>) {
+    let mut ids: Vec<u32> = ids.into_iter().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    write_varint(out, ids.len() as i32 + 1);
+    for id in ids {
+        write_varint(out, id as i32);
+    }
+}
+
+/// 26.4.1 `SlotDisplay.STREAM_CODEC`：registry id + 对应载荷。
+fn write_slot_display(out: &mut Vec<u8>, registry: &Registry, ingredient: Option<Ingredient>) {
+    let Some(ingredient) = ingredient else {
+        write_varint(out, SLOT_DISPLAY_EMPTY);
+        return;
+    };
+    match ingredient {
+        Ingredient::Item(name) => {
+            if let Some(id) = registry.item_id(name) {
+                write_varint(out, SLOT_DISPLAY_ITEM);
+                write_varint(out, id as i32);
+            } else {
+                write_varint(out, SLOT_DISPLAY_EMPTY);
+            }
+        }
+        Ingredient::Tag(tag) => {
+            write_varint(out, SLOT_DISPLAY_TAG);
+            if let Some(name) = tag_display_name(tag) {
+                write_varint(out, 0);
+                write_string(out, name);
+            } else {
+                write_item_holder_set(
+                    out,
+                    ["minecraft:cobblestone", "minecraft:cobbled_deepslate"]
+                        .into_iter()
+                        .filter_map(|name| registry.item_id(name)),
+                );
+            }
+        }
+    }
+}
+
+/// `SlotDisplay$ItemStackSlotDisplay`：item(VarInt) + count(VarInt) + 空 `DataComponentPatch`（两个 0）。
+fn write_slot_display_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
+    write_varint(out, SLOT_DISPLAY_ITEM_STACK);
+    write_varint(out, item_id as i32);
+    write_varint(out, count.max(1));
+    write_varint(out, 0);
+    write_varint(out, 0);
+}
+
+fn write_crafting_station(out: &mut Vec<u8>, registry: &Registry, width: usize, height: usize) {
+    if (width >= 3 || height >= 3)
+        && let Some(id) = registry.item_id("minecraft:crafting_table")
+    {
+        write_varint(out, SLOT_DISPLAY_ITEM);
+        write_varint(out, id as i32);
+        return;
+    }
+    write_varint(out, SLOT_DISPLAY_EMPTY);
+}
+
+fn crafting_category(output: &str) -> i32 {
+    let short = output.strip_prefix("minecraft:").unwrap_or(output);
+    if short.contains("pickaxe")
+        || short.contains("axe")
+        || short.contains("shovel")
+        || short.contains("sword")
+        || short.contains("helmet")
+        || short.contains("chestplate")
+        || short.contains("leggings")
+        || short.contains("boots")
+        || matches!(short, "bow" | "shield" | "fishing_rod" | "shears" | "bucket" | "flint_and_steel")
+    {
+        CATEGORY_CRAFTING_EQUIPMENT
+    } else if short.contains("redstone") || short == "repeater" || short == "comparator" {
+        CATEGORY_CRAFTING_REDSTONE
+    } else if short.ends_with("_planks") || short == "furnace" || short.contains("stone") {
+        CATEGORY_CRAFTING_BUILDING_BLOCKS
+    } else {
+        CATEGORY_CRAFTING_MISC
+    }
+}
+
+fn smelting_category(output: &str) -> i32 {
+    let short = output.strip_prefix("minecraft:").unwrap_or(output);
+    if short.starts_with("cooked_")
+        || short == "baked_potato"
+        || short == "dried_kelp"
+        || short == "popped_chorus_fruit"
+    {
+        CATEGORY_FURNACE_FOOD
+    } else if short == "charcoal"
+        || short.ends_with("_ingot")
+        || short == "glass"
+        || short == "stone"
+        || short == "deepslate"
+        || short == "brick"
+        || short == "terracotta"
+        || short == "nether_brick"
+        || short == "smooth_stone"
+        || short == "smooth_sandstone"
+        || short == "smooth_red_sandstone"
+        || short == "cracked_stone_bricks"
+        || short == "cracked_nether_bricks"
+        || short == "smooth_basalt"
+        || short == "sponge"
+    {
+        CATEGORY_FURNACE_BLOCKS
+    } else {
+        CATEGORY_FURNACE_MISC
+    }
+}
+
+/// `RecipeDisplayEntry.STREAM_CODEC`：
+/// `RecipeDisplayId(VarInt)` + `RecipeDisplay(registry id + payload)` +
+/// `OptionalInt group(ByteBufCodecs.OPTIONAL_VAR_INT: 空=0, 有值=value+1)` + `RecipeBookCategory(VarInt)` +
+/// `Optional<List<Ingredient>> craftingRequirements(bool + list)`。
+fn write_recipe_display_entry(
+    out: &mut Vec<u8>,
+    index: i32,
+    category: i32,
+    requirements: &[Ingredient],
+    write_display: impl FnOnce(&mut Vec<u8>),
+) {
+    write_varint(out, index);
+    write_display(out);
+    write_varint(out, 0); // OPTIONAL_VAR_INT 空值=0（官方 26.4.1 ByteBufCodecs 映射）
+    write_varint(out, category);
+    out.push(1); // craftingRequirements: Optional.present()
+    let mut seen: Vec<Ingredient> = Vec::new();
+    for ingredient in requirements {
+        if !seen.contains(ingredient) {
+            seen.push(*ingredient);
+        }
+    }
+    write_varint(out, seen.len() as i32);
+    let registry = Registry::get();
+    for ingredient in seen {
+        write_holder_set(out, registry, ingredient);
+    }
+    out.push(0); // ClientboundRecipeBookAddPacket.Entry.flags: byte（0=无 notification/highlight）
+}
+
+/// `ClientboundRecipeBookAddPacket`（779 id 76）：26.4.1 配方书声明包。
+///
+/// 26.4.1 已不再使用旧版 `ClientboundDeclareRecipesPacket` 的 registry holder + Ingredient
+/// 布局，而是由 `recipe_book_add` 下发 `RecipeDisplayEntry` 列表（`replace=true`）；
+/// 每条包含 `RecipeDisplay`（shaped/shapeless/furnace）、分类与 `craftingRequirements`，
+/// 使客户端配方书既能显示配方也能在玩家背包里点击填充/高亮可合成配方。
+pub fn declare_recipes_payload() -> Vec<u8> {
+    let registry = Registry::get();
+    let mut out = Vec::new();
+    let entries = recipe_book_entries();
+    write_varint(&mut out, entries.len() as i32); // List<Entry>
+    for (index, entry) in entries.iter().enumerate() {
+        match *entry {
+            RecipeBookEntry::Crafting(idx) => {
+                let Some(recipe) = recipe_registry().recipes.get(idx) else {
+                    continue;
+                };
+                let requirements: Vec<Ingredient> = if recipe.shapeless.is_empty() {
+                    recipe
+                        .ingredients
+                        .iter()
+                        .copied()
+                        .flatten()
+                        .collect()
+                } else {
+                    recipe.shapeless.clone()
+                };
+                let output_id = recipe.output.item;
+                let output_count = recipe.output.count;
+                let category = crafting_category(item_name(registry, output_id));
+                let width = recipe.width;
+                let height = recipe.height;
+                let shaped = recipe.shapeless.is_empty();
+                let ingredients = recipe.ingredients.clone();
+                let shapeless = recipe.shapeless.clone();
+                write_recipe_display_entry(
+                    &mut out,
+                    index as i32,
+                    category,
+                    &requirements,
+                    |out| {
+                        if shaped {
+                            write_varint(out, RECIPE_DISPLAY_SHAPED);
+                            write_varint(out, width as i32);
+                            write_varint(out, height as i32);
+                            write_varint(out, ingredients.len() as i32);
+                            for ingredient in &ingredients {
+                                write_slot_display(out, registry, *ingredient);
+                            }
+                        } else {
+                            write_varint(out, RECIPE_DISPLAY_SHAPELESS);
+                            write_varint(out, shapeless.len() as i32);
+                            for ingredient in &shapeless {
+                                write_slot_display(out, registry, Some(*ingredient));
+                            }
+                        }
+                        write_slot_display_item_stack(out, output_id, output_count);
+                        write_crafting_station(out, registry, width, height);
+                    },
+                );
+            }
+            RecipeBookEntry::Smelting(idx) => {
+                let Some(recipe) = crate::furnace::smelting_recipes().get(idx) else {
+                    continue;
+                };
+                let input_name = recipe.input;
+                let output = recipe.output;
+                let count = recipe.count;
+                let cook_time = recipe.cook_time;
+                let experience = recipe.experience;
+                let category = smelting_category(output);
+                let input_ingredient = Ingredient::Item(input_name);
+                write_recipe_display_entry(
+                    &mut out,
+                    index as i32,
+                    category,
+                    &[input_ingredient],
+                    |out| {
+                        write_varint(out, RECIPE_DISPLAY_FURNACE);
+                        write_slot_display(out, registry, Some(input_ingredient));
+                        write_varint(out, SLOT_DISPLAY_ANY_FUEL);
+                        write_slot_display_item_stack(out, recipe.output_id, count);
+                        if let Some(id) = registry.item_id("minecraft:furnace") {
+                            write_varint(out, SLOT_DISPLAY_ITEM);
+                            write_varint(out, id as i32);
+                        } else {
+                            write_varint(out, SLOT_DISPLAY_EMPTY);
+                        }
+                        write_varint(out, cook_time);
+                        out.extend_from_slice(&experience.to_be_bytes());
+                    },
+                );
+            }
+        }
+    }
+    out.push(1); // replace = true
+    out
+}
+
+/// `ClientboundUpdateRecipesPacket`（779 id 137）：空 itemSets + 空切石机配方集。
+pub fn update_recipes_payload() -> Vec<u8> {
+    vec![0, 0]
+}
+
+/// `ClientboundRecipeBookSettingsPacket`（779 id 78）：4 组 `TypeSettings(open, filtering)` 全默认 false。
+pub fn recipe_book_settings_payload() -> Vec<u8> {
+    vec![0; 8]
+}
+
+/// 入服时一次性下发配方书所需的全部 779 帧。
+pub fn declare_recipes_frames() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (PACKET_UPDATE_RECIPES, update_recipes_payload()),
+        (PACKET_RECIPE_BOOK_SETTINGS, recipe_book_settings_payload()),
+        (PACKET_RECIPE_BOOK_ADD, declare_recipes_payload()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -695,5 +1076,301 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum DecodedSlot {
+        Empty,
+        AnyFuel,
+        Item(u32),
+        ItemStack(u32, i32),
+        Tag(String),
+        HolderSet(Vec<u32>),
+    }
+
+    fn decode_slot_display(payload: &[u8], pos: &mut usize) -> DecodedSlot {
+        let kind = crate::codec::read_varint(payload, pos).unwrap();
+        match kind {
+            SLOT_DISPLAY_EMPTY => DecodedSlot::Empty,
+            SLOT_DISPLAY_ANY_FUEL => DecodedSlot::AnyFuel,
+            SLOT_DISPLAY_ITEM => {
+                DecodedSlot::Item(crate::codec::read_varint(payload, pos).unwrap() as u32)
+            }
+            SLOT_DISPLAY_ITEM_STACK => {
+                let item = crate::codec::read_varint(payload, pos).unwrap() as u32;
+                let count = crate::codec::read_varint(payload, pos).unwrap();
+                assert_eq!(crate::codec::read_varint(payload, pos), Some(0)); // added components
+                assert_eq!(crate::codec::read_varint(payload, pos), Some(0)); // removed components
+                DecodedSlot::ItemStack(item, count)
+            }
+            SLOT_DISPLAY_TAG => decode_holder_set(payload, pos),
+            other => panic!("unexpected SlotDisplay registry id {other}"),
+        }
+    }
+
+    fn decode_holder_set(payload: &[u8], pos: &mut usize) -> DecodedSlot {
+        let tagged = crate::codec::read_varint(payload, pos).unwrap();
+        if tagged == 0 {
+            let tag = crate::codec::read_string(payload, pos).unwrap();
+            DecodedSlot::Tag(tag)
+        } else {
+            let mut ids = Vec::new();
+            for _ in 0..(tagged - 1) {
+                ids.push(crate::codec::read_varint(payload, pos).unwrap() as u32);
+            }
+            DecodedSlot::HolderSet(ids)
+        }
+    }
+
+    #[derive(Debug)]
+    struct DecodedEntry {
+        index: i32,
+        display_kind: i32,
+        width: i32,
+        height: i32,
+        ingredients: Vec<DecodedSlot>,
+        result: DecodedSlot,
+        station: DecodedSlot,
+        group: i32,
+        category: i32,
+        requirements: Vec<DecodedSlot>,
+        duration: Option<i32>,
+        experience: Option<f32>,
+    }
+
+    fn decode_recipe_book_add(payload: &[u8]) -> Vec<DecodedEntry> {
+        let mut pos = 0;
+        let count = crate::codec::read_varint(payload, &mut pos).unwrap();
+        let mut entries = Vec::new();
+        for (entry_idx, _raw) in (0..count).enumerate() {
+            let index = crate::codec::read_varint(payload, &mut pos).unwrap();
+            let display_kind = crate::codec::read_varint(payload, &mut pos).unwrap();
+            let (width, height, ingredients, result, station, duration, experience) = match display_kind {
+                RECIPE_DISPLAY_SHAPED => {
+                    let width = crate::codec::read_varint(payload, &mut pos).unwrap();
+                    let height = crate::codec::read_varint(payload, &mut pos).unwrap();
+                    let n = crate::codec::read_varint(payload, &mut pos).unwrap();
+                    assert_eq!(n, width * height);
+                    let ingredients = (0..n)
+                        .map(|_| decode_slot_display(payload, &mut pos))
+                        .collect();
+                    let result = decode_slot_display(payload, &mut pos);
+                    let station = decode_slot_display(payload, &mut pos);
+                    (width, height, ingredients, result, station, None, None)
+                }
+                RECIPE_DISPLAY_SHAPELESS => {
+                    let n = crate::codec::read_varint(payload, &mut pos).unwrap();
+                    let ingredients = (0..n)
+                        .map(|_| decode_slot_display(payload, &mut pos))
+                        .collect();
+                    let result = decode_slot_display(payload, &mut pos);
+                    let station = decode_slot_display(payload, &mut pos);
+                    (1, 1, ingredients, result, station, None, None)
+                }
+                RECIPE_DISPLAY_FURNACE => {
+                    let ingredient = decode_slot_display(payload, &mut pos);
+                    let fuel = decode_slot_display(payload, &mut pos);
+                    assert_eq!(fuel, DecodedSlot::AnyFuel);
+                    let result = decode_slot_display(payload, &mut pos);
+                    let station = decode_slot_display(payload, &mut pos);
+                    let duration = crate::codec::read_varint(payload, &mut pos).unwrap();
+                    let experience = f32::from_be_bytes([
+                        payload[pos],
+                        payload[pos + 1],
+                        payload[pos + 2],
+                        payload[pos + 3],
+                    ]);
+                    pos += 4;
+                    (1, 1, vec![ingredient], result, station, Some(duration), Some(experience))
+                }
+                other => panic!("unexpected RecipeDisplay registry id {other}"),
+            };
+            let group = crate::codec::read_varint(payload, &mut pos).unwrap();
+            let category = crate::codec::read_varint(payload, &mut pos).unwrap();
+            let present = payload[pos];
+            pos += 1;
+            assert_eq!(
+                present, 1,
+                "craftingRequirements must be present at entry={entry_idx}/{count} index={index} pos={pos}, group={group}, category={category}, ctx={:02x?}",
+                &payload[pos.saturating_sub(16)..(pos + 8).min(payload.len())]
+            );
+            let req_count = crate::codec::read_varint(payload, &mut pos).unwrap();
+            let requirements = (0..req_count)
+                .map(|_| decode_holder_set(payload, &mut pos))
+                .collect();
+            assert_eq!(payload[pos], 0, "entry flags must be 0");
+            pos += 1;
+            entries.push(DecodedEntry {
+                index,
+                display_kind,
+                width,
+                height,
+                ingredients,
+                result,
+                station,
+                group,
+                category,
+                requirements,
+                duration,
+                experience,
+            });
+        }
+        assert_eq!(payload[pos], 1, "replace flag must be true");
+        assert_eq!(pos + 1, payload.len());
+        entries
+    }
+
+    #[test]
+    fn declare_recipes_frames_follow_vanilla_26_4_1_recipe_book_wire_layout() {
+        use qexed_network::{Direction, Stage};
+        use qexed_packet_id_table::protocol_id_of_packet;
+
+        let frames = declare_recipes_frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0].0, PACKET_UPDATE_RECIPES);
+        assert_eq!(frames[1].0, PACKET_RECIPE_BOOK_SETTINGS);
+        assert_eq!(frames[2].0, PACKET_RECIPE_BOOK_ADD);
+        assert_eq!(
+            protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, PACKET_UPDATE_RECIPES),
+            Some(137)
+        );
+        assert_eq!(
+            protocol_id_of_packet(
+                779,
+                Stage::Play,
+                Direction::Clientbound,
+                PACKET_RECIPE_BOOK_SETTINGS
+            ),
+            Some(78)
+        );
+        assert_eq!(
+            protocol_id_of_packet(779, Stage::Play, Direction::Clientbound, PACKET_RECIPE_BOOK_ADD),
+            Some(76)
+        );
+        assert_eq!(frames[0].1, vec![0, 0]);
+        assert_eq!(frames[1].1, vec![0; 8]);
+
+        let registry = Registry::get();
+        let item_id = |name: &str| registry.item_id(name).unwrap();
+        let entries = decode_recipe_book_add(&frames[2].1);
+        assert_eq!(entries.len(), recipe_book_entries().len());
+        assert!(entries.len() >= 100);
+
+        let find = |name: &str| -> (usize, &DecodedEntry) {
+            let idx = recipe_book_entries()
+                .iter()
+                .position(|entry| match entry {
+                    RecipeBookEntry::Crafting(i) => {
+                        recipe_registry().recipes[*i].id == name
+                    }
+                    RecipeBookEntry::Smelting(i) => {
+                        crate::furnace::smelting_recipes()[*i].input == name
+                    }
+                })
+                .unwrap_or_else(|| panic!("missing recipe book entry {name}"));
+            (idx, &entries[idx])
+        };
+
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(entry.index, i as i32, "RecipeDisplayId.index");
+            assert_eq!(entry.group, 0, "OPTIONAL_VAR_INT empty must encode as 0");
+            assert!((0..=12).contains(&entry.category));
+            assert!(!entry.requirements.is_empty());
+            let DecodedSlot::ItemStack(result_id, result_count) = entry.result else {
+                panic!("recipe result must be ItemStackSlotDisplay");
+            };
+            assert!(result_id > 0 && (1..=64).contains(&result_count));
+        }
+
+        // 原版 crafting_shaped：木棍 1×2 = 两个 #minecraft:planks → 4 木棍，2×2 合成站为空。
+        let (_, stick) = find("minecraft:stick");
+        assert_eq!(stick.display_kind, RECIPE_DISPLAY_SHAPED);
+        assert_eq!((stick.width, stick.height), (1, 2));
+        assert_eq!(
+            stick.ingredients,
+            vec![DecodedSlot::Tag("minecraft:planks".into()); 2]
+        );
+        assert_eq!(stick.result, DecodedSlot::ItemStack(item_id("minecraft:stick"), 4));
+        assert_eq!(stick.station, DecodedSlot::Empty);
+        assert_eq!(stick.category, CATEGORY_CRAFTING_MISC);
+        assert_eq!(stick.requirements, vec![DecodedSlot::Tag("minecraft:planks".into())]);
+
+        // 原版 crafting_shaped：熔炉 3×3 = 圆石标签（直接 HolderSet）→ 1 熔炉，3×3 站为工作台。
+        let (_, furnace) = find("minecraft:furnace");
+        assert_eq!(furnace.display_kind, RECIPE_DISPLAY_SHAPED);
+        assert_eq!((furnace.width, furnace.height), (3, 3));
+        let mut cobble_ids = vec![
+            item_id("minecraft:cobblestone"),
+            item_id("minecraft:cobbled_deepslate"),
+        ];
+        cobble_ids.sort_unstable();
+        assert_eq!(furnace.ingredients[0], DecodedSlot::HolderSet(cobble_ids.clone()));
+        assert_eq!(
+            furnace.result,
+            DecodedSlot::ItemStack(item_id("minecraft:furnace"), 1)
+        );
+        assert_eq!(furnace.station, DecodedSlot::Item(item_id("minecraft:crafting_table")));
+        assert_eq!(furnace.category, CATEGORY_CRAFTING_BUILDING_BLOCKS);
+
+        // 原版 crafting_shapeless：橡木原木 → 4 橡木木板。
+        let (_, planks) = find("minecraft:oak_planks");
+        assert_eq!(planks.display_kind, RECIPE_DISPLAY_SHAPELESS);
+        assert_eq!(planks.ingredients, vec![DecodedSlot::Item(item_id("minecraft:oak_log"))]);
+        assert_eq!(
+            planks.result,
+            DecodedSlot::ItemStack(item_id("minecraft:oak_planks"), 4)
+        );
+        assert_eq!(planks.category, CATEGORY_CRAFTING_BUILDING_BLOCKS);
+
+        // 原版火把：煤 + 木棍（misc 分类）。
+        let (_, torch) = find("minecraft:torch");
+        assert_eq!(torch.display_kind, RECIPE_DISPLAY_SHAPELESS);
+        assert_eq!(
+            torch.ingredients,
+            vec![
+                DecodedSlot::Item(item_id("minecraft:coal")),
+                DecodedSlot::Item(item_id("minecraft:stick")),
+            ]
+        );
+        assert_eq!(torch.result, DecodedSlot::ItemStack(item_id("minecraft:torch"), 4));
+        assert_eq!(torch.category, CATEGORY_CRAFTING_MISC);
+
+        // 原版钻石镐（装备分类、3×3 工作台）。
+        let (_, pickaxe) = find("minecraft:diamond_pickaxe");
+        assert_eq!(pickaxe.display_kind, RECIPE_DISPLAY_SHAPED);
+        assert_eq!((pickaxe.width, pickaxe.height), (3, 3));
+        assert_eq!(
+            pickaxe.result,
+            DecodedSlot::ItemStack(item_id("minecraft:diamond_pickaxe"), 1)
+        );
+        assert_eq!(pickaxe.station, DecodedSlot::Item(item_id("minecraft:crafting_table")));
+        assert_eq!(pickaxe.category, CATEGORY_CRAFTING_EQUIPMENT);
+
+        // 原版 furnace：粗铁 → 铁锭，200 tick、0.7 经验、AnyFuel 燃料、熔炉图标、熔炉方块分类。
+        let (_, smelt_iron) = find("minecraft:raw_iron");
+        assert_eq!(smelt_iron.display_kind, RECIPE_DISPLAY_FURNACE);
+        assert_eq!(smelt_iron.ingredients, vec![DecodedSlot::Item(item_id("minecraft:raw_iron"))]);
+        assert_eq!(
+            smelt_iron.result,
+            DecodedSlot::ItemStack(item_id("minecraft:iron_ingot"), 1)
+        );
+        assert_eq!(smelt_iron.station, DecodedSlot::Item(item_id("minecraft:furnace")));
+        assert_eq!(smelt_iron.duration, Some(200));
+        assert_eq!(smelt_iron.experience, Some(0.7));
+        assert_eq!(smelt_iron.category, CATEGORY_FURNACE_BLOCKS);
+        assert_eq!(smelt_iron.requirements, vec![DecodedSlot::HolderSet(vec![
+            item_id("minecraft:raw_iron")
+        ])]);
+
+        // 原版 furnace：生牛肉 → 熟牛肉，200 tick、0.35 经验、熔炉食物分类。
+        let (_, smelt_beef) = find("minecraft:beef");
+        assert_eq!(smelt_beef.display_kind, RECIPE_DISPLAY_FURNACE);
+        assert_eq!(
+            smelt_beef.result,
+            DecodedSlot::ItemStack(item_id("minecraft:cooked_beef"), 1)
+        );
+        assert_eq!(smelt_beef.duration, Some(200));
+        assert_eq!(smelt_beef.experience, Some(0.35));
+        assert_eq!(smelt_beef.category, CATEGORY_FURNACE_FOOD);
     }
 }

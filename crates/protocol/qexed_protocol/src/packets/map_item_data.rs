@@ -1,7 +1,7 @@
 //! `minecraft:map_item_data`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 47：字段 `icons` 无法自动映射：container 内联结构
+//!   - Play / Clientbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,36 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_extra::ShortByteArray;
+use crate::net_md_generated::{MdP0537, MdP0541, MdP0542, MdP0544, MdP0545, MdP0547};
 
 versioned! {
-    // ── MapItemData：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 47：字段 `icons` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── MapItemData：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:map_item_data", stage = Play, direction = Clientbound)]
     pub struct MapItemData {
-        payload: RestBuffer,
+        /// minecraft-data: `itemDamage`
+        #[packet(version(end = "1.7.10"))]
+        item_damage: VarInt,
+        #[packet(version(end = "1.7.10"))]
+        data: ShortByteArray,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        body_v2: MdP0537,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.9.0", end = "1.12.2"))]
+        body_v3: MdP0541,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.13.0", end = "1.13.2"))]
+        body_v4: MdP0542,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.14.0", end = "1.16.5"))]
+        body_v5: MdP0544,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.17.0", end = "1.20.2"))]
+        body_v6: MdP0545,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.20.3"))]
+        body: MdP0547,
     }
 }

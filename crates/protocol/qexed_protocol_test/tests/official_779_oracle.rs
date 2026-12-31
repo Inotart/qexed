@@ -214,8 +214,8 @@ fn official_779_opaque_downgrade_list() {
     qexed_log::stderr_line(&format!("779 opaque 降级清单 ({} 条):\n{}", downgraded.len(), downgraded.join("\n")));
     assert_eq!(
         downgraded.len(),
-        48,
-        "779 中 opaque 布局应显式上报而非静默跳过"
+        0,
+        "779 全量类型化后不应再有 opaque 降级；若新增 opaque 必须显式上报"
     );
 }
 
@@ -382,7 +382,7 @@ fn official_779_protocol_golden_roundtrip() {
                 }, downgraded),
             ("minecraft:set_creative_mode_slot", "play", "serverbound") => roundtrip_golden::<PROBE_SET_CREATIVE_MODE_SLOT_PLAY_SERVERBOUND_26_4_1>(
                 &label, &full_hex, expected_id, &payload_hex, |p| {
-                    assert_eq!(to_hex(&p.payload.0), payload_hex);
+                    assert_eq!(p.slot, 5); // 官方 golden 000500：slot=5，item=空栈（roundtrip_golden 校验字节一致）
                 }, downgraded),
             other => panic!("golden 未覆盖的 779 布局 {other:?}"),
         }
@@ -404,7 +404,7 @@ fn official_779_protocol_golden_roundtrip() {
         downgraded_cases.len(),
         downgraded_cases.join("\n")
     ));
-    assert_eq!(downgraded_cases.len(), 2, "19+7 条中 1 个 opaque 组合共 2 条");
+    assert_eq!(downgraded_cases.len(), 0, "19+7 条官方 golden 全部 typed 往返，无 opaque 降级");
 }
 
 fn frame_golden(name: &str) -> String {

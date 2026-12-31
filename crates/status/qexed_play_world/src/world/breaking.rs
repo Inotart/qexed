@@ -1,6 +1,64 @@
 //! 死亡事件、方块破坏两阶段与挖掘速度/掉落事件（`PlayWorld` 分片实现，零行为变更）。
 
 use super::*;
+use crate::player::BREAK_EARLY_TOLERANCE;
+
+/// r1 世界 tick 间隔为 40ms（25 TPS）。挖掘时长按 tick 量化，不按墙钟提前完成。
+pub(super) const SERVER_TICK_DURATION: Duration = Duration::from_millis(40);
+const SERVER_TICKS_PER_SECOND: f64 = 25.0;
+/// 原版破坏时间系数：`hardness * 1.5 / speed` 秒。
+const VANILLA_BREAK_FACTOR: f64 = 1.5;
+
+/// 按 25 TPS 计算原版挖掘所需 tick 数（至少 1 tick）。
+/// 徒手或工具不匹配时 `tool_speed` 为 `None`（速度 1.0）；插件速度作为倍率叠加。
+pub(super) fn required_dig_ticks(
+    hardness: f32,
+    tool_speed: Option<f32>,
+    plugin_speed: Option<f32>,
+) -> u64 {
+    let hardness = hardness.max(0.0) as f64;
+    if !hardness.is_finite() {
+        return 1;
+    }
+    if hardness <= 0.0 {
+        // 原版：硬度 0 的方块（火把、红石粉、花等）瞬时破坏。
+        return 0;
+    }
+    let tool = tool_speed
+        .filter(|speed| speed.is_finite() && *speed > 0.0)
+        .unwrap_or(1.0) as f64;
+    let plugin = plugin_speed
+        .filter(|speed| speed.is_finite() && *speed > 0.0)
+        .unwrap_or(1.0) as f64;
+    let speed = (tool * plugin).max(0.01);
+    (hardness * VANILLA_BREAK_FACTOR * SERVER_TICKS_PER_SECOND / speed)
+        .ceil()
+        .max(1.0) as u64
+}
+
+/// 构造 `PendingDig.required`：按 40ms/tick 对齐，并补偿 `PendingDig::can_finish`
+/// 的 75ms 容差，使实际完成恰好落在应有 tick 数上，不会一两 tick 就挖掉石头。
+pub(super) fn tick_aligned_dig_duration(
+    hardness: f32,
+    tool_speed: Option<f32>,
+    plugin_speed: Option<f32>,
+) -> Duration {
+    if !hardness.is_finite() {
+        return SERVER_TICK_DURATION + BREAK_EARLY_TOLERANCE;
+    }
+    if hardness <= 0.0 {
+        // 原版：零硬度方块在 START_DESTROY 当帧瞬时破坏。
+        return Duration::ZERO;
+    }
+    SERVER_TICK_DURATION.saturating_mul(required_dig_ticks(hardness, tool_speed, plugin_speed) as u32)
+        + BREAK_EARLY_TOLERANCE
+}
+
+/// 按 tick 判定挖掘进度是否已到（不叠加 `PendingDig::can_finish` 的容差）。
+pub(super) fn dig_complete(dig: &PendingDig, now: Instant) -> bool {
+    now.saturating_duration_since(dig.started)
+        >= dig.required.saturating_sub(BREAK_EARLY_TOLERANCE)
+}
 
 impl PlayWorld {
     /// 在释放 `players` 锁之后派发死亡事件，并将插件动作落地到当前玩家帧。
@@ -119,7 +177,7 @@ impl PlayWorld {
         } else {
             None
         };
-        let drops_event = if session.game_mode.is_survival_like() && external_bridge::has_sink() {
+        let drops_event = if session.game_mode.is_survival_like() {
             self.block_drops_event(uuid, session, x, y, z, state_id, default_drop_item)
         } else {
             None
@@ -132,16 +190,29 @@ impl PlayWorld {
     }
 
     /// 破坏方块第二阶段（不持 `players` 锁）：派发 `BlockBreak`/`BlockDrops`，
-    /// 应用插件掉落并同步背包帧。无外部桥接时完全保持内置掉落行为。
+    /// 应用插件掉落并生成物理掉落物实体（重力 + 20 tick 冷却后自然拾取）。
     pub(super) fn finish_break(&self, uuid: &Uuid, outcome: BreakOutcome, out: &mut ReplyFrames) {
         if let Some(event) = outcome.block_break_event {
             self.dispatch_block_break_events(uuid, vec![event], out);
         }
+        // 先取出方块坐标/维度，供物理掉落实体在方块中心生成。
+        let drop_origin = outcome.drops_event.as_ref().and_then(|event| match event {
+            ExternalEvent::BlockDrops {
+                dimension,
+                x,
+                y,
+                z,
+                ..
+            } => Some((dimension.clone(), (*x, *y, *z))),
+            _ => None,
+        });
         let mut drops = outcome.default_drop_item.map(|item| vec![(item, 1)]);
         let mut has_plugin_result = false;
         let mut cancel = false;
         let mut plugin_drops: Vec<(u32, i32)> = Vec::new();
-        if let Some(event) = outcome.drops_event {
+        if let Some(event) = outcome.drops_event
+            && external_bridge::has_sink()
+        {
             let actions = external_bridge::dispatch(event);
             for action in actions {
                 if let ExternalAction::BlockDropsResult {
@@ -187,24 +258,52 @@ impl PlayWorld {
         let Some(drops) = drops.filter(|drops| !drops.is_empty()) else {
             return;
         };
-        let mut players = self.players.lock_shard(uuid);
-        let Some(session) = players.get_mut(uuid) else {
+        let Some((dimension, pos)) = drop_origin else {
             return;
         };
-        if !session.game_mode.is_survival_like() {
-            return;
-        }
-        let mut changed = false;
-        for (item, count) in drops {
-            if session.inventory.add_item(item, count) < count {
-                changed = true;
+        self.spawn_block_drops(uuid, &dimension, pos, drops, out);
+    }
+
+    /// 生成物理 `minecraft:item` 掉落物：ID/UUID 来自 `DropStore`，
+    /// 坐标在方块中心附近轻微散布，spawn 帧回发攻击者并广播给附近同维度玩家。
+    fn spawn_block_drops(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        (x, y, z): (i32, i32, i32),
+        drops: Vec<(u32, i32)>,
+        out: &mut ReplyFrames,
+    ) {
+        for (index, (item, count)) in drops.into_iter().enumerate() {
+            if item == 0 || count <= 0 {
+                continue;
             }
-        }
-        if changed {
-            out.push((
-                PACKET_CONTAINER_SET_CONTENT,
-                container_set_content_payload(&session.inventory.slots),
-            ));
+            let entity_id = self.dropped_items.allocate_id();
+            let seed = (entity_id as u64)
+                ^ (x as u64).wrapping_mul(0x9E37_79B9).wrapping_shl(16)
+                ^ (y as u64).wrapping_mul(0xBF58_476D).wrapping_shl(8)
+                ^ (z as u64).wrapping_mul(0x94D0_49BB)
+                ^ (index as u64).wrapping_mul(0x517C_C1B7);
+            let jitter = |salt: u64| -> f64 {
+                let value = seed.wrapping_mul(salt).rotate_left(17) ^ (seed >> 13);
+                ((value % 1001) as f64 / 1000.0 - 0.5) * 0.2
+            };
+            let drop = drops::DroppedItem {
+                entity_id,
+                uuid: DropStore::stable_uuid(entity_id),
+                dimension: dimension.to_string(),
+                stack: ItemStack::new(item, count),
+                x: x as f64 + 0.5 + jitter(0x2545_F491),
+                y: y as f64 + 0.5 + jitter(0x7FEB_352D),
+                z: z as f64 + 0.5 + jitter(0xA5A3_56C1),
+                age_ticks: 0,
+                on_ground: false,
+                motion: (jitter(0x9E37_79B9) * 0.04, 0.05, jitter(0x85EB_CA6B) * 0.04),
+            };
+            let spawn = drop.spawn_frames();
+            out.extend(spawn.iter().cloned());
+            self.broadcast_near_actor(uuid, &spawn);
+            self.dropped_items.insert(drop);
         }
     }
 
@@ -224,7 +323,7 @@ impl PlayWorld {
         break_outcome: &mut Option<BreakOutcome>,
     ) {
         let dig = PendingDig::with_required((x, y, z), state_id, now, required);
-        if dig.can_finish(now) {
+        if dig_complete(&dig, now) {
             session.pending_dig = None;
             let before = out.len();
             *break_outcome = Some(self.apply_break(uuid, session, x, y, z, state_id, out));
@@ -262,7 +361,8 @@ impl PlayWorld {
             tool_count: held.count,
             tool_item_id: (held.item != 0).then_some(held.item as i32),
             hardness,
-            speed: 1.0,
+            speed: durability::dig_speed(self.registry, &held, block_name).unwrap_or(1.0)
+                * self.mining_speed_multiplier(uuid),
         }
     }
 

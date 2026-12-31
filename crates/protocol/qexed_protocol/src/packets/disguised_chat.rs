@@ -1,7 +1,7 @@
 //! `minecraft:disguised_chat`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 761..779（1.19.3..26.4.1），tier = opaque；OPAQUE 原因：协议 767：字段 `type` 无法自动映射：未知类型算子 `registryEntryHolder`
+//!   - Play / Clientbound：协议 761..779（1.19.3..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,37 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::{AnyNbt, VarInt};
+use crate::net_md_generated::MdN0210_chattypesholder;
 
 versioned! {
-    // ── DisguisedChat：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 767：字段 `type` 无法自动映射：未知类型算子 `registryEntryHolder`
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── DisguisedChat：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:disguised_chat", stage = Play, direction = Clientbound)]
     pub struct DisguisedChat {
-        payload: RestBuffer,
+        #[packet(version(end = "1.20.2"))]
+        message: String,
+        /// minecraft-data: `type`
+        #[packet(version(end = "1.20.2"))]
+        type_: VarInt,
+        #[packet(version(end = "1.20.2"))]
+        name: String,
+        #[packet(version(end = "1.20.2"))]
+        target: Option<String>,
+        #[packet(version(start = "1.20.3"))]
+        message: AnyNbt,
+        /// minecraft-data: `type`
+        #[packet(version(start = "1.20.3", end = "1.20.6"))]
+        type_: VarInt,
+        #[packet(version(start = "1.20.3", end = "1.20.6"))]
+        name: AnyNbt,
+        #[packet(version(start = "1.20.3", end = "1.20.6"))]
+        target: Option<AnyNbt>,
+        /// minecraft-data: `type`
+        #[packet(version(start = "1.21.0"))]
+        type_: Box<MdN0210_chattypesholder>,
+        #[packet(version(start = "1.21.0"))]
+        name: AnyNbt,
+        #[packet(version(start = "1.21.0"))]
+        target: Option<AnyNbt>,
     }
 }

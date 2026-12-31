@@ -198,7 +198,15 @@ impl PlayWorld {
             ^ (y as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ (z as i64 as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
             ^ (uuid.as_u128() as u64)) as i64;
-        let mut session = EnchantingSession::new(dimension, x, y, z, seed);
+        let mut session = EnchantingSession::new(dimension.clone(), x, y, z, seed);
+        session.bookshelves = enchanting::count_bookshelves(
+            &dimension,
+            x,
+            y,
+            z,
+            self.registry,
+            |dim, bx, by, bz| self.get_block_cached(dim, bx, by, bz),
+        );
         session.recompute();
         self.enchanting_sessions
             .lock()

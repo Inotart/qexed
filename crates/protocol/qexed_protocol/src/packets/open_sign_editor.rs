@@ -12,7 +12,7 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::Position;
+use qexed_packet::net_types::{Position, VarInt};
 use crate::net_extra::{LegacyPosition, Vec3i32};
 
 versioned! {
@@ -23,10 +23,14 @@ versioned! {
         location: Vec3i32,
         #[packet(version(start = "1.8.0", end = "1.13.2"))]
         location: LegacyPosition,
+        /// 26.3 Wiki / 26.4.1 官方：BlockPos
         #[packet(version(start = "1.14.0"))]
         location: Position,
         /// minecraft-data: `isFrontText`
-        #[packet(version(start = "1.20.0"))]
+        #[packet(version(start = "1.20.0", end = "26.2.0"))]
         is_front_text: bool,
+        /// 26.3 Wiki / 26.4.1 官方 SignTextSlot：0=BACK、1=FRONT（VarInt Enum；与旧 bool isFrontText 同线格式但语义独立）
+        #[packet(version(start = "26.3.0"))]
+        text_slot: VarInt,
     }
 }

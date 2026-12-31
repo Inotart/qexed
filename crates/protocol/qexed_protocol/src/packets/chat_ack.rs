@@ -1,7 +1,7 @@
 //! `minecraft:chat_ack`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 760..779（1.19.1..26.4.1），tier = opaque；OPAQUE 原因：协议 760：字段 `previousMessages` 无法自动映射：container 内联结构
+//!   - Play / Serverbound：协议 760..779（1.19.1..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,20 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_md_generated::{MdS0009, MdS0010};
 
 versioned! {
-    // ── ChatAck：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 760：字段 `previousMessages` 无法自动映射：container 内联结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── ChatAck：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:chat_ack", stage = Play, direction = Serverbound)]
     pub struct ChatAck {
-        payload: RestBuffer,
+        /// minecraft-data: `previousMessages`
+        #[packet(version(end = "1.19.2"))]
+        previous_messages: Box<Vec<MdS0009>>,
+        /// minecraft-data: `lastRejectedMessage`
+        #[packet(version(end = "1.19.2"))]
+        last_rejected_message: Option<MdS0010>,
+        #[packet(version(start = "1.19.3"))]
+        count: VarInt,
     }
 }

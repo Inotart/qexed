@@ -1,7 +1,7 @@
 //! `minecraft:spawn_entity_living`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..758（1.7.2..1.18.2），tier = opaque；OPAQUE 原因：协议 4：字段 `metadata` 无法自动映射：未知类型算子 `entityMetadataLoop`
+//!   - Play / Clientbound：协议 4..758（1.7.2..1.18.2），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -11,15 +11,95 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_extra::MdDynamic;
+use crate::net_md_generated::{MdN0868_vec3i16, MdSchema0092, MdSchema0093, MdSchema0094, MdSchema0095, MdSchema0096, MdSchema0097, MdSchema0098};
 
 versioned! {
-    // ── SpawnEntityLiving：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `metadata` 无法自动映射：未知类型算子 `entityMetadataLoop`
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── SpawnEntityLiving：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:spawn_entity_living", stage = Play, direction = Clientbound)]
     pub struct SpawnEntityLiving {
-        payload: RestBuffer,
+        /// minecraft-data: `entityId`
+        entity_id: VarInt,
+        /// minecraft-data: `type`
+        #[packet(version(end = "1.8.9"))]
+        type_: u8,
+        #[packet(version(end = "1.8.9"))]
+        x: i32,
+        #[packet(version(end = "1.8.9"))]
+        y: i32,
+        #[packet(version(end = "1.8.9"))]
+        z: i32,
+        #[packet(version(end = "1.8.9"))]
+        yaw: i8,
+        #[packet(version(end = "1.8.9"))]
+        pitch: i8,
+        /// minecraft-data: `headPitch`
+        #[packet(version(end = "1.8.9"))]
+        head_pitch: i8,
+        #[packet(version(end = "1.8.9"))]
+        velocity: Box<MdN0868_vec3i16>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(end = "1.7.10"))]
+        metadata_v2: Box<MdDynamic<MdSchema0092>>,
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        metadata: Box<MdDynamic<MdSchema0093>>,
+        /// minecraft-data: `entityUUID`
+        #[packet(version(start = "1.9.0"))]
+        entity_uuid: uuid::Uuid,
+        /// minecraft-data: `type`
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        type_: u8,
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        x: f64,
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        y: f64,
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        z: f64,
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        yaw: i8,
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        pitch: i8,
+        /// minecraft-data: `headPitch`
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        head_pitch: i8,
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        velocity: Box<MdN0868_vec3i16>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.9.0", end = "1.10.2"))]
+        metadata_v3: Box<MdDynamic<MdSchema0094>>,
+        /// minecraft-data: `type`
+        #[packet(version(start = "1.11.0"))]
+        type_: VarInt,
+        #[packet(version(start = "1.11.0"))]
+        x: f64,
+        #[packet(version(start = "1.11.0"))]
+        y: f64,
+        #[packet(version(start = "1.11.0"))]
+        z: f64,
+        #[packet(version(start = "1.11.0"))]
+        yaw: i8,
+        #[packet(version(start = "1.11.0"))]
+        pitch: i8,
+        /// minecraft-data: `headPitch`
+        #[packet(version(start = "1.11.0"))]
+        head_pitch: i8,
+        #[packet(version(start = "1.11.0"))]
+        velocity: Box<MdN0868_vec3i16>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.11.0", end = "1.11.2"))]
+        metadata_v4: Box<MdDynamic<MdSchema0094>>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.12.0", end = "1.12.2"))]
+        metadata_v5: Box<MdDynamic<MdSchema0095>>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.13.0", end = "1.13.1"))]
+        metadata_v6: Box<MdDynamic<MdSchema0096>>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.13.2", end = "1.13.2"))]
+        metadata_v7: Box<MdDynamic<MdSchema0097>>,
+        /// 同一 wire 槽位的另一版本段声明（原名 `metadata`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.14.0", end = "1.14.4"))]
+        metadata_v8: Box<MdDynamic<MdSchema0098>>,
     }
 }

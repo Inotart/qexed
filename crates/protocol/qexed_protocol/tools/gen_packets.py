@@ -41,6 +41,8 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+import md_codegen
+
 # ───────────────────────────── 常量 ─────────────────────────────
 
 STAGES = ("handshake", "status", "login", "configuration", "play")
@@ -82,7 +84,7 @@ RUST_KEYWORDS = {
 # 由 qexed_packet::net_types 提供的类型。
 NET_TYPE_IMPORTS = {
     "VarInt", "VarLong", "OptionalVarInt", "ByteArray", "RestBuffer", "Position", "Bitset",
-    "OptionalNbt", "AnyNbt", "GameProfile", "ProfileProperty", "Either",
+    "OptionalNbt", "AnyNbt", "GameProfile", "ProfileProperty", "Either", "LengthPrefixed",
 }
 # 由本 crate net_extra 提供的补充类型。
 EXTRA_TYPE_IMPORTS = {
@@ -94,6 +96,73 @@ EXTRA_TYPE_IMPORTS = {
     "WorldClockUpdate", "MinecartMoveStep", "ChunkBiomeEntry", "RecipeBookSetting",
     "TestInstanceBlockData", "LegacyStatEntry", "StatEntry", "ServerLink",
     "AddEntityObjectData", "I8PrefixedVec", "U8PrefixedVec", "I16PrefixedVec", "I32PrefixedVec",
+    "MoveEntityDelta", "MoveEntityDelta779", "PositionPath", "PositionPath779", "OptionalVec3f64",
+    "MdDynamic", "MdSchema", "MdValue",
+}
+
+# 由 `tools/md_codegen.py` 自动类型化的 OPAQUE 组合白名单（4..775 走 md 类型表达式编译；
+# 776..779 默认继承 775 布局，再按 PATCHES 打补丁）。分阶段启用，保证可增量验证。
+MD_TYPED_COMBOS = {
+    # 全部 59 个 md 覆盖的历史 OPAQUE 组合：4..775 由 md 类型表达式编译，
+    # 776..779 默认继承 775 布局并按 PATCHES（Wiki 777 + 26.4.1 字节码）逐包覆盖。
+    ("minecraft:boss_event", "play", "clientbound"),
+    ("minecraft:chat", "play", "serverbound"),
+    ("minecraft:chat_ack", "play", "serverbound"),
+    ("minecraft:chat_command", "play", "serverbound"),
+    ("minecraft:chat_command_signed", "play", "serverbound"),
+    ("minecraft:combat_event", "play", "clientbound"),
+    ("minecraft:commands", "play", "clientbound"),
+    ("minecraft:container_click", "play", "serverbound"),
+    ("minecraft:container_set_content", "play", "clientbound"),
+    ("minecraft:container_set_slot", "play", "clientbound"),
+    ("minecraft:crafting_book_data", "play", "serverbound"),
+    ("minecraft:debug/block_value", "play", "clientbound"),
+    ("minecraft:debug/chunk_value", "play", "clientbound"),
+    ("minecraft:debug/entity_value", "play", "clientbound"),
+    ("minecraft:debug/event", "play", "clientbound"),
+    ("minecraft:delete_chat", "play", "clientbound"),
+    ("minecraft:disguised_chat", "play", "clientbound"),
+    ("minecraft:edit_book", "play", "serverbound"),
+    ("minecraft:explode", "play", "clientbound"),
+    ("minecraft:interact", "play", "serverbound"),
+    ("minecraft:level_chunk_with_light", "play", "clientbound"),
+    ("minecraft:level_particles", "play", "clientbound"),
+    ("minecraft:map_chunk_bulk", "play", "clientbound"),
+    ("minecraft:map_item_data", "play", "clientbound"),
+    ("minecraft:merchant_offers", "play", "clientbound"),
+    ("minecraft:named_entity_spawn", "play", "clientbound"),
+    ("minecraft:open_screen", "play", "clientbound"),
+    ("minecraft:place_ghost_recipe", "play", "clientbound"),
+    ("minecraft:player_chat", "play", "clientbound"),
+    ("minecraft:player_info_update", "play", "clientbound"),
+    ("minecraft:player_look_at", "play", "clientbound"),
+    ("minecraft:prepare_crafting_grid", "play", "serverbound"),
+    ("minecraft:recipe_book_add", "play", "clientbound"),
+    ("minecraft:scoreboard_team", "play", "clientbound"),
+    ("minecraft:sculk_vibration_signal", "play", "clientbound"),
+    ("minecraft:section_blocks_update", "play", "clientbound"),
+    ("minecraft:seen_advancements", "play", "serverbound"),
+    ("minecraft:set_creative_mode_slot", "play", "serverbound"),
+    ("minecraft:set_cursor_item", "play", "clientbound"),
+    ("minecraft:set_entity_data", "play", "clientbound"),
+    ("minecraft:set_equipment", "play", "clientbound"),
+    ("minecraft:set_objective", "play", "clientbound"),
+    ("minecraft:set_player_inventory", "play", "clientbound"),
+    ("minecraft:set_player_team", "play", "clientbound"),
+    ("minecraft:set_score", "play", "clientbound"),
+    ("minecraft:show_dialog", "play", "clientbound"),
+    ("minecraft:sound", "play", "clientbound"),
+    ("minecraft:sound_entity", "play", "clientbound"),
+    ("minecraft:spawn_entity_living", "play", "clientbound"),
+    ("minecraft:stop_sound", "play", "clientbound"),
+    ("minecraft:title", "play", "clientbound"),
+    ("minecraft:unlock_recipes", "play", "clientbound"),
+    ("minecraft:update_advancements", "play", "clientbound"),
+    ("minecraft:update_attributes", "play", "clientbound"),
+    ("minecraft:update_recipes", "play", "clientbound"),
+    ("minecraft:use_item_on", "play", "serverbound"),
+    ("minecraft:waypoint", "play", "clientbound"),
+    ("minecraft:world_border", "play", "clientbound"),
 }
 BUILTIN_TYPE_WORDS = {"Option", "Vec", "String", "Box", "Result"}
 
@@ -408,9 +477,16 @@ class Generator:
         self.data_dir = Path(data_dir)
         self.md = md_source
         self.errors = []
+        self.mdgen = md_codegen.MdCodegen()
         self._load_axis()
         self._load_data()
         self._load_md_mapping()
+        # 为 md_codegen 提供权威回退类型表（26.1 / 协议 775），处理个别 md 版本缺失的命名类型。
+        _ref = self.md.json("md_26.1_protocol.json") or self.md.json("md_1.21.11_protocol.json")
+        if _ref:
+            _ts = dict(_ref.get("types") or {})
+            _ts.update((_ref.get("play", {}).get("toClient", {}) or {}).get("types") or {})
+            self.mdgen.fallback_types = _ts
         self._extract_md_layouts()
         self._build_layouts()
 
@@ -556,7 +632,7 @@ class Generator:
 
     # ---- 单个 md 包体 -> 布局 ----
 
-    def _md_analyze(self, kind, fields, types):
+    def _md_analyze(self, kind, fields, types, key=None):
         """返回 ('empty'|'opaque'|'typed', fields, reason)。fields: [(rust_name, rust_ty, doc)]。"""
         if kind == "void":
             return ("empty", (), None)
@@ -564,6 +640,25 @@ class Generator:
             if fields and fields[0][1] == "native":
                 return ("empty", (), None)
             return ("opaque", (), "包体不是 container（minecraft-data 原生/未知形态）")
+        if key in MD_TYPED_COMBOS:
+            def _has_switch(e):
+                if isinstance(e, list):
+                    return bool(e and e[0] == "switch") or any(_has_switch(v) for v in e)
+                if isinstance(e, dict):
+                    return any(_has_switch(v) for k, v in e.items() if k not in ("flags", "countFor"))
+                return False
+            force_body = any(_has_switch(t) for (_n, t, _a) in fields)
+            try:
+                if force_body:
+                    body = self.mdgen.compile_body(fields, types)
+                    return ("typed", (("body", body, "由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）"),), None)
+                try:
+                    return ("typed", tuple(self.mdgen.compile_top_fields(fields, types)), None)
+                except ValueError:
+                    body = self.mdgen.compile_body(fields, types)
+                    return ("typed", (("body", body, "由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）"),), None)
+            except Exception as e:
+                return ("opaque", (), "md 类型表达式编译失败：%s" % e)
         out = []
         used = Counter()
         for i, (md_name, t, anon) in enumerate(fields):
@@ -645,7 +740,7 @@ class Generator:
             for p in protos:
                 if p in raw_key:
                     kind, fields, types = raw_key[p]
-                    mapped[p] = self._md_analyze(kind, fields, types) + (types,)
+                    mapped[p] = self._md_analyze(kind, fields, types, key) + (types,)
                     src[p] = "md"
             # 776..779：继承 775 或应用补丁
             for p in protos:
@@ -663,6 +758,10 @@ class Generator:
                         mapped[p] = ("empty", (), None) + (None,)
                     elif kind == "opaque":
                         mapped[p] = ("opaque", (), spec[1]) + (None,)
+                    elif kind == "md_body":
+                        # ("md_body", 注释, [(md_name, md_type_expr, anon), ...])：由 md_codegen 编译为具名包体 struct
+                        body = self.mdgen.compile_body(spec[2], self._md_types_ref())
+                        mapped[p] = ("typed", (("body", body, spec[1]),), None) + (None,)
                     else:
                         raise SystemExit("bad patch kind %r" % (kind,))
                     src[p] = "patch"
@@ -710,6 +809,16 @@ class Generator:
             self.layouts[key] = lay
             self.tiers[key] = tier
             self.reasons[key] = opaque_reason
+
+    def _md_types_ref(self):
+        """用于 PATCHES 的 md 类型上下文（26.1 / 协议 775，含 Particle / Slot / command_node 等）。"""
+        if not hasattr(self, "_md_types_ref_cache"):
+            j = self.md.json("md_26.1_protocol.json") or self.md.json("md_1.21.11_protocol.json")
+            ts = dict(j.get("types") or {})
+            node = (j.get("play", {}).get("toClient", {}) or {})
+            ts.update(node.get("types") or {})
+            self._md_types_ref_cache = ts
+        return self._md_types_ref_cache
 
     def _axis_idx_checked(self, s):
         t = trip(s)
@@ -1134,6 +1243,148 @@ for _spec in OVERRIDE_STRUCTS:
 # 未列出的 776..779 组合默认继承 775 的布局（仅当该组合在 775 已存在）。
 # 依据：ViaVersion 26.x protocol 代码、NeoForge 26.x javadoc（aldak0.ru/javadoc）、minecraft-data 同形包。
 
+# ── 777/778/779 P0 修正（Wiki 26.3/777 + 官方 26.4.1/779 字节码）──
+# 依据：
+# - `.opencode/docs/wiki_protocol/Java_Edition_protocol_Packets.txt`（26.3 / 协议 777 权威 dissection）；
+# - `crates/protocol/qexed_protocol_test/headless_client/build/runtime-libs/26.4.1/joined-26.4.1.jar`
+#   （`javap -p -c` 官方 26.4.1 / 协议 779 STREAM_CODEC 字节码）；
+# - 776（26.2）无官方资料，沿用 775 推导布局；778（26.4）无官方字节码，按 777+779 共同布局推导。
+# 审计明细见 `.opencode/docs/qexed_protocol_audit.md`。
+
+_P0_777_BASE = lambda delta, path: {
+    # 26.3 Wiki + 26.4.1 ServerboundAcceptTeleportationPacket.STREAM_CODEC：
+    # id VAR_INT + x/y/z DOUBLE + yRot/xRot FLOAT
+    ("minecraft:accept_teleportation", "play", "serverbound"): ("fields", [
+        ("teleport_id", "VarInt", "26.3 Wiki / 26.4.1 官方：确认传送 ID（VarInt）"),
+        ("x", "f64", "26.3 Wiki / 26.4.1 官方：结果 X 坐标（Double）"),
+        ("y", "f64", "26.3 Wiki / 26.4.1 官方：结果 Y 坐标（Double）"),
+        ("z", "f64", "26.3 Wiki / 26.4.1 官方：结果 Z 坐标（Double）"),
+        ("yaw", "f32", "26.3 Wiki / 26.4.1 官方：yRot（Float）"),
+        ("pitch", "f32", "26.3 Wiki / 26.4.1 官方：xRot（Float）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundMoveEntityPacket$Pos.write：
+    # entityId VAR_INT + properties VAR_INT + VecDelta
+    ("minecraft:move_entity_pos", "play", "clientbound"): ("fields", [
+        ("entity_id", "VarInt", "26.3 Wiki / 26.4.1 官方：实体 ID（VarInt）"),
+        ("delta", delta, "26.3 Wiki / 26.4.1 官方 VecDelta：properties VarInt（bit0=OnGround，bits1+=stepCount）+ 定点增量/步进数组"),
+    ]),
+    ("minecraft:move_entity_pos_rot", "play", "clientbound"): ("fields", [
+        ("entity_id", "VarInt", "26.3 Wiki / 26.4.1 官方：实体 ID（VarInt）"),
+        ("delta", delta, "26.3 Wiki / 26.4.1 官方 VecDelta：properties VarInt + 定点增量/步进数组"),
+        ("yaw", "i8", "26.3 Wiki / 26.4.1 官方：yRot（Angle/Byte，位于位置数据之后）"),
+        ("pitch", "i8", "26.3 Wiki / 26.4.1 官方：xRot（Angle/Byte）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundMoveEntityPacket$Rot.write：OnGround 在 Yaw/Pitch 之前
+    ("minecraft:move_entity_rot", "play", "clientbound"): ("fields", [
+        ("entity_id", "VarInt", "26.3 Wiki / 26.4.1 官方：实体 ID（VarInt）"),
+        ("on_ground", "bool", "26.3 Wiki / 26.4.1 官方：On Ground（Boolean，在角度之前）"),
+        ("yaw", "i8", "26.3 Wiki / 26.4.1 官方：yRot（Angle/Byte）"),
+        ("pitch", "i8", "26.3 Wiki / 26.4.1 官方：xRot（Angle/Byte）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundEntityPositionSyncPacket.STREAM_CODEC
+    ("minecraft:entity_position_sync", "play", "clientbound"): ("fields", [
+        ("entity_id", "VarInt", "26.3 Wiki / 26.4.1 官方：实体 ID（VarInt）"),
+        ("position", path, "26.3 Wiki / 26.4.1 官方 PositionPath：path_type VarInt + Linear(3×Double) / Stepped(步进数组)"),
+        ("yaw", "f32", "26.3 Wiki / 26.4.1 官方：yRot（Float，度）"),
+        ("pitch", "f32", "26.3 Wiki / 26.4.1 官方：xRot（Float，度）"),
+        ("on_ground", "bool", "26.3 Wiki / 26.4.1 官方：On Ground（Boolean）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ServerboundSignUpdatePacket：4 行文本在前，Text Slot 在末尾
+    ("minecraft:sign_update", "play", "serverbound"): ("fields", [
+        ("location", "Position", "26.3 Wiki / 26.4.1 官方：BlockPos"),
+        ("text1", "String", "26.3 Wiki / 26.4.1 官方：Line 1（String(384)）"),
+        ("text2", "String", "26.3 Wiki / 26.4.1 官方：Line 2（String(384)）"),
+        ("text3", "String", "26.3 Wiki / 26.4.1 官方：Line 3（String(384)）"),
+        ("text4", "String", "26.3 Wiki / 26.4.1 官方：Line 4（String(384)）"),
+        ("text_slot", "VarInt", "26.3 Wiki / 26.4.1 官方 SignTextSlot：0=BACK、1=FRONT（VarInt Enum，在 4 行文本之后）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundOpenSignEditorPacket：is_front_text 改为 SignTextSlot VarInt
+    ("minecraft:open_sign_editor", "play", "clientbound"): ("fields", [
+        ("location", "Position", "26.3 Wiki / 26.4.1 官方：BlockPos"),
+        ("text_slot", "VarInt", "26.3 Wiki / 26.4.1 官方 SignTextSlot：0=BACK、1=FRONT（VarInt Enum；与旧 bool isFrontText 同线格式但语义独立）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundInitializeBorderPacket：speed 为 VarLong
+    ("minecraft:initialize_border", "play", "clientbound"): ("fields", [
+        ("x", "f64", "26.3 Wiki / 26.4.1 官方：newCenterX（Double）"),
+        ("z", "f64", "26.3 Wiki / 26.4.1 官方：newCenterZ（Double）"),
+        ("old_diameter", "f64", "26.3 Wiki / 26.4.1 官方：oldSize（Double）"),
+        ("new_diameter", "f64", "26.3 Wiki / 26.4.1 官方：newSize（Double）"),
+        ("speed", "VarLong", "26.3 Wiki / 26.4.1 官方：lerpTime 为 VarLong（md 的 varint 为历史错误）"),
+        ("portal_teleport_boundary", "VarInt", "26.3 Wiki / 26.4.1 官方：newAbsoluteMaxSize（VarInt）"),
+        ("warning_blocks", "VarInt", "26.3 Wiki / 26.4.1 官方：warningBlocks（VarInt）"),
+        ("warning_time", "VarInt", "26.3 Wiki / 26.4.1 官方：warningTime（VarInt）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundSetBorderLerpSizePacket：speed 为 VarLong
+    ("minecraft:set_border_lerp_size", "play", "clientbound"): ("fields", [
+        ("old_diameter", "f64", "26.3 Wiki / 26.4.1 官方：oldSize（Double）"),
+        ("new_diameter", "f64", "26.3 Wiki / 26.4.1 官方：newSize（Double）"),
+        ("speed", "VarLong", "26.3 Wiki / 26.4.1 官方：lerpTime 为 VarLong（md 的 varint 为历史错误）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ServerboundSetStructureBlockPacket：seed 为 VarLong
+    ("minecraft:set_structure_block", "play", "serverbound"): ("fields", [
+        ("location", "Position", "26.3 Wiki / 26.4.1 官方：BlockPos"),
+        ("action", "VarInt", "26.3 Wiki / 26.4.1 官方：UpdateType（VarInt Enum）"),
+        ("mode", "VarInt", "26.3 Wiki / 26.4.1 官方：StructureMode（VarInt Enum）"),
+        ("name", "String", "26.3 Wiki / 26.4.1 官方：name（String）"),
+        ("offset_x", "i8", "26.3 Wiki / 26.4.1 官方：offset.x（Byte）"),
+        ("offset_y", "i8", "26.3 Wiki / 26.4.1 官方：offset.y（Byte）"),
+        ("offset_z", "i8", "26.3 Wiki / 26.4.1 官方：offset.z（Byte）"),
+        ("size_x", "i8", "26.3 Wiki / 26.4.1 官方：size.x（Byte）"),
+        ("size_y", "i8", "26.3 Wiki / 26.4.1 官方：size.y（Byte）"),
+        ("size_z", "i8", "26.3 Wiki / 26.4.1 官方：size.z（Byte）"),
+        ("mirror", "VarInt", "26.3 Wiki / 26.4.1 官方：Mirror（VarInt Enum）"),
+        ("rotation", "VarInt", "26.3 Wiki / 26.4.1 官方：Rotation（VarInt Enum）"),
+        ("metadata", "String", "26.3 Wiki / 26.4.1 官方：data（String(128)）"),
+        ("integrity", "f32", "26.3 Wiki / 26.4.1 官方：integrity（Float）"),
+        ("seed", "VarLong", "26.3 Wiki / 26.4.1 官方：seed 为 VarLong（md 的 varint 为历史错误）"),
+        ("flags", "u8", "26.3 Wiki / 26.4.1 官方：flags（Byte 位掩码）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ServerboundCustomClickActionPacket：VarInt 长度前缀 + NBT（TAG_END 表示空）
+    ("minecraft:custom_click_action", "configuration", "serverbound"): ("fields", [
+        ("id", "String", "26.3 Wiki / 26.4.1 官方：Identifier"),
+        ("payload", "LengthPrefixed<OptionalNbt, 65536>",
+         "26.3 Wiki / 26.4.1 官方 ByteBufCodecs.optionalTagCodec().lengthPrefixed(65536)：VarInt 长度 + NBT（空为 TAG_END）；md 的 Option<AnyNbt> 多出 bool 前缀"),
+    ]),
+    ("minecraft:custom_click_action", "play", "serverbound"): ("fields", [
+        ("id", "String", "26.3 Wiki / 26.4.1 官方：Identifier"),
+        ("payload", "LengthPrefixed<OptionalNbt, 65536>",
+         "26.3 Wiki / 26.4.1 官方 ByteBufCodecs.optionalTagCodec().lengthPrefixed(65536)：VarInt 长度 + NBT（空为 TAG_END）"),
+    ]),
+    # 26.3 Wiki + 26.4.1 ClientboundSwingAnimationPacket：尾字段还原为两个 VarInt（消除 partial opaque）
+    ("minecraft:swing_animation", "play", "clientbound"): ("fields", [
+        ("entity_id", "VarInt", "26.3 Wiki / 26.4.1 官方：entityId（VarInt）"),
+        ("hand", "VarInt", "26.3 Wiki / 26.4.1 官方：InteractionHand（VarInt Enum）"),
+        ("animation_type", "VarInt", "26.3 Wiki / 26.4.1 官方：SwingAnimationType（VarInt Enum）"),
+        ("duration", "VarInt", "26.3 Wiki / 26.4.1 官方：duration（VarInt）"),
+    ]),
+}
+
+_P0_777 = _P0_777_BASE("MoveEntityDelta", "PositionPath")
+_P0_778 = _P0_777_BASE("MoveEntityDelta", "PositionPath")
+_P0_779 = _P0_777_BASE("MoveEntityDelta779", "PositionPath779")
+# 26.4.1 官方 ClientboundEntityPositionSyncPacket 增加 yHeadRot（Float）
+_P0_779[("minecraft:entity_position_sync", "play", "clientbound")] = ("fields", [
+    ("entity_id", "VarInt", "26.4.1 官方：实体 ID（VarInt）"),
+    ("position", "PositionPath779", "26.4.1 官方 PositionPath（Stepped 含 start_immediately）"),
+    ("yaw", "f32", "26.4.1 官方：yRot（Float）"),
+    ("pitch", "f32", "26.4.1 官方：xRot（Float）"),
+    ("head_yaw", "f32", "26.4.1 官方：yHeadRot（Float，26.4.1 新增）"),
+    ("on_ground", "bool", "26.4.1 官方：On Ground（Boolean）"),
+])
+# 26.3 Wiki test_instance_block_status：has_size + 3×Optional Double；26.4.1 官方改为 Optional<Vec3i>
+_P0_777[("minecraft:test_instance_block_status", "play", "clientbound")] = ("fields", [
+    ("status", "AnyNbt", "26.3 Wiki：Status（Text Component/NBT）"),
+    ("size", "OptionalVec3f64",
+     "26.3 Wiki：Has Size（Boolean）+ 为真时 Size X/Y/Z（3×Optional Double）；26.4.1 官方改为 Optional<Vec3i>"),
+])
+_P0_778[("minecraft:test_instance_block_status", "play", "clientbound")] = (
+    _P0_777[("minecraft:test_instance_block_status", "play", "clientbound")])
+_P0_779[("minecraft:test_instance_block_status", "play", "clientbound")] = ("fields", [
+    ("status", "AnyNbt", "26.4.1 官方：Component（NBT）"),
+    ("size", "Option<Vec3i>", "26.4.1 官方：Optional<Vec3i>（Boolean + 3×VarInt）"),
+])
+
+
 PATCHES = {
     # ── 776 / 26.2 ──
     776: {
@@ -1142,8 +1393,41 @@ PATCHES = {
              "26.2 改名 spectate_entity→spectator_action，字段由 int 改为 OptionalInt spectateEntityId：NeoForge 26.2 javadoc ServerboundSpectatorActionPacket(OptionalInt spectateEntityId)（26.3/26.4 同）；26.2 ByteBufCodecs 中唯一的 OptionalInt codec 为 OPTIONAL_VAR_INT；mcproto-network protocol 777(26.3) 实现 SpectatorAction.entity_id 文档「0 = 未指向实体，否则目标 entityId + 1」→ qexed OptionalVarInt（None→0，Some(v)→v+1）。注：ViaVersion 26_1→26_2 / 26_2→26_3 / 26_3→26_4 均无 spectator 重写 handler（该包在 VV 26.x 中整体未做重写），故以官方反编译 javadoc + 独立协议实现为准，不以 VV 缺 handler 推断未变；26.1 旧包 spectate_entity 为裸 entityId VarInt"),
         ]),
         # login_finished 的 session_id 追加已由 OVERRIDE_STRUCTS["LoginFinished"] 覆盖。
-        ("minecraft:set_player_team", "play", "clientbound"): ("opaque",
-         "26.2（ViaVersion Protocol26_1To26_2 :84-103）改布局：color 改为 BOOL_OPTIONAL_VAR_INT、flags(u8) 挪到末尾、prefix/suffix 仍紧随 display_name；以 mode 为判别值的 switch 结构在 26.1 已判 OPAQUE，整个组合（含 776+）以 payload 承载"),
+        # set_player_team：26.2 起按 Wiki 26.3/777 + 26.4.1 官方 ClientboundSetPlayerTeamPacket 字节码：
+        # name:String + method:i8；method∈{0,2} 时 Parameters{display_name,player_prefix,player_suffix:NBT,
+        # name_tag_visibility:VarInt,collision_rule:VarInt,color:Option<VarInt>(bool 前缀),flags:i8}；
+        # method∈{0,3,4} 时 players:VarInt 计数 + String 数组。776 按 777/779 共同布局推导。
+        ("minecraft:set_player_team", "play", "clientbound"): ("md_body",
+         "Wiki 26.3/777 + 26.4.1 官方字节码类型化包体（776 为推导；color 为 bool 前缀 Option<VarInt>，flags 位于 Parameters 末尾）",
+         [
+             ("team", "string", False),
+             ("method", "i8", False),
+             ("parameters", ["switch", {"compareTo": "method", "fields": {
+                 "0": ["container", [
+                     {"name": "displayName", "type": "anonymousNbt"},
+                     {"name": "playerPrefix", "type": "anonymousNbt"},
+                     {"name": "playerSuffix", "type": "anonymousNbt"},
+                     {"name": "nameTagVisibility", "type": "varint"},
+                     {"name": "collisionRule", "type": "varint"},
+                     {"name": "color", "type": ["option", "varint"]},
+                     {"name": "flags", "type": "i8"},
+                 ]],
+                 "2": ["container", [
+                     {"name": "displayName", "type": "anonymousNbt"},
+                     {"name": "playerPrefix", "type": "anonymousNbt"},
+                     {"name": "playerSuffix", "type": "anonymousNbt"},
+                     {"name": "nameTagVisibility", "type": "varint"},
+                     {"name": "collisionRule", "type": "varint"},
+                     {"name": "color", "type": ["option", "varint"]},
+                     {"name": "flags", "type": "i8"},
+                 ]],
+             }, "default": "void"}], False),
+             ("players", ["switch", {"compareTo": "method", "fields": {
+                 "0": ["array", {"countType": "varint", "type": "string"}],
+                 "3": ["array", {"countType": "varint", "type": "string"}],
+                 "4": ["array", {"countType": "varint", "type": "string"}],
+             }, "default": "void"}], False),
+         ]),
     },
     # ── 777 / 26.3 ──
     777: {
@@ -1171,10 +1455,9 @@ PATCHES = {
         ("minecraft:punch", "play", "serverbound"): ("empty", None),
         # punch：26.3 新包（取代 serverbound `swing`，后者 26.3 删除）；ServerboundPunchPacket() 无任何字段
         # （NeoForge 26.3/26.4 javadoc：record ServerboundPunchPacket() / INSTANCE；mcproto-network: pub struct Punch;）。
-        ("minecraft:player_chat", "play", "clientbound"): ("opaque",
-         "26.3（ViaVersion Protocol26_2To26_3 :167-193）把 filterType==2 的 filterTypeMask 由 i64[] 改为 BitSet（wire 同为 varint 计数 + i64 数组），其余字段顺序不变；该包因 previousMessages 等内联容器在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
-        ("minecraft:update_recipes", "play", "clientbound"): ("opaque",
-         "26.3（ViaVersion Protocol26_2To26_3 :219-238）服务端额外下发 2 条配方（brewing_input / brewing_reagent），wire 结构不变；该包因 recipe 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
+        # player_chat / update_recipes：26.3（ViaVersion Protocol26_2To26_3 :167-193 / :219-238）
+        # 仅改语义（filterTypeMask BitSet 的 wire 仍为 VarInt 计数 + i64 数组；服务端多下发 2 条配方），
+        # 线格式沿用 775 的已类型化布局，故此处不再标 OPAQUE。
     },
     # ── 778 / 26.4 ──
     778: {
@@ -1201,16 +1484,28 @@ PATCHES = {
             ("properties", "StringMap",
              "26.4+ 追加 properties：Map<String,String>（同 config/cb transfer；ViaVersion :56-57 两者共用 handleTransfer）"),
         ]),
-        ("minecraft:commands", "configuration", "clientbound"): ("opaque",
-         "26.4 新包（config/cb）：与 play commands 同一 command_node 结构（且 26.4 改了参数类型与 suggestionType 编码），无法自动映射"),
+        ("minecraft:commands", "configuration", "clientbound"): ("md_body",
+         "26.4 新包（config/cb）：节点结构沿用 777 Wiki / md 26.1 command_node（**推导**；26.4 节点参数编码差异未逐项建模）",
+         [
+             ("nodes", ["array", {"countType": "varint", "type": "command_node"}], False),
+             ("rootIndex", "varint", False),
+         ]),
+        ("minecraft:explode", "play", "clientbound"): ("md_body",
+         "26.4（ViaVersion Protocol26_3To26_4 :172-211 + 26.4.1 官方 ClientboundExplodePacket 字节码）类型化包体（778 为推导）：无 playerKnockback，explosionParticle / explosionSound 改为 bool 前缀 Optional",
+         [
+             ("center", "vec3f64", False),
+             ("radius", "f32", False),
+             ("blockCount", "i32", False),
+             ("explosionParticle", ["option", "Particle"], False),
+             ("explosionSound", ["option", "ItemSoundHolder"], False),
+             ("blockParticles", ["array", {"countType": "varint", "type": "ExplosionParticleEntry"}], False),
+         ]),
         ("minecraft:set_game_rule", "play", "serverbound"): ("fields", [
             ("entries", "Vec<GameRuleByKey>",
              "26.4：VarInt 计数 + 每项 {rule_key: String, value: String}。依据：ViaVersion Protocol26_4To26_4_1 :44-62 的 registerServerbound 读新客户端(26.4.1) VAR_INT rule_id、写旧服务端(26.4) STRING rule_key（GameRules26_4_1.idToKey 把 26.4.1 的注册表 id 换回 26.4 的字符串键）；26.1 md 的 {name, value} 与 26.4 同形，26.1→26.4 无需该包 handler。NeoForge 26.4 javadoc Entry(Holder<GameRule<?>> gameRule, String value)"),
         ]),
-        ("minecraft:explode", "play", "clientbound"): ("opaque",
-         "26.4（ViaVersion Protocol26_3To26_4 :172-211）重排：center(x,y,z f64) + radius(f32) + blockCount(i32) + 移除 playerKnockback（改发 add_entity_motion）+ explosionParticle 改 optional(bool+Particle) + explosionSound optional sound + blockParticles(varint 计数 + 每项 Particle/缩放/速度/权重)；Particle/ItemSoundHolder 无法自动映射，26.1 已判 OPAQUE，整个组合以 payload 承载"),
-        ("minecraft:commands", "play", "clientbound"): ("opaque",
-         "26.4（ViaVersion Protocol26_3To26_4 :118-170）改参数类型编码（time flags/minimum、vec2/vec3 auto_center、loot_* 等 VarInt context、brigadier:string 改 stringType、suggestionType 改 VarInt 注册表 id）；command_node 联合体在 26.1 已判 OPAQUE，整个组合以 payload 承载"),
+        # commands (play/cb)：26.4 顶层仍为 nodes + rootIndex（官方 26.4.1 字节码确认），
+        # 节点内部沿用 777 Wiki / md 26.1 command_node（26.4 参数类型编码差异见审计，标为推导）。
     },
     # ── 779 / 26.4.1 ──
     779: {
@@ -1220,6 +1515,10 @@ PATCHES = {
         ]),
     },
 }
+
+PATCHES[777].update(_P0_777)
+PATCHES[778].update(_P0_778)
+PATCHES[779].update(_P0_779)
 
 
 # ───────────────────────────── 声明编译与渲染 ─────────────────────────────
@@ -1416,9 +1715,10 @@ def render_packet_file(gen, module, structs, name):
             for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", dd["ty"].replace("uuid::Uuid", "")):
                 used.add(tok)
     net = sorted(t for t in used if t in NET_TYPE_IMPORTS)
-    extra = sorted(t for t in used if t in EXTRA_TYPE_IMPORTS)
+    extra = sorted(t for t in used if t in EXTRA_TYPE_IMPORTS and t not in gen.mdgen.defs)
+    mdgen_types = sorted(t for t in used if t in gen.mdgen.defs or t in gen.mdgen.dynamic_schemas)
     unknown = sorted(t for t in used if t not in NET_TYPE_IMPORTS and t not in EXTRA_TYPE_IMPORTS
-                     and t not in BUILTIN_TYPE_WORDS and t not in ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "uuid"))
+                     and t not in mdgen_types and t not in BUILTIN_TYPE_WORDS and t not in ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "uuid"))
     if unknown:
         raise SystemExit("模块 %s 出现未登记的类型名：%r" % (module, unknown))
 
@@ -1432,6 +1732,8 @@ def render_packet_file(gen, module, structs, name):
         lines.append(use_line("qexed_packet::net_types", net))
     if extra:
         lines.append(use_line("crate::net_extra", extra))
+    if mdgen_types:
+        lines.append(use_line("crate::net_md_generated", mdgen_types))
     lines.append("")
     lines.append("versioned! {")
 
@@ -1896,6 +2198,9 @@ def main(argv=None):
         return 2
 
     structs_by_module, order = build_all(gen)
+    # 由 md_codegen 生成的具名类型属于 crate::net_extra 之外的 net_md_generated 模块；
+    # 登记到 EXTRA_TYPE_IMPORTS 以通过 render_packet_file 的类型白名单校验。
+    EXTRA_TYPE_IMPORTS.update(gen.mdgen.defs.keys())
     apply_doc_overrides(gen, structs_by_module, doc_overrides)
 
     # partial opaque 统计（typed 组合里的 RestBuffer 字段）
@@ -1994,6 +2299,7 @@ def main(argv=None):
     targets.append((out_dir / "mod.rs", rendered_mod))
     targets.append((manifest_path, rendered_manifest))
     targets.append((docs_path, rendered_docs))
+    targets.append((default_proto / "src" / "net_md_generated.rs", gen.mdgen.render()))
 
     drift = []
     existing = set()

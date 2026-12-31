@@ -252,6 +252,11 @@ pub(crate) fn furnace_registry() -> &'static FurnaceRegistry {
     REGISTRY.get_or_init(build_registry)
 }
 
+/// 26.4.1 配方书用的有序熔炼配方表（索引即 `RecipeDisplayId.index` 的偏移）。
+pub fn smelting_recipes() -> &'static [SmeltingRecipe] {
+    &furnace_registry().recipes
+}
+
 /// 原版风格熔炼经验（按输入物品；未列出的默认 0.1）。
 fn smelting_experience(input: &str) -> f32 {
     let short = input.strip_prefix("minecraft:").unwrap_or(input);
@@ -703,5 +708,62 @@ mod tests {
 
     fn id_or_panic(registry: &Registry, name: &str) -> u32 {
         registry.item_id(name).unwrap_or_else(|| panic!("missing item {name}"))
+    }
+
+    #[test]
+    fn content_frame_after_vanilla_200_tick_smelting_exposes_output_slot_immediately() {
+        let r = Registry::get();
+        let raw_iron = id_or_panic(r, "minecraft:raw_iron");
+        let coal = id_or_panic(r, "minecraft:coal");
+        let iron_ingot = id_or_panic(r, "minecraft:iron_ingot");
+        let mut state = FurnaceState {
+            input: ItemStack::new(raw_iron, 1),
+            fuel: ItemStack::new(coal, 1),
+            ..FurnaceState::default()
+        };
+        // 原版煤 1600 tick、普通熔炉 200 tick 熔炼 1 个粗铁 → 1 个铁锭。
+        for tick in 1..=COOK_TIME_TICKS {
+            assert!(state.tick(), "tick {tick} must change furnace state");
+        }
+        assert!(state.input.is_empty());
+        assert!(state.fuel.is_empty());
+        assert_eq!(state.output.item, iron_ingot);
+        assert_eq!(state.output.count, 1);
+        assert_eq!(state.burn_time, 1600 - COOK_TIME_TICKS);
+        assert_eq!(state.cook_time, 0);
+        assert_eq!(state.cook_time_total, COOK_TIME_TICKS);
+
+        let (name, payload) = furnace_content_frame(&state, &Inventory::default());
+        assert_eq!(name, PACKET_CONTAINER_SET_CONTENT);
+        let mut pos = 0;
+        assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(FURNACE_WINDOW_ID));
+        assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(0));
+        assert_eq!(crate::codec::read_varint(&payload, &mut pos), Some(39));
+        assert_eq!(crate::codec::read_item_stack(&payload, &mut pos), Some((0, 0))); // slot 0 input
+        assert_eq!(crate::codec::read_item_stack(&payload, &mut pos), Some((0, 0))); // slot 1 fuel
+        assert_eq!(crate::codec::read_item_stack(&payload, &mut pos), Some((iron_ingot, 1))); // slot 2 output
+
+        let data = furnace_data_frames(&state);
+        assert_eq!(data.len(), 4);
+        let values: Vec<(i16, i16)> = data
+            .iter()
+            .map(|(packet_name, frame)| {
+                assert_eq!(*packet_name, PACKET_CONTAINER_SET_DATA);
+                let mut p = 0;
+                assert_eq!(crate::codec::read_varint(frame, &mut p), Some(FURNACE_WINDOW_ID));
+                let property = crate::codec::read_i16_be(frame, &mut p).unwrap();
+                let value = crate::codec::read_i16_be(frame, &mut p).unwrap();
+                (property, value)
+            })
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                (0, (1600 - COOK_TIME_TICKS) as i16), // burn
+                (1, 1600),                            // burn total
+                (2, 0),                               // cook
+                (3, 200),                             // cook total
+            ]
+        );
     }
 }

@@ -13,20 +13,30 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::AnyNbt;
+use qexed_packet::net_types::{AnyNbt, LengthPrefixed, OptionalNbt};
 
 versioned! {
     // ── CustomClickActionConfigurationServerbound：Configuration/Serverbound（tier = typed）──
     #[packet(name = "minecraft:custom_click_action", stage = Configuration, direction = Serverbound)]
     pub struct CustomClickActionConfigurationServerbound {
+        /// 26.3 Wiki / 26.4.1 官方：Identifier
         id: String,
+        #[packet(version(end = "26.2.0"))]
         nbt: Option<AnyNbt>,
+        /// 26.3 Wiki / 26.4.1 官方 ByteBufCodecs.optionalTagCodec().lengthPrefixed(65536)：VarInt 长度 + NBT（空为 TAG_END）；md 的 Option<AnyNbt> 多出 bool 前缀
+        #[packet(version(start = "26.3.0"))]
+        payload: LengthPrefixed<OptionalNbt, 65536>,
     }
 
     // ── CustomClickActionPlayServerbound：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:custom_click_action", stage = Play, direction = Serverbound)]
     pub struct CustomClickActionPlayServerbound {
+        /// 26.3 Wiki / 26.4.1 官方：Identifier
         id: String,
+        #[packet(version(end = "26.2.0"))]
         nbt: Option<AnyNbt>,
+        /// 26.3 Wiki / 26.4.1 官方 ByteBufCodecs.optionalTagCodec().lengthPrefixed(65536)：VarInt 长度 + NBT（空为 TAG_END）
+        #[packet(version(start = "26.3.0"))]
+        payload: LengthPrefixed<OptionalNbt, 65536>,
     }
 }

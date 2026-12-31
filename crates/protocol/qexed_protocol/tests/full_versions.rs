@@ -10,7 +10,7 @@
 
 use bytes::{Bytes, BytesMut};
 use qexed_packet::net_types::{
-    ByteArray, GameProfile, OptionalVarInt, Position, RestBuffer, VarInt,
+    ByteArray, GameProfile, OptionalVarInt, Position, VarInt,
 };
 use qexed_packet::{Packet, PacketCodec, PacketReader, PacketWriter};
 use qexed_protocol::net_extra::{
@@ -582,20 +582,24 @@ fn swing_punch_and_swing_animation_26_1_to_26_4_1() {
     assert_eq!(encode(&Punch26_3_0PlayServerbound {}), Vec::<u8>::new());
     assert_eq!(encode(&Punch26_4_1PlayServerbound {}), Vec::<u8>::new());
 
-    // 26.3 clientbound swing_animation：entity_id VarInt + hand VarInt + animation 尾字段（RestBuffer 原样保存）。
+    // 26.3 clientbound swing_animation：entity_id VarInt + hand VarInt + animation_type VarInt + duration VarInt
+    // （Wiki 777 + 26.4.1 官方 ClientboundSwingAnimationPacket / SwingAnimation.STREAM_CODEC）。
     let p777 = SwingAnimation26_3_0PlayClientbound {
         entity_id: VarInt(42),
         hand: VarInt(1),
-        animation: RestBuffer(vec![0x00, 0x06]),
+        animation_type: VarInt(0),
+        duration: VarInt(6),
     };
     let expected = vec![0x2A, 0x01, 0x00, 0x06];
     assert_eq!(encode(&p777), expected);
     let decoded: SwingAnimation26_3_0PlayClientbound = decode(&expected);
     assert_eq!(decoded.entity_id, VarInt(42));
     assert_eq!(decoded.hand, VarInt(1));
-    assert_eq!(decoded.animation, RestBuffer(vec![0x00, 0x06]));
+    assert_eq!(decoded.animation_type, VarInt(0));
+    assert_eq!(decoded.duration, VarInt(6));
     let decoded: SwingAnimation26_4_1PlayClientbound = decode(&expected);
-    assert_eq!(decoded.animation, RestBuffer(vec![0x00, 0x06]));
+    assert_eq!(decoded.animation_type, VarInt(0));
+    assert_eq!(decoded.duration, VarInt(6));
 }
 
 #[test]
@@ -852,14 +856,13 @@ fn empty_packets_roundtrip_across_versions() {
 }
 
 #[test]
-fn opaque_packets_preserve_arbitrary_bytes_losslessly() {
-    use qexed_protocol::packets::commands::{CommandsPlayClientbound1_13_0PlayClientbound, CommandsPlayClientbound26_4_1PlayClientbound};
+fn previously_opaque_packets_roundtrip_typed() {
+    use qexed_packet::net_types::VarInt;
+    use qexed_protocol::packets::commands::{CommandsPlayClientbound1_13_0PlayClientbound, CommandsPlayClientbound1_21_6PlayClientbound};
     use qexed_protocol::packets::custom_report_details::CustomReportDetailsPlayClientbound26_4_1PlayClientbound;
     use qexed_protocol::packets::explode::{Explode1_7_2PlayClientbound, Explode26_4_1PlayClientbound};
     use qexed_protocol::packets::set_entity_data::SetEntityData26_1_2PlayClientbound;
 
-    // 任意字节（含 0x00 / 0xFF / 非 UTF-8）都原样往返。
-    let raw: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0x7F, 0x80, 0x01];
     // custom_report_details（1.21+）已类型化为 Vec<ReportDetail>（key/value 字符串）。
     let report = CustomReportDetailsPlayClientbound26_4_1PlayClientbound {
         details: vec![ReportDetail {
@@ -872,23 +875,34 @@ fn opaque_packets_preserve_arbitrary_bytes_losslessly() {
     assert_eq!(decoded.details, report.details);
     assert_eq!(roundtrip(&report), report_bytes);
 
-    // 空 payload 也合法。
-    let empty = CommandsPlayClientbound1_13_0PlayClientbound { payload: RestBuffer(vec![]) };
-    assert_eq!(encode(&empty), Vec::<u8>::new());
-    let decoded: CommandsPlayClientbound26_4_1PlayClientbound = decode(&raw);
-    assert_eq!(decoded.payload, RestBuffer(raw.clone()));
+    // commands：空节点数组 + rootIndex。
+    let empty = CommandsPlayClientbound1_13_0PlayClientbound { nodes: vec![], root_index: VarInt(0) };
+    assert_eq!(encode(&empty), vec![0x00, 0x00]);
+    let decoded: CommandsPlayClientbound1_21_6PlayClientbound = decode(&[0x00, 0x00]);
+    assert_eq!(decoded.root_index, VarInt(0));
+    assert_eq!(roundtrip(&decoded), vec![0x00, 0x00]);
 
-    // explode 在 1.7.2 与 26.4.1 都是 opaque（26.4 重排字段 / optional 变更，未逐字段建模）。
-    let e_old = Explode1_7_2PlayClientbound { payload: RestBuffer(raw.clone()) };
-    assert_eq!(encode(&e_old), raw);
-    let decoded: Explode1_7_2PlayClientbound = decode(&raw);
-    assert_eq!(decoded.payload, RestBuffer(raw.clone()));
-    let e_new = Explode26_4_1PlayClientbound { payload: RestBuffer(raw.clone()) };
-    assert_eq!(roundtrip(&e_new), raw);
+    // explode：1.7.2 与 26.4.1 已按历史/Wiki/官方字节码逐字段类型化。
+    let e_old = Explode1_7_2PlayClientbound {
+        x: 1.0, y: 2.0, z: 3.0, radius: 4.0, affected_block_offsets: vec![],
+        player_motion_x: 0.0, player_motion_y: 0.0, player_motion_z: 0.0,
+    };
+    let bytes_old = encode(&e_old);
+    let d_old: Explode1_7_2PlayClientbound = decode(&bytes_old);
+    assert_eq!((d_old.x, d_old.y, d_old.z, d_old.radius), (1.0, 2.0, 3.0, 4.0));
+    assert_eq!(encode(&d_old), bytes_old);
+    let e_new = Explode26_4_1PlayClientbound { body: Default::default() };
+    assert_eq!(roundtrip(&e_new), encode(&e_new));
 
-    // entityMetadata 类复杂包（set_entity_data）同样是 opaque。
-    let decoded: SetEntityData26_1_2PlayClientbound = decode(&raw);
-    assert_eq!(decoded.payload, RestBuffer(raw));
+    // entityMetadata：空元数据以 0xFF（1.13+）结束。
+    let entity = SetEntityData26_1_2PlayClientbound {
+        entity_id: VarInt(42),
+        metadata: Box::default(),
+    };
+    assert_eq!(encode(&entity), vec![0x2A, 0xFF]);
+    let d_entity: SetEntityData26_1_2PlayClientbound = decode(&[0x2A, 0xFF]);
+    assert_eq!(d_entity.entity_id, VarInt(42));
+    assert_eq!(encode(&d_entity), vec![0x2A, 0xFF]);
 }
 
 #[test]

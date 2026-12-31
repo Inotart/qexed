@@ -51,41 +51,61 @@ versioned! {
         seed: VarLong,
         #[packet(version(end = "1.13.2"))]
         flags: u8,
+        /// 26.3 Wiki / 26.4.1 官方：BlockPos
         #[packet(version(start = "1.14.0"))]
         location: Position,
+        /// 26.3 Wiki / 26.4.1 官方：UpdateType（VarInt Enum）
         #[packet(version(start = "1.14.0"))]
         action: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：StructureMode（VarInt Enum）
         #[packet(version(start = "1.14.0"))]
         mode: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：name（String）
         #[packet(version(start = "1.14.0"))]
         name: String,
+        /// 26.3 Wiki / 26.4.1 官方：offset.x（Byte）
         #[packet(version(start = "1.14.0"))]
         offset_x: i8,
+        /// 26.3 Wiki / 26.4.1 官方：offset.y（Byte）
         #[packet(version(start = "1.14.0"))]
         offset_y: i8,
+        /// 26.3 Wiki / 26.4.1 官方：offset.z（Byte）
         #[packet(version(start = "1.14.0"))]
         offset_z: i8,
+        /// 26.3 Wiki / 26.4.1 官方：size.x（Byte）
         #[packet(version(start = "1.14.0"))]
         size_x: i8,
+        /// 26.3 Wiki / 26.4.1 官方：size.y（Byte）
         #[packet(version(start = "1.14.0"))]
         size_y: i8,
+        /// 26.3 Wiki / 26.4.1 官方：size.z（Byte）
         #[packet(version(start = "1.14.0"))]
         size_z: i8,
+        /// 26.3 Wiki / 26.4.1 官方：Mirror（VarInt Enum）
         #[packet(version(start = "1.14.0"))]
         mirror: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：Rotation（VarInt Enum）
         #[packet(version(start = "1.14.0"))]
         rotation: VarInt,
+        /// 26.3 Wiki / 26.4.1 官方：data（String(128)）
         #[packet(version(start = "1.14.0"))]
         metadata: String,
+        /// 26.3 Wiki / 26.4.1 官方：integrity（Float）
         #[packet(version(start = "1.14.0"))]
         integrity: f32,
         #[packet(version(start = "1.14.0", end = "1.18.2"))]
         seed: VarLong,
         #[packet(version(start = "1.14.0", end = "1.18.2"))]
         flags: u8,
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
         seed: VarInt,
-        #[packet(version(start = "1.19.0"))]
+        #[packet(version(start = "1.19.0", end = "26.2.0"))]
+        flags: u8,
+        /// 26.3 Wiki / 26.4.1 官方：seed 为 VarLong（md 的 varint 为历史错误）
+        #[packet(version(start = "26.3.0"))]
+        seed: VarLong,
+        /// 26.3 Wiki / 26.4.1 官方：flags（Byte 位掩码）
+        #[packet(version(start = "26.3.0"))]
         flags: u8,
     }
 }

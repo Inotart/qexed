@@ -1,7 +1,7 @@
 //! `minecraft:map_chunk_bulk`：Play / Clientbound。
 //!
 //! 组合：
-//!   - Play / Clientbound：协议 4..47（1.7.2..1.8.9），tier = opaque；OPAQUE 原因：协议 4：字段 `chunkColumnCount` 无法自动映射：未知类型算子 `count`
+//!   - Play / Clientbound：协议 4..47（1.7.2..1.8.9），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,14 +12,21 @@
 
 use qexed_packet::versioned;
 use qexed_packet::net_types::RestBuffer;
+use crate::net_md_generated::{MdP0534, MdS0536};
 
 versioned! {
-    // ── MapChunkBulk：Play/Clientbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `chunkColumnCount` 无法自动映射：未知类型算子 `count`
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── MapChunkBulk：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:map_chunk_bulk", stage = Play, direction = Clientbound)]
     pub struct MapChunkBulk {
-        payload: RestBuffer,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(end = "1.7.10"))]
+        body: MdP0534,
+        /// minecraft-data: `skyLightSent`
+        #[packet(version(start = "1.8.0"))]
+        sky_light_sent: bool,
+        #[packet(version(start = "1.8.0"))]
+        meta: Vec<MdS0536>,
+        #[packet(version(start = "1.8.0"))]
+        data: RestBuffer,
     }
 }

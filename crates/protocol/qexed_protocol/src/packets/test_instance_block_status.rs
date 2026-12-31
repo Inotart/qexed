@@ -13,13 +13,21 @@
 
 use qexed_packet::versioned;
 use qexed_packet::net_types::AnyNbt;
-use crate::net_extra::Vec3i;
+use crate::net_extra::{OptionalVec3f64, Vec3i};
 
 versioned! {
     // ── TestInstanceBlockStatus：Play/Clientbound（tier = typed）──
     #[packet(name = "minecraft:test_instance_block_status", stage = Play, direction = Clientbound)]
     pub struct TestInstanceBlockStatus {
+        /// 26.3 Wiki：Status（Text Component/NBT）
         status: AnyNbt,
+        #[packet(version(end = "26.2.0"))]
+        size: Option<Vec3i>,
+        /// 26.3 Wiki：Has Size（Boolean）+ 为真时 Size X/Y/Z（3×Optional Double）；26.4.1 官方改为 Optional<Vec3i>
+        #[packet(version(start = "26.3.0", end = "26.4.0"))]
+        size: OptionalVec3f64,
+        /// 26.4.1 官方：Optional<Vec3i>（Boolean + 3×VarInt）
+        #[packet(version(start = "26.4.1"))]
         size: Option<Vec3i>,
     }
 }

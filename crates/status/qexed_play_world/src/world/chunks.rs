@@ -501,6 +501,22 @@ impl PlayWorld {
         z: i32,
         state_id: u32,
     ) -> Option<u32> {
+        let prev = self.set_block_in_inner(dimension, x, y, z, state_id, true);
+        if prev.is_some() {
+            self.refresh_shape_neighbors(dimension, x, y, z);
+        }
+        prev
+    }
+
+    fn set_block_in_inner(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+        _refresh: bool,
+    ) -> Option<u32> {
         let dimension = dimension::normalize(dimension)?;
         let cx = x.div_euclid(16);
         let cz = z.div_euclid(16);
@@ -569,6 +585,130 @@ impl PlayWorld {
             }
         }
         prev
+    }
+
+
+    /// 方块变更后刷新 6 邻域连接类方块（墙/栅栏/玻璃板/铁栏杆/红石粉），
+    /// 并广播 `block_update` 帧，避免客户端仍显示旧的连接形状。
+    fn refresh_shape_neighbors(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        let mut frames = ReplyFrames::new();
+        for (dx, dy, dz) in redstone::NEIGHBORS {
+            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+            let Some(state) = self.get_block_in(dimension, nx, ny, nz) else {
+                continue;
+            };
+            let Some(name) = self.registry.block_state_name(state) else {
+                continue;
+            };
+            let Some(next) = self.recomputed_connection_state(dimension, nx, ny, nz, name) else {
+                continue;
+            };
+            if next != state
+                && self
+                    .set_block_in_inner(dimension, nx, ny, nz, next, false)
+                    .is_some()
+            {
+                frames.push((PACKET_BLOCK_UPDATE, block_update_payload((nx, ny, nz), next)));
+            }
+        }
+        if !frames.is_empty() {
+            self.broadcast_except_in(&Uuid::nil(), Some(dimension), &frames);
+        }
+    }
+
+    /// 依据 6 邻域重算连接类方块的属性状态；非连接类返回 `None`。
+    fn recomputed_connection_state(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        name: &str,
+    ) -> Option<u32> {
+        let (base, props) = redstone::parse_state_name(name);
+        let dirs = [
+            ("north", 0, 0, -1),
+            ("south", 0, 0, 1),
+            ("east", 1, 0, 0),
+            ("west", -1, 0, 0),
+        ];
+        let is_wall = base == "minecraft:wall" || base.ends_with("_wall");
+        let is_fence = base == "minecraft:fence" || base.ends_with("_fence");
+        let is_pane = base == "minecraft:glass_pane"
+            || base.ends_with("_glass_pane")
+            || base == "minecraft:iron_bars";
+        // 26.4.1 红石粉连接属性由 wire_state_from_getter 按 getConnectingSide 精确重算，
+        // 此处不可用 is_solid 近似覆盖，否则同层固体邻居会使 side↔up 无限震荡。
+        if base == "minecraft:redstone_wire" {
+            return None;
+        }
+        if !is_wall && !is_fence && !is_pane {
+            return None;
+        }
+        let neighbor_base = |dim: &str, nx: i32, ny: i32, nz: i32| -> String {
+            self.get_block_in(dim, nx, ny, nz)
+                .and_then(|id| self.registry.block_state_name(id))
+                .map(|n| redstone::parse_state_name(n).0.to_string())
+                .unwrap_or_default()
+        };
+        let is_solid = |nb: &str| -> bool {
+            !nb.is_empty()
+                && !matches!(
+                    nb,
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                )
+                && fluid::fluid_at(nb).is_none()
+                && !(nb.ends_with("_wall")
+                    || nb.ends_with("_fence")
+                    || nb.ends_with("_glass_pane")
+                    || nb == "minecraft:iron_bars"
+                    || nb == "minecraft:redstone_wire"
+                    || nb.ends_with("_door")
+                    || nb.ends_with("_trapdoor")
+                    || nb.ends_with("_button"))
+        };
+        let mut changes: Vec<(&str, &str)> = Vec::new();
+        for (key, dx, _, dz) in dirs {
+            let nb = neighbor_base(dimension, x + dx, y, z + dz);
+            let value = if is_wall {
+                if nb == "minecraft:wall" || nb.ends_with("_wall") {
+                    "tall"
+                } else if is_solid(&nb) {
+                    "low"
+                } else {
+                    "none"
+                }
+            } else if base == "minecraft:redstone_wire" {
+                if nb == "minecraft:redstone_wire" {
+                    "side"
+                } else if is_solid(&nb) {
+                    "up"
+                } else {
+                    "none"
+                }
+            } else if nb == base
+                || (is_fence && (nb == "minecraft:fence" || nb.ends_with("_fence")))
+                || is_solid(&nb)
+            {
+                "true"
+            } else {
+                "false"
+            };
+            if props.contains_key(key) {
+                changes.push((key, value));
+            }
+        }
+        if is_wall {
+            let above = neighbor_base(dimension, x, y + 1, z);
+            let up = above == "minecraft:wall" || above.ends_with("_wall");
+            if props.contains_key("up") {
+                changes.push(("up", if up { "true" } else { "false" }));
+            }
+        }
+        if changes.is_empty() {
+            return None;
+        }
+        redstone::state_id_with_props(self.registry, name, &changes)
     }
 
     /// 并行预热指定区块到缓存（仅填充 `chunks`，不下发客户端帧、不改会话 `sent`）。

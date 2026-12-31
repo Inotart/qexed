@@ -1,7 +1,8 @@
 //! 附魔台菜单：物品槽/青金石槽、三个等级选项与服务端附魔结算。
 //!
 //! 槽位：0 物品、1 青金石、2..28 主背包、29..37 快捷栏；数据属性 0..2 为三档等级需求，
-//! 3 为随机种子（供客户端呈现）。附魔结果复用 [`crate::enchantment`]。
+//! 3 为随机种子（供客户端呈现），4..6 为附魔注册表 ID，7..9 为附魔等级（1 起）。
+//! 附魔结果复用 [`crate::enchantment`]。
 
 use crate::codec::{
     PACKET_CONTAINER_SET_CONTENT, PACKET_CONTAINER_SET_DATA, PACKET_OPEN_SCREEN,
@@ -17,7 +18,7 @@ pub const ENCHANTING_WINDOW_ID: i32 = 25;
 pub const ENCHANTING_MENU_TYPE: i32 = 14;
 pub const OPTION_COUNT: usize = 3;
 
-/// 三档选项：`(等级需求, 青金石消耗, 附魔台等级)`。
+/// 无书架时三档选项：`(等级需求, 青金石消耗, 附魔台等级)`。
 const OPTION_TABLE: [(i32, i32, i32); OPTION_COUNT] = [(5, 1, 10), (15, 2, 20), (25, 3, 30)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,9 @@ pub struct EnchantingSession {
     pub item: ItemStack,
     pub lapis: ItemStack,
     pub seed: i64,
+    pub bookshelves: i32,
+    /// 本次放入的物品已完成一次附魔；在玩家更换槽 0 物品前禁止再次点击选项。
+    pub used: bool,
     pub options: [Option<EnchantOption>; OPTION_COUNT],
 }
 
@@ -49,24 +53,47 @@ impl EnchantingSession {
             item: ItemStack::empty(),
             lapis: ItemStack::empty(),
             seed,
+            bookshelves: 0,
+            used: false,
             options: [None; OPTION_COUNT],
         }
     }
 
-    /// 重新计算三个选项：仅在槽 0 为可附魔物品时可用。
+    /// 输入槽（0/1）内容变化：开启新一轮附魔选择。
+    pub fn on_input_changed(&mut self) {
+        self.used = false;
+        self.recompute();
+    }
+
+    /// 成功结算一次附魔：清空三个选项，直到玩家取出/更换槽 0 物品。
+    pub fn consume_option(&mut self) {
+        self.used = true;
+        self.options = [None; OPTION_COUNT];
+    }
+
+    /// 重新计算三个选项：仅在槽 0 为可附魔物品且本轮尚未附魔时可用。
     pub fn recompute(&mut self) {
+        if self.used {
+            self.options = [None; OPTION_COUNT];
+            return;
+        }
         let item_name = Registry::get()
             .item(self.item.item)
             .map(|info| info.name.to_string())
             .unwrap_or_default();
-        let eligible = !self.item.is_empty()
-            && enchantment::item_category(&item_name).is_some();
+        let eligible = !self.item.is_empty() && enchantment::has_table_enchantments(&item_name);
+        let shelves = self.bookshelves.clamp(0, 15);
         self.options = if eligible {
             OPTION_TABLE.map(|(cost_levels, lapis_cost, table_level)| {
+                let scaled_cost = match table_level {
+                    10 => cost_levels + shelves / 3,
+                    20 => cost_levels + shelves / 3,
+                    _ => (cost_levels + shelves / 2).min(30),
+                };
                 Some(EnchantOption {
-                    cost_levels,
+                    cost_levels: scaled_cost,
                     lapis_cost,
-                    table_level,
+                    table_level: (table_level + shelves).min(30),
                 })
             })
         } else {
@@ -80,8 +107,11 @@ impl EnchantingSession {
             .is_some_and(|info| info.name == "minecraft:lapis_lazuli")
     }
 
-    /// 某档选项的提示：`(附魔注册表 ID, 等级 - 1)`；无选项返回 `None`。
+    /// 某档选项的提示：`(26.4.1 附魔注册表 ID, 1 起附魔等级)`；无选项返回 `None`。
     pub fn option_clue(&self, index: usize) -> Option<(i32, i32)> {
+        if self.used {
+            return None;
+        }
         let option = (*self.options.get(index)?)?;
         if self.item.is_empty() {
             return None;
@@ -94,13 +124,16 @@ impl EnchantingSession {
         let rolled = enchantment::roll_table_enchantments(&item_name, option.table_level, seed);
         let first = rolled.first()?;
         let def = enchantment::enchantment_by_name(&first.id)?;
-        let registry_id = crate::codec::enchantment_registry_id(&first.id);
+        let registry_id = def.registry_id;
         let level = first.level.clamp(1, def.max_level);
-        Some((registry_id, level - 1))
+        Some((registry_id, level))
     }
 
     /// 生成某档选项的附魔后物品；无可用选项或无法新增附魔时返回 `None`。
     pub fn roll_option(&self, index: usize) -> Option<ItemStack> {
+        if self.used {
+            return None;
+        }
         let option = (*self.options.get(index)?)?;
         if self.item.is_empty() {
             return None;
@@ -120,6 +153,50 @@ impl EnchantingSession {
         }
         applied.then_some(stack)
     }
+}
+
+/// 统计附魔台周围有效书架数（26.4.1 `EnchantingTableBlock.BOOKSHELF_OFFSETS`）。
+///
+/// 在 `x±2, z±2` 环带（两层 `y..=y+1`）寻找书架，并要求其与附魔台之间
+/// `(dx/2, dy, dz/2)` 为空气/可替换方块；最多 15 个（返回 0..=15 中的偶数上限，
+/// 实际游戏内常见 0/2/4/.../15）。
+pub fn count_bookshelves(
+    dimension: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    registry: &Registry,
+    mut block_at: impl FnMut(&str, i32, i32, i32) -> Option<u32>,
+) -> i32 {
+    let Some(bookshelf) = registry.block_state_id("minecraft:bookshelf") else {
+        return 0;
+    };
+    let air = crate::registry::AIR_STATE_ID as u32;
+    let is_air = |state: u32| {
+        state == air
+            || registry
+                .block_state_name(state)
+                .is_some_and(|name| name == "minecraft:air" || name == "minecraft:cave_air")
+    };
+    let mut count = 0;
+    for dy in 0..=1 {
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                if dx.abs() != 2 && dz.abs() != 2 {
+                    continue;
+                }
+                if block_at(dimension, x + dx, y + dy, z + dz) != Some(bookshelf) {
+                    continue;
+                }
+                if block_at(dimension, x + dx / 2, y + dy, z + dz / 2)
+                    .is_some_and(is_air)
+                {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count.min(15)
 }
 
 pub fn enchanting_open_frames() -> Vec<(&'static str, Vec<u8>)> {
@@ -144,8 +221,9 @@ pub fn enchanting_content_payload(session: &EnchantingSession, inventory: &Inven
     container_set_content_window_payload(ENCHANTING_WINDOW_ID, 0, &slots, &empty)
 }
 
-/// 数据属性帧：0..2 三档等级需求、3 种子低 15 位、4..6 附魔提示 ID（无则 -1）、
-/// 7..9 提示等级（等级 - 1）。
+/// 数据属性帧（对齐 26.4.1 `EnchantmentMenu` 的 10 个 DataSlot）：
+/// 0..2 三档等级需求、3 种子低 15 位、4..6 附魔注册表 ID（无则 -1）、
+/// 7..9 附魔等级（1 起，无则 -1）。
 pub fn enchanting_data_frames(session: &EnchantingSession) -> Vec<(&'static str, Vec<u8>)> {
     let mut frames = Vec::with_capacity(10);
     for index in 0..OPTION_COUNT {
@@ -175,7 +253,7 @@ pub fn enchanting_data_frames(session: &EnchantingSession) -> Vec<(&'static str,
         ));
     }
     for index in 0..OPTION_COUNT {
-        let clue = session.option_clue(index).map(|(_, level)| level).unwrap_or(0);
+        let clue = session.option_clue(index).map(|(_, level)| level).unwrap_or(-1);
         frames.push((
             PACKET_CONTAINER_SET_DATA,
             container_set_data_payload(ENCHANTING_WINDOW_ID, 7 + index as i32, clue as i16),
@@ -210,6 +288,13 @@ mod tests {
     fn options_only_available_for_enchantable_items() {
         let session = session_with_item("minecraft:stone");
         assert!(session.options.iter().all(Option::is_none));
+        assert!(session.option_clue(0).is_none());
+        assert!(session.roll_option(0).is_none());
+        // 有耐久标签但没有任何附魔台可用附魔的物品（南瓜/指南针）也不得出现选项。
+        for name in ["minecraft:carved_pumpkin", "minecraft:compass"] {
+            let session = session_with_item(name);
+            assert!(session.options.iter().all(Option::is_none), "{name}");
+        }
 
         let session = session_with_item("minecraft:diamond_sword");
         assert_eq!(
@@ -258,13 +343,134 @@ mod tests {
     fn clues_are_deterministic_and_match_roll() {
         let session = session_with_item("minecraft:diamond_sword");
         let clue = session.option_clue(2).expect("third option clue");
-        assert!(clue.0 >= 0);
-        assert!(clue.1 >= 0);
+        assert!(clue.0 >= 0 && clue.0 <= 42);
+        assert!(clue.1 >= 1);
         let rolled = session.roll_option(2).expect("roll");
         let first = &rolled.enchantments[0];
-        assert_eq!(clue.0, crate::codec::enchantment_registry_id(&first.id));
-        assert_eq!(clue.1, first.level - 1);
+        assert_eq!(clue.0, enchantment::enchantment_registry_id(&first.id).unwrap());
+        assert_eq!(clue.1, first.level);
         assert_eq!(enchanting_data_frames(&session).len(), 10);
+    }
+
+    fn data_values(session: &EnchantingSession) -> std::collections::BTreeMap<i16, i16> {
+        let mut map = std::collections::BTreeMap::new();
+        for (_, payload) in enchanting_data_frames(session) {
+            let len = payload.len();
+            let property = i16::from_be_bytes([payload[len - 4], payload[len - 3]]);
+            let value = i16::from_be_bytes([payload[len - 2], payload[len - 1]]);
+            assert_eq!(map.insert(property, value), None, "duplicate property {property}");
+        }
+        map
+    }
+
+    #[test]
+    fn clue_data_frames_match_vanilla_enchantment_menu_data_slots() {
+        let mut session = session_with_item("minecraft:diamond_pickaxe");
+        let values = data_values(&session);
+        assert_eq!(values.len(), 10);
+        assert_eq!(values[&0], 5);
+        assert_eq!(values[&1], 15);
+        assert_eq!(values[&2], 25);
+        assert_eq!(values[&3], (session.seed & 0x7fff) as i16);
+        for i in 0..OPTION_COUNT {
+            let (registry_id, level) = session.option_clue(i).expect("clue");
+            assert_eq!(values[&(4 + i as i16)], registry_id as i16);
+            assert_eq!(values[&(7 + i as i16)], level as i16);
+            let rolled = session.roll_option(i).expect("roll");
+            let def = enchantment::enchantment_by_name(&rolled.enchantments[0].id).unwrap();
+            assert_eq!(registry_id, def.registry_id);
+            assert_eq!(level, rolled.enchantments[0].level);
+            assert_eq!(
+                enchantment::REGISTRY_ORDER.get(registry_id as usize),
+                Some(&def.id)
+            );
+            assert!(enchantment::enchantment_for_item(def.id, "minecraft:diamond_pickaxe").is_some());
+        }
+
+        // 附魔后清空选项：0..2 等级需求置 0，4..9 提示 ID/等级置 -1（与原版 DataSlot 初值一致）。
+        session.consume_option();
+        let values = data_values(&session);
+        for prop in 0..=2 {
+            assert_eq!(values[&prop], 0);
+        }
+        for prop in 4..=9 {
+            assert_eq!(values[&prop], -1, "property {prop}");
+        }
+        assert!(session.roll_option(0).is_none());
+        assert!(session.option_clue(0).is_none());
+
+        session.on_input_changed();
+        assert!(session.option_clue(0).is_some());
+        assert!(!session.used);
+    }
+
+    #[test]
+    fn bookshelf_progression_matches_vanilla_max_power() {
+        let mut session = session_with_item("minecraft:diamond_pickaxe");
+        for (shelves, costs, powers) in [
+            (0, [5, 15, 25], [10, 20, 30]),
+            (5, [6, 16, 27], [15, 25, 30]),
+            (10, [8, 18, 30], [20, 30, 30]),
+            (15, [10, 20, 30], [25, 30, 30]),
+        ] {
+            session.bookshelves = shelves;
+            session.recompute();
+            assert_eq!(
+                session.options.map(|o| o.unwrap().cost_levels),
+                costs,
+                "shelves={shelves}"
+            );
+            assert_eq!(
+                session.options.map(|o| o.unwrap().table_level),
+                powers,
+                "shelves={shelves}"
+            );
+            assert_eq!(
+                session.options.map(|o| o.unwrap().lapis_cost),
+                [1, 2, 3]
+            );
+        }
+    }
+
+    #[test]
+    fn bookshelf_count_follows_vanilla_ring_and_air_checks() {
+        let registry = Registry::get();
+        let bookshelf = registry.block_state_id("minecraft:bookshelf").unwrap();
+        let air = registry.block_state_id("minecraft:air").unwrap();
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        let mut shelves = std::collections::HashSet::new();
+        for dy in 0..=1 {
+            for dx in -2i32..=2 {
+                for dz in -2i32..=2 {
+                    if dx.abs() == 2 || dz.abs() == 2 {
+                        shelves.insert((8 + dx, 64 + dy, 8 + dz));
+                    }
+                }
+            }
+        }
+        assert_eq!(shelves.len(), 32);
+        let count = count_bookshelves("minecraft:overworld", 8, 64, 8, registry, |_, x, y, z| {
+            if shelves.contains(&(x, y, z)) {
+                Some(bookshelf)
+            } else {
+                Some(air)
+            }
+        });
+        assert_eq!(count, 15, "vanilla caps bookshelf power at 15");
+
+        // 距离 1 的书架或中间被方块遮挡的书架均无效。
+        let near_and_blocked: std::collections::HashSet<(i32, i32, i32)> =
+            [(7, 64, 8), (10, 64, 8), (10, 65, 8)].into_iter().collect();
+        let count = count_bookshelves("minecraft:overworld", 8, 64, 8, registry, |_, x, y, z| {
+            if near_and_blocked.contains(&(x, y, z)) {
+                Some(bookshelf)
+            } else if (x, y, z) == (9, 64, 8) || (x, y, z) == (9, 65, 8) {
+                Some(stone)
+            } else {
+                Some(air)
+            }
+        });
+        assert_eq!(count, 0);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `minecraft:interact`：Play / Serverbound。
 //!
 //! 组合：
-//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = opaque；OPAQUE 原因：协议 4：字段 `x` 无法自动映射：switch 分支结构
+//!   - Play / Serverbound：协议 4..779（1.7.2..26.4.1），tier = typed
 //!
 //! 数据来源：
 //! - 协议 4..775（1.7.2–26.1.2）：minecraft-data `protocol.json`（字段解析合并根 types + state types；
@@ -12,15 +12,33 @@
 //! - 本文件由 `crates/protocol/qexed_protocol/tools/gen_packets.py` 生成，请勿手工编辑。
 
 use qexed_packet::versioned;
-use qexed_packet::net_types::RestBuffer;
+use qexed_packet::net_types::VarInt;
+use crate::net_extra::LowPrecisionVector;
+use crate::net_md_generated::{MdP0376, MdP0378, MdP0379, MdP0381};
 
 versioned! {
-    // ── Interact：Play/Serverbound（tier = opaque）──
-    // OPAQUE: 未完全类型化，payload 以 RestBuffer 保留原始字节
-    // 原因：协议 4：字段 `x` 无法自动映射：switch 分支结构
-    // 未逐字段建模的 wire 内容整体放在 payload；解码 = 读走剩余全部字节，编码 = 原样写回。
+    // ── Interact：Play/Serverbound（tier = typed）──
     #[packet(name = "minecraft:interact", stage = Play, direction = Serverbound)]
     pub struct Interact {
-        payload: RestBuffer,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(end = "1.7.10"))]
+        body_v2: MdP0376,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.8.0", end = "1.8.9"))]
+        body_v3: MdP0378,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）；同一 wire 槽位的另一版本段声明（原名 `body`，因不覆盖全部版本而独立命名以满足 versioned! 槽位规则）
+        #[packet(version(start = "1.9.0", end = "1.15.2"))]
+        body_v4: MdP0379,
+        /// 由 tools/md_codegen.py 从 minecraft-data 类型表达式生成的条件字段包体（字段详见 src/net_md_generated.rs）
+        #[packet(version(start = "1.16.0", end = "1.21.11"))]
+        body: MdP0381,
+        #[packet(version(start = "26.1.0"))]
+        target: VarInt,
+        #[packet(version(start = "26.1.0"))]
+        hand: VarInt,
+        #[packet(version(start = "26.1.0"))]
+        location: LowPrecisionVector,
+        #[packet(version(start = "26.1.0"))]
+        sneaking: bool,
     }
 }
