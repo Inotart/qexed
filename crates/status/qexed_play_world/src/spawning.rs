@@ -198,6 +198,15 @@ impl NaturalMobStore {
         guard.values().cloned().collect()
     }
 
+    /// 持锁原地只读遍历（与 `snapshot_all` 相同顺序），供按坐标过滤时避免全量克隆。
+    /// 回调不得重入本 store 的任何加锁方法。
+    pub(crate) fn for_each<F: FnMut(&NaturalMob)>(&self, mut f: F) {
+        let guard = self.mobs.lock().unwrap_or_else(|e| e.into_inner());
+        for mob in guard.values() {
+            f(mob);
+        }
+    }
+
     pub fn snapshot(&self, bucket: usize) -> Vec<NaturalMob> {
         let guard = self.mobs.lock().unwrap_or_else(|e| e.into_inner());
         guard

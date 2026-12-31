@@ -174,6 +174,15 @@ impl DropStore {
         guard.values().cloned().collect()
     }
 
+    /// 持锁原地只读遍历（与 `snapshot` 相同顺序），供按坐标过滤时避免全量克隆。
+    /// 回调不得重入本 store 的任何加锁方法。
+    pub(crate) fn for_each<F: FnMut(&DroppedItem)>(&self, mut f: F) {
+        let guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        for item in guard.values() {
+            f(item);
+        }
+    }
+
     /// 一次性返回掉落物及其元数据（用于每 tick 推进，避免重复加锁）。
     pub fn snapshot_with_meta(&self) -> Vec<(DroppedItem, DropMeta)> {
         let items = self.items.lock().unwrap_or_else(|e| e.into_inner());

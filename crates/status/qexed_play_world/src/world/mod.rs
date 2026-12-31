@@ -6,8 +6,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+#[cfg(test)]
+use std::sync::LockResult;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -172,6 +174,7 @@ impl BroadcastQueue {
     }
 
     /// 兼容直接写入 `broadcasts` 锁的调用点（`admin.rs` / `streaming.rs`）。
+    #[cfg(test)]
     pub(super) fn push_back(&mut self, frames: ReplyFrames) {
         if frames.is_empty() {
             return;
@@ -210,6 +213,9 @@ struct BroadcastQueues {
     /// 兼容直接访问 `broadcasts` 锁的调用方；出队时与分片按全局单调序号归并，
     /// 保证两个来源交错的帧 FIFO 顺序与旧单队列完全一致。
     compat: Mutex<HashMap<Uuid, BroadcastQueue>>,
+    /// 生产路径全部走分片队列；仅当 compat 视图被直接写入时置位，
+    /// 让 `drain_for` 的稳态快路径跳过 compat 全局锁。
+    compat_dirty: AtomicBool,
 }
 
 impl BroadcastQueues {
@@ -219,6 +225,7 @@ impl BroadcastQueues {
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
             compat: Mutex::new(HashMap::new()),
+            compat_dirty: AtomicBool::new(false),
         }
     }
 
@@ -228,8 +235,10 @@ impl BroadcastQueues {
     }
 
     /// 兼容 `.broadcasts.lock().unwrap()` / `.unwrap_or_else(|e| e.into_inner())`。
+    #[cfg(test)]
     #[inline]
     pub(super) fn lock(&self) -> LockResult<MutexGuard<'_, HashMap<Uuid, BroadcastQueue>>> {
+        self.compat_dirty.store(true, Ordering::Release);
         self.compat.lock()
     }
 
@@ -279,19 +288,26 @@ impl BroadcastQueues {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(uuid);
-        let compat_queue = self
-            .compat
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(uuid);
-        let explicit_compat = compat_queue.map(|queue| {
-            queue
-                .batches
-                .into_iter()
-                .filter(|(_, _, mirrored)| !*mirrored)
-                .map(|(seq, batch, _)| (seq, batch))
-                .collect::<Vec<_>>()
-        });
+        let explicit_compat = if self.compat_dirty.load(Ordering::Acquire) {
+            let mut map = self
+                .compat
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let queue = map.remove(uuid);
+            if map.is_empty() {
+                self.compat_dirty.store(false, Ordering::Release);
+            }
+            queue.map(|queue| {
+                queue
+                    .batches
+                    .into_iter()
+                    .filter(|(_, _, mirrored)| !*mirrored)
+                    .map(|(seq, batch, _)| (seq, batch))
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            None
+        };
         let mut out = ReplyFrames::new();
         match (shard_queue, explicit_compat) {
             (Some(shard), Some(compat)) if !compat.is_empty() => {

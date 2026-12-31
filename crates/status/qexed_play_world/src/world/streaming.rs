@@ -200,6 +200,19 @@ impl PlayWorld {
         emit_dimension_respawn: bool,
         emit_join: bool,
     ) -> ReplyFrames {
+        self.spawn_frames_with_spawn_y(uuid, username, emit_dimension_respawn, emit_join, None)
+    }
+
+    /// 与 [`Self::spawn_frames_with`] 帧内容与顺序完全一致；
+    /// `spawn_y_override` 由切维调用方复用已算出的出生高度，消除第二次 384 层扫描。
+    pub(super) fn spawn_frames_with_spawn_y(
+        &self,
+        uuid: &Uuid,
+        username: &str,
+        emit_dimension_respawn: bool,
+        emit_join: bool,
+        spawn_y_override: Option<i32>,
+    ) -> ReplyFrames {
         let mut frames = ReplyFrames::new();
         frames.push((
             PACKET_SET_CHUNK_CACHE_RADIUS,
@@ -230,7 +243,8 @@ impl PlayWorld {
                 (!loaded, dimension)
             }
         };
-        let spawn_y = self.spawn_y_in(&dimension, 8, 8);
+        let spawn_y = spawn_y_override
+            .unwrap_or_else(|| self.spawn_y_in(&dimension, 8, 8));
         let snap = {
             let mut players = self.players.lock_shard(uuid);
             let session = players.get_mut(uuid).expect("session inserted");
@@ -341,12 +355,9 @@ impl PlayWorld {
             }
             let self_frames = self.player_spawn_entity_frames(uuid);
             if !self_frames.is_empty() {
-                let mut map = self.broadcasts.lock().unwrap_or_else(|e| e.into_inner());
-                for target in targets {
-                    map.entry(target)
-                        .or_default()
-                        .push_back(self_frames.clone());
-                }
+                // 走 16 路分片 + Arc 共享批次，避免入服互见帧在 compat 全局锁上积压。
+                self.broadcasts
+                    .broadcast_to_targets(&targets, self_frames);
             }
         }
         if emit_join
@@ -488,38 +499,28 @@ impl PlayWorld {
                 ));
             }
         }
-        for mob in self
-            .natural_mobs
-            .snapshot_all()
-            .into_iter()
-            .filter(|mob| in_range(&mob.dimension, mob.x, mob.z))
-        {
-            frames.extend(mob.spawn_frames());
-        }
-        for drop in self
-            .dropped_items
-            .snapshot()
-            .into_iter()
-            .filter(|item| in_range(&item.dimension, item.x, item.z))
-        {
-            frames.extend(drop.spawn_frames());
-        }
-        for proj in self
-            .projectiles
-            .snapshot()
-            .into_iter()
-            .filter(|p| in_range(&p.dimension, p.x, p.z))
-        {
-            frames.extend(proj.spawn_frames());
-        }
-        for orb in self
-            .xp_orbs
-            .snapshot()
-            .into_iter()
-            .filter(|o| in_range(&o.dimension, o.x, o.z))
-        {
-            frames.extend(orb.spawn_frames());
-        }
+        // 四类实体持锁原地迭代，仅对 4 区块盒内实体编码 payload，避免全量 snapshot 克隆；
+        // 回调只做整数坐标预筛与纯编解码，不调用任何会重入同一 store 锁的方法。
+        self.natural_mobs.for_each(|mob| {
+            if in_range(&mob.dimension, mob.x, mob.z) {
+                frames.extend(mob.spawn_frames());
+            }
+        });
+        self.dropped_items.for_each(|item| {
+            if in_range(&item.dimension, item.x, item.z) {
+                frames.extend(item.spawn_frames());
+            }
+        });
+        self.projectiles.for_each(|p| {
+            if in_range(&p.dimension, p.x, p.z) {
+                frames.extend(p.spawn_frames());
+            }
+        });
+        self.xp_orbs.for_each(|o| {
+            if in_range(&o.dimension, o.x, o.z) {
+                frames.extend(o.spawn_frames());
+            }
+        });
         frames
     }
 
@@ -568,7 +569,7 @@ impl PlayWorld {
             PACKET_RESPAWN,
             respawn_payload_in(&normalized, mode.as_u8(), 3),
         )];
-        frames.extend(self.spawn_frames_with(uuid, &username, false, false));
+        frames.extend(self.spawn_frames_with_spawn_y(uuid, &username, false, false, Some(spawn_y)));
         frames
     }
 

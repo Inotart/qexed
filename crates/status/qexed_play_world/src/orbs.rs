@@ -98,6 +98,15 @@ impl OrbStore {
         guard.values().cloned().collect()
     }
 
+    /// 持锁原地只读遍历（与 `snapshot` 相同顺序），供按坐标过滤时避免全量克隆。
+    /// 回调不得重入本 store 的任何加锁方法。
+    pub(crate) fn for_each<F: FnMut(&XpOrb)>(&self, mut f: F) {
+        let guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        for orb in guard.values() {
+            f(orb);
+        }
+    }
+
     pub fn stable_uuid(entity_id: i32) -> [u8; 16] {
         let mut bytes = [0u8; 16];
         bytes[..4].copy_from_slice(&entity_id.to_be_bytes());
