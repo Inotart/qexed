@@ -528,3 +528,61 @@ macro_rules! is_button_kind {
         )
     };
 }
+
+/// Compile-time `BlockState.isSignalSource()` check generated from 26.4.1 `*Block.class` overrides.
+#[macro_export]
+macro_rules! is_signal_source_kind {
+    ($kind:expr) => {
+        matches!($kind,
+            $crate::BlockKind::AcaciaButton
+            | $crate::BlockKind::AcaciaPressurePlate
+            | $crate::BlockKind::BambooButton
+            | $crate::BlockKind::BambooPressurePlate
+            | $crate::BlockKind::BirchButton
+            | $crate::BlockKind::BirchPressurePlate
+            | $crate::BlockKind::CalibratedSculkSensor
+            | $crate::BlockKind::CherryButton
+            | $crate::BlockKind::CherryPressurePlate
+            | $crate::BlockKind::Comparator
+            | $crate::BlockKind::CrimsonButton
+            | $crate::BlockKind::CrimsonPressurePlate
+            | $crate::BlockKind::DarkOakButton
+            | $crate::BlockKind::DarkOakPressurePlate
+            | $crate::BlockKind::DaylightDetector
+            | $crate::BlockKind::DetectorRail
+            | $crate::BlockKind::HeavyWeightedPressurePlate
+            | $crate::BlockKind::Jukebox
+            | $crate::BlockKind::JungleButton
+            | $crate::BlockKind::JunglePressurePlate
+            | $crate::BlockKind::Lectern
+            | $crate::BlockKind::Lever
+            | $crate::BlockKind::LightWeightedPressurePlate
+            | $crate::BlockKind::MangroveButton
+            | $crate::BlockKind::MangrovePressurePlate
+            | $crate::BlockKind::OakButton
+            | $crate::BlockKind::OakPressurePlate
+            | $crate::BlockKind::Observer
+            | $crate::BlockKind::PaleOakButton
+            | $crate::BlockKind::PaleOakPressurePlate
+            | $crate::BlockKind::PolishedBlackstoneButton
+            | $crate::BlockKind::PolishedBlackstonePressurePlate
+            | $crate::BlockKind::PoplarButton
+            | $crate::BlockKind::PoplarPressurePlate
+            | $crate::BlockKind::RedstoneBlock
+            | $crate::BlockKind::RedstoneTorch
+            | $crate::BlockKind::RedstoneWallTorch
+            | $crate::BlockKind::RedstoneWire
+            | $crate::BlockKind::Repeater
+            | $crate::BlockKind::SculkSensor
+            | $crate::BlockKind::SpruceButton
+            | $crate::BlockKind::SprucePressurePlate
+            | $crate::BlockKind::StoneButton
+            | $crate::BlockKind::StonePressurePlate
+            | $crate::BlockKind::Target
+            | $crate::BlockKind::TrappedChest
+            | $crate::BlockKind::TripwireHook
+            | $crate::BlockKind::WarpedButton
+            | $crate::BlockKind::WarpedPressurePlate,
+        )
+    };
+}

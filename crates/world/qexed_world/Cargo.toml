@@ -16,8 +16,9 @@ flate2.workspace = true
 qexed_nbt.workspace = true
 qexed_log.workspace = true
 log.workspace = true
-md-5 = "0.10"
-sha2 = "0.10"
+md-5.workspace = true
+sha2.workspace = true
+qexed_block.workspace = true
 
 [[bin]]
 name = "qexed-world"

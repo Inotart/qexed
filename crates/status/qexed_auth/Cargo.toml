@@ -10,7 +10,7 @@ edition.workspace = true
 
 [dependencies]
 qexed_packet.workspace = true
-getrandom = "0.2.17"
+getrandom.workspace = true
 hmac = "0.13.0"
 md-5 = "0.11.0"
 pkcs8 = { version = "0.11.0", features = ["alloc"] }

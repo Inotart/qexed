@@ -189,7 +189,7 @@ public final class HeadlessVanillaClientAny {
         connect();
         if ("status".equals(mode)) {
             doStatus();
-        } else if ("login".equals(mode) || "play-ready".equals(mode)) {
+        } else if ("login".equals(mode) || "play-ready".equals(mode) || "play-entities".equals(mode)) {
             doLogin();
         } else {
             throw new IllegalArgumentException("unsupported mode: " + mode);
@@ -789,7 +789,7 @@ public final class HeadlessVanillaClientAny {
                     }
                 }
                 step("handleLogin " + packet.getClass().getSimpleName() + " " + packetSummary(packet));
-                if (!"play-ready".equals(mode)) {
+                if (!"play-ready".equals(mode) && !"play-entities".equals(mode)) {
                     complete("Play");
                 }
             }
@@ -797,6 +797,17 @@ public final class HeadlessVanillaClientAny {
                 step("play.level_chunk " + packetSummary(args[0]));
                 if ("play-ready".equals(mode)) {
                     complete("Play");
+                }
+            }
+            case "handleAddEntity" -> {
+                // 原版 codec 已完整解码该帧（解码失败会在 Netty 管线抛 DecoderException）。
+                Object entityId = firstCall(args[0], "getId", "getEntityId", "entityId");
+                Object type = firstCall(args[0], "getType", "type");
+                String typeName = type == null ? "?" : String.valueOf(
+                        firstCall(type, "getName", "toString"));
+                step("play.add_entity id=" + entityId + " type=" + typeName);
+                if ("play-entities".equals(mode)) {
+                    complete("Play-Entities");
                 }
             }
             case "handleKeepAlive" -> {
@@ -902,7 +913,8 @@ public final class HeadlessVanillaClientAny {
 
     private void emit() {
         if (outcome == null) outcome = "incomplete";
-        boolean ok = "Status".equals(outcome) || "Play".equals(outcome);
+        boolean ok = "Status".equals(outcome) || "Play".equals(outcome)
+                || "Play-Entities".equals(outcome);
         StringBuilder json = new StringBuilder("{");
         json.append("\"ok\":").append(ok).append(',');
         json.append("\"outcome\":").append(quote(outcome)).append(',');

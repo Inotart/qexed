@@ -1,0 +1,57 @@
+name: fuzz
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - "crates/data_analysis/qexed_packet/**"
+      - "crates/data_analysis/qexed_nbt/**"
+      - "crates/status/qexed_play_world/**"
+      - "crates/status/qexed_translate/**"
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - "crates/data_analysis/qexed_packet/**"
+      - "crates/data_analysis/qexed_nbt/**"
+      - "crates/status/qexed_play_world/**"
+      - "crates/status/qexed_translate/**"
+  # 每周深跑一次
+  schedule:
+    - cron: "0 3 * * 1"
+
+jobs:
+  # 纯 Rust 回退驱动：stable 可跑，任何平台都能复现。
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: fuzz
+        run: cargo build --release --offline --all-targets
+      - name: Smoke (pure Rust driver, 6 targets x 30s budget)
+        working-directory: fuzz
+        run: |
+          cargo run --release --offline --bin driver -- --target all --seed 1 --iters 1000000 --max-secs 180
+
+  # libFuzzer 深跑：nightly，每目标 60s；crash 即红。
+  fuzz-libfuzzer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Build targets
+        working-directory: fuzz
+        run: cargo fuzz build -F libfuzzer
+      - name: Run each target 60s
+        working-directory: fuzz
+        run: |
+          for t in fuzz_varint fuzz_split_inbound fuzz_nbt fuzz_outbound_roundtrip fuzz_handle_inbound fuzz_translate; do
+            cargo fuzz run "$t" -F libfuzzer -- -rss_limit_mb=2048 -max_total_time=60
+          done

@@ -1593,12 +1593,13 @@ fn set_time_and_default_spawn_position_project_for_legacy_protocols() {
             out[0] as i32,
             id_of(protocol, Stage::Play, Direction::Clientbound, "minecraft:set_default_spawn_position").unwrap()
         );
-        let expected = if protocol <= 774 {
+        let expected = if protocol <= 772 {
             let mut e = Vec::new();
             e.extend_from_slice(&0x0001_0002_0003_i64.to_be_bytes());
             e.extend_from_slice(&90.0_f32.to_be_bytes());
             e
         } else {
+            // 773..=777 与 779 同为 LevelData.RespawnData（官方 jar 逐版核实），原样透传。
             spawn_payload.clone()
         };
         assert_eq!(&out[1..], &expected[..], "protocol {protocol} set_default_spawn_position");

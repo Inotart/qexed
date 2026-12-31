@@ -49,6 +49,19 @@ fn canonical_chunks_match_before_optimisation() {
         let mut world = World::new(&data, &parsed, seed, "normal", "overworld").unwrap();
         let chunk = world.generate_chunk(x,z).unwrap();
         let bytes = qexed_nbt::to_vec_canonical("", &chunk_to_nbt(&data,&chunk)).unwrap();
-        assert_eq!(format!("{:x}",Sha256::digest(bytes)),expected,"{seed}: {x},{z}");
+        let hex = sha256_hex_lower(&Sha256::digest(bytes));
+        assert_eq!(hex,expected,"{seed}: {x},{z}");
     }
+}
+
+
+/// sha2 0.11 的 `Output`（GenericArray）不再实现 `LowerHex`；
+/// 与旧 `format!("{:x}", digest)` 输出逐字节一致的 64 字符小写十六进制。
+pub(crate) fn sha256_hex_lower(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }

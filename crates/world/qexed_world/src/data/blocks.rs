@@ -346,10 +346,18 @@ impl BlockStates {
     }
 
     pub fn is_air(&self, id: u32) -> bool {
-        matches!(
-            self.name(id),
-            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
-        )
+        // Phase 0: delegate to the `qexed_block` TAG_AIR bitset for registry
+        // ids (equivalence is enforced by `qexed_bridge::verify_registry_alignment`
+        // in tests and on debug loads); out-of-registry ids supplied by hooks
+        // keep the original string semantics (`name()` falls back to air).
+        if (id as usize) < crate::data::qexed_bridge::STATE_COUNT {
+            crate::data::qexed_bridge::is_air_state(id)
+        } else {
+            matches!(
+                self.name(id),
+                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            )
+        }
     }
 
     pub fn is(&self, id: u32, name: &str) -> bool {

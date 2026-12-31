@@ -69,11 +69,94 @@ jobs:
                               violations.append(f'{path}:{lineno}: {line.strip()}')
 
           if violations:
-              print('禁止使用标准库 println!/print!/eprintln!/eprint!（请用 log::* 或 qexed_log::stdout_line/stderr_line）：')
+              print('禁止使用标准库 println!/print!/eprintln!/eprint!（运行日志请用 log::*，调试信息请用 log::debug! 或 tklog::debug!；仅独立 CLI 工具/示例/测试可用 qexed_log::stdout_line 等）：')
               for item in violations:
                   print(item)
               sys.exit(1)
           print(f'代码检查通过：{checked} 个 .rs 文件未发现标准库 println!/print!/eprintln!/eprint!')
+          PY
+
+      - name: 扫描 qexed_server 运行时依赖闭包禁止 qexed_log stdout/stderr 与直接标准流输出
+        run: |
+          python3 - <<'PY'
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          root = Path('.')
+          packages = {}
+          for base in ('crates', 'plugins'):
+              base_dir = root / base
+              if not base_dir.is_dir():
+                  continue
+              for manifest in base_dir.rglob('Cargo.toml'):
+                  if 'target' in manifest.parts:
+                      continue
+                  try:
+                      data = tomllib.loads(manifest.read_text(encoding='utf-8'))
+                  except Exception:
+                      continue
+                  name = data.get('package', {}).get('name')
+                  if not name:
+                      continue
+                  deps = set()
+                  def add_deps(table):
+                      if isinstance(table, dict):
+                          for key, value in table.items():
+                              if isinstance(value, dict) and isinstance(value.get('package'), str):
+                                  deps.add(value['package'])
+                              else:
+                                  deps.add(key)
+                  add_deps(data.get('dependencies'))
+                  add_deps(data.get('build-dependencies'))
+                  for target in data.get('target', {}).values():
+                      if isinstance(target, dict):
+                          add_deps(target.get('dependencies'))
+                          add_deps(target.get('build-dependencies'))
+                  packages[name] = (manifest.parent, deps)
+
+          closure = set()
+          pending = ['qexed_server']
+          while pending:
+              name = pending.pop()
+              if name in closure:
+                  continue
+              closure.add(name)
+              if name in packages:
+                  for dep in packages[name][1]:
+                      if dep in packages and dep not in closure:
+                          pending.append(dep)
+          assert 'qexed_server' in closure and len(closure) > 5, 'failed to resolve qexed_server closure'
+
+          forbidden = ('stdout_line', 'stdout_write', 'stderr_line', 'stderr_write', 'std::io::stdout', 'std::io::stderr')
+          violations = []
+          for name in sorted(closure):
+              if name == 'qexed_log' or name not in packages:
+                  continue
+              src_dir = packages[name][0] / 'src'
+              if not src_dir.is_dir():
+                  continue
+              for path in src_dir.rglob('*.rs'):
+                  rel = path.as_posix()
+                  if any(part in path.parts for part in ('target', 'tests', 'examples', 'benches')):
+                      continue
+                  if '/src/bin/' in rel and name != 'qexed_server':
+                      continue
+                  try:
+                      lines = path.read_text(encoding='utf-8').splitlines()
+                  except UnicodeDecodeError:
+                      continue
+                  for lineno, line in enumerate(lines, 1):
+                      code = line.split('//')[0]
+                      if any(token in code for token in forbidden):
+                          violations.append(f'{path}:{lineno}: {line.strip()}')
+
+          if violations:
+              print('qexed_server 运行时依赖闭包禁止使用 qexed_log::stdout_line/stdout_write/stderr_line/stderr_write 或直接写 stdout/stderr（调试信息请用 log::debug! 或 tklog::debug!）：')
+              for item in violations:
+                  print(item)
+              sys.exit(1)
+          print(f'代码检查通过：qexed_server 运行时依赖闭包 {len(closure)} 个 crate 未使用直接 stdout/stderr 调试输出')
           PY
 
   clippy:

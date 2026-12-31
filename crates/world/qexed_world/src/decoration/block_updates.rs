@@ -2,12 +2,17 @@
 //! template placement (`updateShapeAtEdge`).
 
 use crate::data::VanillaData;
+use crate::data::qexed_bridge;
 use crate::decoration::direction::{Direction, HORIZONTAL};
 use crate::decoration::level_view::LevelView;
 use crate::noise::random::WorldgenRandom;
 
 pub fn air_state(data: &VanillaData) -> u32 {
-    data.blocks.default_state("minecraft:air").unwrap_or(0)
+    // Phase 0: `qexed_block::BlockState::AIR` (0) is the authority; the
+    // runtime lookup is kept first as a validation/fallback path.
+    data.blocks
+        .default_state("minecraft:air")
+        .unwrap_or_else(qexed_bridge::air_state_id)
 }
 
 /// `MultifaceBlock.canAttachTo(level, directionTowardsNeighbour, neighbourPos, neighbourState)`.

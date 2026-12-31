@@ -101,6 +101,10 @@ pub enum PacketError {
     #[error("unknown NBT tag id: 0x{0:02X}")]
     UnknownNbtTagId(u8),
 
+    /// 长度 > 0 且元素类型为 END 的 NBT 列表（END 元素不消耗字节，属畸形数据）。
+    #[error("NBT list of END tags with nonzero length: {0}")]
+    NbtListOfEnd(i32),
+
     #[error("NBT string is too long: {0}")]
     NbtStringTooLong(usize),
 }

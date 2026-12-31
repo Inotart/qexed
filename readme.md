@@ -9,6 +9,9 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 - 文档：<https://doc.qexed.com>
 - 仓库：<https://github.com/qexed/qexed>
 - QQ 交流群：1139174607
+- 贡献指南（终端输出规范、测试纪律、许可证要求等）：见根目录 [CONTRIBUTING.md](CONTRIBUTING.md)
+
+- **状态表述规范**：文档与提交说明中，凡未能确认彻底完成的工作，不得使用「已完成」「已修复」「已支持」等定性结论；应如实写明当前状态（如「已实现并通过 X 项测试」「部分实现，剩余项：…」「仅在 26.4.1/779 验证，未覆盖其他版本」），并给出验证证据与已知限制。
 
 ---
 
@@ -16,7 +19,6 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 
 | 入口 | 定位 | 关键能力 |
 | --- | --- | --- |
-| `qexed_hand` | TCP 入口 / 握手与全连接流程编排 | 54 协议的 Status / Login / Configuration / Play 流程编排与转译链，环境变量配置，不含插件与世界生成 |
 | `qexed_server` | **推荐的服务端入口** | 在 `qexed_hand` 上叠加插件运行时、`server.properties`、Source RCON、Velocity modern forwarding、原版地形、可玩 Play 世界与持久化 |
 
 `qexed_server` 的启动流程（见 `crates/plugin/qexed_server/src/main.rs`）：读取 `<QEXED_ROOT>/server.properties` 与 `config/paper-global.yml` → 注册内建 T0 插件和加载器 → `PluginManager::load_all` 发现/依赖拓扑启用 → 把 `HookRegistry` 交给 `Hand::bind_with_hooks` → 按需启动 RCON 与全局 20 TPS tick 驱动 → 输出 `Done (Xs)!`，退出时逆序卸载插件。
@@ -25,6 +27,7 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 
 | 目录 | 主要 crate | 职责 |
 | --- | --- | --- |
+| `crates/block/`、`crates/item/`、`crates/entity/` | `qexed_block`、`qexed_block_test`、`qexed_item`、`qexed_entity` | 26.4.1 方块/物品/实体强类型静态数据层（生成器 + 手写行为层）与方块行为测试 crate |
 | `crates/config/` | `qexed_toml`、`qexed_config`、`qexed_config_macros` | TOML 保格式合并、机密字段拆分、声明式配置框架与属性宏 |
 | `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 读写、包编解码与宏、全版本包 ID / 版本数据表 |
 | `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | 配置/协议数据包文档 schema、值校验与协议文档 Markdown/JSON 渲染 |
@@ -172,6 +175,9 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 
 | 目录 | crate | 用途 |
 | --- | --- | --- |
+| `crates/block/` | `qexed_block`、`qexed_block_test` | 26.4.1 方块强类型静态数据层（1311 方块 / 37840 状态，生成器 + 手写行为层）与需要世界视图的行为测试 crate |
+| `crates/item/` | `qexed_item` | 26.4.1 物品强类型静态数据层（1686 物品 / 123 组件） |
+| `crates/entity/` | `qexed_entity` | 26.4.1 实体强类型静态层（163 实体 / 40 属性 / 51 伤害类型） |
 | `crates/config/` | `qexed_toml`、`qexed_config`、`qexed_config_macros`、`qexed_properties` | TOML 保格式合并与机密拆分、声明式配置框架与 `#[app_config]`、Java `.properties` 解析（Paper 兼容） |
 | `crates/data_analysis/` | `qexed_nbt`、`qexed_packet`、`qexed_packet_macros`、`qexed_packet_id_table`、`qexed_version` | NBT 编解码（含 canonical 序列化）、包编解码与宏、54 协议包 ID 表、版本查询表 |
 | `crates/doc/` | `qexed_doc`、`qexed_doc_macros` | autodoc schema、TypeScript 与值校验导出 |
@@ -203,7 +209,8 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 - `764..=777`：`ProtocolStepLegacy` + `legacy_mappings`（按 778→目标协议的 diff 链预建 blockstate / item / biome / block entity / entity 稠密 ID 表）+ `legacy_play` 按字段语义投影 `level_chunk_with_light`、容器/物品栈、时间、重生、实体包等；
 - `340`（1.12.2）：`ProtocolStep340` 专属 13 帧出站 / 6 帧入站白名单；
 - `4..=763` 的 37 个协议：`ProtocolStepLegacyPlay` 只投影 `minecraft:login`、`minecraft:player_position`、`minecraft:custom_payload`，其余 779 帧丢弃；
-- 服务端主版本 `ServerVersion`（默认 779）由 `qexed_protocol::version` 提供，`CoreSdk` 暴露 `set_primary_protocol` / `set_primary_game_version` / `reset_primary_protocol`，Status 响应与 `qexed_play_plugin` 的门控同步反映。
+- 服务端主版本 `ServerVersion`（默认 779）由 `qexed_protocol::version` 提供，`CoreSdk` 暴露 `set_primary_protocol` / `set_primary_game_version` / `reset_primary_protocol`，Status 响应与 `qexed_play_plugin` 的门控同步反映；
+- `764..=779` 每个协议均有可用的下行/上行步骤（`ProtocolStepLegacy` 泛化投影 + `legacy_mappings` 稠密 ID 表）。`add_entity` 曾存在 772（1.21.7）布局错误：772 及以下速度字段是尾部 3×`i16` short 布局，773+ 才是 LP movement 布局，现已修复；`crates/plugin/qexed_server/tests/versioned_add_entity_e2e.rs` 用官方映射无头原版客户端按版本抽测该转译链（默认 `1.21.7,1.21.8,1.21.9,1.20.6`，可用 `QEXED_E2E_VERSIONS=1.21.7,26.3,...` 覆盖）。
 
 **原生可玩世界只覆盖 `764..=779`**（`supports_native_world`）；更老协议保持最小 Play 基线，以保证 54 协议矩阵零回归。`qexed_protocol` 中无法从 minecraft-data 可靠映射的复杂包仍以 OPAQUE `RestBuffer` 字节透传，分档见 `packets_manifest::PACKET_TIERS`。
 
@@ -326,6 +333,101 @@ cargo build --release --target wasm32-unknown-unknown
 
 ---
 
+## 测试基础设施：三层金字塔与开发约定
+
+完整的测试纪律与提交规范见根目录 [CONTRIBUTING.md](CONTRIBUTING.md)。核心约定：
+
+- **进程内测试禁止 socket.io / TCP**：单元与集成测试不监听端口、不建真实连接（真实连接只属于 L3 E2E 与 `qexed_protocol_test` 工具）；
+- **允许自造包与帧级协议断言**：测试可以直接构造 `VarInt(id) + payload` 入站帧，并对出站帧按 779 逐字段解码断言（字段布局对齐官方 codec，但不经过真实 socket 编解码）；
+- **区块加载/卸载可测**：显式加载、按 NBT 插入、卸载、淘汰均有进程内 API；
+- **虚拟玩家代替真玩家**：以虚拟玩家句柄驱动移动、交互、世界 tick 与退出。
+
+### 三层测试金字塔
+
+| 层 | 载体 | 特点 |
+| --- | --- | --- |
+| L1 纯逻辑 | `crates/block/qexed_block_test/` | 零网络、零区块引擎，`HashMap` 内存世界穷举方块规则 |
+| L2 真实服务端（无 TCP） | `qexed_play_world::micro_world` + `micro_players` | 真实 `PlayWorld` + 完整 779 注册表，进程内直调，自造包 + 帧断言 |
+| L3 真实客户端 E2E | `crates/plugin/qexed_server/tests/` | 启动真实 `qexed_server`，官方映射无头原版客户端进服 |
+
+#### L1：纯逻辑（`qexed_block_test`）
+
+`crates/block/qexed_block_test/tests/block_behavior_world.rs` 用一个 `HashMap` 实现的 `MemWorld` 实现 `qexed_block::traits::BlockWorldView`，配合 `state_for_placement` / `can_survive` / `update_shape` 等放置 API，穷举 1311 个方块的放置、支撑、形状与连接规则（红石线互连、栅栏/墙/玻璃板连接、楼梯朝向等）。
+
+**为什么是独立 crate**：`qexed_block` 是零业务依赖的叶子 crate（`[dependencies]` 为空），行为测试却需要 `qexed_world` 提供真实区块视图；若把 `qexed_world` 放进 `qexed_block` 的 dev-dependencies，会与 `qexed_world → qexed_block` 形成依赖环。因此需要世界视图的行为测试单独放在 `qexed_block_test`。
+
+```bash
+cargo test -p qexed_block_test --test block_behavior_world
+```
+
+#### L2：真实服务端、无 TCP（`micro_world` / `micro_players`）
+
+`qexed_play_world::micro_world` 提供 `MicroWorld`：无 TCP、无插件、无存档的微型 `PlayWorld` 夹具，使用完整 779 注册表（37,840 方块状态）。常用 API：
+
+- 构造：`MicroWorld::new()`（1 区块空气世界）、`with_chunks(radius)`（`(2r+1)²` 方形空气世界）、`with_view_radius(radius)`（指定玩家视距，用于流送测试）、`with_chunk_source(view_radius, source)` 与 `with_void_chunks(view_radius)`（注入区块来源——真实世界扩展 API 替换默认区块创建，存档读写仍走原链路；返回 `None` 的坐标回退纯空气 void 区块）；
+- 方块交互：`set_block(x, y, z, state_name)`（服务端直写并自动推进 1 tick）、`place(clicked, face, hit, item_state_name)`（自造 `use_item_on` 放置包）、`use_item_on(...)`（右键交互）、`tick()` / `ticks(n)`（驱动红石/流体/随机刻/邻域更新）、`block(x, y, z)`（读状态名）；
+- 虚拟玩家（`micro_players`）：`spawn_player(name)` 返回 `VirtualPlayer` 句柄（移动/朝向/游戏模式/背包/退出），`send_packet(player, id, payload)` 直接造任意入站帧；
+- 区块加载/卸载：`load_chunk(cx, cz)` / `unload_chunk(cx, cz)` / `chunk_loaded(cx, cz)` / `prune_chunks(center, max_chunks)` / `insert_chunk_data(cx, cz, data)`；
+- 帧断言助手：`micro_world::frames::block_updates` / `frames::acks`（`block_update` 与 `block_changed_ack`），以及 `micro_players` 模块的 `level_chunk_headers` / `forget_chunk_coords` / `add_entities` / `removed_entities`（`level_chunk_with_light`、`forget_level_chunk`、`add_entity`、`remove_entities` 的 779 逐字段解码摘要）。
+
+示例测试：
+
+```bash
+cargo test -p qexed_play_world --test micro_world_demo
+cargo test -p qexed_play_world --test micro_players_demo
+```
+
+#### 弱网模拟（`network_sim`）
+
+`qexed_play_world::network_sim` 提供进程内弱网管道（高延迟/抖动/低带宽节流/丢包/乱序/复制/MTU 分片），全部基于虚拟时钟与 `PlayWorld` 进程内直调，无真实 TCP、确定性可重复；不接入任何运行时热路径（零默认开销）。`NetworkProfile`（含 `preset_3g` / `preset_lossy` / `preset_satellite`）+ `SimulatedLink`（单方向链路，`send` 调度、`flush(now)` 投递）+ `VirtualClient`（协议层虚拟客户端：造入站包经上行链路发送、服务端出站帧入下行链路，记录客户端视角收帧时序与 keepalive 悬挂）。场景套件见 `crates/status/qexed_play_world/tests/weak_network.rs`（9 项）：
+
+```bash
+cargo test -p qexed_play_world --test weak_network --offline
+```
+
+已知限制：服务端无 `block_update` 重发机制，客户端丢帧后只能靠重进（`on_exit` + `spawn_frames_for` 重发）恢复；keepalive RTT 用真实墙钟测量，虚拟时钟注入的延迟不体现在 RTT 数值里。
+
+#### L3：真实客户端 E2E（`qexed_server` 集成测试）
+
+`crates/plugin/qexed_server/tests/` 启动真实 `qexed_server` 进程并以真实/无头客户端进服：`play_break_place.rs`（官方映射客户端破坏/放置）、`play_fence_update.rs`（栅栏邻域更新）、`play_26_3.rs`（26.3 客户端 Play 流程）；放置矩阵/朝向等更细的放置行为在 `crates/status/qexed_play_world/tests/placement_matrix.rs` 与 `placement_orientation.rs` 覆盖。旧协议转译链按版本抽测：
+
+```bash
+cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
+# 也可用 QEXED_E2E_VERSIONS=1.21.7,26.3,... 指定版本
+```
+
+### 数据 crate 接入状态
+
+| crate | 数据规模 | 状态 |
+| --- | --- | --- |
+| `qexed_block` | 1311 方块 / 37840 状态；逐状态 `VoxelShape` AABB（`shape_boxes`）、`BlockMeta`/`BreakInfo`、方块实体行为、红石、随机刻/计划刻等全部行为层 | 已接入 `qexed_world` |
+| `qexed_item` | 1686 物品 / 123 数据组件 | 独立静态层，业务接入推进中 |
+| `qexed_entity` | 163 实体 / 40 属性默认值表 / 51 伤害类型 | 独立静态层，业务接入推进中 |
+
+`qexed_world` 通过 `src/data/qexed_bridge.rs` **只读**接入 `qexed_block`：`verify_registry_alignment` 对全部 37,840 状态做两源（生成静态表 vs `reports/block_states.json`）零漂移校验，热路径 `is_air` 已迁移到 `qexed_bridge::is_air_state` 位集查询；注册表整合 phase 0 已完成，后续 phase 的查询助手（发光/不透明满方块/破坏信息/方块实体）已就绪。
+
+### Fuzzing
+
+`fuzz/` 已落地独立 workspace 骨架（不进入服务端本体构建图，cargo-fuzz 惯例），依赖 `qexed_nbt` / `qexed_packet` / `qexed_play_world` / `qexed_translate`，规划 6 个 fuzz 目标：
+
+| 目标 | 覆盖 |
+| --- | --- |
+| `fuzz_varint` | VarInt 编解码边界 |
+| `fuzz_split_inbound` | 入站帧切分与状态机健壮性 |
+| `fuzz_nbt` | 任意字节流 NBT 解码（崩溃/越界/无界循环） |
+| `fuzz_outbound_roundtrip` | 出站帧编码往返不变量 |
+| `fuzz_handle_inbound` | `PlayWorld` 入站包处理容错 |
+| `fuzz_translate` | 跨协议帧双向转译（779 语义零漂移） |
+
+两种运行模式（见 `fuzz/Cargo.toml` 注释）：
+
+- **libFuzzer**（nightly + cargo-fuzz，Linux/macOS/WSL）：`cargo fuzz run <target> -F libfuzzer`——`libfuzzer-sys` 与 `fuzz_targets/*` 二进制目标仅在 `libfuzzer` feature 下构建；
+- **stable / Windows 回退长跑驱动**：`cargo test --manifest-path fuzz/Cargo.toml --features long-run`（`long-run` feature 加大迭代数，纯 Rust 实现，不依赖 libFuzzer/nightly）。
+
+> 状态：`fuzz_targets/` 目标实现尚未提交，以上命令以目标代码落地后为准；落地前 fuzz workspace 不参与任何 CI 门禁。
+
+---
+
 ## 测试工具与验证口径
 
 ### `qexed_protocol_test`
@@ -381,10 +483,10 @@ cargo run -p qexed_bench_plugins --bin qexed_bench -- all --strict --json
 
 ## 日志与代码规范
 
-Rust 源码中**禁止使用标准库 `println!` / `print!`**（含 `std::` 前缀形式）。三道强制检查：
+Rust 源码中**禁止使用标准库 `println!` / `print!`（含 `std::` 前缀形式）与 `eprintln!` / `eprint!`**。完整规范见 [CONTRIBUTING.md §2](CONTRIBUTING.md#2-终端输出与日志规范强制)。三道强制检查：
 
 1. `cargo test --workspace` 中的 `crates/log/qexed_log/tests/no_print_macros.rs` 守卫；
-2. GitHub Actions `.github/workflows/no-println.yml`，在 push / PR 到 `r1`（及 `workflow_dispatch`）时扫描 `crates/` 与 `plugins/` 下所有 `.rs`；
+2. GitHub Actions `.github/workflows/no-println.yml`（push / PR 到 `r1` 及 `workflow_dispatch`）**双重扫描**：`crates/` 与 `plugins/` 下所有 `.rs` 的 `println!`/`print!`/`eprintln!`/`eprint!`，以及 `qexed_server` 运行时依赖闭包内的 `qexed_log::stdout_line` / `stdout_write` / `stderr_line` / `stderr_write` 与直接 `std::io::stdout` / `std::io::stderr` 写入；
 3. Clippy：根 `clippy.toml` 与 `plugins/v4-compat/clippy.toml` 的 `disallowed-macros` + `[workspace.lints.clippy] disallowed_macros = "deny"` 及各成员 `[lints] workspace = true`：
 
 ```bash
@@ -395,7 +497,7 @@ cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D cl
 替代方案：
 
 - 运行日志：入口先 `qexed_log::init().await?`（读取 `<QEXED_CONFIG_ROOT>/log.toml`，默认 `./log/qexed.log`，控制台 + 轮转文件，模块名经 `qexed_language` 汉化），代码统一用 `log::{trace,debug,info,warn,error}!`；
-- CLI 结构化 stdout：用 `qexed_log::stdout_line` / `qexed_log::stdout_write`，保持机器可解析格式；
+- CLI 结构化 stdout：用 `qexed_log::stdout_line` / `qexed_log::stdout_write`，保持机器可解析格式。**仅限独立 CLI 工具、示例与测试**；`qexed_server` 运行时闭包（主二进制及其普通依赖）禁止任何直写 stdout/stderr 的调试输出，调试信息一律走 `log::debug!` / `tklog::debug!`；
 - `build.rs` 的 Cargo 指令：通过 `writeln!(std::io::stdout().lock(), ...)` 输出。
 
 编辑器：VSCode（`.vscode/settings.json` + `extensions.json`）、Zed（`.zed/settings.json`）已把 rust-analyzer 的 `check.command` 设为 `clippy` 并关联根与 `plugins/v4-compat` 两个 Cargo 项目；Neovim / Helix / RustRover 等请同样设置 `check.command = "clippy"`（需 `rustup component add clippy`）。此外 `.github/workflows/qqbot-pr-message.yml` 在 PR 合并时向 QQ 群发送 Markdown 通知（`scripts/qq_group_md.sh`，见 `docs/github/warning-about-qqbot.md`）。

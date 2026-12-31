@@ -41,15 +41,14 @@ impl RedstoneSignal for RedstoneWireState {
     }
 
     /// Vanilla `RedstoneWireBlock.shouldConnectTo`: connects to redstone
-    /// conductors (stone qualifies; glass/leaves/stairs are excluded in 26.4.1)
-    /// and signal sources.
+    /// conductors, signal sources (`BlockState.isSignalSource()`) and redstone wire.
     fn should_connect_to<W: crate::traits::BlockWorldView>(
         &self, world: &W, pos: (i32, i32, i32), side: Facing,
     ) -> bool {
         let neighbor = BlockState(world.neighbor_state(pos, side));
         neighbor.is_redstone_conductor()
             || neighbor.kind() == crate::generated::BlockKind::RedstoneWire
-            || redstone_signal_for_state(neighbor, None).is_some()
+            || crate::is_signal_source_kind!(neighbor.kind())
     }
 }
 

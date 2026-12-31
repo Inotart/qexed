@@ -30,7 +30,9 @@ where
         }
 
         self.clear();
-        self.reserve(len.0 as usize);
+        // 每个成功解析的元素至少消耗 1 字节，按剩余字节封顶预分配，
+        // 防止 VarInt(0x7FFFFFFF) 长度前缀触发无界 reserve（OOM abort）。
+        self.reserve((len.0 as usize).min(r.buf.remaining()));
         for _ in 0..len.0 {
             let mut value = T::default();
             value.deserialize(r)?;
@@ -72,5 +74,25 @@ where
         value.deserialize(r)?;
         **self = value;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use super::*;
+    use crate::{PacketReader, net_types::VarInt};
+
+    /// 回归：`Vec<T>::deserialize` 曾对 `VarInt(0x7FFFFFFF)` 长度前缀直接
+    /// `reserve(0x7FFFFFFF)`（× `size_of::<T>`），仅数字节输入即可触发分配失败
+    /// abort；现按剩余字节封顶并优雅报错。
+    #[test]
+    fn oversized_vec_length_fails_gracefully() {
+        // VarInt(0x7FFFFFFF) = 0xFF 0xFF 0xFF 0xFF 0x07
+        let data: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x07];
+        let mut rest = &data[..];
+        let mut reader = PacketReader::new(&mut rest);
+        let mut values: Vec<VarInt> = Vec::new();
+        let err = values.deserialize(&mut reader).unwrap_err();
+        assert!(matches!(err, crate::error::PacketError::IncompletePacket));
     }
 }

@@ -14,18 +14,18 @@ impl rand_core::TryRng for SystemRng {
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut bytes = [0_u8; 4];
-        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        getrandom::fill(&mut bytes).expect("system random should be available");
         Ok(u32::from_le_bytes(bytes))
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         let mut bytes = [0_u8; 8];
-        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        getrandom::fill(&mut bytes).expect("system random should be available");
         Ok(u64::from_le_bytes(bytes))
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::getrandom(dst).expect("system random should be available");
+        getrandom::fill(dst).expect("system random should be available");
         Ok(())
     }
 }
@@ -112,7 +112,7 @@ pub fn parse_mojang_uuid(id: &str) -> Result<uuid::Uuid, AuthError> {
 
 /// 用系统 CSPRNG 填充 `dst`。
 pub fn fill_random(dst: &mut [u8]) -> Result<(), AuthError> {
-    getrandom::getrandom(dst)
+    getrandom::fill(dst)
         .map_err(|err| AuthError::Crypto(format!("system random failed: {err}")))
 }
 
@@ -137,6 +137,6 @@ pub fn rsa_pkcs1_encrypt_with_public_der(
 /// 生成 4 字节随机 verify token（使用系统 CSPRNG）。
 pub fn random_verify_token() -> Vec<u8> {
     let mut token = vec![0_u8; 4];
-    getrandom::getrandom(&mut token).expect("system random should be available");
+    getrandom::fill(&mut token).expect("system random should be available");
     token
 }

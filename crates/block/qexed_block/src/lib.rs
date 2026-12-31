@@ -10,10 +10,13 @@ pub mod traits;
 
 pub use generated::{
     AIR, BIOME_COUNT, BLOCK_COUNT, GAME_VERSION, ITEM_COUNT, PROTOCOL_VERSION, STATE_COUNT,
-    BlockEntityKind, BlockKind, BlockMeta, BlockState, BreakInfo, CollisionKind, Delay, DropSpec,
-    Facing, Half, Hinge, Prop, RedstoneWireState, STATE_NAMES, SlabType, SoundSet, StairShape, ToolKind,
-    ToolTier, Value, WallConnection, WallHeight, WireSide, break_info, drop_for_state, meta,
+    Aabb, BlockEntityKind, BlockKind, BlockMeta, BlockState, BreakInfo, CollisionKind, Delay,
+    DropSpec, Facing, Half, Hinge, OffsetType, PostProcess, PredicateRule, Prop, PushReaction,
+    RedstoneWireState, STATE_NAMES, SHAPE_COUNT, SlabType, SoundSet, StairShape, ToolKind,
+    ToolTier, Value, WallConnection, WallHeight, WireSide, bool_to_value, break_info,
+    drop_for_state, int_to_value, meta, shape_boxes, shape_is_empty,
 };
+pub use behavior::redstone_eval::AnalogBlockEntityView;
 pub use traits::{
     BlockEntityBehavior, BlockType, BlockUpdateHook, BlockWorldView, Connectable, Orientable,
     PartSlot, RandomTick, RedstoneSignal, ScheduledTick, SoundProfile, SupportRule, TwoPart,

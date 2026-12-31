@@ -902,12 +902,14 @@ fn project_set_time(packet: &mut TranslatedPacket, ctx: &TranslationContext) -> 
 }
 
 /// 779 `set_default_spawn_position`：string dimension + packed i64 + yaw f32 + pitch f32。
-/// 764..=774 仅 packed i64 + angle f32。
+/// 官方 jar 逐版核实：773..=777（1.21.9..26.3）即 `LevelData.RespawnData`
+/// （GlobalPos(dim+pos) + yaw + pitch），与 779 同形透传；
+/// 764..=772（1.20.5..1.21.8）为 packed i64 + angle f32。
 fn project_default_spawn_position(
     packet: &mut TranslatedPacket,
     ctx: &TranslationContext,
 ) -> Result<(), TranslateError> {
-    if ctx.client_protocol >= 775 {
+    if ctx.client_protocol >= 773 {
         return Ok(());
     }
     let mut reader = WireCursor::new(&packet.payload);
@@ -1023,45 +1025,90 @@ fn project_json_component_packet(
     Ok(())
 }
 
-/// 跳过 779 `Vec3.LP_STREAM_CODEC` 低精度向量；`0x00` 为零向量（1 字节），
-/// 否则 `first u8 + second u8 + u32 BE remaining`（5 字节），
-/// 且 `first & 0x04 != 0` 时再跟一个 VarInt 扩展。
-fn skip_lp_vec3(reader: &mut WireCursor<'_>) -> Result<(), TranslateError> {
+/// 读取 779 `Vec3.LP_STREAM_CODEC` 低精度向量并解码为分量
+/// （对照官方 `net.minecraft.network.LpVec3.read`，Mojang 映射 26.4.1）：
+/// `first u8 == 0` 为零向量（1 字节）；否则 `second u8 + u32 BE` 拼成
+/// `combined = rest<<16 | second<<8 | first`（48 位），`scale = first & 0x03`，
+/// `first & 0x04 != 0` 时再读一个 VarInt 并 `scale |= varint << 2`；
+/// 每个分量取 15 位量化 `unpack(v) = min(v & 0x7fff, 32766) * 2 / 32766 - 1`，
+/// 再乘 `scale`。x/y/z 分别位于 bit 3/18/33。
+fn read_lp_vec3(reader: &mut WireCursor<'_>) -> Result<(f64, f64, f64), TranslateError> {
     let first = reader.read_u8()?;
-    if first != 0 {
-        reader.read_u8()?;
-        reader.read_u32()?;
-        if first & 0x04 != 0 {
-            reader.read_varint()?;
-        }
+    if first == 0 {
+        return Ok((0.0, 0.0, 0.0));
     }
-    Ok(())
+    let second = reader.read_u8()?;
+    let rest = reader.read_u32()?;
+    let combined = ((rest as u64) << 16) | ((second as u64) << 8) | first as u64;
+    let mut scale = (first & 0x03) as u64;
+    if first & 0x04 != 0 {
+        let extension = reader.read_varint()? as u32 as u64;
+        scale |= extension << 2;
+    }
+    let unpack = |bits: u64| -> f64 {
+        let quantized = (bits & 0x7fff) as f64;
+        quantized.min(32_766.0) * 2.0 / 32_766.0 - 1.0
+    };
+    let x = unpack(combined >> 3) * scale as f64;
+    let y = unpack(combined >> 18) * scale as f64;
+    let z = unpack(combined >> 33) * scale as f64;
+    Ok((x, y, z))
 }
 
-/// 779 `add_entity` → 764..=777：按稠密实体表改写 `type`；
-/// 1.21.9（773）起新增的 `movement: Vec3.LP_STREAM_CODEC` 在 764..=772 必须移除。
+/// 旧协议（764..=772）速度分量 short 编码：先 clamp 到 ±3.9，再乘 8000
+/// （对照 1.21.7 `ClientboundAddEntityPacket` 构造器中 `Mth.clamp(dx, -3.9, 3.9) * 8000`）。
+fn velocity_short(value: f64) -> i16 {
+    let clamped = value.clamp(-3.9, 3.9);
+    (clamped * 8000.0) as i16
+}
+
+/// 779 `add_entity` → 764..=779：按稠密实体表改写 `type`。
+///
+/// 官方 jar 字段布局（`javap -c net.minecraft.network.protocol.game.ClientboundAddEntityPacket`）：
+/// - 773..=779（1.21.9..26.4.1，逐版核实 773/777/778/779 同构）：
+///   `id VarInt, uuid 16B, type VarInt, x/y/z 3×f64, movement LP Vec3, xRot/yRot/yHeadRot 3×u8, data VarInt`；
+/// - 764..=772（1.20.5..1.21.8）：
+///   `id VarInt, uuid 16B, type VarInt, x/y/z 3×f64, xRot/yRot/yHeadRot 3×u8, data VarInt, xa/ya/za 3×i16`。
+///
+/// 即：779 的 LP movement 在 773..=779 原样透传；764..=772 必须解码为
+/// `xa/ya/za 3×i16（clamp ±3.9 后 ×8000）` 追加到 data 之后，否则旧客户端
+/// 解码 `add_entity` 时 short 速度缺失导致 DecoderException（1.21.7 实测崩溃根因）。
+/// 778（26.4）与 779 为同补丁线布局且实体注册表一致，直接原样透传
+/// （legacy mappings 仅覆盖 764..=777）。
 fn project_add_entity(
     packet: &mut TranslatedPacket,
     ctx: &TranslationContext,
 ) -> Result<(), TranslateError> {
-    let map = mappings_for(ctx.client_protocol);
     let mut reader = WireCursor::new(&packet.payload);
     let entity_id = reader.read_varint()?;
     let uuid = reader.read_bytes(16)?;
     let type_id = reader.read_varint()?;
+
+    if ctx.client_protocol >= 778 {
+        return Ok(()); // 原生同构协议：不改动 payload
+    }
+
+    let map = mappings_for(ctx.client_protocol);
     let mapped = map.entity(type_id);
 
-    let mut out = BytesMut::with_capacity(packet.payload.len());
+    let mut out = BytesMut::with_capacity(packet.payload.len() + 6);
     write_varint(&mut out, entity_id);
     out.extend_from_slice(uuid);
     write_varint(&mut out, mapped);
 
     if ctx.client_protocol >= 773 {
-        out.extend_from_slice(&reader.full_slice()[reader.position()..]);
+        let remaining = reader.full_slice().len() - reader.position();
+        let rest = reader.read_bytes(remaining)?;
+        out.extend_from_slice(rest);
     } else {
         out.extend_from_slice(reader.read_bytes(24)?); // x/y/z f64 原样透传
-        skip_lp_vec3(&mut reader)?;
-        out.extend_from_slice(&reader.full_slice()[reader.position()..]);
+        let (vx, vy, vz) = read_lp_vec3(&mut reader)?;
+        let remaining = reader.full_slice().len() - reader.position();
+        let rest = reader.read_bytes(remaining)?; // xRot/yRot/yHeadRot + data
+        out.extend_from_slice(rest);
+        for value in [vx, vy, vz] {
+            out.extend_from_slice(&velocity_short(value).to_be_bytes());
+        }
     }
     packet.payload = out;
     Ok(())
@@ -1093,6 +1140,35 @@ fn project_teleport_entity(packet: &mut TranslatedPacket) -> Result<(), Translat
         (pitch * 256.0 / 360.0) as i32 as u8,
         u8::from(on_ground),
     ]);
+    packet.payload = out;
+    Ok(())
+}
+
+/// 779 `player_position` → 764..=767 旧布局
+/// （官方 jar 逐版核实 764..=767 同构：1.20.2..1.21.1）：
+/// - 779（768..=779 同构）：`teleportId VarInt + x/y/z 3×f64 + dx/dy/dz 3×f64
+///   + yRot/xRot 2×f32 + relatives i32 BE（Relative.SET_STREAM_CODEC = INT）`；
+/// - 764..=767：`x/y/z 3×f64 + yRot/xRot 2×f32 + relatives u8 + teleportId VarInt`（id 在末尾，
+///   无 dx/dy/dz，relatives 为 1 字节）。
+///
+/// 768..=777 与 779 同形原样透传。
+fn project_player_position(packet: &mut TranslatedPacket) -> Result<(), TranslateError> {
+    let mut reader = WireCursor::new(&packet.payload);
+    let id = reader.read_varint()?;
+    let xyz = reader.read_bytes(24)?; // x/y/z 原样保留
+    reader.read_bytes(24)?; // dx/dy/dz 丢弃
+    let yaw = reader.read_f32()?;
+    let pitch = reader.read_f32()?;
+    let relatives = reader.read_u32()?; // 779 i32 BE → 旧版 u8（宿主恒发 0）
+    reader.ensure_consumed()?;
+
+    let mut out = BytesMut::with_capacity(38);
+    out.extend_from_slice(xyz);
+    out.extend_from_slice(&yaw.to_bits().to_be_bytes());
+    out.extend_from_slice(&pitch.to_bits().to_be_bytes());
+    let relative_byte = [relatives as u8];
+    out.extend_from_slice(&relative_byte);
+    write_varint(&mut out, id);
     packet.payload = out;
     Ok(())
 }
@@ -1142,6 +1218,12 @@ pub(crate) fn project_play_clientbound(
         "minecraft:teleport_entity" => {
             if ctx.client_protocol <= 767 {
                 project_teleport_entity(packet)?;
+            }
+            Ok(true)
+        }
+        "minecraft:player_position" => {
+            if ctx.client_protocol <= 767 {
+                project_player_position(packet)?;
             }
             Ok(true)
         }
@@ -1305,6 +1387,27 @@ mod tests {
         buf.to_vec()
     }
 
+    /// 测试侧镜像官方 `net.minecraft.network.LpVec3.write`（Mojang 映射 26.4.1）
+    /// 编码低精度向量，用于构造真实 779 movement 字节并与投影后速度 short 交叉验证。
+    fn lp_vec3_bytes(x: f64, y: f64, z: f64) -> Vec<u8> {
+        let abs_max = x.abs().max(y.abs()).max(z.abs());
+        if abs_max < 3.051_944_088_384_301e-5 {
+            return vec![0x00];
+        }
+        let scale = abs_max.ceil() as u64;
+        let continuation = (scale & 3) != scale;
+        let flags = if continuation { scale & 3 | 4 } else { scale };
+        let pack = |d: f64| ((d / scale as f64 * 0.5 + 0.5) * 32_766.0).round() as u64;
+        let combined = flags | pack(x) << 3 | pack(y) << 18 | pack(z) << 33;
+        let mut out = BytesMut::new();
+        out.extend_from_slice(&[(combined & 0xff) as u8, (combined >> 8 & 0xff) as u8]);
+        out.extend_from_slice(&((combined >> 16) as u32).to_be_bytes());
+        if continuation {
+            write_varint(&mut out, (scale >> 2) as i32);
+        }
+        out.to_vec()
+    }
+
     fn project_packet_for(
         protocol: i32,
         name: &str,
@@ -1326,19 +1429,20 @@ mod tests {
     }
 
     #[test]
-    fn add_entity_maps_type_and_strips_movement_for_764_to_772() {
+    fn add_entity_maps_type_and_rewrites_velocity_for_764_to_772() {
         let input = add_entity_779(&[0x00]);
         assert_eq!(input.len(), 48);
         let head = &input[..17]; // entityId + uuid；779 type(145 = 0x91 0x01) 位于 17..19
         let xyz = &input[19..43];
-        let tail = &[0x00_u8, 0x80, 0x80, 0x00];
+        let rotations_data = &[0x00_u8, 0x80, 0x80, 0x00];
+        let zero_velocity = &[0x00_u8, 0x00, 0x00, 0x00, 0x00, 0x00];
 
-        // 773..=777 保留 movement：仅替换 type VarInt。
+        // 773..=779 同构（对照官方 jar 逐版核实）：仅替换 type VarInt。
         let mut expected_777 = head.to_vec();
         expected_777.extend_from_slice(&[0x8f, 0x01]); // villager 777=143
         expected_777.extend_from_slice(xyz);
         expected_777.extend_from_slice(&[0x00]); // movement 零向量
-        expected_777.extend_from_slice(tail);
+        expected_777.extend_from_slice(rotations_data);
         assert_eq!(project_for(777, &input).unwrap().as_ref(), expected_777.as_slice());
         assert_eq!(project_for(777, &input).unwrap().len(), input.len());
 
@@ -1347,52 +1451,169 @@ mod tests {
         expected_773.extend_from_slice(&input[19..]);
         assert_eq!(project_for(773, &input).unwrap().as_ref(), expected_773.as_slice());
 
-        // 764..=772 移除 movement：772 保留 2 字节 type VarInt，764 缩为 1 字节。
+        // 764..=772（对照 1.21.7 官方 jar）：xRot/yRot/yHeadRot + data 之后
+        // 追加 xa/ya/za 3×i16（零向量 → 3×0）。
         let mut expected_772 = head.to_vec();
         expected_772.extend_from_slice(&[0x86, 0x01]); // villager 772=134
         expected_772.extend_from_slice(xyz);
-        expected_772.extend_from_slice(tail);
+        expected_772.extend_from_slice(rotations_data);
+        expected_772.extend_from_slice(zero_velocity);
         assert_eq!(project_for(772, &input).unwrap().as_ref(), expected_772.as_slice());
+        assert_eq!(expected_772.len(), input.len() + 5); // type 2B + 6B 速度 − LP 1B
 
         let mut expected_764 = head.to_vec();
         expected_764.push(0x6c); // villager 764=108
         expected_764.extend_from_slice(xyz);
-        expected_764.extend_from_slice(tail);
+        expected_764.extend_from_slice(rotations_data);
+        expected_764.extend_from_slice(zero_velocity);
         let out_764 = project_for(764, &input).unwrap();
         assert_eq!(out_764.as_ref(), expected_764.as_slice());
-        assert_eq!(out_764.len(), input.len() - 2);
-        assert_eq!(&out_764[out_764.len() - 4..], tail);
+        assert_eq!(out_764.len(), input.len() + 4);
+        assert_eq!(&out_764[out_764.len() - 10..out_764.len() - 6], rotations_data);
+        assert_eq!(&out_764[out_764.len() - 6..], zero_velocity.as_slice());
     }
 
     #[test]
-    fn add_entity_strips_nonzero_lp_vec3_variants() {
+    fn add_entity_decodes_lp_movement_into_velocity_shorts_for_772() {
+        // 真实 LP 编码（镜像官方 LpVec3.write）→ 772 short 速度（×8000）。
+        // LP 15 位量化存在 ±scale/32766 舍入误差，期望值按官方 unpack 公式复算。
+        let unpack = |bits: u64| -> f64 {
+            let quantized = (bits & 0x7fff) as f64;
+            quantized.min(32_766.0) * 2.0 / 32_766.0 - 1.0
+        };
+        for (vx, vy, vz) in [
+            (0.5_f64, 0.0, 0.0),
+            (-1.0, 2.0, -3.5),
+            (0.125, 0.031_25, -0.0),
+            (-3.9, 3.9, 0.5), // clamp 边界
+        ] {
+            let movement = lp_vec3_bytes(vx, vy, vz);
+            let input = add_entity_779(&movement);
+            let out = project_for(772, &input).unwrap();
+            // 复算 LP 解码值（与官方 LpVec3.read 同式）。
+            let combined = ((u32::from_be_bytes(movement[2..6].try_into().unwrap()) as u64) << 16)
+                | ((movement[1] as u64) << 8)
+                | movement[0] as u64;
+            let scale = if movement[0] & 0x04 != 0 {
+                let mut s = (movement[0] & 3) as u64;
+                s |= (movement[6] as u64) << 2;
+                s
+            } else {
+                (movement[0] & 3) as u64
+            };
+            let decoded = [
+                unpack(combined >> 3) * scale as f64,
+                unpack(combined >> 18) * scale as f64,
+                unpack(combined >> 33) * scale as f64,
+            ];
+            // 输出尾部 6 字节 = xa/ya/za 3×i16 BE。
+            let tail = &out[out.len() - 6..];
+            let expected: Vec<u8> = decoded
+                .iter()
+                .flat_map(|v| {
+                    let s = ((*v).clamp(-3.9, 3.9) * 8000.0) as i16;
+                    s.to_be_bytes()
+                })
+                .collect();
+            assert_eq!(tail, expected.as_slice(), "movement=({vx},{vy},{vz})");
+            // 量化误差不超过 1 LSB（×8000 后）。
+            for (decoded_v, exact_v) in decoded.iter().zip([vx, vy, vz]) {
+                assert!(
+                    (decoded_v - exact_v).abs() <= scale as f64 * 2.0 / 32_766.0,
+                    "decoded={decoded_v} exact={exact_v} scale={scale}"
+                );
+            }
+            // 旧格式整体长度 = 779 长度 − LP 字节 + 6。
+            assert_eq!(out.len(), input.len() - movement.len() + 6);
+        }
+        // 零向量 1 字节，速度全 0。
+        let zero = add_entity_779(&[0x00]);
+        let out = project_for(772, &zero).unwrap();
+        assert_eq!(&out[out.len() - 6..], &[0u8; 6]);
+        // 773 透传时不追加速度 short：输出长度与输入一致（含原 LP 字节）。
+        let movement = lp_vec3_bytes(0.5, 0.0, 0.0);
+        let input_773 = add_entity_779(&movement);
+        let out_773 = project_for(773, &input_773).unwrap();
+        assert_eq!(out_773.len(), input_773.len());
+        assert!(out_773.windows(movement.len()).any(|w| w == movement.as_slice()));
+    }
+
+    #[test]
+    fn add_entity_keeps_nonzero_lp_vec3_variants_for_773_plus() {
         for movement in [
             &[0x02_u8, 0x00, 0x00, 0x00, 0x00, 0x00][..], // first & 0x04 == 0
             &[0x04_u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03][..], // 带 VarInt 扩展
         ] {
             let input = add_entity_779(movement);
-            let mut expected = input[..17].to_vec();
-            expected.push(0x6c); // 764 villager
-            expected.extend_from_slice(&input[19..43]); // x/y/z
-            expected.extend_from_slice(&input[43 + movement.len()..]); // xRot/yRot/yHeadRot/data
-            assert_eq!(project_for(764, &input).unwrap().as_ref(), expected.as_slice());
-
+            // 773..=779：movement 原样透传。
             let mut expected_777 = input[..17].to_vec();
             expected_777.extend_from_slice(&[0x8f, 0x01]);
             expected_777.extend_from_slice(&input[19..]);
             assert_eq!(project_for(777, &input).unwrap().as_ref(), expected_777.as_slice());
+
+            // 764：跳过 movement 并按解码值追加速度 short
+            // （0x02 → scale=2，各分量 unpack(0)=-1 → -2.0；0x04+VarInt3 → scale=12 → -12.0）。
+            let mut expected_764 = input[..17].to_vec();
+            expected_764.push(0x6c); // 764 villager
+            expected_764.extend_from_slice(&input[19..43]); // x/y/z
+            expected_764.extend_from_slice(&input[43 + movement.len()..]); // xRot/yRot/yHeadRot/data
+            let scale = if movement[0] & 0x04 != 0 {
+                ((movement[0] & 3) as i32 | ((movement[6] as i32) << 2)) as f64
+            } else {
+                (movement[0] & 3) as f64
+            };
+            let velocity = -scale;
+            for value in [velocity; 3] {
+                expected_764
+                    .extend_from_slice(&((value.clamp(-3.9, 3.9) * 8000.0) as i16).to_be_bytes());
+            }
+            assert_eq!(project_for(764, &input).unwrap().as_ref(), expected_764.as_slice());
+        }
+    }
+
+    #[test]
+    fn player_position_projects_old_layout_for_764_to_767() {
+        // 779 载荷（与 qexed_play_world::codec::player_position_payload 同形）：
+        // teleportId VarInt + x/y/z/dx/dy/dz 6×f64 + yaw/pitch 2×f32 + relatives i32 BE。
+        let mut input = BytesMut::new();
+        write_varint(&mut input, 1); // teleportId
+        for value in [8.5_f64, 64.0, 8.5, 0.0, 0.5, -0.5] {
+            input.extend_from_slice(&value.to_be_bytes());
+        }
+        input.extend_from_slice(&90.0_f32.to_be_bytes());
+        input.extend_from_slice(&(-10.0_f32).to_be_bytes());
+        input.extend_from_slice(&0_u32.to_be_bytes());
+
+        for protocol in [764_i32, 765, 766, 767] {
+            let out = project_packet_for(protocol, "minecraft:player_position", &input).unwrap();
+            let mut expected = BytesMut::new();
+            for value in [8.5_f64, 64.0, 8.5] {
+                expected.extend_from_slice(&value.to_be_bytes());
+            }
+            expected.extend_from_slice(&90.0_f32.to_be_bytes());
+            expected.extend_from_slice(&(-10.0_f32).to_be_bytes());
+            expected.extend_from_slice(&[0x00]); // relatives u8 = 0
+            write_varint(&mut expected, 1); // teleportId 在末尾
+            assert_eq!(out.as_ref(), expected.as_ref(), "protocol {protocol}");
+        }
+        // 768..=779 同形透传。
+        for protocol in [768_i32, 772, 777, 779] {
+            let out = project_packet_for(protocol, "minecraft:player_position", &input).unwrap();
+            assert_eq!(out.as_ref(), input.as_ref(), "protocol {protocol}");
         }
     }
 
     #[test]
     fn add_entity_truncated_payload_is_frame_decode_error() {
         let input = add_entity_779(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        for end in [0, 10, 18, 30, 43, 45, 48] {
+        for end in [0, 10, 18, 30, 43, 44, 45, 46, 47] {
             assert!(matches!(
                 project_for(764, &input[..end]),
                 Err(TranslateError::FrameDecode(_))
             ), "764 truncated at {end}");
         }
+        // 完整载荷解码成功。
+        assert!(project_for(764, &input).is_ok());
         assert!(matches!(
             project_for(777, &input[..18]),
             Err(TranslateError::FrameDecode(_))
@@ -1403,6 +1624,80 @@ mod tests {
             project_for(764, &ext[..17 + 2 + 24 + 6]),
             Err(TranslateError::FrameDecode(_))
         ));
+    }
+
+    #[test]
+    fn add_entity_layout_verified_for_every_supported_protocol_764_to_779() {
+        // 官方 jar 逐版核实的两种布局（javap -c ClientboundAddEntityPacket）：
+        // - 764..=772：id VI + uuid + type VI + xyz 3×f64 + xRot/yRot/yHeadRot 3×u8
+        //   + data VI + xa/ya/za 3×i16（速度，clamp ±3.9 × 8000）；
+        // - 773..=779：id VI + uuid + type VI + xyz 3×f64 + movement LP Vec3
+        //   + xRot/yRot/yHeadRot 3×u8 + data VI。
+        // 每个 (源实体, movement) 组合投影到全部 16 个协议后，按目标布局逐字节校验可完整解码。
+        let movement = lp_vec3_bytes(-1.25, 0.75, 2.0);
+        for source_type in [0_u32, 145, 50 /* xp orb */, 163 /* 越界 → armor_stand 兜底 */] {
+            let mut buf = BytesMut::new();
+            write_varint(&mut buf, 7);
+            buf.extend_from_slice(&[0xAB; 16]);
+            write_varint(&mut buf, source_type as i32);
+            for value in [-3.5_f64, 64.0, 100.25] {
+                buf.extend_from_slice(&value.to_be_bytes());
+            }
+            buf.extend_from_slice(&movement);
+            buf.extend_from_slice(&[0x40, 0xC0, 0x20]); // xRot/yRot/yHeadRot
+            write_varint(&mut buf, 3); // data
+            let input = buf.to_vec();
+
+            for protocol in 764..=779 {
+                assert!(
+                    qexed_packet_id_table::protocol_id_of_packet(
+                        protocol as u32,
+                        qexed_packet_id_table::Stage::Play,
+                        qexed_packet_id_table::Direction::Clientbound,
+                        "minecraft:add_entity",
+                    )
+                    .is_some(),
+                    "协议 {protocol} 必须存在 add_entity 包 ID"
+                );
+                let out = project_for(protocol, &input).unwrap();
+
+                // 按目标协议布局重新解析，要求无剩余、无缺失。
+                let mut reader = WireCursor::new(&out);
+                assert_eq!(reader.read_varint().unwrap(), 7, "protocol {protocol}");
+                assert_eq!(reader.read_bytes(16).unwrap(), &[0xAB; 16]);
+                let mapped_type = reader.read_varint().unwrap();
+                assert!(mapped_type >= 0);
+                reader.read_bytes(24).unwrap(); // xyz
+                if protocol >= 773 {
+                    reader.read_bytes(6).unwrap(); // LP movement（非零向量 6 字节起）
+                    reader.read_bytes(3).unwrap(); // rotations
+                    reader.read_varint().unwrap(); // data
+                } else {
+                    reader.read_bytes(3).unwrap(); // rotations
+                    reader.read_varint().unwrap(); // data
+                    let (xa, ya, za) = (
+                        reader.read_i16().unwrap(),
+                        reader.read_i16().unwrap(),
+                        reader.read_i16().unwrap(),
+                    );
+                    for (short, exact) in
+                        [(xa, -1.25_f64), (ya, 0.75), (za, 2.0)]
+                    {
+                        let decoded = f64::from(short) / 8000.0;
+                        assert!(
+                            (decoded - exact).abs() <= scale_tolerance(),
+                            "protocol {protocol}: short={short} exact={exact}"
+                        );
+                    }
+                }
+                reader.ensure_consumed().unwrap();
+            }
+        }
+    }
+
+    /// LP 量化 1 LSB（×8000）允许的最大速度换算误差（movement 最大分量 2.0 → scale=2）。
+    fn scale_tolerance() -> f64 {
+        2.0 * 2.0 / 32_766.0 * 8000.0 + 1.0
     }
 
     #[test]

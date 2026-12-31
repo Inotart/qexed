@@ -20,3 +20,11 @@ log.toml
 
 # 本地任务/状态/设计文档不随仓库上 GitHub
 /.opencode/
+/ops.json/
+/logs/
+/world
+fuzz/target
+fuzz/Cargo.lock
+fuzz/crashes/*.hex
+fuzz/crashes/crash-*
+fuzz/crashes/stats.txt

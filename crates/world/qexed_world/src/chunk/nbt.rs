@@ -7,6 +7,7 @@ use qexed_nbt::{ListHeader, Tag, tag_id};
 
 use crate::chunk::{Chunk, SECTION_SIZE};
 use crate::data::VanillaData;
+use crate::data::qexed_bridge;
 use crate::error::{WorldError, WorldResult};
 
 pub const DATA_VERSION: i32 = 5141;
@@ -151,7 +152,12 @@ fn compute_heightmaps(data: &VanillaData, chunk: &Chunk) -> HashMap<String, Tag>
         const MOTION_TAG: &str = "minecraft:blocks_motion_in_heightmap";
         const MOTION_NO_LEAVES_TAG: &str = "minecraft:blocks_motion_in_heightmap_no_leaves";
         values = std::array::from_fn(|_| vec![0; 256]);
-        let air = data.blocks.require_default("minecraft:air");
+        // `qexed_block::BlockState::AIR` is the authority (0); the runtime
+        // lookup stays as validation/fallback.
+        let air = data
+            .blocks
+            .default_state("minecraft:air")
+            .unwrap_or_else(qexed_bridge::air_state_id);
         let min_y = chunk.min_y;
         let max_y = chunk.min_y + chunk.height - 1;
         for z in 0..16usize {
@@ -414,7 +420,10 @@ pub fn decode_chunk_blocks(
         Tag::Compound(m) => m,
         _ => return Err(WorldError::Data("chunk NBT root is not compound".into())),
     };
-    let air = data.blocks.require_default("minecraft:air");
+    let air = data
+        .blocks
+        .default_state("minecraft:air")
+        .unwrap_or_else(qexed_bridge::air_state_id);
     let mut out = vec![air; (height * 256) as usize];
     let Tag::List(_, sections) = root
         .get("sections")

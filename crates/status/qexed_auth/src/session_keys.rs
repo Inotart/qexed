@@ -152,7 +152,7 @@ pub struct DerivedSession {
 /// 系统时间 + 进程内计数混合，保证不会返回固定值。
 pub fn create_salt() -> i64 {
     let mut bytes = [0_u8; 8];
-    if getrandom::getrandom(&mut bytes).is_ok() {
+    if getrandom::fill(&mut bytes).is_ok() {
         return i64::from_be_bytes(bytes);
     }
 

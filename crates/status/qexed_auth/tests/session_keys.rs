@@ -19,18 +19,18 @@ impl rand_core::TryRng for TestRng {
 
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
         let mut bytes = [0_u8; 4];
-        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        getrandom::fill(&mut bytes).expect("system random should be available");
         Ok(u32::from_le_bytes(bytes))
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
         let mut bytes = [0_u8; 8];
-        getrandom::getrandom(&mut bytes).expect("system random should be available");
+        getrandom::fill(&mut bytes).expect("system random should be available");
         Ok(u64::from_le_bytes(bytes))
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        getrandom::getrandom(dst).expect("system random should be available");
+        getrandom::fill(dst).expect("system random should be available");
         Ok(())
     }
 }

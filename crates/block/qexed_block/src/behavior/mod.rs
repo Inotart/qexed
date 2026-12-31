@@ -5,6 +5,10 @@
 
 pub mod block_entities;
 pub mod redstone;
+pub mod ticking;
+pub mod redstone_eval;
+pub mod interactions;
+pub mod placement;
 
 pub use block_entities::{
     BlockEntityFactory, BlockEntityStore, ChestBehavior, FurnaceBehavior,

@@ -13,6 +13,7 @@
 //! the official Minecraft 26.4.1 server jar (see `tools/build_assets.py`).
 
 pub mod blocks;
+pub mod qexed_bridge;
 pub mod tags;
 
 use std::collections::BTreeMap;
@@ -83,6 +84,16 @@ impl VanillaData {
         }
         if let Ok(cls) = std::fs::read_to_string(root.join("reports").join("block_classes.json")) {
             blocks.load_classes_json(&cls)?;
+        }
+
+        // Phase-0 gate: when the loaded data root is the bundled 779 registry,
+        // force-align it with the generated `qexed_block` tables. Custom data
+        // roots of other versions keep their own JSON truth and skip this.
+        #[cfg(debug_assertions)]
+        if blocks.max_state_id as usize + 1 == qexed_bridge::STATE_COUNT
+            && let Err(report) = qexed_bridge::verify_registry_alignment(&blocks)
+        {
+            panic!("qexed_block <-> qexed_world registry misalignment:\n{report}");
         }
 
         let block_tags = Tags::load_dir(&mc.join("tags").join("block"))?;

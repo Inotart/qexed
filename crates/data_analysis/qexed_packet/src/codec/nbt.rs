@@ -168,6 +168,11 @@ fn read_tag_value(buf: &mut dyn Buf, id: u8) -> Result<Tag, PacketError> {
             ensure(buf, 1)?;
             let item_id = buf.get_u8();
             let len = read_len_i32(buf, "NBT list")?;
+            if item_id == tag_id::END && len != 0 {
+                // END 元素不消耗字节：长度 > 0 的 END 列表会循环 push len 个
+                // Tag::End（最大 2^31-1 个）导致 OOM abort，直接判为畸形。
+                return Err(PacketError::NbtListOfEnd(len.min(i32::MAX as usize) as i32));
+            }
             // 列表元素最少 1 字节（END 除外），据此限制预分配并尽早发现截断。
             if item_id != tag_id::END {
                 ensure(buf, len)?;
@@ -233,6 +238,7 @@ fn write_string(buf: &mut dyn bytes::BufMut, bytes: &[u8]) -> Result<(), PacketE
 }
 
 fn read_string(buf: &mut dyn Buf) -> Result<Vec<u8>, PacketError> {
+    ensure(buf, 2)?;
     let len = buf.get_u16() as usize;
     if buf.remaining() < len {
         return Err(PacketError::LengthExceedsRemaining {
@@ -259,6 +265,7 @@ fn write_len_i32(
 }
 
 fn read_len_i32(buf: &mut dyn Buf, name: &'static str) -> Result<usize, PacketError> {
+    ensure(buf, 4)?;
     let len = buf.get_i32();
     if len < 0 {
         return Err(PacketError::NegativeLength { name, value: len });
@@ -266,3 +273,45 @@ fn read_len_i32(buf: &mut dyn Buf, name: &'static str) -> Result<usize, PacketEr
 
     Ok(len as usize)
 }
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use super::*;
+    use crate::PacketReader;
+
+    /// 回归：`LIST(END, len>0)` 曾循环 push `len`（最大 2^31-1）个 `Tag::End`
+    /// （END 元素不消耗字节）导致 OOM abort；现应立即报 `NbtListOfEnd`。
+    #[test]
+    fn list_of_end_with_nonzero_length_is_rejected() {
+        let data: [u8; 6] = [0x09, 0x00, 0x7F, 0xFF, 0xFF, 0xFF];
+        let mut rest = &data[..];
+        let mut reader = PacketReader::new(&mut rest);
+        let mut tag = Tag::default();
+        let err = tag.deserialize(&mut reader).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::PacketError::NbtListOfEnd(_)
+        ));
+    }
+
+    /// 回归（fuzz 实际发现）：`read_len_i32` 在读取 i32 长度前未 `ensure(buf, 4)`，
+    /// 截断的 NBT（如 `LIST` 头只剩 1 字节）会触发 bytes crate
+    /// "advance out of bounds" panic（远程可触发）。`read_string` 的 u16 长度同理。
+    #[test]
+    fn truncated_length_fields_fail_gracefully() {
+        // LIST：元素类型字节后只剩 1 字节长度（get_i32 需要 4 字节）。
+        let data: [u8; 3] = [0x09, 0x00, 0x01];
+        let mut rest = &data[..];
+        let mut reader = PacketReader::new(&mut rest);
+        let mut tag = Tag::default();
+        assert!(tag.deserialize(&mut reader).is_err());
+
+        // STRING：类型字节后只剩 1 字节长度（get_u16 需要 2 字节）。
+        let data: [u8; 2] = [0x08, 0x00];
+        let mut rest = &data[..];
+        let mut reader = PacketReader::new(&mut rest);
+        let mut tag = Tag::default();
+        assert!(tag.deserialize(&mut reader).is_err());
+    }
+}
+

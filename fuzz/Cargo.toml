@@ -1,0 +1,61 @@
+# 协议层 fuzz harness：独立 workspace（不进入服务端本体构建图，cargo-fuzz 惯例）。
+[package]
+name = "qexed_fuzz"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lints.clippy]
+disallowed_macros = "deny"
+
+[dependencies]
+qexed_nbt = { path = "../crates/data_analysis/qexed_nbt" }
+qexed_packet = { path = "../crates/data_analysis/qexed_packet" }
+qexed_play_world = { path = "../crates/status/qexed_play_world" }
+qexed_translate = { path = "../crates/status/qexed_translate" }
+qexed_sdk_core = { path = "../crates/plugin/qexed_sdk_core" }
+qexed_network = { path = "../crates/network/qexed_network" }
+bytes = "1"
+uuid = { version = "1", features = ["v4"] }
+
+# libFuzzer 目标仅在 nightly + cargo-fuzz 下构建（stable/Windows 用纯 Rust 回退驱动）。
+libfuzzer-sys = { version = "0.4", optional = true }
+
+[features]
+default = []
+# 启用 libfuzzer-sys 与 fuzz_targets/* 二进制目标（cargo fuzz run -F libfuzzer）。
+libfuzzer = ["dep:libfuzzer-sys"]
+# 本地长跑：cargo test --features long-run 时加大迭代数。
+long-run = []
+
+[[bin]]
+name = "fuzz_varint"
+path = "fuzz_targets/fuzz_varint.rs"
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_split_inbound"
+path = "fuzz_targets/fuzz_split_inbound.rs"
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_nbt"
+path = "fuzz_targets/fuzz_nbt.rs"
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_outbound_roundtrip"
+path = "fuzz_targets/fuzz_outbound_roundtrip.rs"
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_handle_inbound"
+path = "fuzz_targets/fuzz_handle_inbound.rs"
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_translate"
+path = "fuzz_targets/fuzz_translate.rs"
+required-features = ["libfuzzer"]

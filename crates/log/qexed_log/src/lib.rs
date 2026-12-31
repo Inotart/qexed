@@ -3,9 +3,12 @@
 //! 项目内禁止使用 `println!` / `print!` / `eprintln!` / `eprint!`：
 //! - 服务端/库运行日志统一通过 `log::{trace,debug,info,warn,error}!` 输出，
 //!   由 [`init`] 注册的 `qexed_log` 处理器同时写入控制台与轮转文件；
-//! - CLI 的结构化数据输出（JSON、协议行、benchmark 结果）通过 [`stdout_line`] /
-//!   [`stdout_write`] 写入 stdout，错误/诊断通过 [`stderr_line`] / [`stderr_write`]
-//!   写入 stderr，保持机器可解析格式，不经过日志前缀。
+//! - CLI 的结构化数据输出（JSON、协议行、benchmark 结果）仅限独立 CLI 工具/示例/测试
+//!   通过 [`stdout_line`] / [`stdout_write`] 写入 stdout，错误/诊断通过 [`stderr_line`] /
+//!   [`stderr_write`] 写入 stderr，保持机器可解析格式，不经过日志前缀；
+//! - **`bin qexed_server` 运行时依赖闭包内（含其链接的 lib 与主二进制）禁止调用
+//!   [`stdout_line`]/[`stdout_write`]/[`stderr_line`]/[`stderr_write`] 或直接写 stdout/stderr**；
+//!   调试信息使用 `log::debug!()` / `tklog::debug!()`，普通日志走 `log::*`。
 //!
 //! 约束由 `tests/no_print_macros.rs` 在 `cargo test --workspace` 中强制检查。
 

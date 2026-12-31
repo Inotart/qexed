@@ -1,0 +1,17 @@
+[package]
+name = "qexed_block_test"
+version.workspace = true
+authors.workspace = true
+description = "Integration tests exercising qexed_block behaviour against qexed_world world views (no business wiring)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+qexed_block.workspace = true
+qexed_world.workspace = true
+
+[lints]
+workspace = true

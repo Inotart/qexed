@@ -121,7 +121,10 @@ class ClassFile:
             else:
                 raise ValueError(f"unknown constant pool tag {tag} at {off - 1}")
             i += 1
-        off += 6  # access, this_class, super_class
+        off += 4  # access_flags + this_class
+        (self.super_idx,) = struct.unpack_from(">H", data, off)
+        self.super_name: str | None = self.class_name(self.super_idx) if self.super_idx else None
+        off += 2
         (ifaces,) = struct.unpack_from(">H", data, off)
         off += 2 + 2 * ifaces
         (fields,) = struct.unpack_from(">H", data, off)
@@ -368,6 +371,24 @@ class PropFacts:
     light_arg: int = 0
     sound: str = "stone"
     collision_hint: str | None = None
+    # --- remaining 26.4.1 BlockBehaviour$Properties fields ---
+    friction: float = 0.6
+    speed_factor: float = 1.0
+    jump_factor: float = 1.0
+    bounce_restitution: float = 0.0
+    fall_distance_reduction: float = 0.0
+    push_reaction: str = "push_pull"
+    offset_type: str = "none"
+    is_suffocating: str = "default"      # never / default / always / custom
+    is_valid_spawn: str = "default"      # never / default / always / custom
+    is_view_blocking: str = "default"    # never / default / custom
+    post_process: str = "none"           # none / above / on_ground / custom
+    emissive_rendering: bool = False
+    ignited_by_lava: bool = False
+    required_features: str = "vanilla"
+    dynamic_shape: bool = False
+    spawn_terrain_particles: bool = True
+    instrument: str = "harp"
 
     def copy(self) -> "PropFacts":
         return PropFacts(**self.__dict__)
@@ -496,6 +517,37 @@ def extract_block_props(z: zipfile.ZipFile) -> tuple[dict[str, PropFacts], dict[
     return facts, {**color_templates, **templates}
 
 
+def classify_predicate(v, kind: str) -> str:
+    """Classify a BlockBehaviour$Properties predicate lambda from its target name."""
+    if not (isinstance(v, tuple) and v[0] == "indy"):
+        return "default"
+    t = v[1] or ""
+    if t.startswith("never") or "never" in t.lower():
+        return "never"
+    if t.startswith("always"):
+        return "always"
+    if t.startswith("lambda$new$"):
+        # Properties defaults: $4 = isValidSpawn, $5 = isSuffocating, $6 = isViewBlocking
+        defaults = {"4": "spawn", "5": "suffocating", "6": "view"}
+        suffix = t.rsplit("$", 1)[-1]
+        if defaults.get(suffix) == kind:
+            return "default"
+    return "custom"
+
+
+def classify_post_process(v) -> str:
+    if not (isinstance(v, tuple) and v[0] == "indy"):
+        return "none"
+    t = (v[1] or "").lower()
+    if "above" in t:
+        return "above"
+    if "ground" in t:
+        return "on_ground"
+    if "none" in t or "noop" in t or "lambda$new$7" in t:
+        return "none"
+    return "custom"
+
+
 def apply_props_chain(cf: ClassFile, ins: list[tuple[int, int]], base: PropFacts) -> PropFacts:
     """Apply Properties.* calls in a bytecode segment to `base`."""
     f = base.copy()
@@ -593,11 +645,133 @@ def apply_props_chain(cf: ClassFile, ins: list[tuple[int, int]], base: PropFacts
                     f.sound = ""
                 elif name == "isRedstoneConductor":
                     v = pending[-1] if pending else None
-                    if isinstance(v, tuple) and v[0] == "indy" and (v[1] or "").startswith("never("):
-                        f.redstone_conductor_never = True
+                    if isinstance(v, tuple) and v[0] == "indy":
+                        t = v[1] or ""
+                        f.redstone_conductor_never = t.startswith("never")
+                elif name == "friction" and pending and isinstance(pending[-1], (int, float)):
+                    f.friction = float(pending[-1])
+                elif name == "speedFactor" and pending and isinstance(pending[-1], (int, float)):
+                    f.speed_factor = float(pending[-1])
+                elif name == "jumpFactor" and pending and isinstance(pending[-1], (int, float)):
+                    f.jump_factor = float(pending[-1])
+                elif name == "bounceRestitution" and pending and isinstance(pending[-1], (int, float)):
+                    f.bounce_restitution = float(pending[-1])
+                elif name == "fallDistanceReduction" and pending and isinstance(pending[-1], (int, float)):
+                    f.fall_distance_reduction = float(pending[-1])
+                elif name == "pushReaction":
+                    v = pending[-1] if pending else None
+                    if isinstance(v, tuple) and v[0] == "static":
+                        f.push_reaction = v[1].split(".")[-1].lower()
+                elif name == "offsetType":
+                    v = pending[-1] if pending else None
+                    if isinstance(v, tuple) and v[0] == "static":
+                        f.offset_type = v[1].split(".")[-1].lower()
+                elif name == "isSuffocating":
+                    f.is_suffocating = classify_predicate(pending[-1] if pending else None, "suffocating")
+                elif name == "isValidSpawn":
+                    f.is_valid_spawn = classify_predicate(pending[-1] if pending else None, "spawn")
+                elif name == "isViewBlocking":
+                    f.is_view_blocking = classify_predicate(pending[-1] if pending else None, "view")
+                elif name == "postProcess":
+                    f.post_process = classify_post_process(pending[-1] if pending else None)
+                elif name == "emissiveRendering":
+                    v = pending[-1] if pending else None
+                    if isinstance(v, tuple) and v[0] == "indy":
+                        t = (v[1] or "").lower()
+                        f.emissive_rendering = ("always" in t or "true" in t) and "never" not in t
+                elif name == "ignitedByLava":
+                    f.ignited_by_lava = True
+                elif name == "dynamicShape":
+                    f.dynamic_shape = True
+                elif name == "noTerrainParticles":
+                    f.spawn_terrain_particles = False
+                elif name == "requiredFeatures":
+                    flags = [v[1].split(".")[-1].lower() for v in pending if isinstance(v, tuple) and v[0] == "static"]
+                    if flags:
+                        f.required_features = ",".join(sorted(set(flags)))
+                elif name == "instrument":
+                    v = pending[-1] if pending else None
+                    if isinstance(v, tuple) and v[0] == "static":
+                        f.instrument = v[1].split(".")[-1].lower()
         if not (op in (0x12, 0x13, 0xBA, 0xB2) or 0x0B <= op <= 0x11 or 0x03 <= op <= 0x08):
             pending = []
     return f
+
+
+def extract_block_classes_and_signals(z: zipfile.ZipFile) -> tuple[dict[str, str], set[str]]:
+    """Map registered block names -> backing Java class, and exact isSignalSource() set.
+
+    Reads `Blocks.<clinit>` invokedynamic constructor method handles and all
+    `*Block.class` overrides of `isSignalSource(BlockState)` (including inheritance).
+    """
+    cf = ClassFile(z.read("net/minecraft/world/level/block/Blocks.class"))
+    bsm = cf.bootstrap_methods()
+    indy_cls: dict[int, str] = {}
+    for i, e in enumerate(cf.cp):
+        if not e or e[0] != CP_INVOKE_DYNAMIC:
+            continue
+        for a in bsm[e[1]][1]:
+            mh = cf.cp[a]
+            if mh and mh[0] == CP_METHOD_HANDLE:
+                c, _, _ = cf.member(mh[2])
+                if c.startswith("net/minecraft/world/level/block/") and c.endswith("Block"):
+                    indy_cls[i] = c
+                    break
+    method_cls: dict[str, str] = {}
+    for key, code in cf.methods.items():
+        cs = {cf.class_name(a) for o, a in decode(code)
+              if o == 0xBB and cf.class_name(a).startswith("net/minecraft/world/level/block/")
+              and cf.class_name(a).endswith("Block")}
+        if len(cs) == 1:
+            method_cls[key] = next(iter(cs))
+    block_cls: dict[str, str] = {}
+    segment: list[tuple[int, int]] = []
+    for op, arg in decode(cf.code_for("<clinit>")):
+        segment.append((op, arg))
+        if op != 0xB3:
+            continue
+        c, name, desc = cf.member(arg)
+        if not c.endswith("/Blocks") or not desc.startswith("Lnet/minecraft/world/level/block/Block;"):
+            segment = []
+            continue
+        cands = []
+        for o, a in segment:
+            if o == 0xBA:
+                if a in indy_cls:
+                    cands.append(indy_cls[a])
+                else:
+                    t = cf.lambda_target(a)
+                    if t in method_cls:
+                        cands.append(method_cls[t])
+            elif o == 0xBB:
+                cc = cf.class_name(a)
+                if cc.startswith("net/minecraft/world/level/block/") and cc.endswith("Block"):
+                    cands.append(cc)
+        block_cls[name.lower()] = cands[-1] if cands else "net/minecraft/world/level/block/Block"
+        segment = []
+    # Walk Java class superclass chain to include subclasses of signal-source bases.
+    def super_of(cls: str) -> str | None:
+        path = cls + ".class"
+        if path not in z.namelist():
+            return None
+        return ClassFile(z.read(path)).super_name
+
+    signal_classes = set()
+    for n in z.namelist():
+        if n.startswith("net/minecraft/world/level/block/") and n.endswith("Block.class"):
+            c = ClassFile(z.read(n))
+            if any(k.startswith("isSignalSource(") for k in c.methods):
+                signal_classes.add(n[:-6])
+    signals = set()
+    for b, cls in block_cls.items():
+        cur, seen = cls, set()
+        while cur and cur not in seen:
+            if cur in signal_classes:
+                signals.add(b)
+                break
+            seen.add(cur)
+            cur = super_of(cur)
+    return block_cls, signals
 
 
 # ---------------------------------------------------------------------------
@@ -890,7 +1064,7 @@ def classify_collision(name: str, p: PropFacts, tags: dict[str, set[str]], props
         return "wire"
     if name in tags.get("flowers", set()) or name in tags.get("small_flowers", set()) or name in tags.get("crops", set()):
         return "cross"
-    if name.endswith("_torch") or name.endswith("_wall_torch"):
+    if name.endswith("_torch") or name == "torch" or "_wall_torch" in name:
         return "torch"
     if name in ("cactus", "bamboo", "sugar_cane", "kelp", "kelp_plant"):
         return "column"
@@ -931,7 +1105,9 @@ def build_all() -> dict:
         tags = load_tags(z, tag_names)
         loot = load_loot(z, reg)
         sound_sets = load_sound_sets(z)
+        block_classes, signal_sources = extract_block_classes_and_signals(z)
     return dict(reg=reg, block_props=block_props, color_templates=color_templates,
+                block_classes=block_classes, signal_sources=signal_sources,
                 block_entities=block_entities, tags=tags, loot=loot, sound_sets=sound_sets)
 
 
@@ -1723,6 +1899,18 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
     out += ["impl DropSpec {"]
     out += ["    pub const NONE: Self = Self { item: None, silk_touch_item: None };"]
     out += ["    pub const fn is_empty(self) -> bool { self.item.is_none() && self.silk_touch_item.is_none() }", "}"]
+    out += ["", "/// 26.4.1 `PushReaction`."]
+    out += ["#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]", "#[repr(u8)]",
+            "pub enum PushReaction { PushPull, Push, Pop, Block, Ignore }"]
+    out += ["", "/// 26.4.1 `BlockBehaviour$OffsetType`."]
+    out += ["#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]", "#[repr(u8)]",
+            "pub enum OffsetType { None, Xz, Y }"]
+    out += ["", "/// 26.4.1 `BlockBehaviour$PostProcess`."]
+    out += ["#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]", "#[repr(u8)]",
+            "pub enum PostProcess { None, Above, OnGround, Custom }"]
+    out += ["", "/// Classification of a `BlockBehaviour$Properties` predicate."]
+    out += ["#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]", "#[repr(u8)]",
+            "pub enum PredicateRule { Default, Never, Always, Custom }"]
     out += ["", "/// Static per-state facts generated from 26.4.1 data + `Blocks.class`."]
     out += ["#[derive(Clone, Copy, PartialEq, Debug)]"]
     out += ["pub struct BlockMeta {"]
@@ -1732,7 +1920,16 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
             "    pub solid: bool,", "    pub replaceable: bool,",
             "    pub redstone_conductor: bool,", "    pub waterloggable: bool,",
             "    pub block_entity: Option<BlockEntityKind>,", "    pub sound_set: SoundSet,",
-            "    pub random_ticks: bool,", "}"]
+            "    pub random_ticks: bool,",
+            "    pub friction: f32,", "    pub speed_factor: f32,", "    pub jump_factor: f32,",
+            "    pub bounce_restitution: f32,", "    pub fall_distance_reduction: f32,",
+            "    pub push_reaction: PushReaction,", "    pub offset_type: OffsetType,",
+            "    pub post_process: PostProcess,", "    pub required_features: &'static str,",
+            "    pub is_suffocating: PredicateRule,", "    pub is_valid_spawn: PredicateRule,",
+            "    pub is_view_blocking: PredicateRule,", "    pub force_solid_on: bool,",
+            "    pub force_solid_off: bool,", "    pub emissive_rendering: bool,",
+            "    pub ignited_by_lava: bool,", "    pub dynamic_shape: bool,",
+            "    pub spawn_terrain_particles: bool,", "    pub is_signal_source: bool,", "}"]
     out += ["impl BlockMeta {"]
     out += ["    /// `canOcclude && isShapeFullBlock(occlusionShape)` (glass / leaves / stairs = false)."]
     out += ["    pub const fn is_opaque_full_cube(self) -> bool {"]
@@ -1757,6 +1954,15 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
     tier_map = {"none": "ToolTier::None", "wooden": "ToolTier::Wooden", "stone": "ToolTier::Stone",
                 "iron": "ToolTier::Iron", "diamond": "ToolTier::Diamond", "netherite": "ToolTier::Netherite"}
     coll_map = {k: f"CollisionKind::{pascal(k)}" for k in assem["collision_enum"]}
+    push_map = {"push_pull": "PushReaction::PushPull", "push": "PushReaction::Push",
+                "popped": "PushReaction::Pop", "immoveable": "PushReaction::Block",
+                "ignore_entity": "PushReaction::Ignore"}
+    offset_map = {"none": "OffsetType::None", "xz": "OffsetType::Xz", "y": "OffsetType::Y"}
+    post_map = {"none": "PostProcess::None", "above": "PostProcess::Above",
+                "on_ground": "PostProcess::OnGround", "custom": "PostProcess::Custom"}
+    rule_map = {"default": "PredicateRule::Default", "never": "PredicateRule::Never",
+                "always": "PredicateRule::Always", "custom": "PredicateRule::Custom"}
+    signals = data["signal_sources"]
     meta_rows = []
     break_rows = []
     for b in reg.blocks:
@@ -1780,7 +1986,31 @@ def emit_meta(reg: Registry, assem: dict, data: dict) -> str:
         be = f"Some(BlockEntityKind::{pascal(f.block_entity)})" if f.block_entity else "None"
         repl = "true" if (p.replaceable or b in data["tags"].get("replaceable", set())) else "false"
         sound = f"SoundSet::{pascal(f.sound if f.sound in sound_sets else 'stone')}"
-        meta_rows.append(f"BlockMeta {{ hardness: {hardness}, blast_resistance: {blast}, tool: {tool_map[f.tool]}, min_tier: {tier_map[f.min_tier]}, drop: DropSpec::NONE, light_emission: 0, collision: {coll}, has_collision: {'true' if has_collision else 'false'}, can_occlude: {'true' if can_occlude else 'false'}, solid: {'true' if solid else 'false'}, replaceable: {repl}, redstone_conductor: {'true' if conductor else 'false'}, waterloggable: {'true' if waterloggable else 'false'}, block_entity: {be}, sound_set: {sound}, random_ticks: {'true' if p.random_ticks else 'false'} }}")
+        meta_rows.append(
+            f"BlockMeta {{ hardness: {hardness}, blast_resistance: {blast}, tool: {tool_map[f.tool]}, "
+            f"min_tier: {tier_map[f.min_tier]}, drop: DropSpec::NONE, light_emission: 0, collision: {coll}, "
+            f"has_collision: {'true' if has_collision else 'false'}, "
+            f"can_occlude: {'true' if can_occlude else 'false'}, solid: {'true' if solid else 'false'}, "
+            f"replaceable: {repl}, redstone_conductor: {'true' if conductor else 'false'}, "
+            f"waterloggable: {'true' if waterloggable else 'false'}, block_entity: {be}, "
+            f"sound_set: {sound}, random_ticks: {'true' if p.random_ticks else 'false'}, "
+            f"friction: {fmt_f32(p.friction)}, speed_factor: {fmt_f32(p.speed_factor)}, "
+            f"jump_factor: {fmt_f32(p.jump_factor)}, bounce_restitution: {fmt_f32(p.bounce_restitution)}, "
+            f"fall_distance_reduction: {fmt_f32(p.fall_distance_reduction)}, "
+            f"push_reaction: {push_map.get(p.push_reaction, 'PushReaction::PushPull')}, "
+            f"offset_type: {offset_map.get(p.offset_type, 'OffsetType::None')}, "
+            f"post_process: {post_map.get(p.post_process, 'PostProcess::None')}, "
+            f"required_features: {rust_str(p.required_features)}, "
+            f"is_suffocating: {rule_map[p.is_suffocating]}, "
+            f"is_valid_spawn: {rule_map[p.is_valid_spawn]}, "
+            f"is_view_blocking: {rule_map[p.is_view_blocking]}, "
+            f"force_solid_on: {'true' if p.force_solid_on else 'false'}, "
+            f"force_solid_off: {'true' if p.force_solid_off else 'false'}, "
+            f"emissive_rendering: {'true' if p.emissive_rendering else 'false'}, "
+            f"ignited_by_lava: {'true' if p.ignited_by_lava else 'false'}, "
+            f"dynamic_shape: {'true' if p.dynamic_shape else 'false'}, "
+            f"spawn_terrain_particles: {'true' if p.spawn_terrain_particles else 'false'}, "
+            f"is_signal_source: {'true' if b in signals else 'false'} }}")
         break_rows.append(f"BreakInfo {{ hardness: {hardness}, tool: {tool_map[f.tool]}, min_tier: {tier_map[f.min_tier]}, requires_correct_tool: {'true' if p.requires_correct_tool else 'false'}, drop: DropSpec::NONE }}")
     out += ["", emit_array("BLOCK_META", meta_rows, "BlockMeta", 2)]
     out += [emit_array("BREAK_INFO", break_rows, "BreakInfo", 2)]
@@ -1856,7 +2086,90 @@ def emit_tags(reg: Registry, assem: dict, data: dict) -> str:
     out += ["            " + "\n            | ".join(f"$crate::BlockKind::{k}" for k in button_kinds) + ","]
     out += ["        )"]
     out += ["    };", "}"]
+    # Exact `BlockState.isSignalSource()` set from *Block.isSignalSource overrides.
+    signal_kinds = [pascal(b) for b in sorted(data["signal_sources"]) if b in bid]
+    out += ["", "/// Compile-time `BlockState.isSignalSource()` check generated from 26.4.1 `*Block.class` overrides."]
+    out += ["#[macro_export]", "macro_rules! is_signal_source_kind {"]
+    out += ["    ($kind:expr) => {"]
+    out += ["        matches!($kind,"]
+    out += ["            " + "\n            | ".join(f"$crate::BlockKind::{k}" for k in signal_kinds) + ","]
+    out += ["        )"]
+    out += ["    };", "}"]
     return "\n".join(out) + "\n"
+
+
+def emit_shapes(reg: Registry, assem: dict, data: dict) -> str:
+    import shapes as shape_mod
+    with zipfile.ZipFile(JAR) as z:
+        tbl = shape_mod.build_shape_tables(reg, assem, z)
+    aabbs = tbl["aabbs"]
+    spans = tbl["spans"]
+    outline_indices = tbl["outline_indices"]
+    collision_indices = tbl["collision_indices"]
+    outline_counts = tbl["outline_counts"]
+    collision_counts = tbl["collision_counts"]
+    out = [HEADER, GEN_ALLOW, ""]
+    out += ["/// Axis-aligned bounding box of a `VoxelShape` voxel subset, in block coordinates (0..1)."]
+    out += ["#[derive(Clone, Copy, PartialEq, Debug)]"]
+    out += ["pub struct Aabb {"]
+    out += ["    pub min_x: f64, pub min_y: f64, pub min_z: f64,"]
+    out += ["    pub max_x: f64, pub max_y: f64, pub max_z: f64,"]
+    out += ["}"]
+    out += ["impl Aabb {"]
+    out += ["    pub const fn new(min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> Self {"]
+    out += ["        Self { min_x, min_y, min_z, max_x, max_y, max_z }", "    }"]
+    out += ["    pub const fn is_empty(self) -> bool {"]
+    out += ["        self.min_x >= self.max_x || self.min_y >= self.max_y || self.min_z >= self.max_z", "    }", "}"]
+    out += ["", "/// All AABB boxes of the deduplicated 26.4.1 outline/collision shape library."]
+    out += [emit_array("SHAPE_AABBS",
+                       [f"Aabb::new({fmt_f64(b[0])}, {fmt_f64(b[1])}, {fmt_f64(b[2])}, "
+                        f"{fmt_f64(b[3])}, {fmt_f64(b[4])}, {fmt_f64(b[5])})" for b in aabbs],
+                       "Aabb", 2)]
+    out += ["", "/// `(start, len)` slice into `SHAPE_AABBS` for each unique shape."]
+    out += [emit_array("SHAPE_SPANS", [f"({a}, {b})" for a, b in spans], "(u32, u8)", 6)]
+    out += ["", "/// Per-state outline (`Block.getShape`) index into `SHAPE_SPANS` (O(1) const lookup)."]
+    out += [emit_array("STATE_SHAPE_INDEX", outline_indices, "u16")]
+    out += ["", "/// Per-state collision (`Block.getCollisionShape`) index into `SHAPE_SPANS`."]
+    out += [emit_array("STATE_COLLISION_SHAPE_INDEX", collision_indices, "u16")]
+    out += ["", "/// Exact outline AABB boxes for a state ID (`Block.getShape`)."]
+    out += ["pub fn shape_boxes(state_id: u32) -> &'static [Aabb] {"]
+    out += ["    let (start, len) = SHAPE_SPANS[STATE_SHAPE_INDEX[state_id as usize] as usize];"]
+    out += ["    &SHAPE_AABBS[start as usize..start as usize + len as usize]", "}"]
+    out += ["", "/// Alias of [`shape_boxes`] making the outline role explicit."]
+    out += ["pub fn outline_shape_boxes(state_id: u32) -> &'static [Aabb] { shape_boxes(state_id) }"]
+    out += ["", "/// Exact collision AABB boxes for a state ID (`Block.getCollisionShape`)."]
+    out += ["pub fn collision_shape_boxes(state_id: u32) -> &'static [Aabb] {"]
+    out += ["    let (start, len) = SHAPE_SPANS[STATE_COLLISION_SHAPE_INDEX[state_id as usize] as usize];"]
+    out += ["    &SHAPE_AABBS[start as usize..start as usize + len as usize]", "}"]
+    out += ["", "/// True if the outline shape has no boxes."]
+    out += ["pub fn shape_is_empty(state_id: u32) -> bool { shape_boxes(state_id).is_empty() }"]
+    out += ["", "/// True if the collision shape has no boxes."]
+    out += ["pub fn collision_shape_is_empty(state_id: u32) -> bool {"]
+    out += ["    collision_shape_boxes(state_id).is_empty()", "}"]
+    out += ["", "/// Number of unique outline/collision shapes in the generated library."]
+    out += [f"pub const SHAPE_COUNT: usize = {len(spans)};"]
+    out += ["", "/// State counts by outline shape source (honest coverage reporting)."]
+    for source, cnt in sorted(outline_counts.items(), key=lambda kv: -kv[1]):
+        ident = "OUTLINE_COVERAGE_" + source.upper()
+        out += [f"pub const {ident}: u32 = {cnt};"]
+    out += ["", "/// State counts by collision shape source (honest coverage reporting)."]
+    for source, cnt in sorted(collision_counts.items(), key=lambda kv: -kv[1]):
+        ident = "COLLISION_COVERAGE_" + source.upper()
+        out += [f"pub const {ident}: u32 = {cnt};"]
+    out += ["", "/// Total states whose outline/collision shape came from exact bytecode evaluation."]
+    out += [f"pub const OUTLINE_EXACT_BYTECODE_STATES: u32 = {outline_counts.get('bytecode', 0)};"]
+    out += [f"pub const COLLISION_EXACT_BYTECODE_STATES: u32 = {collision_counts.get('bytecode', 0)};"]
+    out += [f"pub const OUTLINE_FALLBACK_STATES: u32 = {sum(v for k, v in outline_counts.items() if k != 'bytecode')};"]
+    out += [f"pub const COLLISION_FALLBACK_STATES: u32 = {sum(v for k, v in collision_counts.items() if k != 'bytecode')};"]
+    return "\n".join(out) + "\n"
+
+
+def fmt_f64(v: float) -> str:
+    """Exact shortest decimal literal round-tripping to the same f64."""
+    s = repr(float(v))
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
 
 
 def emit_mod() -> str:
@@ -1867,9 +2180,11 @@ def emit_mod() -> str:
             "#[path = \"779/states.rs\"] pub mod states;\n"
             "#[path = \"779/meta.rs\"] pub mod meta;\n"
             "#[path = \"779/tags.rs\"] pub mod tags;\n"
+            "#[path = \"779/shapes.rs\"] pub mod shapes;\n"
             "pub use meta::*;\n"
             "pub use props::*;\n"
             "pub use registry::*;\n"
+            "pub use shapes::*;\n"
             "pub use states::*;\n"
             "pub use tags::*;\n")
 
@@ -1897,6 +2212,7 @@ def write_files(data: dict, assem: dict, apply: bool, check: bool) -> int:
         "src/generated/779/states.rs": emit_states(reg, assem),
         "src/generated/779/meta.rs": emit_meta(reg, assem, data),
         "src/generated/779/tags.rs": emit_tags(reg, assem, data),
+        "src/generated/779/shapes.rs": emit_shapes(reg, assem, data),
     }
     validate_generated_states(generated["src/generated/779/states.rs"])
     drift = []

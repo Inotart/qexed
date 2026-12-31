@@ -13,6 +13,8 @@ members = [
     "crates/kernel/*",
     "crates/plugin/*",
     "crates/block/*",
+    "crates/item/*",
+    "crates/entity/*",
 ]
 exclude = [
     "plugins/*",
@@ -97,6 +99,9 @@ qexed_sdk_core.path = "crates/plugin/qexed_sdk_core"
 qexed_plugin_api.path = "crates/plugin/qexed_plugin_api"
 qexed_play_plugin.path = "crates/plugin/qexed_play_plugin"
 qexed_world_plugin.path = "crates/plugin/qexed_world_plugin"
+qexed_block.path = "crates/block/qexed_block"
+qexed_item.path = "crates/item/qexed_item"
+qexed_entity.path = "crates/entity/qexed_entity"
 
 serde = { "version" = "1", features = ["derive"] }
 serde_json = { "version" = "1" }
@@ -128,6 +133,13 @@ tokio = { version = "1", features = [
     "sync",
 ] }
 tklog = "0.3"
+
+# 加密哈希原语统一到 digest 0.11 世代，避免 sha2/md-5/digest/block-buffer/crypto-common
+# 在 workspace 内编译两份（qexed_world 曾锁 0.10 导致全套重复编译）。
+sha2 = "0.11"
+md-5 = "0.11"
+getrandom = "0.4"
+
 [profile.dev]
 opt-level = 2
 

@@ -148,7 +148,9 @@ impl<'a, R: Read + ?Sized> Decoder<'a, R> {
             tag_id::DOUBLE => Tag::Double(self.read_f64()?),
             tag_id::BYTE_ARRAY => {
                 let len = self.read_len()?;
-                let mut v: Vec<i8> = Vec::with_capacity(len);
+                // 输入本身以 READ_CHUNK 分块读取；预分配上限同样封顶，
+                // 防止 5 字节头部触发数十 GB 的分配失败 abort（远程 DoS）。
+                let mut v: Vec<i8> = Vec::with_capacity(len.min(READ_CHUNK));
                 let mut remaining = len;
                 while remaining > 0 {
                     let n = remaining.min(READ_CHUNK);
@@ -162,7 +164,15 @@ impl<'a, R: Read + ?Sized> Decoder<'a, R> {
             tag_id::LIST => {
                 let elem = self.read_u8()?;
                 let len = self.read_i32()?;
-                let mut items = Vec::with_capacity(len.max(0) as usize);
+                if elem == tag_id::END && len > 0 {
+                    // END 元素不消耗任何字节：长度 > 0 的 END 列表要么是畸形数据，
+                    // 要么会循环 push len 个 Tag::End（len 最大 2^31-1）导致 OOM abort。
+                    return Err(NbtError::Deserialize(format!(
+                        "list of END tags with nonzero length: {len}"
+                    )));
+                }
+                // 每个非 END 元素至少消耗 1 字节，预分配按 4096 封顶由增量扩容兜底。
+                let mut items = Vec::with_capacity(len.clamp(0, 4096) as usize);
                 for _ in 0..len {
                     items.push(self.read_value(elem)?);
                 }
@@ -177,7 +187,7 @@ impl<'a, R: Read + ?Sized> Decoder<'a, R> {
             tag_id::COMPOUND => Tag::Compound(Arc::new(self.read_compound_content()?)),
             tag_id::INT_ARRAY => {
                 let len = self.read_len()?;
-                let mut v: Vec<i32> = Vec::with_capacity(len);
+                let mut v: Vec<i32> = Vec::with_capacity(len.min(READ_CHUNK / 4));
                 let mut remaining = len;
                 while remaining > 0 {
                     let n = remaining.min(READ_CHUNK / 4);
@@ -196,7 +206,7 @@ impl<'a, R: Read + ?Sized> Decoder<'a, R> {
             }
             tag_id::LONG_ARRAY => {
                 let len = self.read_len()?;
-                let mut v: Vec<i64> = Vec::with_capacity(len);
+                let mut v: Vec<i64> = Vec::with_capacity(len.min(READ_CHUNK / 8));
                 let mut remaining = len;
                 while remaining > 0 {
                     let n = remaining.min(READ_CHUNK / 8);
@@ -489,5 +499,42 @@ impl<'a> Encoder<'a> {
     pub(crate) fn finish_owned(mut self) -> Vec<u8> {
         debug_assert!(self.w.is_none());
         std::mem::take(&mut self.buf)
+    }
+}
+
+#[cfg(test)]
+mod fuzz_regression_tests {
+    use crate::named::from_slice;
+
+    /// 回归：网络/磁盘 NBT 中 `LIST(END, len>0)` 曾会循环 push `len`（最大 2^31-1）个
+    /// `Tag::End`（END 元素不消耗字节）导致 OOM abort；现应立即报错。
+    #[test]
+    fn list_of_end_with_nonzero_length_is_rejected() {
+        // 命名 NBT：根 compound，字段 "x" 为 LIST(END, 0x0FFFFFFF)。
+        let mut data = vec![0x0a, 0x00, 0x00, 0x09, 0x00, 0x01, 0x00];
+        data.extend_from_slice(&0x0FFF_FFFF_i32.to_be_bytes());
+        assert!(from_slice(&data).is_err());
+
+        // len == 0 的 END 空列表是合法写法，必须继续支持。
+        let mut empty = vec![0x0a, 0x00, 0x00, 0x09, 0x00, 0x01, b'x', 0x00];
+        empty.extend_from_slice(&0_i32.to_be_bytes());
+        empty.push(0x00); // compound 结束符
+        assert!(from_slice(&empty).is_ok());
+    }
+
+    /// 回归：`ByteArray/IntArray/LongArray` 声明的超大长度曾直接
+    /// `Vec::with_capacity(len)`（最大 2^31 × 元素大小），5 字节头部即可触发
+    /// 分配失败 abort；现应因数据不足而优雅报错。
+    #[test]
+    fn oversized_array_lengths_fail_gracefully() {
+        // ByteArray: tag 7, len = 0x7FFFFFFF，但只有 0 字节内容。
+        let mut data = vec![0x0a, 0x00, 0x00, 0x07, 0x00, 0x01];
+        data.extend_from_slice(&0x7FFF_FFFF_i32.to_be_bytes());
+        assert!(from_slice(&data).is_err());
+
+        // IntArray: tag 11, len = 0x10000000（需要 1GB 输入，实际 0 字节）。
+        let mut data = vec![0x0a, 0x00, 0x00, 0x0b, 0x00, 0x01];
+        data.extend_from_slice(&0x1000_0000_i32.to_be_bytes());
+        assert!(from_slice(&data).is_err());
     }
 }

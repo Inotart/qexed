@@ -57,12 +57,16 @@ import net.minecraft.network.protocol.cookie.ClientboundCookieRequestPacket;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBlockChangedAckPacket;
 import net.minecraft.network.protocol.game.ClientboundBlockUpdatePacket;
+import net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundLoginPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
+import net.minecraft.network.protocol.game.ServerboundSetCreativeModeSlotPacket;
+import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.network.protocol.game.ServerboundUseItemOnPacket;
 import net.minecraft.network.protocol.handshake.ClientIntent;
 import net.minecraft.network.protocol.login.ClientLoginPacketListener;
@@ -96,6 +100,10 @@ import net.minecraft.util.crypto.StreamCryptoUtils.IVPair;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
@@ -111,6 +119,7 @@ public final class HeadlessVanillaClient {
     private static final Gson GSON = new Gson();
     private static final String PLAY_BREAK_PLACE = "play-break-place";
     private static final String PLAY_WALK_LOAD = "play-walk-load";
+    private static final String PLAY_FENCE_UPDATE = "play-fence-update";
     private static final double WALK_Y = 64.0;
     private static final BlockPos BREAK_TARGET = new BlockPos(8, 62, 8);
     private static final BlockPos PLACE_TARGET = new BlockPos(8, 61, 8);
@@ -141,15 +150,30 @@ public final class HeadlessVanillaClient {
     private String disconnectReason;
     private boolean finished;
     private long ping = -1;
+    private boolean breakGiveSent;
     private boolean breakActionSent;
     private boolean breakUpdateSeen;
     private boolean placeActionSent;
     private boolean placeUpdateSeen;
+    /** 非石头放置结果重试次数（流体模拟下破坏孔可能先被水占据）。 */
+    private int placeRetries;
+    private static final int PLACE_MAX_RETRIES = 5;
     private boolean breakAckSeen;
     private boolean placeAckSeen;
     private final Set<String> loadedChunks = new HashSet<>();
     private final Set<String> unloadedChunks = new HashSet<>();
     private int walkStage;
+    private int fenceStage;
+    private boolean fencePlaceVerified;
+    private boolean fenceNeighborUpdated;
+    private boolean fenceBreakVerified;
+    private boolean doorToggleVerified;
+    private static final BlockPos FENCE_A = new BlockPos(8, 64, 9);
+    private static final BlockPos FENCE_NEIGHBOR = new BlockPos(9, 64, 9);
+    private static final BlockPos DOOR_BOTTOM = new BlockPos(10, 65, 9);
+    private static final BlockPos DOOR_SUPPORT = new BlockPos(10, 64, 9);
+    private static final int FENCE_PLACE_SEQ = 201;
+    private static final int FENCE_BREAK_SEQ = 202;
 
     private HeadlessVanillaClient(String host, int port, String username, String mode, long timeoutMs) {
         this.host = host;
@@ -261,7 +285,7 @@ public final class HeadlessVanillaClient {
                 connection.initiateServerboundStatusConnection(details,
                         listener(ClientStatusPacketListener.class, ConnectionProtocol.STATUS, this::handleStatus));
                 connection.send(ServerboundStatusRequestPacket.INSTANCE);
-            } else if ("login".equals(mode) || PLAY_BREAK_PLACE.equals(mode) || PLAY_WALK_LOAD.equals(mode)) {
+            } else if ("login".equals(mode) || PLAY_BREAK_PLACE.equals(mode) || PLAY_WALK_LOAD.equals(mode) || PLAY_FENCE_UPDATE.equals(mode)) {
                 connection.initiateServerboundPlayConnection(details,
                         listener(ClientLoginPacketListener.class, ConnectionProtocol.LOGIN, this::handleLogin));
                 connection.send(new ServerboundHelloPacket(username, UUID.randomUUID()));
@@ -311,6 +335,12 @@ public final class HeadlessVanillaClient {
         if (PLAY_BREAK_PLACE.equals(mode)) {
             report.addProperty("break_verified", breakUpdateSeen && breakAckSeen);
             report.addProperty("place_verified", placeUpdateSeen && placeAckSeen);
+        }
+        if (PLAY_FENCE_UPDATE.equals(mode)) {
+            report.addProperty("fence_place_verified", fencePlaceVerified);
+            report.addProperty("fence_neighbor_updated", fenceNeighborUpdated);
+            report.addProperty("fence_break_verified", fenceBreakVerified);
+            report.addProperty("door_toggle_verified", doorToggleVerified);
         }
         if (PLAY_WALK_LOAD.equals(mode)) {
             report.addProperty("walk_verified", walkVerified());
@@ -570,7 +600,7 @@ public final class HeadlessVanillaClient {
                 report.addProperty("player_id", packet.playerId());
                 report.addProperty("levels", packet.levels().size());
                 step("play_login playerId=" + packet.playerId() + " levels=" + packet.levels().size());
-                if (!PLAY_BREAK_PLACE.equals(mode) && !PLAY_WALK_LOAD.equals(mode)) {
+                if (!PLAY_BREAK_PLACE.equals(mode) && !PLAY_WALK_LOAD.equals(mode) && !PLAY_FENCE_UPDATE.equals(mode)) {
                     complete("Play");
                 }
             }
@@ -587,12 +617,37 @@ public final class HeadlessVanillaClient {
                 loadedChunks.add(key);
                 step("play.level_chunk_with_light x=" + packet.x() + " z=" + packet.z()
                         + " sections=" + sectionCount);
-                if (PLAY_BREAK_PLACE.equals(mode) && !breakActionSent) {
-                    breakActionSent = true;
+                if (PLAY_BREAK_PLACE.equals(mode) && !breakGiveSent) {
+                    breakGiveSent = true;
+                    // 测试服务端在 ops.json 中预授权 QexedProbe；生产默认背包为空，
+                    // 显式 /clear 后发放 64 石头（进入快捷栏槽 0）再开始破坏/放置。
+                    connection.send(new ServerboundChatCommandPacket("clear"));
+                    connection.send(new ServerboundChatCommandPacket("give @s stone 64"));
+                    connection.send(new ServerboundSetCarriedItemPacket(0));
+                    step("break_probe_clear_and_give_sent");
+                }
+                if (PLAY_FENCE_UPDATE.equals(mode) && fenceStage == 0) {
+                    fenceStage = 1;
+                    // 测试服务端在 ops.json 中预授权 QexedFenceProbe；先 /clear 清空默认石头快捷栏再发放物品。
+                    connection.send(new ServerboundChatCommandPacket("clear"));
+                    connection.send(new ServerboundChatCommandPacket("give @s oak_fence 64"));
+                    connection.send(new ServerboundChatCommandPacket("give @s oak_door 64"));
+                    connection.send(new ServerboundChatCommandPacket("give @s stone 64"));
+                    connection.send(new ServerboundSetCarriedItemPacket(0));
+                    // 创造模式先清空三个目标格与门支撑位，确保放置落点与地形无关。
                     connection.send(new ServerboundPlayerActionPacket(
                             ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
-                            BREAK_TARGET, Direction.UP, BREAK_SEQ));
-                    step("break_action sent seq=" + BREAK_SEQ + " pos=" + BREAK_TARGET);
+                            FENCE_A, Direction.UP, FENCE_BREAK_SEQ));
+                    connection.send(new ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            FENCE_NEIGHBOR, Direction.UP, FENCE_BREAK_SEQ + 1));
+                    connection.send(new ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            DOOR_BOTTOM, Direction.UP, FENCE_BREAK_SEQ + 2));
+                    connection.send(new ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            DOOR_SUPPORT, Direction.UP, FENCE_BREAK_SEQ + 3));
+                    step("fence_probe_clear_done");
                 }
                 if (PLAY_WALK_LOAD.equals(mode)) {
                     switch (walkStage) {
@@ -611,6 +666,22 @@ public final class HeadlessVanillaClient {
                         }
                         default -> { }
                     }
+                }
+            }
+            case "handleContainerContent" -> {
+                ClientboundContainerSetContentPacket packet = (ClientboundContainerSetContentPacket) args[0];
+                if (PLAY_BREAK_PLACE.equals(mode) && !breakActionSent
+                        && packet.containerId() == 0
+                        && packet.items().size() > 36
+                        && packet.items().get(36).is(Items.STONE)
+                        && !packet.items().get(36).isEmpty()) {
+                    breakActionSent = true;
+                    connection.send(new ServerboundSetCarriedItemPacket(0));
+                    connection.send(new ServerboundPlayerActionPacket(
+                            ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                            BREAK_TARGET, Direction.UP, BREAK_SEQ));
+                    step("break_action sent seq=" + BREAK_SEQ + " pos=" + BREAK_TARGET
+                            + " after give stone");
                 }
             }
             case "handleForgetLevelChunk" -> {
@@ -635,17 +706,110 @@ public final class HeadlessVanillaClient {
                                 PLACE_SEQ));
                         step("place_action sent seq=" + PLACE_SEQ + " against=" + PLACE_TARGET);
                     } else if (placeActionSent && !placeUpdateSeen && !packet.getBlockState().isAir()) {
-                        placeUpdateSeen = true;
+                        // 流体模拟下破坏孔可能先收到水的更新；石头一旦放置则不会再变，
+                        // 对非石头状态重试放置（原版允许替换水源方块），直到拿到石头。
                         report.addProperty("place_state", packet.getBlockState().toString());
+                        if (packet.getBlockState().is(Blocks.STONE)) {
+                            placeUpdateSeen = true;
+                        } else if (placeRetries < PLACE_MAX_RETRIES) {
+                            placeRetries++;
+                            step("place_state=" + packet.getBlockState()
+                                    + " retry=" + placeRetries);
+                            connection.send(new ServerboundUseItemOnPacket(
+                                    InteractionHand.MAIN_HAND,
+                                    new BlockHitResult(new Vec3(0.5, 0.5, 0.5),
+                                            Direction.UP, PLACE_TARGET, false, false),
+                                    PLACE_SEQ + placeRetries));
+                        } else {
+                            placeUpdateSeen = true;
+                        }
                     }
                     finishIfBreakPlaceDone();
+                }
+                if (PLAY_FENCE_UPDATE.equals(mode)) {
+                    var pos = packet.getPos();
+                    var state = packet.getBlockState();
+                    if (fenceStage == 10 && DOOR_SUPPORT.equals(pos) && state.is(Blocks.STONE)) {
+                        fenceStage = 2;
+                        connection.send(new ServerboundSetCarriedItemPacket(0));
+                        connection.send(new ServerboundUseItemOnPacket(
+                                InteractionHand.MAIN_HAND,
+                                new BlockHitResult(new Vec3(0.5, 1.0, 0.5),
+                                        Direction.UP, new BlockPos(8, 63, 9), false, false),
+                                FENCE_PLACE_SEQ));
+                        step("fence_place sent seq=" + FENCE_PLACE_SEQ);
+                    }
+                    if (FENCE_A.equals(pos) && state.is(Blocks.OAK_FENCE)) {
+                        fencePlaceVerified = true;
+                        if (fenceStage == 2) {
+                            fenceStage = 3;
+                            connection.send(new ServerboundUseItemOnPacket(
+                                    InteractionHand.MAIN_HAND,
+                                    new BlockHitResult(new Vec3(0.5, 1.0, 0.5),
+                                            Direction.UP, new BlockPos(9, 63, 9), false, false),
+                                    FENCE_PLACE_SEQ + 1));
+                            step("fence_neighbor_place sent");
+                        }
+                    }
+                    if (FENCE_NEIGHBOR.equals(pos) && state.is(Blocks.OAK_FENCE)
+                            && state.getValue(net.minecraft.world.level.block.FenceBlock.WEST)) {
+                        fenceNeighborUpdated = true;
+                        if (fenceStage == 3) {
+                            fenceStage = 4;
+                            connection.send(new ServerboundSetCarriedItemPacket(1));
+                            connection.send(new ServerboundUseItemOnPacket(
+                                    InteractionHand.MAIN_HAND,
+                                    new BlockHitResult(new Vec3(0.5, 1.0, 0.5),
+                                            Direction.UP, new BlockPos(10, 64, 9), false, false),
+                                    FENCE_PLACE_SEQ + 2));
+                            step("door_place sent");
+                        }
+                    }
+                    if (DOOR_BOTTOM.equals(pos) && state.is(Blocks.OAK_DOOR)) {
+                        if (!doorToggleVerified && !state.getValue(net.minecraft.world.level.block.DoorBlock.OPEN)) {
+                            connection.send(new ServerboundUseItemOnPacket(
+                                    InteractionHand.MAIN_HAND,
+                                    new BlockHitResult(new Vec3(0.5, 0.5, 0.5),
+                                            Direction.NORTH, DOOR_BOTTOM, false, false),
+                                    FENCE_PLACE_SEQ + 3));
+                            step("door_toggle sent");
+                        } else if (state.getValue(net.minecraft.world.level.block.DoorBlock.OPEN)) {
+                            doorToggleVerified = true;
+                            if (fenceStage == 4) {
+                                fenceStage = 5;
+                                connection.send(new ServerboundSetCarriedItemPacket(36));
+                                connection.send(new ServerboundPlayerActionPacket(
+                                        ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
+                                        FENCE_A, Direction.UP, FENCE_BREAK_SEQ + 4));
+                                step("fence_break sent seq=" + (FENCE_BREAK_SEQ + 4));
+                            }
+                        }
+                    }
+                    if (FENCE_A.equals(pos) && state.isAir() && fenceStage >= 5) {
+                        fenceBreakVerified = true;
+                        step("fence_update_chain verified by vanilla codecs");
+                        complete("Play");
+                    }
                 }
             }
             case "handleBlockChangedAck" -> {
                 ClientboundBlockChangedAckPacket packet = (ClientboundBlockChangedAckPacket) args[0];
                 step("play.block_changed_ack seq=" + packet.sequence());
+                if (PLAY_FENCE_UPDATE.equals(mode) && fenceStage == 1
+                        && packet.sequence() == FENCE_BREAK_SEQ + 3) {
+                    fenceStage = 10;
+                    connection.send(new ServerboundSetCarriedItemPacket(2));
+                    connection.send(new ServerboundUseItemOnPacket(
+                            InteractionHand.MAIN_HAND,
+                            new BlockHitResult(new Vec3(0.5, 1.0, 0.5),
+                                    Direction.UP, new BlockPos(10, 63, 9), false, false),
+                            FENCE_PLACE_SEQ + 9));
+                    step("fence_support_place sent");
+                }
                 if (packet.sequence() == BREAK_SEQ) breakAckSeen = true;
-                if (packet.sequence() == PLACE_SEQ) placeAckSeen = true;
+                if (packet.sequence() >= PLACE_SEQ && packet.sequence() <= PLACE_SEQ + PLACE_MAX_RETRIES) {
+                    placeAckSeen = true;
+                }
                 finishIfBreakPlaceDone();
             }
             case "handleKeepAlive" -> {

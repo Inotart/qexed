@@ -7,8 +7,10 @@
 #[path = "779/states.rs"] pub mod states;
 #[path = "779/meta.rs"] pub mod meta;
 #[path = "779/tags.rs"] pub mod tags;
+#[path = "779/shapes.rs"] pub mod shapes;
 pub use meta::*;
 pub use props::*;
 pub use registry::*;
+pub use shapes::*;
 pub use states::*;
 pub use tags::*;

@@ -1,0 +1,17 @@
+[package]
+name = "qexed_item"
+version.workspace = true
+authors.workspace = true
+description = "Strongly typed 26.4.1 (protocol 779) item registry, static facts, components and behavior"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+flate2.workspace = true
+
+[lints]
+workspace = true
