@@ -421,7 +421,7 @@ cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
 
 两种运行模式（见 `fuzz/Cargo.toml` 注释）：
 
-- **libFuzzer**（nightly + cargo-fuzz，Linux/macOS/WSL）：`cargo fuzz run <target> -F libfuzzer`——`libfuzzer-sys` 与 `fuzz_targets/*` 二进制目标仅在 `libfuzzer` feature 下构建；
+- **libFuzzer**（nightly，Linux/macOS/WSL）：`cargo build --features libfuzzer --bins` 后 `cargo run --features libfuzzer --bin <target> -- -max_total_time=60`——`libfuzzer-sys` 与 `fuzz_targets/*` 二进制目标仅在 `libfuzzer` feature 下构建；
 - **stable / Windows 回退长跑驱动**：`cargo test --manifest-path fuzz/Cargo.toml --features long-run`（`long-run` feature 加大迭代数，纯 Rust 实现，不依赖 libFuzzer/nightly）。
 
 > 状态：6 个 `fuzz_targets/` 目标与 `.github/workflows/fuzz.yml` 已落地。已通过 Windows 回退驱动实测 1,800,000 iters / 54.6s / 0 panic，并在此期间修复 4 个真实健壮性缺陷（`qexed_packet::Vec<T>::deserialize` 无界 reserve、NBT `LIST(END,len>0)`、`qexed_nbt` 数组无界 `with_capacity`、qexed_packet NBT 截断长度 panic）。libFuzzer 模式需 nightly + cargo-fuzz（Linux/macOS/WSL），本环境未实跑；CI 在 Linux stable 上执行回退 smoke，并另设 nightly libFuzzer 每目标 60s 深跑任务。

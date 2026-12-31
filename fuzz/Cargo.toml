@@ -25,7 +25,7 @@ libfuzzer-sys = { version = "0.4", optional = true }
 
 [features]
 default = []
-# 启用 libfuzzer-sys 与 fuzz_targets/* 二进制目标（cargo fuzz run -F libfuzzer）。
+# 启用 libfuzzer-sys 与 fuzz_targets/* 二进制目标（cargo run --features libfuzzer --bin <target>）。
 libfuzzer = ["dep:libfuzzer-sys"]
 # 本地长跑：cargo test --features long-run 时加大迭代数。
 long-run = []

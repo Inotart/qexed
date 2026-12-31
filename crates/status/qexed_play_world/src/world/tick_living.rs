@@ -2312,14 +2312,10 @@ impl PlayWorld {
             "_vines",
             "_vine",
         ];
-        if short.starts_with("potted_")
+        !(short.starts_with("potted_")
             || NON_COLLIDING_SUFFIXES
                 .iter()
-                .any(|suffix| short.ends_with(suffix))
-        {
-            return false;
-        }
-        true
+                .any(|suffix| short.ends_with(suffix)))
     }
 
     /// 生物 AABB（宽 `width`、高 `height`，坐标 `(x, y, z)` 为脚底中心）是否与碰撞方块相交。
