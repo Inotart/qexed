@@ -4,7 +4,9 @@
 
 > 版本命名按重做次数规划：R1 是 V6 的下一次重做版本，V1 是第 7 个版本。旧版本归档于 [qexed/qexed-archive](https://github.com/qexed/qexed-archive)。
 
-Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT、作者 InotArt）。它以 **协议 779（Minecraft 26.4.1）为权威语义层**，把 1.7.2–26.4.1 共 54 个协议的客户端帧按代际投影到该层（旧协议保留最小 Play 基线）；在此之上是「万物皆插件」的内核与运行时、官方数据包驱动的原版世界生成，以及以真实原版客户端为基准的端到端测试体系。
+Qexed 是一个 低性能 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT、作者 InotArt）。它以 **协议 779（Minecraft 26.4.1）为权威语义层**，把 1.7.2–26.4.1 共 54 个协议的客户端帧按代际投影到该层（旧协议保留最小 Play 基线）；在此之上是「万物皆插件」的内核与运行时、官方数据包驱动的原版世界生成，以及以真实原版客户端为基准的端到端测试体系。
+
+> 低性能:性能很差,实测不如 Paper,在全方面性能压测结果超过 Pumpkin 前此文案不会修改。
 
 - 文档：<https://doc.qexed.com>
 - 仓库：<https://github.com/qexed/qexed>
