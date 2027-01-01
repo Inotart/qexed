@@ -2,6 +2,7 @@
 
 pub mod column;
 pub mod ore;
+pub mod overworld;
 pub mod pile_spring_disk;
 pub mod selector;
 pub mod simple;
@@ -103,6 +104,9 @@ pub enum ParsedFeature {
         cap_feature: Option<Value>,
     },
     Tree(tree::TreeConfig),
+    Lake(overworld::LakeConfig),
+    FreezeTopLayer,
+    MonsterRoom,
     Unsupported,
     Invalid(String),
 }
@@ -285,6 +289,54 @@ impl Feature {
                 z,
             ),
             ParsedFeature::Tree(cfg) => tree::place_tree(cfg, level, reg, random, x, y, z),
+            ParsedFeature::Lake(cfg) => {
+                let cave_air = level
+                    .data()
+                    .blocks
+                    .state_from_string("minecraft:cave_air")
+                    .unwrap_or(0);
+                let ice = level
+                    .data()
+                    .blocks
+                    .state_from_string("minecraft:ice")
+                    .unwrap_or(0);
+                overworld::place_lake(level, random, (x, y, z), cfg, cave_air, ice)
+            }
+            ParsedFeature::FreezeTopLayer => {
+                let water = level
+                    .data()
+                    .blocks
+                    .state_from_string("minecraft:water[level=0]")
+                    .unwrap_or(0);
+                let ice = level
+                    .data()
+                    .blocks
+                    .state_from_string("minecraft:ice")
+                    .unwrap_or(0);
+                overworld::place_freeze_top_layer(level, (x, y, z), water, ice)
+            }
+            ParsedFeature::MonsterRoom => {
+                let (air, cobble, mossy, chest, spawner) = {
+                    let blocks = &level.data().blocks;
+                    (
+                        blocks.state_from_string("minecraft:air").unwrap_or(0),
+                        blocks.state_from_string("minecraft:cobblestone").unwrap_or(0),
+                        blocks.state_from_string("minecraft:mossy_cobblestone").unwrap_or(0),
+                        blocks.state_from_string("minecraft:chest").unwrap_or(0),
+                        blocks.state_from_string("minecraft:spawner").unwrap_or(0),
+                    )
+                };
+                overworld::place_monster_room(
+                    level,
+                    random,
+                    (x, y, z),
+                    air,
+                    cobble,
+                    mossy,
+                    chest,
+                    spawner,
+                )
+            }
             ParsedFeature::Unsupported => {
                 if std::env::var_os("QEXED_FEATURE_DEBUG").is_some() {
                     log::info!(
@@ -324,6 +376,9 @@ fn parse_feature(data: &VanillaData, type_name: &str, config: &Value) -> ParsedF
         "block_blob" => pile_spring_disk::parse_block_blob(data, config),
         "single_block_pillar" => column::parse_single_block_pillar(data, config),
         "tree" => tree::parse_tree(data, config),
+        "lake" => overworld::parse_lake(data, config).map(ParsedFeature::Lake),
+        "freeze_top_layer" => Ok(ParsedFeature::FreezeTopLayer),
+        "monster_room" => Ok(ParsedFeature::MonsterRoom),
         other => {
             let _ = other;
             Ok(ParsedFeature::Unsupported)
