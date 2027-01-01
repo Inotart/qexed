@@ -16,5 +16,26 @@ qexed_world.workspace = true
 [dev-dependencies]
 qexed_test_world_editer.workspace = true
 
+# 按方块族组织的独立测试二进制（Cargo 仅自动发现 tests/ 根目录文件）
+[[test]]
+name = "redstone_wire"
+path = "tests/redstone/redstone_wire.rs"
+
+[[test]]
+name = "connections"
+path = "tests/placement/connections.rs"
+
+[[test]]
+name = "all_kinds_smoke"
+path = "tests/registry/all_kinds_smoke.rs"
+
+[[test]]
+name = "all_states"
+path = "tests/registry/all_states.rs"
+
+[[test]]
+name = "generated_structure"
+path = "tests/generated_structure.rs"
+
 [lints]
 workspace = true

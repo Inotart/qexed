@@ -43,5 +43,122 @@ qexed_status.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
+# 按方块/行为族组织的独立测试二进制（Cargo 仅自动发现 tests/ 根目录文件）
+[[test]]
+name = "redstone_vanilla_fixture"
+path = "tests/redstone/redstone_vanilla_fixture.rs"
+
+[[test]]
+name = "strict_redstone_perf"
+path = "tests/redstone/strict_redstone_perf.rs"
+
+[[test]]
+name = "fluid_flow"
+path = "tests/fluid/fluid_flow.rs"
+
+[[test]]
+name = "fluid_mixing"
+path = "tests/fluid/fluid_mixing.rs"
+
+[[test]]
+name = "fluid_pyramid_drain"
+path = "tests/fluid/fluid_pyramid_drain.rs"
+
+[[test]]
+name = "bucket"
+path = "tests/fluid/bucket.rs"
+
+[[test]]
+name = "placement_matrix"
+path = "tests/placement/placement_matrix.rs"
+
+[[test]]
+name = "placement_orientation"
+path = "tests/placement/placement_orientation.rs"
+
+[[test]]
+name = "micro_world_player_placement"
+path = "tests/placement/micro_world_player_placement.rs"
+
+[[test]]
+name = "pick_spawn_egg"
+path = "tests/placement/pick_spawn_egg.rs"
+
+[[test]]
+name = "default_inventory"
+path = "tests/placement/default_inventory.rs"
+
+[[test]]
+name = "hotbar_wheel"
+path = "tests/placement/hotbar_wheel.rs"
+
+[[test]]
+name = "block_entities"
+path = "tests/block/block_entities.rs"
+
+[[test]]
+name = "block_meta_alignment"
+path = "tests/block/block_meta_alignment.rs"
+
+[[test]]
+name = "crafting_furnace"
+path = "tests/block/crafting_furnace.rs"
+
+[[test]]
+name = "lighting"
+path = "tests/block/lighting.rs"
+
+[[test]]
+name = "micro_world_tnt"
+path = "tests/block/micro_world_tnt.rs"
+
+[[test]]
+name = "mob_combat_attributes"
+path = "tests/entity/mob_combat_attributes.rs"
+
+[[test]]
+name = "entity_sounds_and_orb"
+path = "tests/entity/entity_sounds_and_orb.rs"
+
+[[test]]
+name = "bgm_no_duplicate"
+path = "tests/entity/bgm_no_duplicate.rs"
+
+[[test]]
+name = "micro_world_demo"
+path = "tests/world/micro_world_demo.rs"
+
+[[test]]
+name = "micro_players_demo"
+path = "tests/world/micro_players_demo.rs"
+
+[[test]]
+name = "micro_world_plugins"
+path = "tests/world/micro_world_plugins.rs"
+
+[[test]]
+name = "weak_network"
+path = "tests/world/weak_network.rs"
+
+[[test]]
+name = "chunk_streaming"
+path = "tests/world/chunk_streaming.rs"
+
+[[test]]
+name = "multiworld"
+path = "tests/world/multiworld.rs"
+
+[[test]]
+name = "play_world"
+path = "tests/world/play_world.rs"
+
+[[test]]
+name = "admin_commands"
+path = "tests/world/admin_commands.rs"
+
+[[test]]
+name = "m22_gameplay"
+path = "tests/world/m22_gameplay.rs"
+
 [lints]
 workspace = true

@@ -1,8 +1,7 @@
 //! 验证 `qexed_test_world_editer` 生成的 `.rs` 结构文件可直接在 L1 测试中使用。
 
-mod structures {
-    include!("structures/redstone_clock.rs");
-}
+#[path = "structures/mod.rs"]
+mod structures;
 
 use qexed_block::traits::BlockWorldView;
 use qexed_block::{BlockState, STATE_NAMES};
@@ -33,7 +32,7 @@ fn state_id(name: &str) -> u32 {
 #[test]
 fn generated_rs_structure_applies_to_block_world() {
     let mut world = MemWorld::default();
-    structures::apply(|x, y, z, name| {
+    structures::redstone_clock::apply(|x, y, z, name| {
         let id = state_id(name);
         world.set_state((x, y, z), id, qexed_block::UpdateFlags::empty());
     });
@@ -42,7 +41,7 @@ fn generated_rs_structure_applies_to_block_world() {
         world.get_state((0, 1, 1)),
         state_id("minecraft:repeater[delay=1,facing=south,locked=false,powered=false]")
     );
-    assert_eq!(structures::BLOCKS.len(), 8);
+    assert_eq!(structures::redstone_clock::BLOCKS.len(), 8);
     assert_ne!(state_id("minecraft:stone"), 0);
     let _ = BlockState(0);
 }
