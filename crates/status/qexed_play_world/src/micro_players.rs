@@ -124,6 +124,59 @@ impl MicroWorld {
         }
     }
 
+    /// 虚拟玩家手持指定物品对目标格右键（用于多玩家实体/交互用例）。
+    pub fn use_item_on_with_for(
+        &self,
+        player: &VirtualPlayer,
+        clicked: (i32, i32, i32),
+        face: u8,
+        hit: (f32, f32, f32),
+        item_name: &str,
+        sequence: i32,
+    ) -> crate::ReplyFrames {
+        self.set_selected_slot_item_by(player, item_name);
+        self.send_packet(
+            player,
+            crate::codec::SERVERBOUND_USE_ITEM_ON,
+            &use_item_on_body(clicked, face, hit, sequence),
+        )
+    }
+
+    /// 设置虚拟玩家朝向（决定朝向类方块的放置面，如门/楼梯/中继器）。
+    pub fn set_player_facing_for(&self, player: &VirtualPlayer, yaw: f32, pitch: f32) {
+        let mut players = self.world.players_table_lock(&player.uuid);
+        if let Some(session) = players.get_mut(&player.uuid) {
+            session.yaw = yaw;
+            session.pitch = pitch;
+        }
+    }
+
+    /// 设置虚拟玩家坐标（用于放置距离/视线/碰撞相关用例）。
+    pub fn set_player_position_for(&self, player: &VirtualPlayer, pos: (f64, f64, f64)) {
+        let mut players = self.world.players_table_lock(&player.uuid);
+        if let Some(session) = players.get_mut(&player.uuid) {
+            session.position = pos;
+        }
+    }
+
+    /// 以指定虚拟玩家身份放置方块，可同时指定玩家朝向（放置面）。
+    /// 走真实 `SERVERBOUND_USE_ITEM_ON` 包路径，受该玩家背包/位置/朝向/权限约束。
+    pub fn place_as(
+        &self,
+        player: &VirtualPlayer,
+        clicked: (i32, i32, i32),
+        face: u8,
+        hit: (f32, f32, f32),
+        item_name: &str,
+        facing: Option<(f32, f32)>,
+    ) -> crate::ReplyFrames {
+        if let Some((yaw, pitch)) = facing {
+            self.set_player_facing_for(player, yaw, pitch);
+        }
+        let sequence = crate::micro_world::NEXT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.use_item_on_with_for(player, clicked, face, hit, item_name, sequence)
+    }
+
     /// 读取虚拟玩家的会话快照（位置/朝向/维度/游戏模式/背包）。
     pub fn player_snapshot(&self, player: &VirtualPlayer) -> Option<crate::PlayerSession> {
         self.world.session_snapshot(&player.uuid)
@@ -276,11 +329,46 @@ impl MicroWorld {
         cleared
     }
 
-    /// A4：实体（非方块实体）快照接口位。当前实体运行时仍在落地中，
-    /// 返回 `None` 表示运行时未提供实体列表；接口签名先行固定，
-    /// 后续实体运行时就绪后填充 `(坐标, 实体类型, NBT)` 往返快照。
-    pub fn entity_snapshot(&self, _cx: i32, _cz: i32) -> Option<Vec<crate::world::snapshot_support::EntitySnapshot>> {
-        None
+    /// A4：观测世界中全部真实实体（TNT / 自然生物 / 掉落物 / 经验球 / 投射物）。
+    pub fn entities(&self) -> Vec<crate::world::snapshot_support::EntitySnapshot> {
+        self.world.entity_snapshots_for_tests()
+    }
+
+    /// A4：按类别过滤实体（`primed_tnt` / `natural_mob` / `dropped_item` / `xp_orb` / `projectile`）。
+    pub fn entities_of(
+        &self,
+        category: &str,
+    ) -> Vec<crate::world::snapshot_support::EntitySnapshot> {
+        self.entities()
+            .into_iter()
+            .filter(|e| e.category == category)
+            .collect()
+    }
+
+    /// 当前引燃的 TNT 实体（含 `entity_id` / 坐标 / 引信剩余 tick）。
+    pub fn primed_tnt(&self) -> Vec<crate::world::snapshot_support::EntitySnapshot> {
+        self.entities_of("primed_tnt")
+    }
+
+    /// 手持指定物品对目标格右键（用于打火石点 TNT、桶、刷怪蛋等用例）。
+    pub fn use_item_on_with(
+        &self,
+        clicked: (i32, i32, i32),
+        face: u8,
+        hit: (f32, f32, f32),
+        item_name: &str,
+    ) -> crate::ReplyFrames {
+        if !self.has_main_player() {
+            log::warn!("[micro_world] use_item_on_with requires `qexed.test.main_player`");
+            return Vec::new();
+        }
+        let item_id = self
+            .world
+            .registry()
+            .item_id(item_name)
+            .unwrap_or_else(|| panic!("[micro_world] unknown item {item_name}"));
+        self.set_selected_slot_item(item_id);
+        self.use_item_on(clicked, face, hit)
     }
 
     /// 区块是否已在内存缓存中。
@@ -385,6 +473,30 @@ pub fn removed_entities(frames: &crate::ReplyFrames) -> Vec<i32> {
                 .filter_map(|_| read_varint(payload, &mut pos))
                 .collect::<Vec<i32>>()
         })
+        .collect()
+}
+
+/// `entity_event` 出站帧摘要：`(entity_id, event_id)`。
+pub fn entity_events(frames: &crate::ReplyFrames) -> Vec<(i32, u8)> {
+    use crate::codec::read_varint;
+    frames
+        .iter()
+        .filter(|(name, _)| *name == crate::codec::PACKET_ENTITY_EVENT)
+        .filter_map(|(_, payload)| {
+            let mut pos = 0;
+            let entity_id = read_varint(payload, &mut pos)?;
+            let event_id = *payload.get(pos)?;
+            Some((entity_id, event_id))
+        })
+        .collect()
+}
+
+/// `set_entity_data` 帧字节摘要（用于断言 primed TNT fuse DATA_FUSE_ID）。
+pub fn entity_data_payloads(frames: &crate::ReplyFrames) -> Vec<Vec<u8>> {
+    frames
+        .iter()
+        .filter(|(name, _)| *name == crate::codec::PACKET_SET_ENTITY_DATA)
+        .map(|(_, payload)| payload.to_vec())
         .collect()
 }
 

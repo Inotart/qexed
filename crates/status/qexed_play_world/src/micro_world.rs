@@ -455,6 +455,32 @@ impl MicroWorld {
         recorder
     }
 
+    /// 设置默认主玩家的朝向（方块放置面/楼梯门朝向由 `session.yaw` 决定）。
+    pub fn set_player_facing(&self, yaw: f32, pitch: f32) {
+        let Some(uuid) = self.player else {
+            return;
+        };
+        let mut players = self.world.players_table_lock(&uuid);
+        if let Some(session) = players.get_mut(&uuid) {
+            session.yaw = yaw;
+            session.pitch = pitch;
+        }
+    }
+
+    /// 以默认主玩家身份放置方块，并临时设置玩家朝向（yaw/pitch）作为放置面。
+    pub fn place_with_facing(
+        &self,
+        clicked: (i32, i32, i32),
+        face: u8,
+        hit: (f32, f32, f32),
+        item_state_name: &str,
+        yaw: f32,
+        pitch: f32,
+    ) -> crate::world::ReplyFrames {
+        self.set_player_facing(yaw, pitch);
+        self.place(clicked, face, hit, item_state_name)
+    }
+
     /// 广播队列中尚未投递给 `other` 的 `block_update`（模拟「另一个在线玩家」收到的更新）。
     pub fn broadcast_updates_for(&self, other: &Uuid) -> Vec<frames::BlockUpdate> {
         frames::block_updates(&self.world.on_tick_for(other, self.next_tick()))
@@ -511,7 +537,7 @@ fn bytesmut(vec: Vec<u8>) -> bytes::BytesMut {
     bytes::BytesMut::from(&vec[..])
 }
 
-static NEXT_SEQUENCE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+pub(crate) static NEXT_SEQUENCE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
 
 impl Default for MicroWorld {
     fn default() -> Self {
