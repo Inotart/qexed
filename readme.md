@@ -335,7 +335,7 @@ cargo build --release --target wasm32-unknown-unknown
 
 ## 测试基础设施：三层金字塔与开发约定
 
-完整的测试纪律与提交规范见根目录 [CONTRIBUTING.md](CONTRIBUTING.md)。核心约定：
+完整的测试纪律与提交规范见根目录 [CONTRIBUTING.md](CONTRIBUTING.md)，测试文件按方块/行为族分目录的约定见 `crates/status/qexed_play_world/tests/README.md`。核心约定：
 
 - **进程内测试禁止 socket.io / TCP**：单元与集成测试不监听端口、不建真实连接（真实连接只属于 L3 E2E 与 `qexed_protocol_test` 工具）；
 - **允许自造包与帧级协议断言**：测试可以直接构造 `VarInt(id) + payload` 入站帧，并对出站帧按 779 逐字段解码断言（字段布局对齐官方 codec，但不经过真实 socket 编解码）；
