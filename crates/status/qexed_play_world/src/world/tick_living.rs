@@ -20,18 +20,18 @@ pub const MOB_ATTACK_ANIM_TICKS: u64 = 5;
 /// 引燃 TNT 实体：`(world_addr, entity_id) -> PrimedTntEntity`。
 /// 与原版 `PrimedTnt` 一致：fuse 从 80 每 tick 递减，客户端按 DATA_FUSE_ID 闪烁膨胀。
 #[derive(Debug, Clone)]
-struct PrimedTntEntity {
-    dimension: String,
-    x: i32,
+pub(super) struct PrimedTntEntity {
+    pub(super) dimension: String,
+    pub(super) x: i32,
     /// 实体中心 Y（格）：原版 `PrimedTnt` 重力 0.04、空气阻力 0.98、落地反弹系数 -0.5。
-    center_y: f64,
-    z: i32,
+    pub(super) center_y: f64,
+    pub(super) z: i32,
     /// 垂直速度（格/tick）；终端速度 -1.96 格/tick。
-    vy: f64,
-    fuse: u64,
+    pub(super) vy: f64,
+    pub(super) fuse: u64,
 }
 
-static PRIMED_TNT_ENTITIES: Mutex<BTreeMap<(usize, i32), PrimedTntEntity>> =
+pub(super) static PRIMED_TNT_ENTITIES: Mutex<BTreeMap<(usize, i32), PrimedTntEntity>> =
     Mutex::new(BTreeMap::new());
 static PRIMED_TNT_NEXT_ID: AtomicI32 = AtomicI32::new(0x7800_0000);
 

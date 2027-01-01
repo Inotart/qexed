@@ -136,17 +136,99 @@ impl StrictChunkSnapshot {
     }
 }
 
-/// 实体（非方块实体）快照接口位（A4）：等待实体运行时落地后填充。
+/// 实体（非方块实体）快照（A4）：由运行时真实实体存储读取。
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntitySnapshot {
+    pub entity_id: i32,
+    /// `primed_tnt` / `natural_mob` / `dropped_item` / `xp_orb` / `projectile`。
+    pub category: &'static str,
+    pub dimension: String,
     pub x: f64,
     pub y: f64,
     pub z: f64,
-    pub entity_type: i32,
-    pub nbt: Option<qexed_nbt::Tag>,
+    /// 自然生物/投射物的原版实体类型 ID；其他类别为 `None`。
+    pub entity_type: Option<i32>,
+    /// 引信剩余 tick（仅 `primed_tnt`）。
+    pub fuse_ticks: Option<u64>,
 }
 
 impl PlayWorld {
+    /// 观测当前世界中的全部实体（TNT / 自然生物 / 掉落物 / 经验球 / 投射物）。
+    pub fn entity_snapshots_for_tests(&self) -> Vec<EntitySnapshot> {
+        let mut out = Vec::new();
+        let addr = self.world_addr();
+        {
+            for ((world_addr, entity_id), tnt) in super::tick_living::PRIMED_TNT_ENTITIES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+            {
+                if *world_addr == addr {
+                    out.push(EntitySnapshot {
+                        entity_id: *entity_id,
+                        category: "primed_tnt",
+                        dimension: tnt.dimension.clone(),
+                        x: tnt.x as f64 + 0.5,
+                        y: tnt.center_y,
+                        z: tnt.z as f64 + 0.5,
+                        entity_type: None,
+                        fuse_ticks: Some(tnt.fuse),
+                    });
+                }
+            }
+        }
+        for mob in self.natural_mobs.alive_snapshot_all() {
+            out.push(EntitySnapshot {
+                entity_id: mob.entity_id,
+                category: "natural_mob",
+                dimension: mob.dimension.clone(),
+                x: mob.x,
+                y: mob.y,
+                z: mob.z,
+                entity_type: Some(mob.entity_type),
+                fuse_ticks: None,
+            });
+        }
+        for drop in self.dropped_items.snapshot() {
+            out.push(EntitySnapshot {
+                entity_id: drop.entity_id,
+                category: "dropped_item",
+                dimension: drop.dimension.clone(),
+                x: drop.x,
+                y: drop.y,
+                z: drop.z,
+                entity_type: None,
+                fuse_ticks: None,
+            });
+        }
+        for orb in self.xp_orbs.snapshot() {
+            out.push(EntitySnapshot {
+                entity_id: orb.entity_id,
+                category: "xp_orb",
+                dimension: orb.dimension.clone(),
+                x: orb.x,
+                y: orb.y,
+                z: orb.z,
+                entity_type: None,
+                fuse_ticks: None,
+            });
+        }
+        for proj in self.projectiles.snapshot() {
+            out.push(EntitySnapshot {
+                entity_id: proj.entity_id,
+                category: "projectile",
+                dimension: proj.dimension.clone(),
+                x: proj.x,
+                y: proj.y,
+                z: proj.z,
+                entity_type: None,
+                fuse_ticks: None,
+            });
+        }
+        out.sort_by_key(|e| (e.category, e.entity_id));
+        out
+    }
+
     /// C2：读取确定性随机种子（构造时由 `MicroWorld::with_seed` 注入）。
     pub fn seed_for_tests(&self) -> i64 {
         self.seed
