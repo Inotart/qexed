@@ -34,7 +34,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo tree -d --edges normal > cargo-tree-duplicates.txt || true
+          cargo tree -d --edges normal --color never > cargo-tree-duplicates.txt || true
           python3 - <<'PY'
           import re
           import subprocess
@@ -53,7 +53,10 @@ jobs:
           # 直接声明或直接依赖时豁免；一旦直接暴露，门禁立即失败（不静默放宽）。
           UPSTREAM_PREFIXES = ("wasmtime", "cranelift-")
 
-          text = Path("cargo-tree-duplicates.txt").read_text(encoding="utf-8", errors="replace")
+          def strip_ansi(value):
+              return re.sub(r"\x1b\[[0-9;]*m", "", value)
+
+          text = strip_ansi(Path("cargo-tree-duplicates.txt").read_text(encoding="utf-8", errors="replace"))
           offenders = []
           for line in text.splitlines():
               m = re.match(r"^([a-zA-Z0-9_-]+) v([0-9][^\s]*)", line)
@@ -100,10 +103,10 @@ jobs:
               if key in seen:
                   return True
               seen.add(key)
-              out = subprocess.run(
-                  ["cargo", "tree", "-i", f"{name}@{version}", "--edges", "normal", "--depth", "1"],
+              out = strip_ansi(subprocess.run(
+                  ["cargo", "tree", "-i", f"{name}@{version}", "--edges", "normal", "--depth", "1", "--color", "never"],
                   capture_output=True, text=True, check=True,
-              ).stdout
+              ).stdout)
               parents = []
               for line in out.splitlines():
                   m = re.search(r"(?:├──|└──)\s+([a-zA-Z0-9_-]+) v([0-9][^\s]*)", line)
