@@ -95,7 +95,7 @@ cargo run -p qexed_protocol_test -- --all-versions-parallel --matrix-oracle
 `--headless-version <V>` 支持 `official_mapped_version_names()` 中的全部 39 个官方映射版本名（含次版本别名），
 以及 `community_mapped_versions()` 中的全部 20 个社区 Yarn 映射代表版本（1.7.2–1.14.3）。
 首次运行时 Rust 侧自动执行 `gradle installRuntimeLibs` 构建 `headless_client/build/runtime-libs/<version>/`（并行任务共享 gradle 准备锁），也可用 `QEXED_HEADLESS_CLIENT_DIR` 覆盖工程目录。
-服务端 Join Game 注册表 NBT 由 `gen_codec.py` / `GenCodecForVersion.java` 从对应版本官方映射 `joined-<V>.jar` 生成到 `crates/status/qexed_translate/assets/codec/<V>.nbt`。
+服务端 Join Game 注册表 NBT 由 `gen_codec.py` / `GenCodecForVersion.java` 从对应版本官方映射 `joined-<V>.jar` 生成（原输出目录 `crates/status/qexed_translate/assets/codec/<V>.nbt` 已随转译层移除）；当前默认仅 779；多协议由外部裸字节插件/代理承担。
 
 ### 1.7.2–1.14.3 社区 Yarn 映射无头原版客户端
 
