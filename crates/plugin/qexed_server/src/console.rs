@@ -1,10 +1,12 @@
 //! 服务端交互控制台：从 stdin 读取命令并交给与 RCON 相同的命令分派器。
 //!
-//! - **非 TTY / 管道（默认）**：沿用 `tokio::io::stdin` 按行读取，`stop` / `end` 触发
+//! - **非 TTY / 管道（降级）**：沿用 `tokio::io::stdin` 按行读取，`stop` / `end` 触发
 //!   `shutdown_tx`，保证现有脚本与 RCON 测试零回归；
-//! - **交互式（opt-in，`QEXED_CONSOLE_INTERACTIVE=1` 且 stdin 为真实 TTY）**：
-//!   使用 [`qexed_line_editor`] 的行编辑、历史与 Tab 补全。终端输出通过 [`LogWriter`]
-//!   走 `log::info!` → `qexed_log` 门面，不直接写 stdout/stderr，也不调用
+//! - **交互式（默认，stdin 为真实 TTY 且未显式关闭）**：
+//!   使用 [`qexed_line_editor`] 的行编辑、历史与 Tab 补全。行编辑 ANSI 重绘经
+//!   [`qexed_log::interactive_terminal_write`] 无前缀原始终端通道输出（不经 `log::info!`，
+//!   避免 `tklog::ASYNC_LOG` 前缀与自动换行破坏原位重绘），命令响应/系统日志仍走 `log::info!`；
+//!   两者分别位于 `qexed_log` 门面与 `log` 门面，不直写 stdout/stderr，也不调用
 //!   `qexed_log::stdout_*` / `stderr_*`，符合 `qexed_server` 运行时依赖闭包的红线。
 //!
 //! 补全候选完全来自真实数据源：`CoreSdk::server_command_suggestions`（插件命令名与参数
@@ -21,7 +23,7 @@ use std::sync::Arc;
 
 use qexed_line_editor::{
     Completer, Completion, History, LineEditor, ReadOutcome, StdinReader, TermWriter,
-    enter_raw_mode, filter_candidates, merge_candidates, tokenize_prefix,
+    enter_raw_mode, filter_candidates, merge_candidates, stdin_is_tty, tokenize_prefix,
 };
 use qexed_rcon::RconHandler;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -29,10 +31,10 @@ use tokio::sync::watch;
 
 use crate::rcon_commands::RconCommandHandler;
 
-/// 控制台运行选项（由环境变量派生；默认关闭交互模式）。
+/// 控制台运行选项（由环境变量派生；真实 TTY 默认启用交互模式）。
 #[derive(Debug, Clone, Default)]
 pub struct ConsoleOptions {
-    /// 是否启用交互式行编辑（还需 stdin 为真实 TTY）。
+    /// 是否启用交互式行编辑（还需 `enter_raw_mode()` 成功，即 stdin 为真实 TTY）。
     pub interactive: bool,
     /// 可选历史文件路径；`None` 表示仅内存历史。
     pub history_path: Option<PathBuf>,
@@ -41,15 +43,23 @@ pub struct ConsoleOptions {
 }
 
 impl ConsoleOptions {
-    /// 从环境变量读取选项：
-    /// - `QEXED_CONSOLE_INTERACTIVE` / `QEXED_INTERACTIVE` 为 `1`/`true` 时启用；
+    /// 从环境变量与 stdin TTY 探测读取选项：
+    /// - 默认真实 TTY 启用交互模式；`QEXED_CONSOLE_INTERACTIVE` / `QEXED_INTERACTIVE`
+    ///   设为 `0`/`false`（或 `off`/`no`）显式关闭，管道/非 TTY 自动降级；
     /// - `QEXED_CONSOLE_HISTORY` 指定历史文件；
     /// - `QEXED_SERVERS` 逗号分隔的已配置子服名。
     pub fn from_env() -> Self {
-        let env = |key: &str| std::env::var(key).ok();
-        let interactive = ["QEXED_CONSOLE_INTERACTIVE", "QEXED_INTERACTIVE"]
-            .iter()
-            .any(|key| matches!(env(key).as_deref(), Some("1" | "true" | "TRUE")));
+        Self::from_env_with(stdin_is_tty(), |key| std::env::var(key).ok())
+    }
+
+    /// 由 TTY 判定与环境变量查询构造选项（纯逻辑，便于单测与降级路径验证）。
+    fn from_env_with(is_tty: bool, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let env = |key: &str| lookup(key);
+        let interactive = resolve_interactive(
+            is_tty,
+            env("QEXED_CONSOLE_INTERACTIVE").as_deref(),
+            env("QEXED_INTERACTIVE").as_deref(),
+        );
         let history_path = env("QEXED_CONSOLE_HISTORY")
             .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from);
@@ -62,6 +72,22 @@ impl ConsoleOptions {
             .collect();
         Self { interactive, history_path, configured_servers }
     }
+}
+
+/// 纯函数：根据 TTY 探测与显式开关决定交互模式。
+///
+/// - 未设置任何开关时按 `is_tty`（来自 `stdin_is_tty()`，与 `enter_raw_mode()` 同一判定）；
+/// - 显式关闭优先于显式开启；主开关 `QEXED_CONSOLE_INTERACTIVE` 优先于兼容开关
+///   `QEXED_INTERACTIVE`。
+fn resolve_interactive(is_tty: bool, console: Option<&str>, legacy: Option<&str>) -> bool {
+    fn parse(value: Option<&str>) -> Option<bool> {
+        match value.map(str::trim) {
+            Some("0" | "false" | "FALSE" | "False" | "off" | "OFF" | "no" | "NO") => Some(false),
+            Some("1" | "true" | "TRUE" | "True" | "on" | "ON" | "yes" | "YES") => Some(true),
+            _ => None,
+        }
+    }
+    parse(console).or_else(|| parse(legacy)).unwrap_or(is_tty)
 }
 
 /// 启动控制台读取任务；`stop`/`end` 请求触发 `shutdown_tx`。
@@ -146,18 +172,37 @@ fn interactive_loop(
             }
         })
         .unwrap_or_else(|| History::new(History::DEFAULT_LIMIT));
-    let mut editor = LineEditor::new(StdinReader::new(), LogWriter, "> ")
+    let mut editor = LineEditor::new(StdinReader::new(), RawTermWriter::default(), "> ")
         .with_history(history)
-        .with_completer(catalog);
-    log::info!("qexed_server interactive console ready (TAB completes, Ctrl+C cancels, Ctrl+D exits)");
+        .with_completer(catalog)
+        .with_color_enabled(true);
+    // 仅交互 TTY 启用日志正文的 Minecraft 颜色码 → ANSI 转换（非 TTY/NO_COLOR 自动禁用）。
+    qexed_log::set_ansi_color_enabled(true);
+    // 进入交互模式时先换到干净新行，确保就绪提示与提示符不与启动日志重叠。
+    let _ = qexed_log::interactive_terminal_write(b"\r\n");
+    log::info!(
+        "qexed_server interactive console ready (TAB completes, Ctrl+C cancels, Ctrl+D exits; QEXED_CONSOLE_INTERACTIVE=0 disables)"
+    );
+    settle_async_logs();
+    editor.redraw_prompt();
     loop {
+        // 命令执行 / 异步日志期间窗口可能缩放；读取下一行前同步尺寸并重绘。
+        editor.refresh_size();
         match editor.read_line() {
             ReadOutcome::Line(line) => {
+                // Enter 已由编辑器输出 \r\n；清理当前行状态，保证命令响应从行首开始。
+                let _ = qexed_log::interactive_terminal_write(b"\r\x1b[2K");
                 if !dispatch_line(&handler, &shutdown_tx, &line) {
                     break;
                 }
+                // 等待响应经 ASYNC_LOG 全部写出后再恢复提示符，避免异步日志覆盖到 `> ` 之后。
+                settle_async_logs();
+                editor.redraw_prompt();
             }
-            ReadOutcome::Interrupted => continue,
+            ReadOutcome::Interrupted => {
+                settle_async_logs();
+                editor.redraw_prompt();
+            }
             ReadOutcome::Eof => break,
         }
     }
@@ -291,22 +336,34 @@ fn read_configured_servers() -> Vec<String> {
         .collect()
 }
 
-/// 把 ANSI 重绘输出转换为 `log::*` 合规单行记录。
+/// 交互控制台的 ANSI 原位重绘输出汇：按帧缓冲后走 [`qexed_log::interactive_terminal_write`]
+/// 原始终端通道，不经 `log::info!`、不附加时间/级别/模块前缀与自动换行。
 ///
-/// `qexed_log` 的处理器会为每条日志加上时间/级别前缀，但保留日志正文中的 ANSI 序列；
-/// 正文以 `\r\x1b[2K` 开头可在 TTY 上清除该前缀并原位重绘当前行。
-/// 末尾补 `\r\x1b[0m` 是为了防止 `qexed_log` 裁剪尾部 `\r`，保证下一次换行回到第 0 列。
-struct LogWriter;
+/// `write!` 会把一次重绘拆成多个 `write_bytes` 片段（如 `\r\x1b[2K`、`> `、`ga`），
+/// 必须缓冲到 `flush()` 后一次性写出，保证同一帧在 stdout 锁内原子输出，
+/// 不会与 `qexed_log` 异步日志的某条前缀交错。
+#[derive(Default)]
+struct RawTermWriter {
+    pending: Vec<u8>,
+}
 
-impl TermWriter for LogWriter {
+impl RawTermWriter {
+    /// 取出当前已缓冲的完整 ANSI 帧（纯逻辑，便于单测断言）。
+    fn take_frame(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+impl TermWriter for RawTermWriter {
     fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let text = String::from_utf8_lossy(bytes);
-        for line in text.split('\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let sanitized = sanitize_for_log(line);
-            log::info!("{sanitized}");
+        self.pending.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let frame = self.take_frame();
+        if !frame.is_empty() {
+            qexed_log::interactive_terminal_write(&frame)?;
         }
         Ok(())
     }
@@ -316,20 +373,10 @@ impl TermWriter for LogWriter {
     }
 }
 
-fn sanitize_for_log(line: &str) -> String {
-    let mut body = line.trim_end_matches(['\r', '\n']).to_string();
-    // 去掉末尾 `\x1b[<n>D`（光标左移）：日志逐行输出时由回车回到第 0 列。
-    while let Some(pos) = body.rfind("\x1b[") {
-        let tail = &body[pos + 2..];
-        let digits = tail.trim_end_matches('D');
-        if digits.len() < tail.len() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-            body.truncate(pos);
-        } else {
-            break;
-        }
-    }
-    let body = body.trim_end_matches(['\r', '\n']).to_string();
-    format!("{body}\r\x1b[0m")
+/// 等待 `tklog::ASYNC_LOG` 的异步队列排空（`ASYNC_LOG` 未提供同步 flush API）。
+/// 仅用于交互 TUI 与 `log::info!` 命令响应的顺序衔接，不影响非 TTY 管道模式。
+fn settle_async_logs() {
+    std::thread::sleep(std::time::Duration::from_millis(30));
 }
 
 #[cfg(test)]
@@ -337,7 +384,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn options_from_env_defaults_to_non_interactive() {
+    fn options_from_env_defaults_to_non_interactive_struct() {
         let opts = ConsoleOptions { interactive: false, ..ConsoleOptions::default() };
         assert!(!opts.interactive);
         assert!(opts.history_path.is_none());
@@ -345,9 +392,67 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_log_line_preserves_prefix_erasure_and_drops_cursor_left() {
-        let out = sanitize_for_log("\r\x1b[2K> gamemode \r\x1b[1D");
-        assert_eq!(out, "\r\x1b[2K> gamemode \r\x1b[0m");
+    fn options_from_env_with_enables_interactive_by_default_on_tty() {
+        let opts = ConsoleOptions::from_env_with(true, |_| None);
+        assert!(opts.interactive, "真实 TTY 且开关缺省时必须默认启用交互控制台");
+        let opts = ConsoleOptions::from_env_with(true, |key| match key {
+            "QEXED_SERVERS" => Some("lobby, rpg-1".to_string()),
+            "QEXED_CONSOLE_HISTORY" => Some("history.txt".to_string()),
+            _ => None,
+        });
+        assert!(opts.interactive);
+        assert_eq!(opts.history_path, Some(PathBuf::from("history.txt")));
+        assert_eq!(opts.configured_servers, vec!["lobby", "rpg-1"]);
+    }
+
+    #[test]
+    fn options_from_env_with_explicit_disable_and_non_tty_fallback() {
+        for off in ["0", "false", "FALSE", "off", "no"] {
+            let opts = ConsoleOptions::from_env_with(true, |key| {
+                (key == "QEXED_CONSOLE_INTERACTIVE").then(|| off.to_string())
+            });
+            assert!(!opts.interactive, "QEXED_CONSOLE_INTERACTIVE={off} 必须关闭交互模式");
+            let opts = ConsoleOptions::from_env_with(true, |key| {
+                (key == "QEXED_INTERACTIVE").then(|| off.to_string())
+            });
+            assert!(!opts.interactive, "兼容开关 QEXED_INTERACTIVE={off} 必须关闭交互模式");
+        }
+        // 非 TTY 降级：即使显式开启，enter_raw_mode 仍会失败并由 spawn 走 pipe_loop。
+        let opts = ConsoleOptions::from_env_with(false, |_| None);
+        assert!(!opts.interactive);
+    }
+
+    #[test]
+    fn resolve_interactive_precedence_and_legacy_compat() {
+        assert!(resolve_interactive(true, None, None));
+        assert!(!resolve_interactive(false, None, None));
+        assert!(resolve_interactive(false, Some("1"), None));
+        assert!(resolve_interactive(false, None, Some("true")));
+        // 主开关优先，显式关闭优先于任何开启。
+        assert!(!resolve_interactive(true, Some("0"), Some("1")));
+        assert!(resolve_interactive(true, Some("1"), Some("0")));
+        // 无效值按未设置处理。
+        assert!(resolve_interactive(true, Some(""), None));
+        assert!(!resolve_interactive(false, Some("maybe"), None));
+    }
+
+    #[test]
+    fn raw_term_writer_buffers_ansi_frame_without_prefix_or_extra_newline() {
+        let mut writer = RawTermWriter::default();
+        assert!(writer.supports_ansi());
+        // `write!` 逐片段写入：缓冲到同一次 flush 后作为单帧原样输出。
+        assert!(writer.write_bytes(b"\r\x1b[2K").is_ok());
+        assert_eq!(writer.pending, b"\r\x1b[2K");
+        assert!(writer.write_bytes(b"> ").is_ok());
+        assert!(writer.write_bytes(b"help ").is_ok());
+        assert_eq!(writer.pending, b"\r\x1b[2K> help ");
+        assert_eq!(writer.take_frame(), b"\r\x1b[2K> help ");
+        assert!(writer.pending.is_empty());
+
+        // 候选列表同样原样透传，不附加任何日志前缀或复位尾缀。
+        assert!(writer.write_bytes(b"\r\ndeop  help  list\r\n").is_ok());
+        assert_eq!(writer.take_frame(), b"\r\ndeop  help  list\r\n");
+        assert!(writer.pending.is_empty());
     }
 
     #[test]

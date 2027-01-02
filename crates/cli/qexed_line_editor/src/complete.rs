@@ -163,24 +163,12 @@ pub fn common_prefix(candidates: &[String]) -> String {
     prefix
 }
 
-/// 将多候选格式化为 bash 风格的列出文本（按宽度折行，候选间两个空格）。
+/// 将多候选格式化为 bash 风格的列出文本（按列宽自动分列/折行，候选间两个空格）。
+///
+/// 宽度语义见 [`format_candidates_for_width`]：`width` 为每行允许的最大显示列数。
+/// 宽 Unknown 时由调用方传入保守值（如 `FALLBACK_COLUMNS - 1`）。
 pub fn format_candidates(candidates: &[String], width: usize) -> Vec<String> {
-    let width = width.max(20);
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for candidate in candidates {
-        if !line.is_empty() && line.len() + 2 + candidate.len() > width {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push_str("  ");
-        }
-        line.push_str(candidate);
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
+    crate::term::format_candidates_for_width(candidates, width)
 }
 
 impl Completer for CompletionSpec {

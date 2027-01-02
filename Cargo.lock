@@ -2547,6 +2547,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_title"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_sdk_core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "qexed_toml"
 version = "0.2.0"
 dependencies = [

@@ -58,9 +58,9 @@
 //! - `QEXED_TICK_INTERVAL_MS`（默认 `50`，即 20 TPS；`<= 0` 关闭实时插件 tick 驱动）
 //! - `QEXED_BRAND`（默认 `qexed`；内建 `qexed.brand` 插件的 Configuration / Play 品牌串，
 //!   第三方插件仍可在运行时顶替）
-//! - `QEXED_CONSOLE_INTERACTIVE`（或 `QEXED_INTERACTIVE`，`1`/`true` 开启交互式行编辑，
-//!   需 stdin 为 TTY；可选 `QEXED_CONSOLE_HISTORY` 历史文件、`QEXED_SERVERS` 子服名列表；
-//!   默认关闭，管道 / 非 TTY 保持原 `stdin stop` 行为）
+//! - `QEXED_CONSOLE_INTERACTIVE`（或 `QEXED_INTERACTIVE`，默认开启交互式行编辑，
+//!   需 stdin 为 TTY；设为 `0`/`false` 显式关闭，管道 / 非 TTY 自动保持原 `stdin stop` 行为；
+//!   可选 `QEXED_CONSOLE_HISTORY` 历史文件、`QEXED_SERVERS` 子服名列表）
 //! - `QEXED_PRIMARY_QEXED_CHUNK_READER` / `QEXED_PRIMARY_QEXED_CHUNK_SOURCE`
 //!   （单主接口显式主提供者插件 ID；未设置且多候选 + TTY 时交互询问，否则默认内置回退）
 
