@@ -14,7 +14,6 @@ disallowed_macros = "deny"
 qexed_nbt = { path = "../crates/data_analysis/qexed_nbt" }
 qexed_packet = { path = "../crates/data_analysis/qexed_packet" }
 qexed_play_world = { path = "../crates/status/qexed_play_world" }
-qexed_translate = { path = "../crates/status/qexed_translate" }
 qexed_sdk_core = { path = "../crates/plugin/qexed_sdk_core" }
 qexed_network = { path = "../crates/network/qexed_network" }
 bytes = "1"

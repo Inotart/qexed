@@ -15,7 +15,6 @@ path = "src/bin/qexed_v4_compat.rs"
 
 [dependencies]
 qexed_plugin_api = { path = "../../crates/plugin/qexed_plugin_api" }
-qexed_plugin = { path = "../../crates/plugin/qexed_plugin" }
 qexed_packet = { path = "../../crates/data_analysis/qexed_packet" }
 qexed_language = { path = "../../crates/language/qexed_language" }
 anyhow = "1"

@@ -7,9 +7,12 @@
 #
 # 1. PR 时：perf-report 在 pull_request 上以 contents: read 安全采集真实性能，
 #    产物与 pr_number.txt / pr_head_sha.txt 一起上传 Artifact（不改任何跟踪文件）；
-#    perf-comment 由两段式 workflow_run 触发，在可信上下文中下载该 Artifact 并
-#    用 pull-requests: write 更新同一条带 <!-- QEXED_PERF_REPORT --> 的 PR 评论，
-#    兼容 fork PR（fork PR 的 GITHUB_TOKEN 降权问题由此规避）。
+#    perf-comment 由独立文件 .github/workflows/perf-comment.yml 的两段式 workflow_run
+#    触发，在可信上下文中下载该 Artifact 并用 pull-requests: write 更新同一条带
+#    <!-- QEXED_PERF_REPORT --> 的 PR 评论，兼容 fork PR（fork PR 的 GITHUB_TOKEN
+#    降权问题由此规避）。
+#    注意：workflow_run 绝不能写在本文件内并指向自身（perf-report 自引用会让 GitHub
+#    将整个 workflow 判为无效、产生 0 jobs 的 failure 空跑），必须拆到独立 workflow 文件。
 #    安全边界：perf-comment 绝不 checkout PR head 代码，仅 checkout 默认分支的脚本，
 #    并从 Artifact 读取报告文本/JSON；下载目录位于 runner.temp 而非工作区。
 # 2. PR 合并后：post-merge-publish 用 GITHUB_TOKEN 经 Git Data API 直接在 r1 分支
@@ -51,6 +54,7 @@ on:
       - "clippy.toml"
       - "rust-toolchain*"
       - ".github/workflows/perf-report.yml"
+      - ".github/workflows/perf-comment.yml"
       - "!readme.md"
       - "!**/*.md"
       - "!docs/perf/**"
@@ -67,12 +71,10 @@ on:
       - "clippy.toml"
       - "rust-toolchain*"
       - ".github/workflows/perf-report.yml"
+      - ".github/workflows/perf-comment.yml"
       - "!readme.md"
       - "!**/*.md"
       - "!docs/perf/**"
-  workflow_run:
-    workflows: ["perf-report"]
-    types: [completed]
 
 permissions:
   contents: read
@@ -84,7 +86,7 @@ concurrency:
 jobs:
   perf-report:
     name: 采集真实性能并上传报告 artifact（push / PR / 手动触发）
-    if: github.event_name != 'workflow_run' && github.actor != 'github-actions[bot]'
+    if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -128,40 +130,6 @@ jobs:
           path: reports/perf/
           if-no-files-found: error
           retention-days: 30
-
-  perf-comment:
-    name: PR 评论区输出性能报告（两段式 workflow_run，零 Secret，不改跟踪文件）
-    if: >-
-      github.event_name == 'workflow_run'
-      && github.event.workflow_run.event == 'pull_request'
-      && github.event.workflow_run.conclusion == 'success'
-      && github.event.workflow_run.name == github.workflow
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      pull-requests: write
-      issues: write
-      contents: read
-    steps:
-      - name: Checkout 默认分支脚本（绝不 checkout PR head 代码）
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-          persist-credentials: false
-
-      - name: 下载触发运行的报告 Artifact（含 pr_number.txt / pr_head_sha.txt）
-        uses: actions/download-artifact@v4
-        with:
-          name: qexed-perf-report
-          path: ${{ runner.temp }}/perf-artifacts
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: 以 github-actions[bot] 身份发布/更新 PR 评论（含唯一标记，避免刷屏）
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python scripts/bot_perf_publish.py comment --out-dir "${{ runner.temp }}/perf-artifacts"
 
   post-merge-publish:
     name: 合并后 github-actions[bot] 直提 docs/perf/（不创建 PR、不改 README）

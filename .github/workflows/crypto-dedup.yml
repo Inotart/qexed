@@ -37,6 +37,8 @@ jobs:
           cargo tree -d --edges normal > cargo-tree-duplicates.txt || true
           python3 - <<'PY'
           import re
+          import subprocess
+          import tomllib
           from pathlib import Path
 
           # 仅对加密哈希/摘要原语做零重复门禁；
@@ -45,16 +47,107 @@ jobs:
               "sha2", "sha1", "sha3", "md-5", "md5", "digest",
               "block-buffer", "crypto-common", "hmac", "blake3", "blake2",
           }
+          # 唯一豁免：上游 wasmtime 48.0.7 -> cranelift-codegen 0.135.7 硬钉 `sha2 = "0.10.2"`，
+          # 与 workspace 统一的 sha2/digest 0.11 世代 SemVer 不兼容，无法在 Cargo.lock 中统一。
+          # 仅当旧世代原语完全处于 wasmtime/cranelift 传递闭包内、且没有任何 workspace crate
+          # 直接声明或直接依赖时豁免；一旦直接暴露，门禁立即失败（不静默放宽）。
+          UPSTREAM_PREFIXES = ("wasmtime", "cranelift-")
+
           text = Path("cargo-tree-duplicates.txt").read_text(encoding="utf-8", errors="replace")
           offenders = []
           for line in text.splitlines():
               m = re.match(r"^([a-zA-Z0-9_-]+) v([0-9][^\s]*)", line)
               if m and m.group(1) in CRYPTO:
-                  offenders.append(line.strip())
-          if offenders:
-              print("发现重复加密依赖版本：")
-              for item in offenders:
+                  offenders.append((m.group(1), m.group(2), line.strip()))
+
+          # 1) 工作区清单直接声明的加密原语主版本必须唯一（禁止直接暴露重复世代）
+          manifests = [Path("Cargo.toml"), *Path("crates").rglob("Cargo.toml"),
+                       *Path("plugins").rglob("Cargo.toml"), Path("fuzz/Cargo.toml")]
+          direct_specs = {}
+          for manifest in manifests:
+              if not manifest.is_file():
+                  continue
+              data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+
+              def collect(table):
+                  if not isinstance(table, dict):
+                      return
+                  for name, spec in table.items():
+                      if name in CRYPTO and isinstance(spec, str) and spec[:1].isdigit():
+                          direct_specs.setdefault(name, set()).add(spec.split(".")[0])
+
+              for section, value in data.items():
+                  if section == "workspace" and isinstance(value, dict):
+                      for sub, table in value.items():
+                          if isinstance(table, dict):
+                              collect(table)
+                  elif section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                      collect(value)
+                  elif section == "target" and isinstance(value, dict):
+                      for cfg in value.values():
+                          if isinstance(cfg, dict):
+                              for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                                  collect(cfg.get(key))
+          exposed = {name: sorted(majors) for name, majors in direct_specs.items() if len(majors) > 1}
+          if exposed:
+              print("工作区清单直接声明了多个加密原语主版本：", exposed)
+              raise SystemExit(1)
+
+          # 2) 按包名分组：每种加密原语最多允许一个「工作区可见」世代，
+          #    其余重复世代必须完全处于 wasmtime/cranelift 传递闭包内（无直接暴露）。
+          def upstream_only(name, version, seen):
+              key = (name, version)
+              if key in seen:
+                  return True
+              seen.add(key)
+              out = subprocess.run(
+                  ["cargo", "tree", "-i", f"{name}@{version}", "--edges", "normal", "--depth", "1"],
+                  capture_output=True, text=True, check=True,
+              ).stdout
+              parents = []
+              for line in out.splitlines():
+                  m = re.search(r"(?:├──|└──)\s+([a-zA-Z0-9_-]+) v([0-9][^\s]*)", line)
+                  if m:
+                      parents.append((m.group(1), m.group(2)))
+              if not parents:
+                  return False
+              for parent, pver in parents:
+                  if parent in CRYPTO:
+                      if not upstream_only(parent, pver, seen):
+                          return False
+                  elif not parent.startswith(UPSTREAM_PREFIXES):
+                      return False
+              return True
+
+          by_name = {}
+          for name, version, line in offenders:
+              by_name.setdefault(name, []).append((version, line))
+          hard_offenders = []
+          exempted = []
+          for name, entries in by_name.items():
+              upstream = [(v, line) for v, line in entries if upstream_only(name, v, set())]
+              exposed = [(v, line) for v, line in entries if not upstream_only(name, v, set())]
+              # 清单直接声明的版本世代必须是工作区可见世代，不能反过来声明上游旧世代
+              declared = direct_specs.get(name, set())
+              if declared and len(exposed) == 1:
+                  ev = next(iter(exposed[0][0].split(".")[:2]))
+                  if ev not in declared:
+                      hard_offenders.append(exposed[0][1])
+                      continue
+              if len(exposed) > 1 or (declared and not exposed):
+                  for _, line in exposed:
+                      hard_offenders.append(line)
+              else:
+                  for _, line in upstream:
+                      exempted.append(line)
+          if hard_offenders:
+              print("发现直接暴露的重复加密依赖版本：")
+              for item in hard_offenders:
                   print(" -", item)
               raise SystemExit(1)
-          print("加密哈希依赖版本唯一（ci gate pass）")
+          if exempted:
+              print("以下重复哈希原语仅由上游 wasmtime/cranelift 传递依赖（sha2 0.10 硬约束），工作区无重复暴露：")
+              for item in exempted:
+                  print(" -", item)
+          print("加密哈希依赖版本唯一或仅限上游传递豁免（ci gate pass）")
           PY

@@ -8,14 +8,12 @@ on:
       - "crates/data_analysis/qexed_packet/**"
       - "crates/data_analysis/qexed_nbt/**"
       - "crates/status/qexed_play_world/**"
-      - "crates/status/qexed_translate/**"
   pull_request:
     paths:
       - "fuzz/**"
       - "crates/data_analysis/qexed_packet/**"
       - "crates/data_analysis/qexed_nbt/**"
       - "crates/status/qexed_play_world/**"
-      - "crates/status/qexed_translate/**"
   # 每周深跑一次
   schedule:
     - cron: "0 3 * * 1"

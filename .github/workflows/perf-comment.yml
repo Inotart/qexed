@@ -1,0 +1,61 @@
+# Qexed PR 性能报告评论流程（零 Actions Secrets，仅内置 GITHUB_TOKEN）
+#
+# 身份取舍：内置 GITHUB_TOKEN 是 `github-actions[bot]` 的 installation token，
+# 因此 PR 评论身份为 `github-actions[bot]`
+# （41898282+github-actions[bot]@users.noreply.github.com），不是 `qexed[bot]`；
+# 好处是无需配置任何自定义 Secret，且自动无用户签名。
+#
+# 背景：perf-report.yml 内不再包含指向自身的 workflow_run 触发（会令 GitHub 将整个
+# workflow 判为无效并产生 0 jobs 的 failure 空跑）；本独立文件监听 perf-report 的
+# completed 事件，在可信上下文中下载报告 Artifact，并以 pull-requests: write 更新
+# 同一条带 <!-- QEXED_PERF_REPORT --> 的 PR 评论，兼容 fork PR。
+# 安全边界：绝不 checkout PR head 代码，仅 checkout 默认分支的脚本，并从 Artifact
+# 读取报告文本/JSON；下载目录位于 runner.temp 而非工作区，不改任何跟踪文件。
+
+name: perf-comment
+
+on:
+  workflow_run:
+    workflows: ["perf-report"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-comment-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  perf-comment:
+    name: PR 评论区输出性能报告（两段式 workflow_run，零 Secret，不改跟踪文件）
+    if: >-
+      github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+      && contains(fromJSON('["perf-report", ".github/workflows/perf-report.yml"]'), github.event.workflow_run.name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      pull-requests: write
+      issues: write
+      contents: read
+    steps:
+      - name: Checkout 默认分支脚本（绝不 checkout PR head 代码）
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: 下载触发运行的报告 Artifact（含 pr_number.txt / pr_head_sha.txt）
+        uses: actions/download-artifact@v4
+        with:
+          name: qexed-perf-report
+          path: ${{ runner.temp }}/perf-artifacts
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 以 github-actions[bot] 身份发布/更新 PR 评论（含唯一标记，避免刷屏）
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/bot_perf_publish.py comment --out-dir "${{ runner.temp }}/perf-artifacts"

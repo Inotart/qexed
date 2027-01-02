@@ -12,11 +12,11 @@ edition.workspace = true
 log.workspace = true
 qexed_config.workspace = true
 qexed_kernel.workspace = true
-qexed_plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+qexed_plugin.workspace = true
 qexed_plugin_example.workspace = true
 qexed_sdk_core.workspace = true
 

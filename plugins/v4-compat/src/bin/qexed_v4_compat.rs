@@ -8,7 +8,7 @@ use std::io::{self, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use qexed_plugin::process::{
+use qexed_v4_compat::process_frame::{
     OP_CALL, OP_DESCRIBE, OP_GENERATE, OP_NOTIFY, OP_PING, OP_SHUTDOWN, PROTOCOL_VERSION,
     STATUS_ERROR, STATUS_OK, decode_method_list, encode_process_response, read_process_frame,
     write_process_frame,
@@ -180,14 +180,14 @@ mod tests {
     #[test]
     fn describe_request_is_valid() {
         // 保持与宿主 OP_DESCRIBE 帧布局一致
-        let req = qexed_plugin::process::encode_describe_request(1);
+        let req = qexed_v4_compat::process_frame::encode_describe_request(1);
         assert_eq!(req[0], PROTOCOL_VERSION);
         assert_eq!(req[5], OP_DESCRIBE);
     }
 
     #[test]
     fn reload_notify_frame_is_parsed() {
-        let frame = qexed_plugin::process::encode_notify_request(7, "reload", b"");
+        let frame = qexed_v4_compat::process_frame::encode_notify_request(7, "reload", b"");
         assert_eq!(frame[0], PROTOCOL_VERSION);
         assert_eq!(frame[5], OP_NOTIFY);
         assert_eq!(read_named(&frame[6..]), Some(("reload", b"".as_slice())));

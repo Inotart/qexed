@@ -14,6 +14,7 @@ pub mod config;
 pub mod l10n;
 pub mod players;
 pub mod plugins;
+pub mod process_frame;
 
 pub use bridge::install;
 pub use plugins::{

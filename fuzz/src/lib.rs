@@ -688,8 +688,31 @@ pub fn fuzz_handle_inbound(data: &[u8]) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 目标 6：qexed_translate 764..=779 投影（随机入站/出站帧不 panic）
+// 目标 6：779 权威线格式（原 qexed_translate 跨协议转译层已移除）
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// 779 权威线格式下的透传钩子：保留 `PacketTranslator` 接口供外部裸字节插件/代理接入。
+struct Wire779Passthrough;
+
+impl qexed_network::PacketTranslator for Wire779Passthrough {
+    fn translate_outbound(
+        &self,
+        frame: BytesMut,
+    ) -> Result<Option<BytesMut>, Box<dyn std::error::Error + Send + Sync>> {
+        debug_assert_eq!(qexed_network::DEFAULT_PROTOCOL_VERSION, 779);
+        let _ = qexed_network::split_packet_id(&frame)?;
+        Ok(Some(frame))
+    }
+
+    fn translate_inbound(
+        &self,
+        frame: BytesMut,
+    ) -> Result<Option<BytesMut>, Box<dyn std::error::Error + Send + Sync>> {
+        debug_assert_eq!(qexed_network::DEFAULT_PROTOCOL_VERSION, 779);
+        let _ = qexed_network::split_packet_id(&frame)?;
+        Ok(Some(frame))
+    }
+}
 
 pub fn fuzz_translate(data: &[u8]) {
     let data = if data.len() > MAX_INPUT_LEN {
@@ -697,16 +720,20 @@ pub fn fuzz_translate(data: &[u8]) {
     } else {
         data
     };
-    if data.is_empty() {
-        return;
-    }
-    // 帧首字节决定客户端协议（764..=779）。
-    let protocol = 764 + (data[0] % 16) as i32;
-    let translator = qexed_translate::NetworkTranslator::with_default_chain(protocol);
     use qexed_network::PacketTranslator as _;
-    let frame = BytesMut::from(data);
-    let _ = translator.translate_outbound(frame.clone());
-    let _ = translator.translate_inbound(frame);
+    let translator = Wire779Passthrough;
+    let mut rng = Rng::new(seed_of(data));
+    for _ in 0..MAX_FRAMES_PER_INPUT {
+        let frame = if data.first().copied().unwrap_or(0) & 1 == 0 && data.len() >= 4 {
+            structured_frame(&mut rng)
+        } else {
+            BytesMut::from(data)
+        };
+        let _ = translator.translate_inbound(frame.clone());
+        if let Ok(Some(out)) = translator.translate_outbound(frame) {
+            let _ = split_inbound(&out);
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
