@@ -1,0 +1,322 @@
+{
+  "protocol": 779,
+  "game_version": "26.4.1",
+  "source_jar": "crates/protocol/qexed_protocol_test/headless_client/build/runtime-libs/26.4.1/joined-26.4.1.jar",
+  "entity_registry": "crates/status/qexed_play_world/data/779/entity_types.tsv",
+  "entity_type_count": 163,
+  "primitive_encoding": {
+    "varint": {
+      "encoding": "LEB128 signed i32, max 5 bytes",
+      "rust_type": "i32"
+    },
+    "varlong": {
+      "encoding": "LEB128 signed i64, max 10 bytes",
+      "rust_type": "i64"
+    },
+    "i8": {
+      "encoding": "1 byte signed",
+      "rust_type": "i8"
+    },
+    "u8": {
+      "encoding": "1 byte unsigned",
+      "rust_type": "u8"
+    },
+    "i32_be": {
+      "encoding": "4 bytes big-endian i32",
+      "rust_type": "i32"
+    },
+    "f32_be": {
+      "encoding": "4 bytes IEEE-754 big-endian f32",
+      "rust_type": "f32"
+    },
+    "f64_be": {
+      "encoding": "8 bytes IEEE-754 big-endian f64",
+      "rust_type": "f64"
+    },
+    "bool": {
+      "encoding": "1 byte 0/1",
+      "rust_type": "bool"
+    },
+    "uuid": {
+      "encoding": "16 raw bytes",
+      "rust_type": "[u8; 16]"
+    },
+    "string_utf8": {
+      "encoding": "VarInt byte length + UTF-8 bytes",
+      "rust_type": "String"
+    },
+    "lp_vec3": {
+      "encoding": "LpVec3 quantized 1 / 6 / 6+VarInt bytes",
+      "rust_type": "LpVec3"
+    },
+    "vec3_f64": {
+      "encoding": "3 × f64_be (Vec3.STREAM_CODEC)",
+      "rust_type": "Vec3f64"
+    },
+    "varint_entity_type": {
+      "encoding": "VarInt EntityType registry id",
+      "rust_type": "i32"
+    },
+    "varint_hand": {
+      "encoding": "VarInt InteractionHand ordinal (0=MAIN_HAND, 1=OFF_HAND)",
+      "rust_type": "u8"
+    },
+    "i32_relative_flags": {
+      "encoding": "4 bytes big-endian Relative bitmask (0..=0x1FF)",
+      "rust_type": "u32"
+    },
+    "varint_list": {
+      "encoding": "VarInt count + count × VarInt",
+      "rust_type": "Vec<i32>"
+    },
+    "metadata_entries": {
+      "encoding": "repeated (slot: u8, serializer: VarInt, value) terminated by 0xFF",
+      "rust_type": "Vec<MetadataEntry>"
+    }
+  },
+  "packets": [
+    {
+      "packet_id": "minecraft:add_entity",
+      "direction": "clientbound",
+      "java_class": "net.minecraft.network.protocol.game.ClientboundAddEntityPacket",
+      "java_simple_name": "ClientboundAddEntityPacket",
+      "rust_struct": "AddEntityPacket",
+      "fields": [
+        {
+          "java_field": "id",
+          "name": "entity_id",
+          "wire": "varint",
+          "index": 0,
+          "rust_type": "i32"
+        },
+        {
+          "java_field": "uuid",
+          "name": "uuid",
+          "wire": "uuid",
+          "index": 1,
+          "rust_type": "[u8; 16]"
+        },
+        {
+          "java_field": "type",
+          "name": "entity_type_id",
+          "wire": "varint_entity_type",
+          "index": 2,
+          "rust_type": "i32"
+        },
+        {
+          "java_field": "x",
+          "name": "x",
+          "wire": "f64_be",
+          "index": 3,
+          "rust_type": "f64"
+        },
+        {
+          "java_field": "y",
+          "name": "y",
+          "wire": "f64_be",
+          "index": 4,
+          "rust_type": "f64"
+        },
+        {
+          "java_field": "z",
+          "name": "z",
+          "wire": "f64_be",
+          "index": 5,
+          "rust_type": "f64"
+        },
+        {
+          "java_field": "movement",
+          "name": "movement",
+          "wire": "lp_vec3",
+          "index": 6,
+          "rust_type": "LpVec3"
+        },
+        {
+          "java_field": "xRot",
+          "name": "x_rot",
+          "wire": "u8",
+          "index": 7,
+          "rust_type": "u8"
+        },
+        {
+          "java_field": "yRot",
+          "name": "y_rot",
+          "wire": "u8",
+          "index": 8,
+          "rust_type": "u8"
+        },
+        {
+          "java_field": "yHeadRot",
+          "name": "y_head_rot",
+          "wire": "u8",
+          "index": 9,
+          "rust_type": "u8"
+        },
+        {
+          "java_field": "data",
+          "name": "data",
+          "wire": "varint",
+          "index": 10,
+          "rust_type": "i32"
+        }
+      ]
+    },
+    {
+      "packet_id": "minecraft:set_entity_data",
+      "direction": "clientbound",
+      "java_class": "net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket",
+      "java_simple_name": "ClientboundSetEntityDataPacket",
+      "rust_struct": "SetEntityDataPacket",
+      "fields": [
+        {
+          "java_field": "id",
+          "name": "entity_id",
+          "wire": "varint",
+          "index": 0,
+          "rust_type": "i32"
+        },
+        {
+          "java_field": "packedItems",
+          "name": "packed_items",
+          "wire": "metadata_entries",
+          "index": 1,
+          "rust_type": "Vec<MetadataEntry>"
+        }
+      ]
+    },
+    {
+      "packet_id": "minecraft:remove_entities",
+      "direction": "clientbound",
+      "java_class": "net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket",
+      "java_simple_name": "ClientboundRemoveEntitiesPacket",
+      "rust_struct": "RemoveEntitiesPacket",
+      "fields": [
+        {
+          "java_field": "entityIds",
+          "name": "entity_ids",
+          "wire": "varint_list",
+          "index": 0,
+          "rust_type": "Vec<i32>"
+        }
+      ]
+    },
+    {
+      "packet_id": "minecraft:teleport_entity",
+      "direction": "clientbound",
+      "java_class": "net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket",
+      "java_simple_name": "ClientboundTeleportEntityPacket",
+      "rust_struct": "TeleportEntityPacket",
+      "fields": [
+        {
+          "java_field": "id",
+          "name": "entity_id",
+          "wire": "varint",
+          "index": 0,
+          "rust_type": "i32"
+        },
+        {
+          "java_field": "position",
+          "name": "position",
+          "wire": "vec3_f64",
+          "index": 1,
+          "rust_type": "Vec3f64"
+        },
+        {
+          "java_field": "deltaMovement",
+          "name": "delta_movement",
+          "wire": "vec3_f64",
+          "index": 2,
+          "rust_type": "Vec3f64"
+        },
+        {
+          "java_field": "yRot",
+          "name": "y_rot",
+          "wire": "f32_be",
+          "index": 3,
+          "rust_type": "f32"
+        },
+        {
+          "java_field": "xRot",
+          "name": "x_rot",
+          "wire": "f32_be",
+          "index": 4,
+          "rust_type": "f32"
+        },
+        {
+          "java_field": "relatives",
+          "name": "relatives",
+          "wire": "i32_relative_flags",
+          "index": 5,
+          "rust_type": "u32"
+        },
+        {
+          "java_field": "onGround",
+          "name": "on_ground",
+          "wire": "bool",
+          "index": 6,
+          "rust_type": "bool"
+        }
+      ]
+    },
+    {
+      "packet_id": "minecraft:set_entity_motion",
+      "direction": "clientbound",
+      "java_class": "net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket",
+      "java_simple_name": "ClientboundSetEntityMotionPacket",
+      "rust_struct": "SetEntityMotionPacket",
+      "fields": [
+        {
+          "java_field": "id",
+          "name": "entity_id",
+          "wire": "varint",
+          "index": 0,
+          "rust_type": "i32"
+        },
+        {
+          "java_field": "movement",
+          "name": "movement",
+          "wire": "lp_vec3",
+          "index": 1,
+          "rust_type": "LpVec3"
+        }
+      ]
+    },
+    {
+      "packet_id": "minecraft:interact",
+      "direction": "serverbound",
+      "java_class": "net.minecraft.network.protocol.game.ServerboundInteractPacket",
+      "java_simple_name": "ServerboundInteractPacket",
+      "rust_struct": "InteractPacket",
+      "fields": [
+        {
+          "java_field": "entityId",
+          "name": "entity_id",
+          "wire": "varint",
+          "index": 0,
+          "rust_type": "i32"
+        },
+        {
+          "java_field": "hand",
+          "name": "hand",
+          "wire": "varint_hand",
+          "index": 1,
+          "rust_type": "u8"
+        },
+        {
+          "java_field": "location",
+          "name": "location",
+          "wire": "lp_vec3",
+          "index": 2,
+          "rust_type": "LpVec3"
+        },
+        {
+          "java_field": "usingSecondaryAction",
+          "name": "using_secondary_action",
+          "wire": "bool",
+          "index": 3,
+          "rust_type": "bool"
+        }
+      ]
+    }
+  ]
+}

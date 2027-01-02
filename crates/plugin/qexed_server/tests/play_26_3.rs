@@ -1,5 +1,9 @@
-//! 真实原版 26.3（协议 777）无头客户端端到端验证：经 `qexed_translate` 投影链
+//! 真实原版 26.3（协议 777）无头客户端端到端验证：原经 `qexed_translate` 投影链
 //! 进入原生 779 Play 世界并收到 `level_chunk_with_light`（M29 / Paper 26.3 兼容）。
+//!
+//! #[ignore] 原因：自维护转译层已移除，服务端默认仅支持 779（QEXED_MIN_PROTOCOL=779），
+//! 协议 777 在握手阶段即收到 `Unsupported protocol version`；
+//! 低版本客户端进服需外部裸字节协议插件/代理承担 777→779 适配。
 
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -46,6 +50,7 @@ fn start_server(port: u16) -> ChildGuard {
 }
 
 #[test]
+#[ignore = "需外部裸字节协议插件代理 777->779；自维护 qexed_translate 已移除，当前服务端默认仅 779（QEXED_MIN_PROTOCOL=779）"]
 fn vanilla_26_3_client_enters_native_play_world() {
     let port = free_port();
     let _guard = start_server(port);

@@ -1,0 +1,10 @@
+# 共享命令上下文插件清单（MIT）。
+id = "qexed.cmd.api"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_cmd_api::CommandApiPlugin"
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0

@@ -263,26 +263,26 @@ fn mossy_carpet_create_topper_with_side_chance(
     let is_carpet_above = is_pale_moss_carpet(data, above_prev);
     let above_is_base_carpet = is_carpet_above && prop_bool(data, above_prev, "bottom");
     if !above_is_base_carpet && (is_carpet_above || data.blocks.can_be_replaced(above_prev)) {
-            let default_carpet = data
-                .blocks
-                .default_state("minecraft:pale_moss_carpet")
-                .unwrap_or(0);
-            let no_base = data.blocks.with_property(default_carpet, "bottom", "false");
-            let mut above_state = mossy_carpet_get_updated_state(level, no_base, x, y + 1, z, true);
-            for dir in HORIZONTAL {
-                let prop = dir.name();
-                if prop_str(data, above_state, prop) != "none" && !random.next_bool() {
-                    above_state = data.blocks.with_property(above_state, prop, "none");
-                }
+        let default_carpet = data
+            .blocks
+            .default_state("minecraft:pale_moss_carpet")
+            .unwrap_or(0);
+        let no_base = data.blocks.with_property(default_carpet, "bottom", "false");
+        let mut above_state = mossy_carpet_get_updated_state(level, no_base, x, y + 1, z, true);
+        for dir in HORIZONTAL {
+            let prop = dir.name();
+            if prop_str(data, above_state, prop) != "none" && !random.next_bool() {
+                above_state = data.blocks.with_property(above_state, prop, "none");
             }
-            if mossy_carpet_has_faces(data, above_state) && above_state != above_prev {
-                above_state
-            } else {
-                air_state(data)
-            }
+        }
+        if mossy_carpet_has_faces(data, above_state) && above_state != above_prev {
+            above_state
         } else {
             air_state(data)
         }
+    } else {
+        air_state(data)
+    }
 }
 
 /// `MossyCarpetBlock.placeAt(level, pos, random, updateType)`.

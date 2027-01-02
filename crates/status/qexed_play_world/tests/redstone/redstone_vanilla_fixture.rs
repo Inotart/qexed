@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use qexed_play_world::redstone::parse_state_name;
+use qexed_play_world::redstone::{self, parse_state_name};
 use qexed_play_world::{PlayWorld, Registry};
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_world_plugin::VanillaWorldPlugin;
@@ -235,7 +235,11 @@ fn assert_wire_connectivity(world: &PlayWorld, blocks: &Blocks, min_wires: usize
     );
 }
 
-/// 邻居当前是否向 `pos` 发射 >0 信号（用 qexed 收敛后的状态自洽判定）。
+/// 邻居当前是否向 `pos` 发射 >0 信号（26.4.1 `SignalGetter.getSignal` 语义，用 qexed 收敛后的状态自洽判定）。
+///
+/// 除信号源与红石粉定向输出外，红石导体（如羊毛、石头）还会叠加 `getDirectSignalTo`
+/// 强充能：例如 (22,-60,-4) 的红石灯由相邻白色羊毛 (22,-60,-5) 供能，而该羊毛被
+/// (22,-60,-6) 功率 14（`south=up`）的红石粉强充能，因此必须计入导体中继。
 fn neighbor_emits(world: &PlayWorld, pos: (i32, i32, i32)) -> bool {
     const DIRS: [(u8, i32, i32, i32); 6] = [
         (0, 0, -1, 0),
@@ -246,80 +250,61 @@ fn neighbor_emits(world: &PlayWorld, pos: (i32, i32, i32)) -> bool {
         (5, 1, 0, 0),
     ];
     DIRS.iter().any(|&(dir, dx, dy, dz)| {
-        let name = state_name(world, (pos.0 + dx, pos.1 + dy, pos.2 + dz));
+        let (nx, ny, nz) = (pos.0 + dx, pos.1 + dy, pos.2 + dz);
+        let name = state_name(world, (nx, ny, nz));
         if name.is_empty() {
             return false;
         }
-        let (base, props) = parse_state_name(&name);
-        let signal = match base {
-            "minecraft:redstone_wire" => {
-                let toward = match dir {
-                    2 => "south",
-                    3 => "north",
-                    4 => "east",
-                    5 => "west",
-                    _ => return false,
-                };
-                let power = props
-                    .get("power")
-                    .and_then(|value| value.parse::<u8>().ok())
-                    .unwrap_or(0);
-                if matches!(props.get(toward).copied(), Some("side" | "up")) {
-                    power
-                } else {
-                    0
+        let (base, _) = parse_state_name(&name);
+        let signal = redstone::signal_toward(&name, dir);
+        if signal >= 15 || !redstone::is_redstone_conductor(base) {
+            return signal > 0;
+        }
+        // 26.4.1 `SignalGetter.getSignal`：导体叠加 6 邻域 `getDirectSignalTo` 强充能。
+        let direct = DIRS
+            .iter()
+            .map(|&(d, ox, oy, oz)| {
+                let src = state_name(world, (nx + ox, ny + oy, nz + oz));
+                if src.is_empty() {
+                    return 0;
                 }
-            }
-            "minecraft:lever" => {
-                if props.get("powered") == Some(&"true") {
+                let (src_base, src_props) = parse_state_name(&src);
+                if redstone::is_redstone_wire(src_base) {
+                    redstone::signal_toward(&src, d)
+                } else if src_base == "minecraft:redstone_block" {
                     15
-                } else {
-                    0
-                }
-            }
-            "minecraft:redstone_torch" => {
-                if props.get("lit") == Some(&"true") {
+                } else if matches!(
+                    src_base,
+                    "minecraft:redstone_torch" | "minecraft:redstone_wall_torch"
+                ) && d == 0
+                    && src_props.get("lit") == Some(&"true")
+                {
                     15
-                } else {
-                    0
-                }
-            }
-            "minecraft:redstone_wall_torch" => {
-                let facing = props.get("facing").copied().unwrap_or("north");
-                let dir_name = match dir {
-                    0 => "down",
-                    1 => "up",
-                    2 => "north",
-                    3 => "south",
-                    4 => "west",
-                    5 => "east",
-                    _ => "",
-                };
-                if facing != dir_name && props.get("lit") == Some(&"true") {
+                } else if (src_base == "minecraft:lever"
+                    || src_base.ends_with("_button")
+                    || src_base.ends_with("_pressure_plate"))
+                    && src_props.get("powered") == Some(&"true")
+                {
                     15
+                } else if (redstone::is_repeater(src_base) || redstone::is_comparator(src_base))
+                    && src_props.get("powered") == Some(&"true")
+                {
+                    let facing = src_props.get("facing").copied().unwrap_or("north");
+                    let dir_name = match d {
+                        2 => "north",
+                        3 => "south",
+                        4 => "west",
+                        5 => "east",
+                        _ => "",
+                    };
+                    if facing == dir_name { 15 } else { 0 }
                 } else {
                     0
                 }
-            }
-            "minecraft:redstone_block" => 15,
-            "minecraft:repeater" | "minecraft:comparator" => {
-                let facing = props.get("facing").copied().unwrap_or("north");
-                let dir_name = match dir {
-                    2 => "north",
-                    3 => "south",
-                    4 => "west",
-                    5 => "east",
-                    _ => "",
-                };
-                if facing == dir_name && props.get("powered") == Some(&"true") {
-                    15
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
-        signal > 0
+            })
+            .max()
+            .unwrap_or(0);
+        signal.max(direct) > 0
     })
 }
 
@@ -481,7 +466,7 @@ fn vanilla_redstone_fixture_wire_connections_and_powered_states_match() {
         );
     }
 
-    // 3) 红石灯 lit 与 qexed 收敛后的邻域信号自洽：
+    // 3) 红石灯 lit 与 qexed 收敛后的邻域信号自洽（含导体强充能中继）：
     //    存档部分 lamp 状态为保存时刻的中间态（如 (11,-60,-3) 的上游存档 power=1
     //    而其源在收敛后为 0），按原版重载后的收敛行为以 qexed 邻域信号为准。
     for (pos, name) in &blocks {

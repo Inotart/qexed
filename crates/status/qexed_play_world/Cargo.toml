@@ -21,6 +21,9 @@ qexed_sdk_core.workspace = true
 qexed_plugin_api.workspace = true
 qexed_world.workspace = true
 qexed_test_world_editer.workspace = true
+qexed_item = { path = "../../item/qexed_item" }
+qexed_entity = { path = "../../entity/qexed_entity" }
+qexed_entity_packet = { path = "../../entity/qexed_entity_packet" }
 log.workspace = true
 qexed_log.workspace = true
 bytes.workspace = true
@@ -31,7 +34,10 @@ serde_json.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+qexed_brand.workspace = true
+qexed_chat = { path = "../../plugin/qexed_chat" }
 qexed_block.workspace = true
+qexed_chunk_reader.workspace = true
 qexed_kernel.workspace = true
 qexed_world_plugin.workspace = true
 qexed_plugin.workspace = true
@@ -159,6 +165,50 @@ path = "tests/world/admin_commands.rs"
 [[test]]
 name = "m22_gameplay"
 path = "tests/world/m22_gameplay.rs"
+
+[[test]]
+name = "tnt_explosion_push"
+path = "tests/block/tnt_explosion_push.rs"
+
+[[test]]
+name = "locate"
+path = "tests/world/locate.rs"
+
+[[test]]
+name = "velocity_plugin_message"
+path = "tests/world/velocity_plugin_message.rs"
+
+[[test]]
+name = "custom_payload_hooks"
+path = "tests/world/custom_payload_hooks.rs"
+
+[[test]]
+name = "potions_brewing"
+path = "tests/world/potions_brewing.rs"
+
+[[test]]
+name = "creative_potion_registry"
+path = "tests/world/creative_potion_registry.rs"
+
+[[test]]
+name = "paintings_item_frames"
+path = "tests/world/paintings_item_frames.rs"
+
+[[test]]
+name = "paintings_brewing_wiring"
+path = "tests/world/paintings_brewing_wiring.rs"
+
+[[test]]
+name = "chat_plugin"
+path = "tests/world/chat_plugin.rs"
+
+[[test]]
+name = "redstone_p0_parity"
+path = "tests/world/redstone_p0_parity.rs"
+
+[[test]]
+name = "combat_hangings_creative_potions"
+path = "tests/world/combat_hangings_creative_potions.rs"
 
 [lints]
 workspace = true

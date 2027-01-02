@@ -10,17 +10,40 @@ use crate::data::VanillaData;
 use crate::data::qexed_bridge;
 use crate::error::{WorldError, WorldResult};
 
+#[path = "light.rs"]
+pub mod light;
+
+pub use light::{ChunkLight, compute_chunk_light, compute_neighborhood_light};
+
 pub const DATA_VERSION: i32 = 5141;
 
 /// Converts a generated chunk to the vanilla 26.4.1 chunk NBT compound.
+///
+/// Light arrays are opt-in to keep the terrain-only canonical NBT hash and
+/// throughput unchanged: use [`chunk_to_nbt_with_light`] with
+/// [`compute_neighborhood_light`] or [`generate_chunks_with_light`] for
+/// byte-exact vanilla `BlockLight` / `SkyLight` and `isLightOn = true`.
 pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
+    chunk_to_nbt_impl(data, chunk, None)
+}
+
+/// Converts a generated chunk to the vanilla 26.4.1 chunk NBT compound using
+/// externally computed `BlockLight` / `SkyLight` (2048 bytes per section).
+pub fn chunk_to_nbt_with_light(data: &VanillaData, chunk: &Chunk, light: &ChunkLight) -> Tag {
+    chunk_to_nbt_impl(data, chunk, Some(light))
+}
+
+fn chunk_to_nbt_impl(data: &VanillaData, chunk: &Chunk, light: Option<&ChunkLight>) -> Tag {
     let mut root = HashMap::new();
     root.insert("DataVersion".into(), Tag::Int(DATA_VERSION));
     root.insert("xPos".into(), Tag::Int(chunk.chunk_x));
     root.insert("zPos".into(), Tag::Int(chunk.chunk_z));
     root.insert("yPos".into(), Tag::Int(chunk.min_y >> 4));
     root.insert("status".into(), Tag::String(Arc::from("minecraft:full")));
-    root.insert("isLightOn".into(), Tag::Byte(0));
+    root.insert(
+        "isLightOn".into(),
+        Tag::Byte(if light.is_some() { 1 } else { 0 }),
+    );
 
     let mut sections = Vec::with_capacity(chunk.sections.len());
     // Reuse dense state-to-palette slots; clear only those touched by this section.
@@ -36,7 +59,9 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
         indices.clear();
         let mut extra = HashMap::new(); // Out-of-registry IDs supplied by hooks.
         for &id in blocks {
-            let slot = state_slots.get_mut(id as usize).unwrap_or_else(|| extra.entry(id).or_insert(u16::MAX));
+            let slot = state_slots
+                .get_mut(id as usize)
+                .unwrap_or_else(|| extra.entry(id).or_insert(u16::MAX));
             if *slot == u16::MAX {
                 *slot = palette_ids.len() as u16;
                 palette_ids.push(id);
@@ -44,7 +69,9 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
             indices.push(*slot);
         }
         for &id in &palette_ids {
-            if let Some(slot) = state_slots.get_mut(id as usize) { *slot = u16::MAX; }
+            if let Some(slot) = state_slots.get_mut(id as usize) {
+                *slot = u16::MAX;
+            }
         }
         let bs_palette = palette_ids
             .iter()
@@ -69,17 +96,20 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
 
         // 26.4.1 stores the final upscaled biome palette at 16x16x16 blocks per section.
         let mut biome_palette: Vec<String> = Vec::new();
-        let mut slots = vec![u16::MAX; chunk.biome_palette.len()+1];
+        let mut slots = vec![u16::MAX; chunk.biome_palette.len() + 1];
         indices.clear();
-        for index in i*SECTION_SIZE..(i+1)*SECTION_SIZE {
+        for index in i * SECTION_SIZE..(i + 1) * SECTION_SIZE {
             let id = chunk.biome_cells.get(index).copied().unwrap_or(0) as usize;
             let slot = &mut slots[id.min(chunk.biome_palette.len())];
             if *slot == u16::MAX {
                 let b = chunk.get_biome_index(index);
-                *slot = biome_palette.iter().position(|name| name == b).unwrap_or_else(|| {
-                    biome_palette.push(b.to_owned());
-                    biome_palette.len()-1
-                }) as u16;
+                *slot = biome_palette
+                    .iter()
+                    .position(|name| name == b)
+                    .unwrap_or_else(|| {
+                        biome_palette.push(b.to_owned());
+                        biome_palette.len() - 1
+                    }) as u16;
             }
             indices.push(*slot);
         }
@@ -99,6 +129,16 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
             biomes.insert("data".into(), pack_indices(&indices, bbits));
         }
         sec.insert("biomes".into(), Tag::Compound(Arc::new(biomes)));
+        if let Some(light) = light {
+            sec.insert(
+                "BlockLight".into(),
+                Tag::byte_array_from_u8_slice(&light.packed_block(i)),
+            );
+            sec.insert(
+                "SkyLight".into(),
+                Tag::byte_array_from_u8_slice(&light.packed_sky(i)),
+            );
+        }
         sections.push(Tag::Compound(Arc::new(sec)));
     }
     root.insert(
@@ -123,9 +163,15 @@ pub fn chunk_to_nbt(data: &VanillaData, chunk: &Chunk) -> Tag {
 }
 
 fn pack_indices(indices: &[u16], bits: u32) -> Tag {
-    let words: Vec<i64> = indices.chunks(64 / bits as usize).map(|group| {
-        group.iter().rev().fold(0u64, |word, &id| (word << bits) | u64::from(id)) as i64
-    }).collect();
+    let words: Vec<i64> = indices
+        .chunks(64 / bits as usize)
+        .map(|group| {
+            group
+                .iter()
+                .rev()
+                .fold(0u64, |word, &id| (word << bits) | u64::from(id)) as i64
+        })
+        .collect();
     Tag::LongArray(Arc::from(words))
 }
 
@@ -508,6 +554,83 @@ pub fn decode_chunk_blocks(
             let out_idx = ((y - min_y) * 256 + (z << 4) + x) as usize;
             out[out_idx] = p_ids[p as usize];
         }
+    }
+    Ok(out)
+}
+
+/// 用 5x5 邻域区块计算光照并序列化目标区块为 26.4.1 NBT。
+///
+/// `get_chunk` 应返回以 `chunk` 为中心 ±2 区块范围内的区块（中心区块除外也可）。
+pub fn chunk_to_nbt_with_neighborhood<'a, F>(data: &VanillaData, chunk: &Chunk, get_chunk: F) -> Tag
+where
+    F: Fn(i32, i32) -> Option<&'a Chunk>,
+{
+    let light = compute_neighborhood_light(
+        (chunk.chunk_x, chunk.chunk_z),
+        chunk.min_y,
+        chunk.height,
+        get_chunk,
+    );
+    chunk_to_nbt_with_light(data, chunk, &light)
+}
+
+/// 完整 5x5 padding 光照的批量生成路径（对应原版 `VanillaChunkDump`）。
+///
+/// 通过 [`crate::World::generate_chunks`] 为目标及其 ±2 邻域生成并装饰区块，
+/// 再按 `LevelLightEngine.LIGHT_SECTION_PADDING = 2` 计算每个目标区块的
+/// `BlockLight` / `SkyLight`，返回 `(Chunk, ChunkLight)` 对（顺序与 `targets` 一致）。
+///
+/// 主会话在 `vanilla_chunk_parity_gate.rs` 中的最小切换点：
+/// 将 `let mut chunks = world.generate_chunks(&[(target_cx, target_cz)])...;`
+/// 与 `let ours = chunk_to_nbt(&data, &chunk);`
+/// 替换为：
+/// ```text
+/// let mut chunks = qexed_world::chunk::nbt::generate_chunks_with_light(
+///     &mut world, &[(target_cx, target_cz)]
+/// ).expect("qexed_world generate_chunks_with_light");
+/// let (chunk, light) = chunks.remove(0);
+/// let ours = chunk_to_nbt_with_light(&data, &chunk, &light);
+/// ```
+pub fn generate_chunks_with_light(
+    world: &mut crate::World<'_>,
+    targets: &[(i32, i32)],
+) -> WorldResult<Vec<(Chunk, ChunkLight)>> {
+    use std::collections::HashMap;
+
+    let mut padded: Vec<(i32, i32)> = Vec::new();
+    for &(cx, cz) in targets {
+        for dx in -light::LIGHT_SECTION_PADDING..=light::LIGHT_SECTION_PADDING {
+            for dz in -light::LIGHT_SECTION_PADDING..=light::LIGHT_SECTION_PADDING {
+                let key = (cx + dx, cz + dz);
+                if !padded.contains(&key) {
+                    padded.push(key);
+                }
+            }
+        }
+    }
+    let generated = world.generate_chunks(&padded)?;
+    let by_pos: HashMap<(i32, i32), usize> = generated
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ((c.chunk_x, c.chunk_z), i))
+        .collect();
+    let find = |x: i32, z: i32| by_pos.get(&(x, z)).and_then(|&i| generated.get(i));
+    let mut lights = Vec::with_capacity(targets.len());
+    for &(cx, cz) in targets {
+        let chunk = find(cx, cz)
+            .ok_or_else(|| WorldError::Data(format!("missing generated chunk ({cx},{cz})")))?;
+        lights.push(compute_neighborhood_light(
+            (cx, cz),
+            chunk.min_y,
+            chunk.height,
+            find,
+        ));
+    }
+    let mut slots: Vec<Option<Chunk>> = generated.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(targets.len());
+    for (&(cx, cz), light) in targets.iter().zip(lights) {
+        let idx = by_pos[&(cx, cz)];
+        out.push((slots[idx].take().expect("chunk present once"), light));
     }
     Ok(out)
 }

@@ -37,14 +37,21 @@ fn preliminary_surface_is_sampled_at_most_once_per_column() {
 
 #[test]
 fn canonical_chunks_match_before_optimisation() {
-    // Reference: release World::generate_chunk at 4dae2f4e4, not a hash of
-    // the optimized implementation or just a height/length comparison.
+    // 26.4.1 terrain-only golden hashes (no FEATURES decoration): Java ground
+    // truth generated on the spot by VanillaChunkDump.java with
+    // `generator.applyBiomeDecoration` disabled, then hashed with the same
+    // canonical NBT encoding as Rust (default properties expanded, no lighting /
+    // LastUpdate / InhabitedTime, isLightOn=0). All three samples match Java
+    // byte-for-byte (55163 / 53767 / 66880 B), with identical heightmaps and
+    // biomes. The former constants for (-579,-321,187) and (12345,1500,-2300)
+    // were anchored to release `4dae2f4e4` and became stale as terrain evolved;
+    // full Java truth including FEATURES differs and must not be used here.
     let data = VanillaData::bundled().unwrap();
     let parsed = ParsedDensityFunctions::load(&data).unwrap();
     for (seed,x,z,expected) in [
         (12345,-8,-1,"c5d9e722477eef1ba7de0cf3eadd91c81b66cfb013f0b9c9a556797a92ee4801"),
-        (-579,-321,187,"829e9e7010e80236f253bcd2853349b39ee2229e7e142a1da38ea093391411a8"),
-        (12345,1500,-2300,"4fecf3172f757624633cc61c5a482cbac61229be9161c1726146ea980105caca"),
+        (-579,-321,187,"ea928c286e148e899a39b34171c65a4c256f18101b000f13be036102f22e03b9"),
+        (12345,1500,-2300,"57e72fd5feafcfd11f3b32d2749418725156c935c39dedfd23299b0981fade5e"),
     ] {
         let mut world = World::new(&data, &parsed, seed, "normal", "overworld").unwrap();
         let chunk = world.generate_chunk(x,z).unwrap();

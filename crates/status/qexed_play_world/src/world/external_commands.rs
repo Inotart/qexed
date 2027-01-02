@@ -64,6 +64,26 @@ fn selector_filters_match(
 }
 
 impl PlayWorld {
+    /// `ExternalEvent::Chat` 派发；外部桥接返回动作时短路并返回其出站帧，
+    /// 无 sink / 无动作时返回 `None` 以继续默认广播。
+    pub(super) fn dispatch_external_chat(
+        &self,
+        uuid: &Uuid,
+        message: String,
+    ) -> Option<ReplyFrames> {
+        if !external_bridge::has_sink() {
+            return None;
+        }
+        let actions = self.external_player(uuid).map(|player| {
+            external_bridge::dispatch(ExternalEvent::Chat { player, message })
+        })?;
+        if actions.is_empty() {
+            None
+        } else {
+            Some(self.apply_external_actions(uuid, actions))
+        }
+    }
+
     pub(super) fn system_msg(out: &mut ReplyFrames, text: &str) {
         out.push((PACKET_SYSTEM_CHAT, system_chat_payload(text, false)));
     }
@@ -257,6 +277,84 @@ impl PlayWorld {
     }
 
     pub(super) fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
+        // 测试世界编辑器：指令导出当前区域方块为 .rs 结构文件。
+        if command.trim_start().starts_with("/testworld_export") {
+            let mut out = ReplyFrames::new();
+            let rest = command.trim_start().trim_start_matches('/');
+            let args: Vec<&str> = rest.split_whitespace().skip(1).collect();
+            let msg = if !self.test_world_editor.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.is_operator_player(uuid)
+            {
+                "该命令仅在测试世界编辑器模式或 OP 下可用".to_string()
+            } else {
+                match self.export_test_world_rs(&args) {
+                    Ok(msg) => msg,
+                    Err(err) => format!("导出失败：{err}"),
+                }
+            };
+            Self::system_msg(&mut out, &msg);
+            return out;
+        }
+        // `/locate [structure] <结构名>`：对齐原版 `/locate structure` 的确定性结构查询。
+        {
+            let mut tokens = command
+                .trim_start()
+                .trim_start_matches('/')
+                .split_whitespace();
+            if tokens
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("locate"))
+            {
+                let mut out = ReplyFrames::new();
+                let mut args: Vec<&str> = tokens.collect();
+                if args
+                    .first()
+                    .is_some_and(|arg| arg.eq_ignore_ascii_case("structure"))
+                {
+                    args.remove(0);
+                }
+                let Some(raw) = args.first().copied() else {
+                    Self::system_msg(&mut out, "用法：/locate [structure] <结构名>");
+                    return out;
+                };
+                let Some(set_id) = crate::locate::normalize_structure_set_id(raw) else {
+                    Self::system_msg(&mut out, &format!("未知结构：{raw}"));
+                    return out;
+                };
+                let origin = self.command_origin(uuid);
+                let dimension = self
+                    .dimension_of(uuid)
+                    .unwrap_or_else(|| OVERWORLD.to_string());
+                let found = crate::locate::locate_structure(
+                    self.seed_for_tests(),
+                    &dimension,
+                    set_id,
+                    origin.0.floor() as i32,
+                    origin.2.floor() as i32,
+                    crate::locate::DEFAULT_SEARCH_RADIUS,
+                );
+                match found {
+                    Some((x, z)) => {
+                        let distance = ((x as f64 - origin.0).powi(2)
+                            + (z as f64 - origin.2).powi(2))
+                            .sqrt()
+                            .floor() as i64;
+                        Self::system_msg(
+                            &mut out,
+                            &format!("最近结构 {set_id} 位于 ({x}, ~, {z})，距离 {distance} 格"),
+                        );
+                    }
+                    None => Self::system_msg(
+                        &mut out,
+                        &format!(
+                            "在 {} 格范围内未找到结构 {set_id}",
+                            crate::locate::DEFAULT_SEARCH_RADIUS
+                        ),
+                    ),
+                }
+                return out;
+            }
+        }
         if external_bridge::has_sink()
             && let Some(player) = self.external_player(uuid) {
                 let actions = external_bridge::dispatch(ExternalEvent::Command {

@@ -1,0 +1,17 @@
+[package]
+name = "qexed_block_behavior"
+version.workspace = true
+authors.workspace = true
+description = "Synchronous, deterministic block behavior plugin contract and host facade"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+# 只读引用核心静态方块状态表（37840 状态）；本 crate 不修改 qexed_block，
+# 也不依赖 toml / toml_edit / qexed_toml 或任何异步 / IPC 运行时。
+qexed_block.workspace = true
+
+[lints]
+workspace = true

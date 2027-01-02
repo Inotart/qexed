@@ -125,7 +125,9 @@ pub fn verify_registry_alignment(states: &BlockStates) -> Result<(), String> {
         ));
     }
     if BLOCK_COUNT != 1_311 {
-        diffs.push(format!("qexed_block::BLOCK_COUNT = {BLOCK_COUNT}, expected 1311"));
+        diffs.push(format!(
+            "qexed_block::BLOCK_COUNT = {BLOCK_COUNT}, expected 1311"
+        ));
     }
     if states.max_state_id as usize + 1 != STATE_COUNT {
         diffs.push(format!(
@@ -178,7 +180,12 @@ pub fn verify_registry_alignment(states: &BlockStates) -> Result<(), String> {
         Err(format!(
             "{} misalignment diff(s) between qexed_block (F2) and qexed_world BlockStates (F3); first 32:\n{}",
             diffs.len(),
-            diffs.iter().take(32).cloned().collect::<Vec<_>>().join("\n")
+            diffs
+                .iter()
+                .take(32)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
         ))
     }
 }

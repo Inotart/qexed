@@ -1,0 +1,6 @@
+disallowed-macros = [
+    { path = "std::println", reason = "禁止使用标准库 println!，请使用 host_api.log" },
+    { path = "std::print", reason = "禁止使用标准库 print!，请使用 host_api.log" },
+    { path = "std::eprintln", reason = "禁止使用标准库 eprintln!，请使用 host_api.log" },
+    { path = "std::eprint", reason = "禁止使用标准库 eprint!，请使用 host_api.log" },
+]

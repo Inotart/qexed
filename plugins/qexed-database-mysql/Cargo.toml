@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_database_mysql"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Optional MIT MySQL/MariaDB backend native plugin for qexed_database"
+repository = "https://github.com/qexed/qexed"
+
+[lib]
+# Windows MSVC 产出 `qexed_database_mysql.dll`，Linux 产出 `libqexed_database_mysql.so`。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# T1 原生 ABI v1（MIT，无重依赖）。
+qexed_native_abi = { path = "../../crates/plugin/qexed_native_abi" }
+# 核心 PluginConfigRead 事件契约（MIT）；仅使用事件类型，不解析 TOML。
+qexed_kernel = { path = "../../crates/kernel/qexed_kernel" }
+# 选型：mysql_async 0.36.2（MIT OR Apache-2.0）。
+# minimal-rust = flate2/rust_backend，避免 libz-sys 的 C 工具链依赖。
+mysql_async = { version = "0.36.2", default-features = false, features = [
+    "minimal-rust",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "time",
+    "sync",
+    "macros",
+] }
+
+[lints.clippy]
+# 禁止 println!/print!/eprintln!/eprint!；日志一律经 host_api.log 输出。
+disallowed_macros = "deny"
+too_many_arguments = "allow"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -69,8 +69,8 @@ pub fn eat(
         stack.shrink(1);
     }
     let new_hunger = (hunger + food.nutrition).min(max_hunger);
-    let max_saturation = max_hunger as f32;
-    let new_saturation = (saturation + food.saturation).min(max_saturation);
+    // Vanilla `FoodData#add`: saturation is clamped to `[0, new_food_level]`.
+    let new_saturation = (saturation + food.saturation).clamp(0.0, new_hunger as f32);
     Some(FoodSettlement {
         nutrition: food.nutrition,
         saturation: food.saturation,

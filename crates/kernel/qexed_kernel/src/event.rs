@@ -46,7 +46,11 @@ impl SubscriptionId {
     }
 }
 
-type StoredHandler = Box<dyn Any + Send + Sync>;
+struct StoredHandler {
+    handler: Box<dyn Any + Send + Sync>,
+    /// `Some(id)` 表示仅响应定向发布给该插件的事件；`None` 表示全局事件。
+    plugin_id: Option<String>,
+}
 
 struct EventBusInner {
     next_id: u64,
@@ -84,6 +88,36 @@ impl EventBus {
         E: Event,
         F: Fn(&mut E) + Send + Sync + 'static,
     {
+        self.subscribe_scoped(None, priority, handler)
+    }
+
+    /// 为指定插件订阅定向事件（如 [`crate::config_events::PluginConfigRead`]）。
+    ///
+    /// 仅 [`Self::publish_to_plugin`] 传入同一 `plugin_id` 时才会触发；普通
+    /// [`Self::publish`] 与其他插件的定向事件均不会触达，保证配置隔离。
+    pub fn subscribe_for_plugin<E, F>(
+        &self,
+        plugin_id: impl Into<String>,
+        priority: EventPriority,
+        handler: F,
+    ) -> SubscriptionId
+    where
+        E: Event,
+        F: Fn(&mut E) + Send + Sync + 'static,
+    {
+        self.subscribe_scoped(Some(plugin_id.into()), priority, handler)
+    }
+
+    fn subscribe_scoped<E, F>(
+        &self,
+        plugin_id: Option<String>,
+        priority: EventPriority,
+        handler: F,
+    ) -> SubscriptionId
+    where
+        E: Event,
+        F: Fn(&mut E) + Send + Sync + 'static,
+    {
         let handler: ColdHandler<E> = Arc::new(handler);
         let mut guard = self.write();
         let id = SubscriptionId(guard.next_id);
@@ -95,7 +129,13 @@ impl EventBus {
             .or_default()
             .entry(priority)
             .or_default()
-            .push((id, Box::new(handler)));
+            .push((
+                id,
+                StoredHandler {
+                    handler: Box::new(handler),
+                    plugin_id,
+                },
+            ));
         guard.subscriptions.insert(id, (type_id, priority));
         id
     }
@@ -122,10 +162,20 @@ impl EventBus {
         true
     }
 
-    /// 发布冷事件，按优先级依次调用 handler；事件被取消后停止后续 handler。
+    /// 发布冷事件，按优先级依次调用全局 handler；事件被取消后停止后续 handler。
     ///
     /// 返回实际调用的 handler 数量。无订阅者时走快路径直接返回 0。
     pub fn publish<E: Event>(&self, event: &mut E) -> usize {
+        self.publish_filtered(event, None)
+    }
+
+    /// 定向发布冷事件给 `plugin_id`：仅触发 [`Self::subscribe_for_plugin`] 为该插件
+    /// 注册的 handler；全局 handler 与其他插件的订阅者均不会收到。
+    pub fn publish_to_plugin<E: Event>(&self, plugin_id: &str, event: &mut E) -> usize {
+        self.publish_filtered(event, Some(plugin_id))
+    }
+
+    fn publish_filtered<E: Event>(&self, event: &mut E, plugin_id: Option<&str>) -> usize {
         if event.is_cancelled() {
             return 0;
         }
@@ -137,7 +187,9 @@ impl EventBus {
             let mut collected = Vec::new();
             for list in by_priority.values() {
                 for (_, stored) in list {
-                    if let Some(handler) = stored.downcast_ref::<ColdHandler<E>>() {
+                    if stored.plugin_id.as_deref() == plugin_id
+                        && let Some(handler) = stored.handler.downcast_ref::<ColdHandler<E>>()
+                    {
                         collected.push(handler.clone());
                     }
                 }
@@ -161,6 +213,24 @@ impl EventBus {
             .handlers
             .get(&TypeId::of::<E>())
             .map(|by_priority| by_priority.values().map(Vec::len).sum())
+            .unwrap_or(0)
+    }
+
+    /// 指定插件对事件类型 `E` 的定向订阅数量。
+    pub fn handler_count_for_plugin<E: Event>(&self, plugin_id: &str) -> usize {
+        self.read()
+            .handlers
+            .get(&TypeId::of::<E>())
+            .map(|by_priority| {
+                by_priority
+                    .values()
+                    .map(|list| {
+                        list.iter()
+                            .filter(|(_, stored)| stored.plugin_id.as_deref() == Some(plugin_id))
+                            .count()
+                    })
+                    .sum()
+            })
             .unwrap_or(0)
     }
 

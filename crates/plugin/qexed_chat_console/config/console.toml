@@ -1,0 +1,4 @@
+# qexed.chat.console 配置（由核心独占读取并转换为规范化 JSON 事件下发）
+# enabled=false 时全部控制台镜像 hook 静默，不影响游戏内聊天与广播。
+enabled = true
+prefix = "System chat: "

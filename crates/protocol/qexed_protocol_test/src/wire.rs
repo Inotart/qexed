@@ -195,7 +195,7 @@ pub fn extract_disconnect_text(payload: &[u8]) -> String {
 /// 解析 764/765 单帧 `registry_data` 的旧版匿名 NBT compound。
 ///
 /// 与标准网络 NBT 的差异：`TAG_List(elem=TAG_Compound)` 的每个元素前额外带
-/// `elem_tag(0x0a) + u16 空名(0x0000)` 前缀（见 `qexed_translate` 764/765 快照投影）。
+/// `elem_tag(0x0a) + u16 空名(0x0000)` 前缀（原 764/765 快照投影格式；当前默认仅 779，多协议由外部裸字节插件/代理承担）。
 /// 返回顶层注册表 ID 集合，并校验字节恰好消费完毕。
 pub fn parse_legacy_registry_nbt(payload: &[u8]) -> Result<Vec<String>, ProbeError> {
     let mut reader = CountingReader { data: payload, pos: 0 };

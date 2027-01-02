@@ -9,7 +9,11 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::*;
-use crate::codec::{write_string, write_varint};
+use paintings::HangingEntityStore;
+use crate::codec::{
+    read_item_stack_with_components, read_set_creative_mode_slot_payload,
+    write_item_stack_with_components, write_string, write_varint,
+};
 use crate::entity_sounds::{
     PlayerAttackSound, mob_death_sound_frame, mob_hurt_sound_frame, player_attack_sound_frame,
     player_hurt_sound,
@@ -217,6 +221,10 @@ impl PlayWorld {
         let Some(entity_id) = read_varint(payload, &mut idx) else {
             return Vec::new();
         };
+        // 26.4.1 挂墙装饰实体（画 / 展示框 / 发光展示框）先于玩家、生物与 NPC 判定。
+        if let Some(frames) = self.handle_hanging_attack_for(uuid, entity_id) {
+            return frames;
+        }
         let mut frames = Vec::new();
         // 玩家 vs 玩家：校验 /gamerule pvp、按武器计算伤害并同步目标血量/死亡。
         let target_uuid = {
@@ -519,7 +527,268 @@ impl PlayWorld {
             return Vec::new();
         };
         let hand = if hand_id == 1 { "off_hand" } else { "main_hand" };
+        if let Some(frames) = self.handle_hanging_interact_for(uuid, entity_id, hand) {
+            return frames;
+        }
         self.handle_npc_interact_for(uuid, entity_id, hand)
+    }
+
+    /// 26.4.1 `ItemFrame#interact` 的显示/旋转音效名（`GlowItemFrame` 覆盖同名方法）。
+    fn hanging_sound(kind: &paintings::DecorationKind, action: &str) -> &'static str {
+        match kind {
+            paintings::DecorationKind::Painting => "minecraft:entity.painting.break",
+            paintings::DecorationKind::ItemFrame => match action {
+                "add" => "minecraft:entity.item_frame.add_item",
+                "rotate" => "minecraft:entity.item_frame.rotate_item",
+                "remove" => "minecraft:entity.item_frame.remove_item",
+                _ => "minecraft:entity.item_frame.break",
+            },
+            paintings::DecorationKind::GlowItemFrame => match action {
+                "add" => "minecraft:entity.glow_item_frame.add_item",
+                "rotate" => "minecraft:entity.glow_item_frame.rotate_item",
+                "remove" => "minecraft:entity.glow_item_frame.remove_item",
+                _ => "minecraft:entity.glow_item_frame.break",
+            },
+        }
+    }
+
+    /// 把 `FramedItem` 的 26.4.1 栈字节解回带组件的 `ItemStack`（用于击落掉落）。
+    fn framed_item_stack(framed: &paintings::FramedItem) -> Option<ItemStack> {
+        let bytes = framed.encoded();
+        if bytes.first().copied() == Some(0) {
+            return Some(ItemStack::empty());
+        }
+        let mut pos = 0;
+        if let Some(stack) = read_item_stack_with_components(bytes, &mut pos)
+            && pos == bytes.len()
+        {
+            return Some(stack);
+        }
+        // 未知组件补丁时退化为物品 ID + 数量，仍保证实体物品可掉落。
+        let mut pos = 0;
+        let count = read_varint(bytes, &mut pos)?;
+        let item = read_varint(bytes, &mut pos)?;
+        (item >= 0 && count > 0)
+            .then(|| ItemStack::new(item as u32, count.min(crate::player::MAX_STACK)))
+    }
+
+    /// 生成挂墙实体掉落的物理 `minecraft:item` 实体（原版 `HangingEntity.spawnAtLocation`）。
+    fn spawn_hanging_drop(
+        &self,
+        dimension: &str,
+        pos: (i32, i32, i32),
+        stack: ItemStack,
+    ) -> ReplyFrames {
+        if stack.is_empty() {
+            return Vec::new();
+        }
+        let entity_id = self.dropped_items.allocate_id();
+        let drop = drops::DroppedItem {
+            entity_id,
+            uuid: DropStore::stable_uuid(entity_id),
+            dimension: dimension.to_string(),
+            stack,
+            x: f64::from(pos.0) + 0.5,
+            y: f64::from(pos.1) + 0.5,
+            z: f64::from(pos.2) + 0.5,
+            age_ticks: 0,
+            on_ground: false,
+            motion: (0.0, 0.2, 0.0),
+        };
+        let frames = drop.spawn_frames();
+        self.dropped_items.insert(drop);
+        frames
+    }
+
+    /// 26.4.1 `ItemFrame#interact`：
+    /// - 框内已有物品 → `rotation = (rotation + 1) % 8`（45° 一档）；
+    /// - 空框且手持非空物品 → 放入 1 件（保留组件、生存模式扣量）；
+    ///   发 `ClientboundSetEntityDataPacket`（`ITEM_STACK=7` + `INT=1` rotation）并更新实体表。
+    pub(super) fn handle_hanging_interact_for(
+        &self,
+        uuid: &Uuid,
+        entity_id: i32,
+        hand: &str,
+    ) -> Option<ReplyFrames> {
+        let mut state = self.hangings.get(entity_id)?;
+        if state.kind.is_painting() {
+            return Some(Vec::new());
+        }
+        let is_offhand = hand == "off_hand";
+        let (held, survival, menu_slot) = {
+            let players = self.players.lock_shard(uuid);
+            let session = players.get(uuid)?;
+            let held = if is_offhand {
+                self.offhand_stack(uuid)
+            } else {
+                session.inventory.selected_stack()
+            };
+            (
+                held,
+                session.game_mode == GameMode::Survival,
+                inventory_to_menu_slot(session.inventory.selected_index()),
+            )
+        };
+        let mut out = ReplyFrames::new();
+        let center = (
+            f64::from(state.attachment_pos.0) + 0.5,
+            f64::from(state.attachment_pos.1) + 0.5,
+            f64::from(state.attachment_pos.2) + 0.5,
+        );
+        let seed = self.world_tick.load(Ordering::Relaxed) as i64;
+        let action = if !state.framed_item.is_empty() {
+            paintings::rotate_framed_item(&mut state, 1);
+            "rotate"
+        } else if !held.is_empty() && self.registry.item(held.item).is_some() {
+            let mut encoded = Vec::new();
+            write_item_stack_with_components(&mut encoded, &held.with_count(1));
+            state.framed_item = paintings::FramedItem::from_encoded(encoded);
+            if survival {
+                let mut players = self.players.lock_shard(uuid);
+                if let Some(session) = players.get_mut(uuid) {
+                    if is_offhand {
+                        let mut offhand = self.offhand_stack(uuid);
+                        offhand.count -= 1;
+                        if offhand.count <= 0 {
+                            offhand = ItemStack::empty();
+                        }
+                        self.set_offhand_stack(uuid, offhand.clone());
+                        out.push((
+                            PACKET_CONTAINER_SET_SLOT,
+                            container_set_slot_payload(OFFHAND_MENU_SLOT, &offhand),
+                        ));
+                    } else {
+                        session.inventory.consume_selected(1);
+                        let current = session.inventory.selected_stack();
+                        out.push((
+                            PACKET_CONTAINER_SET_SLOT,
+                            container_set_slot_payload(menu_slot, &current),
+                        ));
+                    }
+                }
+            }
+            "add"
+        } else {
+            return Some(Vec::new());
+        };
+        // 实体表条目内嵌状态，需先删旧后插新（`insert` 拒绝已存在 ID）。
+        self.hangings.remove(entity_id)?;
+        self.hangings.insert(state.clone()).ok()?;
+        let data_frame = (PACKET_SET_ENTITY_DATA, state.set_entity_data_payload());
+        self.broadcast_except_in(
+            uuid,
+            Some(&state.dimension),
+            std::slice::from_ref(&data_frame),
+        );
+        out.push(data_frame);
+        out.push(sound_frame(
+            Self::hanging_sound(&state.kind, action),
+            SOURCE_BLOCK,
+            center,
+            1.0,
+            1.0,
+            seed,
+        ));
+        Some(out)
+    }
+
+    /// 26.4.1 `ItemFrame#hurtServer` / `BlockAttachedEntity#hurtServer`：
+    /// 展示框被攻击时掉落框内物品与展示框本体，画直接击落并掉落画布物品；
+    /// 从实体表 `remove` 后回发 `remove_frame`，`flush_hanging_views` 补发观众移除帧。
+    pub(super) fn handle_hanging_attack_for(
+        &self,
+        uuid: &Uuid,
+        entity_id: i32,
+    ) -> Option<ReplyFrames> {
+        let state = self.hangings.remove(entity_id)?;
+        let pos = state.attachment_pos;
+        let center = (
+            f64::from(pos.0) + 0.5,
+            f64::from(pos.1) + 0.5,
+            f64::from(pos.2) + 0.5,
+        );
+        let seed = self.world_tick.load(Ordering::Relaxed) as i64;
+        let mut out = ReplyFrames::new();
+        if state.kind.is_painting() {
+            if let Some(id) = self.registry.item_id("minecraft:painting") {
+                out.extend(self.spawn_hanging_drop(&state.dimension, pos, ItemStack::new(id, 1)));
+            }
+            out.push(sound_frame(
+                Self::hanging_sound(&state.kind, "break"),
+                SOURCE_BLOCK,
+                center,
+                1.0,
+                1.0,
+                seed,
+            ));
+        } else {
+            if let Some(framed) = Self::framed_item_stack(&state.framed_item)
+                && !framed.is_empty()
+            {
+                out.extend(self.spawn_hanging_drop(&state.dimension, pos, framed));
+                out.push(sound_frame(
+                    Self::hanging_sound(&state.kind, "remove"),
+                    SOURCE_BLOCK,
+                    center,
+                    1.0,
+                    1.0,
+                    seed,
+                ));
+            }
+            let frame_item_name = match state.kind {
+                paintings::DecorationKind::ItemFrame => "minecraft:item_frame",
+                paintings::DecorationKind::GlowItemFrame => "minecraft:glow_item_frame",
+                paintings::DecorationKind::Painting => unreachable!(),
+            };
+            if let Some(id) = self.registry.item_id(frame_item_name) {
+                out.extend(self.spawn_hanging_drop(&state.dimension, pos, ItemStack::new(id, 1)));
+            }
+            out.push(sound_frame(
+                Self::hanging_sound(&state.kind, "break"),
+                SOURCE_BLOCK,
+                center,
+                1.0,
+                1.0,
+                seed,
+            ));
+        }
+        out.push(state.remove_frame());
+        // 同步广播掉落/音效/remove_frame：`flush_hanging_views` 在实体表清空时会早退，
+        // 因此击落最后一个挂墙实体时必须由本路径显式下发移除帧。
+        self.broadcast_near_actor(uuid, &out);
+        Some(out)
+    }
+
+    /// `ServerboundSetCreativeModeSlotPacket`：slot i16 BE + 带 `DataComponentPatch` 的 ItemStack。
+    /// 调用 `read_set_creative_mode_slot_payload` 保留 `potion_contents`（ID 54）等组件，
+    /// 再经 `container_set_slot_payload` 回发完整组件栈（显示名由客户端本地化，不写 `custom_name`）。
+    pub(super) fn handle_set_creative_mode_slot_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        let Some((slot, mut stack)) = read_set_creative_mode_slot_payload(payload) else {
+            return Vec::new();
+        };
+        if slot < 0 {
+            return Vec::new();
+        }
+        let Some(index) = menu_slot_to_inventory(slot) else {
+            return Vec::new();
+        };
+        if !stack.is_empty() && self.registry.item(stack.item).is_none() {
+            return Vec::new();
+        }
+        let mut players = self.players.lock_shard(uuid);
+        let Some(session) = players.get_mut(uuid) else {
+            return Vec::new();
+        };
+        if !session.game_mode.is_creative() {
+            return Vec::new();
+        }
+        stack.count = stack.count.min(crate::player::MAX_STACK);
+        session.inventory.set(index, stack);
+        let current = session.inventory.get(index);
+        vec![(
+            PACKET_CONTAINER_SET_SLOT,
+            container_set_slot_payload(slot, &current),
+        )]
     }
 
     /// 反查受管实体并按配置事件派发 `NpcInteract`。
@@ -568,61 +837,83 @@ impl PlayWorld {
         self.apply_external_actions(uuid, actions)
     }
 
-    /// `ServerboundSetCreativeModeSlotPacket`：slot i16 BE + ItemStack（count VarInt...）。
-    pub(super) fn handle_set_creative_mode_slot_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
-        let mut idx = 0;
-        let Some(slot) = read_i16_be(payload, &mut idx) else {
-            return Vec::new();
-        };
-        let Some(count) = read_varint(payload, &mut idx) else {
-            return Vec::new();
-        };
-        let mut stack = ItemStack::empty();
-        if count > 0 {
-            let Some(item) = read_varint(payload, &mut idx) else {
-                return Vec::new();
-            };
-            let Some(_added) = read_varint(payload, &mut idx) else {
-                return Vec::new();
-            };
-            let Some(_removed) = read_varint(payload, &mut idx) else {
-                return Vec::new();
-            };
-            if item >= 0 && self.registry.item(item as u32).is_some() {
-                stack = ItemStack::new(item as u32, count.min(crate::player::MAX_STACK));
-            }
-        }
-        if slot < 0 {
-            return Vec::new();
-        }
-        let Some(index) = menu_slot_to_inventory(slot) else {
-            return Vec::new();
-        };
-        let mut players = self.players.lock_shard(uuid);
-        let Some(session) = players.get_mut(uuid) else {
-            return Vec::new();
-        };
-        if !session.game_mode.is_creative() {
-            return Vec::new();
-        }
-        session.inventory.set(index, stack);
-        let current = session.inventory.get(index);
-        vec![(
-            PACKET_CONTAINER_SET_SLOT,
-            container_set_slot_payload(slot, &current),
-        )]
+    /// 注册常规（非默认）chat hook；同 `plugin_id` 重复注册即替换，
+    /// 并抑制全部默认兜底 chat hook（第三方顶替语义，与 `qexed_brand` 一致）。
+    pub fn register_chat_hook(
+        &self,
+        plugin_id: &str,
+        priority: i32,
+        hook: crate::chat::ChatHook,
+    ) -> bool {
+        crate::chat::register_hook(self.world_addr(), plugin_id, priority, false, hook)
     }
 
-    /// `ServerboundChatPacket`：message 字符串（其后签名/时间戳忽略）。
+    /// 注册默认/兜底 chat hook：仅当本世界无任何常规 chat hook 时参与派发。
+    /// 供内建 `qexed_chat` 插件使用，第三方注册后自动顶替、注销后自动恢复。
+    pub fn register_default_chat_hook(
+        &self,
+        plugin_id: &str,
+        hook: crate::chat::ChatHook,
+    ) -> bool {
+        crate::chat::register_hook(self.world_addr(), plugin_id, 0, true, hook)
+    }
+
+    /// 注销指定插件在本世界的 chat hook，返回移除条数。
+    pub fn unregister_chat_hook(&self, plugin_id: &str) -> usize {
+        crate::chat::unregister_hook(self.world_addr(), plugin_id)
+    }
+
+    /// 清空本世界全部 chat hook。
+    pub fn clear_chat_hooks(&self) {
+        crate::chat::clear_hooks(self.world_addr());
+    }
+
+    /// 本世界当前已注册的 chat hook 总数（含默认兜底）。
+    pub fn chat_hook_count(&self) -> usize {
+        crate::chat::hook_count(self.world_addr())
+    }
+
+    /// 构造 `PACKET_SYSTEM_CHAT` 出站帧（`overlay = false`），供 hook 与默认广播复用。
+    #[must_use]
+    pub fn send_system_chat(text: &str) -> ReplyFrames {
+        vec![(PACKET_SYSTEM_CHAT, system_chat_payload(text, false))]
+    }
+
+    /// 向除 `except` 外的在线玩家广播系统聊天帧，并返回该帧供发送者使用。
+    pub fn broadcast_system_chat(&self, except: Option<&Uuid>, text: &str) -> ReplyFrames {
+        let frames = Self::send_system_chat(text);
+        match except {
+            Some(uuid) => self.broadcast_except(uuid, &frames),
+            None => self.broadcast_except(&Uuid::nil(), &frames),
+        }
+        frames
+    }
+
+    /// 按确定性顺序派发 chat hook 链，并应用签名策略门禁。
+    pub(super) fn dispatch_chat_hook(
+        &self,
+        uuid: &Uuid,
+        name: &str,
+        message: &str,
+        signed: Option<&crate::chat::SignedChatInfo>,
+    ) -> crate::chat::ChatDispatch {
+        let entries = crate::chat::ordered_hooks(self.world_addr());
+        let dimension = self.dimension_of(uuid).unwrap_or_else(|| OVERWORLD.to_string());
+        crate::chat::run_chat_hooks(&entries, self, uuid, name, message, &dimension, signed)
+    }
+
+    /// `ServerboundChatPacket`：先解析正文与 26.4.1 签名上下文，经 chat hook 链后
+    /// 再走既有 `ExternalEvent::Chat` 短路与 `<name> text` 默认广播。
     pub(super) fn handle_chat_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
         let mut idx = 0;
         let Some(message) = read_string(payload, &mut idx) else {
             return Vec::new();
         };
         let text = message.trim();
-        if text.is_empty() || text.chars().count() > 256 {
+        if text.is_empty() || text.chars().count() > crate::chat::DEFAULT_MAX_CHAT_LENGTH {
             return Vec::new();
         }
+        let signed = crate::chat::decode_signed_chat_info(payload, idx);
         let username = {
             let players = self.players.lock_shard(uuid);
             players
@@ -635,22 +926,15 @@ impl PlayWorld {
         } else {
             username.as_str()
         };
-        let actions = if external_bridge::has_sink() {
-            self.external_player(uuid)
-                .map(|player| {
-                    external_bridge::dispatch(ExternalEvent::Chat {
-                        player,
-                        message: text.to_string(),
-                    })
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+        let final_message = match self.dispatch_chat_hook(uuid, display, text, signed.as_ref()) {
+            crate::chat::ChatDispatch::Frames(frames) => return frames,
+            crate::chat::ChatDispatch::Continue { message, .. } => message,
+            crate::chat::ChatDispatch::NoHooks => text.to_string(),
         };
-        if !actions.is_empty() {
-            return self.apply_external_actions(uuid, actions);
+        if let Some(actions) = self.dispatch_external_chat(uuid, final_message.clone()) {
+            return actions;
         }
-        let line = format!("<{display}> {text}");
+        let line = format!("<{display}> {final_message}");
         let frame = (PACKET_SYSTEM_CHAT, system_chat_payload(&line, false));
         self.broadcast_except(uuid, std::slice::from_ref(&frame));
         vec![frame]
@@ -1512,3 +1796,4 @@ pub fn candle_light_level(candles: u32, lit: bool) -> u8 {
 #[cfg(test)]
 #[path = "tests_combat_wiki.rs"]
 mod tests_combat_wiki_verify;
+

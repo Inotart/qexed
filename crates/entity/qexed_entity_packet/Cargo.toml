@@ -1,0 +1,22 @@
+[package]
+name = "qexed_entity_packet"
+version.workspace = true
+authors.workspace = true
+description = "Data-driven 26.4.1 (protocol 779) entity packet layouts, strict codecs and hook registry"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_packet.workspace = true
+qexed_entity.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

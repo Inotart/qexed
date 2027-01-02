@@ -289,9 +289,9 @@ impl Upscaler {
         if [x.mode, y.mode, z.mode] == [UpscaleMode::InterpolateLinear; 3]
             && (x.cell_size, y.cell_size, z.cell_size) == (4, 8, 4)
             && (x.min_cell_output, y.min_cell_output, z.min_cell_output) == (0, 0, 0)
-            && output_volume.size_x == (cell_volume.size_x-1)*4
-            && output_volume.size_y == (cell_volume.size_y-1)*8
-            && output_volume.size_z == (cell_volume.size_z-1)*4
+            && output_volume.size_x == (cell_volume.size_x - 1) * 4
+            && output_volume.size_y == (cell_volume.size_y - 1) * 8
+            && output_volume.size_z == (cell_volume.size_z - 1) * 4
         {
             Self::linear_columns(output, output_volume, cell_buffer, cell_volume);
             return;
@@ -370,15 +370,20 @@ impl Upscaler {
                 let az = (z & 3) as f32 * 0.25;
                 let base = grid.index_unchecked(x / 4, 0, z / 4);
                 let at = |i: usize| {
-                    let low = (1.0-ax)*input[i] + ax*input[i+sx];
-                    let high = (1.0-ax)*input[i+sz] + ax*input[i+sx+sz];
-                    (1.0-az)*low + az*high
+                    let low = (1.0 - ax) * input[i] + ax * input[i + sx];
+                    let high = (1.0 - ax) * input[i + sz] + ax * input[i + sx + sz];
+                    (1.0 - az) * low + az * high
                 };
-                let start = v.index_unchecked(x,0,z);
+                let start = v.index_unchecked(x, 0, z);
                 let mut first = at(base);
-                for (y, group) in out[start..start+v.stride_z()].as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                for (y, group) in out[start..start + v.stride_z()]
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
                     let next = at(base + y + 1);
-                    let step = (next-first)*0.125;
+                    let step = (next - first) * 0.125;
                     for (k, value) in group.iter_mut().enumerate() {
                         *value = first + step * k as f32;
                     }

@@ -1,0 +1,16 @@
+[package]
+name = "qexed_line_editor"
+version.workspace = true
+authors.workspace = true
+description = "Terminal-independent interactive line editor with bash-like completion and history"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+# Unix raw mode (`termios` / `poll`) only; dual-licensed MIT/Apache-2.0, already in Cargo.lock.
+libc = "0.2"
+
+[lints]
+workspace = true

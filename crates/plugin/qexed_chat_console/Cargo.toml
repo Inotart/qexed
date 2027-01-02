@@ -1,0 +1,29 @@
+[package]
+name = "qexed_chat_console"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT chat-console extension plugin: mirrors game chat and system broadcasts to the terminal console"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_play.workspace = true
+qexed_play_world.workspace = true
+qexed_plugin.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+qexed_chat = { path = "../qexed_chat" }
+qexed_plugin_example.workspace = true
+qexed_sdk_core.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

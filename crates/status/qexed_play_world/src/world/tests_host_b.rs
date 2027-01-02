@@ -457,18 +457,30 @@ use super::tests_common::*;
             r.block_state_name(world.get_block(9, 65, 8).unwrap())
         );
 
-        // 打开附着在石块侧面的拉杆 → 石块强充能 → 火把熄灭（反相）→ 红石粉失电。
+        // 打开附着在石块侧面的拉杆 → 石块强充能 → 火把在 2 游戏刻后熄灭（反相）→ 红石粉失电。
+        // 26.4.1 `RedstoneTorchBlock.neighborChanged`（186–210）只调度 `scheduleTick(..., 2)`；
+        // 原测试在同 tick（tick=2）断言熄灭与字节码冲突，故按 2 tick 延迟改为 tick=3 生效。
         world.handle_inbound_for(&alice, &use_item_on(0, (7, 64, 8), 1, 1));
         world.on_tick_for(&alice, 2);
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 65, 8).unwrap()),
+            Some("minecraft:redstone_torch[lit=true]")
+        );
+        world.on_tick_for(&alice, 3);
         assert_eq!(
             r.block_state_name(world.get_block(8, 65, 8).unwrap()),
             Some("minecraft:redstone_torch[lit=false]")
         );
         assert_eq!(wire_power(), 0);
 
-        // 关闭拉杆 → 火把重新点亮并恢复供电。
+        // 关闭拉杆 → 同样经 2 tick 计划刻后火把重新点亮并恢复供电（tick=5）。
         world.handle_inbound_for(&alice, &use_item_on(0, (7, 64, 8), 1, 2));
-        world.on_tick_for(&alice, 3);
+        world.on_tick_for(&alice, 4);
+        assert_eq!(
+            r.block_state_name(world.get_block(8, 65, 8).unwrap()),
+            Some("minecraft:redstone_torch[lit=false]")
+        );
+        world.on_tick_for(&alice, 5);
         assert_eq!(
             r.block_state_name(world.get_block(8, 65, 8).unwrap()),
             Some("minecraft:redstone_torch[lit=true]")
@@ -506,11 +518,16 @@ use super::tests_common::*;
         assert_eq!(props_at(8, 65, 8).get("open").map(String::as_str), Some("true"));
         assert_eq!(props_at(8, 65, 8).get("powered").map(String::as_str), Some("true"));
 
-        world.on_tick_for(&alice, 2);
-        assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
-        world.on_tick_for(&alice, 3);
+        // 26.4.1 `RepeaterBlock.getDelay` = `DELAY * 2` = 4 游戏刻；
+        // 拉杆在 world_tick=1 触发，计划刻到期于 tick=5，下游红石粉在 tick=6 得电。
+        // 原测试在 tick=3 断言导通固化了「档位×1 tick」错误，与字节码冲突。
+        for tick in 2..=4 {
+            world.on_tick_for(&alice, tick);
+            assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("false"));
+        }
+        world.on_tick_for(&alice, 5);
         assert_eq!(props_at(10, 64, 8).get("powered").map(String::as_str), Some("true"));
-        world.on_tick_for(&alice, 4);
+        world.on_tick_for(&alice, 6);
         assert_eq!(props_at(11, 64, 8).get("power").map(String::as_str), Some("15"));
         assert_eq!(props_at(12, 64, 8).get("lit").map(String::as_str), Some("true"));
     }

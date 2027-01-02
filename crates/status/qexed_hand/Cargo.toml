@@ -16,7 +16,6 @@ qexed_log.workspace = true
 qexed_network.workspace = true
 qexed_packet.workspace = true
 qexed_play.workspace = true
-qexed_translate.workspace = true
 qexed_packet_id_table.workspace = true
 qexed_protocol.workspace = true
 qexed_status.workspace = true

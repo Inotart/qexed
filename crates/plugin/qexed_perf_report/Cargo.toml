@@ -1,0 +1,27 @@
+[package]
+name = "qexed_perf_report"
+version.workspace = true
+authors.workspace = true
+description = "Qexed performance report generator: hardware/runtime capture, playworld_bench scenario aggregation, sampling CPU flamegraph"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+# 与 qexed-bench-playworld 共用真实场景实现，允许在进程内采样调用栈生成火焰图。
+qexed_bench_plugins = { path = "../qexed_bench_plugins", version = "0.0.1" }
+qexed_kernel.workspace = true
+qexed_sdk_core.workspace = true
+qexed_log.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+
+[[bin]]
+name = "qexed-perf-report"
+path = "src/bin/qexed-perf-report.rs"
+
+[lints]
+workspace = true

@@ -13,6 +13,7 @@
 //! the official Minecraft 26.4.1 server jar (see `tools/build_assets.py`).
 
 pub mod blocks;
+pub mod facts_bridge;
 pub mod qexed_bridge;
 pub mod tags;
 

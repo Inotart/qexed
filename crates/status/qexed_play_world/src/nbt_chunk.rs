@@ -31,7 +31,56 @@ pub struct ChunkData {
     pub block_light: Vec<u8>,
 }
 
+/// 主世界原版地形区块的非空气方块下限：正常 `minecraft:normal` 区块远超该值；
+/// void 区块注入或历史落盘的空 `.mca`（即使含少量玩家方块）远低于该值。
+pub const MIN_VANILLA_TERRAIN_BLOCKS: usize = 100;
+/// 客户端 3 个高度图至少要有这么多列存在非零地面高度，
+/// 用于识别「方块数勉强达标但高度图残缺」的异常区块。
+pub const MIN_VANILLA_HEIGHTMAP_COLUMNS: usize = 16;
+
 impl ChunkData {
+    /// 快速判断本区块是否具备原版地形（达到阈值即提前返回，热路径无需扫描整块）。
+    pub fn has_vanilla_terrain(&self) -> bool {
+        let mut non_air = 0usize;
+        for &state in &self.blocks {
+            if state != AIR_STATE_ID as u32 {
+                non_air += 1;
+                if non_air >= MIN_VANILLA_TERRAIN_BLOCKS {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 客户端 3 个高度图（`WORLD_SURFACE` / `MOTION_BLOCKING` /
+    /// `MOTION_BLOCKING_NO_LEAVES`）长度必须正确，且地表高度图不得明显残缺。
+    pub fn has_valid_client_heightmaps(&self) -> bool {
+        let bits = ceil_log2(CHUNK_HEIGHT as usize + 1);
+        let per_long = 64 / bits as usize;
+        let expected = 256_usize.div_ceil(per_long);
+        if [1usize, 4, 5]
+            .iter()
+            .any(|&ordinal| self.heightmaps[ordinal].len() != expected)
+        {
+            return false;
+        }
+        let mask = (1u64 << bits) - 1;
+        let mut columns = 0usize;
+        for &word in &self.heightmaps[1] {
+            let w = word as u64;
+            for k in 0..per_long {
+                if (w >> (k as u32 * bits)) & mask != 0 {
+                    columns += 1;
+                    if columns >= MIN_VANILLA_HEIGHTMAP_COLUMNS {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// 自定义维度专用纯空气 void 区块：插件通过 `world_set_blocks` 自建场馆，
     /// 无需 Overworld 地形生成；3 个客户端高度图按全空气打包（长度正确、值为 0）。
     pub fn void(x: i32, z: i32, registry: &Registry) -> Self {
@@ -745,6 +794,19 @@ mod tests {
         assert!(chunk.dirty);
         assert_eq!(chunk.block(7, -52, 9), Some(stone));
         assert!(chunk.heightmaps[1].iter().any(|&w| w != 0));
+    }
+
+    #[test]
+    fn void_with_few_placed_blocks_is_not_vanilla_terrain() {
+        let registry = Registry::get();
+        let mut chunk = ChunkData::void(0, 0, registry);
+        assert!(!chunk.has_vanilla_terrain());
+        assert!(!chunk.has_valid_client_heightmaps());
+        let stone = registry.block_state_id("minecraft:stone").unwrap();
+        assert!(chunk.set_block(5, -22, 11, stone));
+        assert!(chunk.set_block(6, -22, 11, stone));
+        assert!(!chunk.has_vanilla_terrain());
+        assert!(!chunk.has_valid_client_heightmaps());
     }
 }
 

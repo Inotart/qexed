@@ -14,7 +14,7 @@ Authoritative read-only inputs:
         - Attributes.<clinit>, DefaultAttributes.<clinit>, every entity createAttributes()
         - data/minecraft/tags/entity_type/*.json
         - data/minecraft/damage_type/*.json + data/minecraft/tags/damage_type/*.json
-    crates/status/qexed_translate/data/official/26.4.1.json     (entity name cross-check)
+    Entity name order is cross-checked against `EntityTypes.<clinit>` from the same jar.
 """
 
 from __future__ import annotations
@@ -38,7 +38,6 @@ from vm import EntityVM, Obj  # noqa: E402
 ROOT = Path(__file__).resolve().parents[4]
 CRATE = Path(__file__).resolve().parents[1]
 ENTITY_TSV = ROOT / "crates/status/qexed_play_world/data/779/entity_types.tsv"
-OFFICIAL_JSON = ROOT / "crates/status/qexed_translate/data/official/26.4.1.json"
 OUT_DIR = CRATE / "src/generated"
 
 HEADER = (
@@ -196,9 +195,6 @@ def extract(z: zipfile.ZipFile, entities: list[tuple[int, str]]) -> dict:
 
     names = [n for _, n in entities]
     assert vm.entity_order == names, "EntityTypes.<clinit> order differs from entity_types.tsv"
-
-    official = json.loads(OFFICIAL_JSON.read_text(encoding="utf-8"))
-    assert official["entities"] == names, "official entities list differs from 779 entity_types.tsv"
 
     attrs: list[dict] = []
     for name in vm.attribute_order:

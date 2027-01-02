@@ -19,6 +19,8 @@ log.workspace = true
 md-5.workspace = true
 sha2.workspace = true
 qexed_block.workspace = true
+qexed_item.workspace = true
+qexed_entity.workspace = true
 
 [[bin]]
 name = "qexed-world"

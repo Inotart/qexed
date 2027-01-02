@@ -2136,8 +2136,11 @@ use super::tests_common::*;
             let _id = crate::codec::read_varint(&teleport.1, &mut idx).unwrap();
             let _x = crate::codec::read_f64_be(&teleport.1, &mut idx).unwrap();
             let y = crate::codec::read_f64_be(&teleport.1, &mut idx).unwrap();
-            vy = (vy - 0.04) * 0.98;
+            // 原版 26.4.1 `PrimedTnt#tick`：先 applyGravity(vy -= 0.04)，
+            // 再按未乘空气阻力的 vy 移动并落地检测，最后 vy *= 0.98。
+            vy -= 0.04;
             let expected_y = prev_y + vy;
+            vy *= 0.98;
             assert!(
                 (y - expected_y).abs() < 1e-9,
                 "tick {tick}: TNT y={y} expected={expected_y}"

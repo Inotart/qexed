@@ -3,8 +3,30 @@ name: 代码检查 · 禁止 println! 与 cargo build 零警告
 on:
   push:
     branches: [r1]
+    paths:
+      - "crates/**"
+      - "plugins/**"
+      - "fuzz/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "clippy.toml"
+      - ".cargo/**"
+      - ".github/workflows/no-println.yml"
   pull_request:
     branches: [r1]
+    paths:
+      - "crates/**"
+      - "plugins/**"
+      - "fuzz/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
+      - "clippy.toml"
+      - ".cargo/**"
+      - ".github/workflows/no-println.yml"
   workflow_dispatch:
 
 permissions:
@@ -195,3 +217,6 @@ jobs:
 
       - name: cargo build plugins/v4-compat（任何 warning 即失败）
         run: cargo build --manifest-path plugins/v4-compat/Cargo.toml --all-targets --locked
+
+      - name: 插件配置依赖门禁（禁止插件直接使用 toml/toml_edit/qexed_toml）
+        run: cargo test -p qexed_kernel --test plugin_config_policy --offline --locked

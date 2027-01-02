@@ -1,11 +1,10 @@
-//! 一次性并行全版本矩阵测试。
+//! 并行协议矩阵测试（服务端默认仅接受协议 779 / MC 26.4.1）。
 //!
-//! 单命令并发跑完 `all_supported_protocols()` 中的全部 54 个协议：
-//! 1. 每个协议以真实 TCP 客户端连接本地 `qexed_hand` 并捕获线格式帧；
-//! 2. 用协议对应版本的**官方原版客户端包 codec** 逐帧解码（`run_vanilla_oracle`）；
-//! 3. 对全部 54 个协议并行运行完整无头原版客户端进服连接：34 个官方映射协议使用
-//!    VanillaGradle 官方映射 `joined-<version>.jar`，20 个社区映射协议使用 Legacy Fabric
-//!    Yarn / Fabric Yarn 扁平化映射 `flat-named-<version>.jar`（标注 `community-yarn`）。
+//! 按「默认仅 779」的保守口径：
+//! - 779 以真实 TCP 客户端连接本地 `qexed_hand` 并捕获线格式帧，用官方原版客户端包 codec
+//!   逐帧解码（`run_vanilla_oracle`），并并行运行官方映射无头原版客户端进服；
+//! - 非 779 断言 Status 探测通过、Login 被拒（`Unsupported protocol version`）且永不进入 Play；
+//!   全版本协议工具自身的版本解析 / ID 表 / 无头客户端驱动仍由独立测试覆盖。
 //!
 //! 运行库准备（gradle / TinyRemapper）串行化，真实探测/JVM 解码在 `jobs` 个并发槽中并行执行。
 
@@ -23,7 +22,10 @@ use crate::headless::{
     HeadlessClientOptions, HeadlessMode, has_official_mappings, run_headless_client_for_version,
 };
 use crate::vanilla_oracle::{run_vanilla_oracle, vanilla_version_for_protocol};
-use crate::{ProbeError, ProbeMode, all_supported_protocols};
+use crate::{Outcome, ProbeError, ProbeMode, all_supported_protocols};
+
+/// 服务端默认唯一接受的协议版本。
+pub const DEFAULT_PROTOCOL: i32 = 779;
 
 #[derive(Debug, Clone)]
 pub struct MatrixOptions {
@@ -36,7 +38,7 @@ pub struct MatrixOptions {
     pub step_timeout: Duration,
     pub play_idle_window: Duration,
     pub strict_play_sequence: bool,
-    /// 是否额外并行运行映射版无头原版客户端（全部 54 协议：34 官方映射 + 20 社区 Yarn 映射）。
+    /// 是否额外并行运行 779 的官方映射无头原版客户端。
     pub include_headless: bool,
     /// 是否运行 ASM 反射 oracle 诊断（需为每协议准备原版运行库，默认关闭以保证全矩阵速度）。
     pub include_oracle: bool,
@@ -114,7 +116,7 @@ impl MatrixReport {
     }
 }
 
-/// 对全部 54 个协议并行执行完整无头原版客户端进服连接（34 官方映射 + 20 社区 Yarn 映射）。
+/// 仅对默认协议 779 启动官方映射无头原版客户端进服验证。
 async fn probe_headless(
     addr: SocketAddr,
     protocol: i32,
@@ -154,6 +156,69 @@ async fn probe_headless(
     })
 }
 
+/// 非 779 协议的保守预期：Status 探测通过、Login 被拒且永不进入 Play。
+async fn probe_rejected_protocol(
+    addr: SocketAddr,
+    protocol: i32,
+    options: &MatrixOptions,
+) -> (bool, String) {
+    let base = ClientOptions {
+        username: options.username.clone(),
+        online_mode: false,
+        mode: ProbeMode::Login,
+        step_timeout: options.step_timeout,
+        play_idle_window: options.play_idle_window,
+        strict_play_sequence: options.strict_play_sequence,
+        send_play_keep_alive: true,
+        server_host: addr.ip().to_string(),
+        server_port: addr.port(),
+        log: None,
+    };
+    let status = RealClient::probe(
+        addr,
+        protocol,
+        ClientOptions {
+            mode: ProbeMode::Status,
+            ..base.clone()
+        },
+    )
+    .await;
+    let status_ok = matches!(status, Ok(ref r) if matches!(r.outcome, Outcome::Status { .. }));
+    let login = RealClient::probe(
+        addr,
+        protocol,
+        ClientOptions {
+            mode: ProbeMode::Login,
+            ..base
+        },
+    )
+    .await;
+    let login_rejected = matches!(
+        &login,
+        Ok(r) if matches!(&r.outcome, Outcome::Disconnected { stage, reason }
+            if *stage == "login" && reason.contains("Unsupported protocol version"))
+    );
+    let never_play = match &login {
+        Ok(r) => !matches!(r.outcome, Outcome::Joined { .. })
+            && !r
+                .received
+                .iter()
+                .any(|p| p.name.as_deref() == Some("minecraft:login")),
+        Err(_) => true,
+    };
+    let ok = status_ok && login_rejected && never_play;
+    let detail = format!(
+        "status={} login={} play=never",
+        if status_ok { "ok" } else { "FAIL" },
+        if login_rejected {
+            "rejected(Unsupported protocol version)"
+        } else {
+            "FAIL(expected Unsupported protocol version)"
+        }
+    );
+    (ok, detail)
+}
+
 /// 启动本地服务器并一次性并行执行全版本矩阵。
 pub async fn run_parallel_matrix(options: MatrixOptions) -> Result<MatrixReport, ProbeError> {
     let protocols = if options.protocols.is_empty() {
@@ -182,6 +247,23 @@ pub async fn run_parallel_matrix(options: MatrixOptions) -> Result<MatrixReport,
         let options = Arc::clone(&options);
         set.spawn(async move {
             let _permit = permit;
+            if protocol != DEFAULT_PROTOCOL {
+                let (client_ok, client_detail) = probe_rejected_protocol(addr, protocol, &options).await;
+                return MatrixRow {
+                    protocol,
+                    version: vanilla_version_for_protocol(protocol)
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    client_ok,
+                    client_detail,
+                    oracle_ok: false,
+                    oracle_detail: "non-779 login rejected".to_string(),
+                    headless_ok: None,
+                    headless_detail: None,
+                    headless_mapping: None,
+                    ok: client_ok,
+                };
+            }
             let client = RealClient::probe(
                 addr,
                 protocol,
@@ -229,10 +311,8 @@ pub async fn run_parallel_matrix(options: MatrixOptions) -> Result<MatrixReport,
             let headless_ok = headless.as_ref().map(|(ok, _, _)| *ok);
             let headless_detail = headless.as_ref().map(|(_, d, _)| d.clone());
             let headless_mapping = headless.as_ref().map(|(_, _, m)| m.clone());
-            // 真实客户端端到端为硬门槛；全部 54 个协议（34 官方映射 + 20 社区 Yarn 映射）
-            // 的映射版无头原版客户端必须进服成功。
-            // 版本专属原版 codec 帧回放（ASM 反射 oracle）作为诊断信息单独报告，
-            // 不冒充全版本原版客户端覆盖（见 README 覆盖边界）。
+            // 默认协议 779 的真实客户端进服与官方映射无头原版客户端进服均为硬门槛；
+            // 版本专属原版 codec 帧回放（ASM 反射 oracle）作为诊断信息单独报告。
             let ok = client_ok && headless_ok.unwrap_or(true);
             MatrixRow {
                 protocol,

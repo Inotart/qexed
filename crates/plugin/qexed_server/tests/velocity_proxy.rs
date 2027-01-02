@@ -3,8 +3,13 @@
 //! 与本仓库真实客户端协议进入 Play 世界。
 //!
 //! - 代理端最高支持协议 775（26.1），故使用真实 26.1 无头客户端（原版映射），
-//!   经 Velocity → qexed（modern forwarding）→ 775→779 转译链进入原生 Play 世界；
+//!   原经 Velocity → qexed（modern forwarding）→ 775→779 转译链进入原生 Play 世界；
 //! - 同时通过后端 RCON `list` 观测到转发后的玩家名，证明转发档案被 Play 层采用。
+//!
+//! #[ignore] 原因：自维护 `qexed_translate` 已移除，服务端默认仅 779，
+//! 775 客户端在握手阶段即收到 `Unsupported protocol version`，775→779 投影链不再存在；
+//! 需外部裸字节协议插件/支持 779 的代理承担多协议转发后才能恢复该端到端断言。
+//! Velocity modern forwarding 本身的协议握手与 RCON 观测断言保留在下方函数内，待外部插件就绪后启用。
 //!
 //! 依赖本机 `E:\浅屿闲游\server\proxy\velocity.jar`（或 `QEXED_VELOCITY_JAR`）与
 //! Java 25；缺失时跳过（与 `QEXED_TEST_PROCESS_CHUNK_BIN` 的可选外部依赖一致）。
@@ -234,6 +239,7 @@ fn rcon_query(port: u16, command: &str) -> std::io::Result<String> {
 }
 
 #[test]
+#[ignore = "需外部裸字节协议插件代理 775->779；自维护 qexed_translate 已移除，当前服务端默认仅 779（QEXED_MIN_PROTOCOL=779）"]
 fn real_velocity_modern_forwarding_enters_qexed_play_world() {
     let Some(jar) = velocity_jar() else {
         qexed_log::stderr_line("skipping real Velocity proxy e2e: velocity.jar not found (set QEXED_VELOCITY_JAR)");

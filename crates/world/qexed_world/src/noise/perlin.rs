@@ -331,11 +331,7 @@ impl PerlinNoise {
         let rz_m1 = rz - 1.0;
         let floor_z1 = floor_z + 1;
 
-        for ((slot, ys), xy) in column
-            .iter_mut()
-            .zip(y_samples.iter())
-            .zip(xy_cache.iter())
-        {
+        for ((slot, ys), xy) in column.iter_mut().zip(y_samples.iter()).zip(xy_cache.iter()) {
             let floor_y = ys.floor_y;
             let ry = ys.ry;
             let alpha_y = ys.alpha_y;
@@ -400,8 +396,6 @@ struct XZSample {
     frac: f32,
     alpha: f32,
 }
-
-
 
 impl Noise for PerlinNoise {
     fn get2(&self, x: f64, y: f64) -> f32 {
@@ -538,12 +532,8 @@ pub enum LayerNoise {
 impl LayerNoise {
     fn get(&self, x: f64, y: f64, z: f64) -> f32 {
         match self {
-            LayerNoise::Perlin(n) => {
-                n.get(x, y, z)
-            }
-            LayerNoise::Smeared(n) => {
-                n.get(x, y, z)
-            }
+            LayerNoise::Perlin(n) => n.get(x, y, z),
+            LayerNoise::Smeared(n) => n.get(x, y, z),
         }
     }
 

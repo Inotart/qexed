@@ -176,7 +176,8 @@ api = "0.1"
 runtime = "static"
 "#,
     );
-    // 非 static 运行时由其他加载器负责，StaticLoader 应忽略。
+    // 非 static 运行时由其他加载器负责：StaticLoader 应忽略，
+    // 但默认注册的 WasmLoader 会发现该候选并在加载阶段因模块缺失报错。
     write_plugin_toml(
         &plugins_dir,
         "wasm",
@@ -206,8 +207,8 @@ entry = "test.wasm"
             .collect::<Vec<_>>(),
         vec!["test.alpha", "test.beta"]
     );
-    assert_eq!(report.discovered.len(), 2);
-    assert_eq!(report.failures.len(), 2, "failures: {:?}", report.failures);
+    assert_eq!(report.discovered.len(), 3);
+    assert_eq!(report.failures.len(), 3, "failures: {:?}", report.failures);
     assert!(report.has_errors());
     assert!(report.failures.iter().any(|failure| {
         failure.message.contains("test.bad") && failure.message.contains("requires api")
@@ -216,10 +217,13 @@ entry = "test.wasm"
         failure.plugin.as_deref() == Some("test.nofactory")
             && failure.message.contains("no static plugin factory")
     }));
-    assert!(!report
-        .discovered
+    assert!(report.discovered.iter().any(|id| id.as_str() == "test.wasm"));
+    assert!(!report.is_enabled("test.wasm"));
+    assert!(report
+        .failures
         .iter()
-        .any(|id| id.as_str() == "test.wasm"));
+        .any(|failure| failure.plugin.as_deref() == Some("test.wasm")
+            && failure.message.contains("module not found")));
 
     assert_eq!(
         order_after_status(&manager),

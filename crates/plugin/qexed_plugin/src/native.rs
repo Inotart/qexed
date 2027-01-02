@@ -2,8 +2,8 @@
 //!
 //! # ABI v1 加载流程
 //! 1. 发现：扫描 `<plugins_dir>/*/plugin.toml`，仅接管 `runtime = "native"`；
-//!    声明 native 但清单非法的目录只记录一次失败（与 [`crate::process::ProcessLoader`]
-//!    及 [`crate::loader::StaticLoader`] 互斥）。
+//!    声明 native 但清单非法的目录只记录一次失败（与 [`crate::loader::StaticLoader`]
+//!    及 [`crate::loader::WasmLoader`] 互斥）。
 //! 2. 入口解析：`entry` 相对插件目录（或绝对路径），依次尝试原样、补平台后缀
 //!    （Windows `.dll` / Linux `.so` / macOS `.dylib`）、Unix `lib` 前缀 + 后缀。
 //! 3. 校验：`qexed_native_abi_version() == NATIVE_ABI_VERSION`；
@@ -22,16 +22,17 @@
 //! `host.register_tick` 提交的回调请求（每 tick 按 `interval_ms` 节流）。两者不会重复注册。
 
 use std::ffi::c_void;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use libloading::Library;
 use qexed_kernel::{
-    ChunkSource, EngineMode, EntityBehavior, EntityState, KernelError, Phase, Plugin, PluginBudget,
-    PluginContext, PluginId, PluginPaths, PluginRuntime, RawId, SystemDescriptor,
+    ChunkSource, EngineMode, EntityBehavior, EntityState, EventBus, KernelError, Phase, Plugin,
+    PluginBudget, PluginConfigHost, PluginConfigRead, PluginConfigSave, PluginContext, PluginId,
+    PluginRuntime, RawId, SystemDescriptor,
 };
 use qexed_native_abi::{
     NATIVE_ABI_VERSION, NATIVE_ERR, NATIVE_OK, NativeAbiVersionFn,
@@ -57,6 +58,25 @@ fn keep_library(library: Library) {
         .push(library);
 }
 
+/// 可选扩展符号：`i32 qexed_native_on_config_read(handle, plugin_id, name, content, error)`。
+///
+/// 宿主在收到核心 `PluginConfigRead` 事件时调用，把核心解析后的规范化 JSON
+/// 注入原生插件实例的 `ConfigEventCache`；字符串 `(ptr, len)` 中 `None` 以
+/// `(null, 0)` 表示。
+const SYM_ON_CONFIG_READ: &str = "qexed_native_on_config_read";
+
+type NativeOnConfigReadFn = unsafe extern "C" fn(
+    handle: *mut c_void,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    name_ptr: *const u8,
+    name_len: usize,
+    content_ptr: *const u8,
+    content_len: usize,
+    error_ptr: *const u8,
+    error_len: usize,
+) -> i32;
+
 /// 插件导出的 ABI v1 符号集合（由 [`libloading::Library`] 读取并复制为裸函数指针）。
 #[derive(Debug, Clone, Copy)]
 struct NativeSymbols {
@@ -72,6 +92,7 @@ struct NativeSymbols {
     call: Option<NativeCallFn>,
     entity_tick_batch: Option<NativeEntityTickBatchFn>,
     generate_chunk: Option<NativeGenerateChunkFn>,
+    on_config_read: Option<NativeOnConfigReadFn>,
 }
 
 // SAFETY: 动态库句柄被进程级缓存永久保留，函数指针始终有效；
@@ -135,11 +156,20 @@ struct RegisteredCommand {
 struct NativeHostState {
     id: PluginId,
     core: CoreSdk,
-    paths: PluginPaths,
     capabilities: qexed_kernel::Capabilities,
     registrations: Mutex<Vec<NativeRegistration>>,
     /// 当前插件是否活跃；`disable`/`unload` 后清空，防止回调访问已销毁实例。
     active: AtomicBool,
+    /// 核心配置宿主服务：独占配置文件 I/O 与 TOML 解析，提供事件缓存。
+    config_host: Option<Arc<PluginConfigHost>>,
+    /// 冷事件总线：发布 `PluginConfigSave`，并接收核心定向推送的配置事件。
+    events: EventBus,
+    /// 插件实例裸句柄（由 `create` 写入、`destroy` 前清空），供事件桥无锁注入。
+    instance: AtomicPtr<c_void>,
+    /// 核心 `PluginConfigRead` 事件注入原生实例的可选扩展符号。
+    on_config_read: Option<NativeOnConfigReadFn>,
+    /// 最近一次核心配置事件错误（供 `config_write` 判定核心是否拒绝保存）。
+    last_config_error: Mutex<Option<String>>,
 }
 
 fn host_api_for(state: &Arc<NativeHostState>) -> NativeHostApi {
@@ -210,53 +240,71 @@ fn set_active_log_id(id: &PluginId) {
         .unwrap_or_else(|err| err.into_inner()) = Some(id.as_str().to_string());
 }
 
-/// 配置路径白名单校验：仅允许相对路径、禁止 NUL/反斜杠/`..`/绝对路径。
-fn safe_config_rel(path: &str) -> Option<PathBuf> {
-    if path.is_empty() || path.contains('\0') || path.contains('\\') {
+/// 配置名校验：ABI 路径允许裸名或旧习惯的 `<name>.toml`；核心事件名仅允许
+/// `[A-Za-z0-9_]+`（不含后缀、目录或穿越段），与核心 `qexed_config` 1.0.0 一致。
+fn config_name_from_path(path: &str) -> Option<String> {
+    let name = path.strip_suffix(".toml").unwrap_or(path);
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         return None;
     }
-    let raw = Path::new(path);
-    if raw.is_absolute() {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for component in raw.components() {
-        match component {
-            Component::Normal(part) => out.push(part),
-            Component::CurDir => {}
-            _ => return None,
-        }
-    }
-    if out.as_os_str().is_empty() {
-        return None;
-    }
-    Some(out)
+    Some(name.to_string())
 }
 
-/// 能力检查的规范化路径：相对路径 `foo/bar.txt` 对应能力路径 `config/foo/bar.txt`。
-fn capability_path(rel: &Path) -> String {
-    format!("config/{}", rel.to_string_lossy().replace('\\', "/"))
+/// 能力检查路径：核心配置文件 `<root>/plugins/<id>/config/<name>.toml`。
+fn config_capability_path(name: &str) -> String {
+    format!("config/{name}.toml")
 }
 
-fn resolve_config_file(
-    state: &NativeHostState,
-    path_ptr: *const u8,
-    path_len: usize,
-    write: bool,
-) -> Option<PathBuf> {
-    let raw = unsafe { str_from_raw(path_ptr, path_len) }?;
-    let rel = safe_config_rel(raw)?;
-    let capability = capability_path(&rel);
-    let allowed = if write {
-        state.capabilities.allows_fs_write(&capability)
-    } else {
-        state.capabilities.allows_fs_read(&capability)
+/// 将核心 `PluginConfigRead` 事件注入原生插件实例的可选扩展符号。
+fn inject_config_read(state: &NativeHostState, event: &PluginConfigRead) -> bool {
+    if event.plugin_id != state.id.as_str() || !state.active.load(Ordering::Acquire) {
+        return false;
+    }
+    *state
+        .last_config_error
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = event.error.clone();
+    let (Some(inject), false) = (
+        state.on_config_read,
+        event.content.is_none() && event.error.is_none(),
+    ) else {
+        return false;
     };
-    if !allowed {
-        log::warn!(target: "qexed_native", "[native:{}] config {} denied for `{capability}`", state.id, if write { "write" } else { "read" });
-        return None;
+    let handle = state.instance.load(Ordering::Acquire);
+    if handle.is_null() {
+        return false;
     }
-    Some(state.paths.config_dir().join(rel))
+    let empty: &[u8] = &[];
+    let content = event.content.as_deref().map(str::as_bytes).unwrap_or(empty);
+    let error = event.error.as_deref().map(str::as_bytes).unwrap_or(empty);
+    let id = event.plugin_id.as_bytes();
+    let name = event.name.as_bytes();
+    let code = unsafe {
+        inject(
+            handle,
+            id.as_ptr(),
+            id.len(),
+            name.as_ptr(),
+            name.len(),
+            if event.content.is_some() {
+                content.as_ptr()
+            } else {
+                ptr::null()
+            },
+            content.len(),
+            if event.error.is_some() {
+                error.as_ptr()
+            } else {
+                ptr::null()
+            },
+            error.len(),
+        )
+    };
+    code == NATIVE_OK
 }
 
 unsafe extern "C" fn host_config_read(
@@ -272,13 +320,49 @@ unsafe extern "C" fn host_config_read(
     if !state.active.load(Ordering::Acquire) {
         return NATIVE_ERR;
     }
-    let Some(file) = resolve_config_file(state, path_ptr, path_len, false) else {
+    let Some(raw) = (unsafe { str_from_raw(path_ptr, path_len) }) else {
+        log::warn!(target: "qexed_native", "[native:{}] config_read rejected invalid UTF-8 path", state.id);
         return NATIVE_ERR;
     };
-    let Ok(bytes) = std::fs::read(file) else {
+    let Some(name) = config_name_from_path(raw) else {
+        log::warn!(target: "qexed_native", "[native:{}] config_read rejected invalid path `{raw}`", state.id);
         return NATIVE_ERR;
     };
-    unsafe { write_output(&bytes, out_ptr, out_cap) }
+    if !state.capabilities.allows_fs_read(&config_capability_path(&name)) {
+        log::warn!(target: "qexed_native", "[native:{}] config_read denied for `config/{name}.toml`", state.id);
+        return NATIVE_ERR;
+    }
+    let Some(host) = state.config_host.as_ref() else {
+        log::warn!(target: "qexed_native", "[native:{}] config_read unavailable: core config host service missing", state.id);
+        return NATIVE_ERR;
+    };
+    // 只读取核心事件缓存中本插件的规范化 JSON；插件不触碰任何配置文件或解析器。
+    let mut cached = host.cached(state.id.as_str(), &name);
+    if cached.is_none() {
+        // 尚未收到核心配置事件：请求核心读取并定向发布 PluginConfigRead。
+        host.publish_read(state.id.as_str(), &name);
+        cached = host.cached(state.id.as_str(), &name);
+    }
+    let Some(json) = cached.flatten() else {
+        if let Some(err) = state
+            .last_config_error
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_deref()
+        {
+            log::warn!(target: "qexed_native", "[native:{}] config_read `{name}` failed: {err}", state.id);
+        }
+        // 核心确认文件不存在（Some(None)）或尚未就绪（None）：返回空内容。
+        return unsafe { write_output(&[], out_ptr, out_cap) };
+    };
+    let event = PluginConfigRead {
+        plugin_id: state.id.as_str().to_string(),
+        name,
+        content: Some(json.clone()),
+        error: None,
+    };
+    inject_config_read(state, &event);
+    unsafe { write_output(json.as_bytes(), out_ptr, out_cap) }
 }
 
 unsafe extern "C" fn host_config_write(
@@ -294,16 +378,44 @@ unsafe extern "C" fn host_config_write(
     if !state.active.load(Ordering::Acquire) {
         return -1;
     }
-    let Some(file) = resolve_config_file(state, path_ptr, path_len, true) else {
+    let Some(raw) = (unsafe { str_from_raw(path_ptr, path_len) }) else {
+        log::warn!(target: "qexed_native", "[native:{}] config_write rejected invalid UTF-8 path", state.id);
         return -1;
     };
-    let Some(data) = (unsafe { qexed_native_abi::slice_from_raw(data_ptr, data_len) }) else {
+    let Some(name) = config_name_from_path(raw) else {
+        log::warn!(target: "qexed_native", "[native:{}] config_write rejected invalid path `{raw}`", state.id);
         return -1;
     };
-    let Some(parent) = file.parent() else {
+    if !state.capabilities.allows_fs_write(&config_capability_path(&name)) {
+        log::warn!(target: "qexed_native", "[native:{}] config_write denied for `config/{name}.toml`", state.id);
+        return -1;
+    }
+    let Some(content) = (unsafe { str_from_raw(data_ptr, data_len) }) else {
+        log::warn!(target: "qexed_native", "[native:{}] config_write rejected invalid UTF-8 content", state.id);
         return -1;
     };
-    if std::fs::create_dir_all(parent).is_err() || std::fs::write(&file, data).is_err() {
+    // 核心独占落盘与 JSON→TOML 转换；plugin_id 强制为本插件，防止越权写其他插件配置。
+    *state
+        .last_config_error
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = None;
+    let mut event = PluginConfigSave {
+        plugin_id: state.id.as_str().to_string(),
+        name: name.clone(),
+        content: content.to_string(),
+    };
+    let handled = state.events.publish(&mut event);
+    if handled == 0 {
+        log::warn!(target: "qexed_native", "[native:{}] config_write `{name}` has no core config host", state.id);
+        return -1;
+    }
+    if let Some(err) = state
+        .last_config_error
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+    {
+        log::warn!(target: "qexed_native", "[native:{}] config_write `{name}` rejected by core: {err}", state.id);
         return -1;
     }
     NATIVE_OK
@@ -444,6 +556,13 @@ impl RemoteService for NativeRemoteService {
     }
 }
 
+/// 原生区块源默认世界种子（与服务器默认配置一致）。
+const DEFAULT_SEED: i64 = 12345;
+/// 原生区块源默认维度 id。
+const DEFAULT_DIMENSION: &str = "minecraft:overworld";
+/// 世界种子环境变量名。
+const ENV_SEED: &str = "QEXED_WORLD_SEED";
+
 /// 区块源适配器：将 `ChunkSource` 转发到插件导出 `qexed_native_generate_chunk`。
 pub struct NativeChunkSource {
     handle: Arc<Mutex<Option<NativeHandle>>>,
@@ -463,10 +582,10 @@ impl NativeChunkSource {
         let Some(handle) = guard.as_ref().copied() else {
             return Err("native plugin is inactive".to_string());
         };
-        let seed = std::env::var(crate::process::ENV_SEED)
+        let seed = std::env::var(ENV_SEED)
             .ok()
             .and_then(|value| value.trim().parse::<i64>().ok())
-            .unwrap_or(crate::process::DEFAULT_SEED);
+            .unwrap_or(DEFAULT_SEED);
         let dim = dimension.as_bytes();
         unsafe {
             call_output_two_phase(|out, cap| {
@@ -488,7 +607,7 @@ impl NativeChunkSource {
 
 impl ChunkSource for NativeChunkSource {
     fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
-        self.generate_in(crate::process::DEFAULT_DIMENSION, x, z)
+        self.generate_in(DEFAULT_DIMENSION, x, z)
     }
 
     fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
@@ -707,10 +826,14 @@ impl Plugin for NativePlugin {
         let state = Arc::new(NativeHostState {
             id: id.clone(),
             core: core.clone(),
-            paths: ctx.paths().clone(),
             capabilities: ctx.manifest().capabilities.clone(),
             registrations: Mutex::new(Vec::new()),
             active: AtomicBool::new(true),
+            config_host: ctx.require::<PluginConfigHost>().ok(),
+            events: ctx.events().clone(),
+            instance: AtomicPtr::new(ptr::null_mut()),
+            on_config_read: self.symbols.on_config_read,
+            last_config_error: Mutex::new(None),
         });
         let api = host_api_for(&state);
         let raw = unsafe { (self.symbols.create)(&api) };
@@ -719,8 +842,28 @@ impl Plugin for NativePlugin {
                 "native plugin `{id}` create returned null handle"
             )));
         }
+        state.instance.store(raw, Ordering::Release);
         *self.handle.lock().unwrap_or_else(|err| err.into_inner()) = Some(NativeHandle(raw));
         self.host_state = Some(state.clone());
+
+        // 核心定向 `PluginConfigRead` → 原生插件 `qexed_native_on_config_read` 事件桥。
+        let bridge_state = state.clone();
+        ctx.subscribe_config_read(move |event| {
+            inject_config_read(&bridge_state, event);
+        });
+
+        // 核心已在 enable 前预发布本插件配置到缓存；订阅就绪后、`register` 前
+        // 向已安装的事件桥重发一次定向事件，使插件注册期即可读到规范化 JSON。
+        if let Some(host) = state.config_host.as_ref()
+            && host
+                .cache()
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .keys()
+                .any(|(plugin_id, _)| plugin_id == id.as_str())
+        {
+            host.publish_plugin_configs(id.as_str());
+        }
 
         let code = unsafe { (self.symbols.register)(raw) };
         if code != NATIVE_OK {
@@ -808,6 +951,7 @@ impl NativePlugin {
         };
         if let Some(state) = &self.host_state {
             state.active.store(false, Ordering::Release);
+            state.instance.store(ptr::null_mut(), Ordering::Release);
             state
                 .registrations
                 .lock()
@@ -836,6 +980,7 @@ impl Drop for NativePlugin {
         if let Some(handle) = handle {
             if let Some(state) = &self.host_state {
                 state.active.store(false, Ordering::Release);
+                state.instance.store(ptr::null_mut(), Ordering::Release);
             }
             let symbols = *self.symbols;
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -847,7 +992,7 @@ impl Drop for NativePlugin {
 
 /// 粗略判断原始 TOML 是否声明了 `runtime = "native"`，避免重复报错。
 pub(crate) fn raw_declares_native(text: &str) -> bool {
-    crate::process::raw_declares_runtime(text, "native")
+    crate::loader::raw_declares_runtime(text, "native")
 }
 
 /// 解析 `entry` 的候选动态库路径（原样 / 补平台后缀 / Unix `lib` 前缀 + 后缀）。
@@ -913,6 +1058,7 @@ unsafe fn load_symbols(library: &Library) -> Result<NativeSymbols, String> {
         call: unsafe { get_opt(library, SYM_CALL) },
         entity_tick_batch: unsafe { get_opt(library, SYM_ENTITY_TICK_BATCH) },
         generate_chunk: unsafe { get_opt(library, SYM_GENERATE_CHUNK) },
+        on_config_read: unsafe { get_opt(library, SYM_ON_CONFIG_READ) },
     })
 }
 
@@ -1074,25 +1220,116 @@ impl PluginLoader for NativeLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qexed_kernel::Capabilities;
+    use qexed_kernel::{Capabilities, EventPriority};
+
+    /// 模拟原生插件 `qexed_native_on_config_read` 导出的注入记录。
+    static MOCK_INJECTIONS: OnceLock<Mutex<Vec<PluginConfigRead>>> = OnceLock::new();
+    /// 模拟原生实例句柄（静态哨兵地址，永不解引用，仅校验透传）。
+    static MOCK_HANDLE_SLOT: u8 = 0;
+    fn mock_handle() -> *mut c_void {
+        (&raw const MOCK_HANDLE_SLOT)
+            .cast_mut()
+            .cast::<c_void>()
+    }
+
+    unsafe extern "C" fn mock_on_config_read(
+        handle: *mut c_void,
+        plugin_id_ptr: *const u8,
+        plugin_id_len: usize,
+        name_ptr: *const u8,
+        name_len: usize,
+        content_ptr: *const u8,
+        content_len: usize,
+        error_ptr: *const u8,
+        error_len: usize,
+    ) -> i32 {
+        assert_eq!(handle, mock_handle());
+        let Some(plugin_id) = (unsafe { str_from_raw(plugin_id_ptr, plugin_id_len) }) else {
+            return -1;
+        };
+        let Some(name) = (unsafe { str_from_raw(name_ptr, name_len) }) else {
+            return -1;
+        };
+        let content = if content_ptr.is_null() && content_len == 0 {
+            None
+        } else {
+            unsafe { str_from_raw(content_ptr, content_len) }.map(ToString::to_string)
+        };
+        let error = if error_ptr.is_null() && error_len == 0 {
+            None
+        } else {
+            unsafe { str_from_raw(error_ptr, error_len) }.map(ToString::to_string)
+        };
+        MOCK_INJECTIONS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .push(PluginConfigRead {
+                plugin_id: plugin_id.to_string(),
+                name: name.to_string(),
+                content,
+                error,
+            });
+        NATIVE_OK
+    }
+
+    fn mock_state(
+        id: &str,
+        config_host: Arc<PluginConfigHost>,
+        events: EventBus,
+    ) -> Arc<NativeHostState> {
+        let mut capabilities = Capabilities::default();
+        capabilities.fs_write.push("config/**".to_string());
+        capabilities.fs_read.push("config/**".to_string());
+        Arc::new(NativeHostState {
+            id: PluginId::new(id),
+            core: CoreSdk::new(),
+            capabilities,
+            registrations: Mutex::new(Vec::new()),
+            active: AtomicBool::new(true),
+            config_host: Some(config_host),
+            events,
+            instance: AtomicPtr::new(mock_handle()),
+            on_config_read: Some(mock_on_config_read),
+            last_config_error: Mutex::new(None),
+        })
+    }
+
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "qexed_native_host_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn inject_read(state: &NativeHostState, event: &PluginConfigRead) -> bool {
+        inject_config_read(state, event)
+    }
 
     #[test]
-    fn config_path_validation_rejects_traversal_absolute_and_nul() {
-        let base = Path::new("/srv/root");
-        assert_eq!(safe_config_rel("state.txt"), Some(PathBuf::from("state.txt")));
-        assert_eq!(
-            safe_config_rel("sub/state.txt"),
-            Some(PathBuf::from("sub/state.txt"))
-        );
-        assert_eq!(safe_config_rel("./state.txt"), Some(PathBuf::from("state.txt")));
-        assert_eq!(safe_config_rel("../escape"), None);
-        assert_eq!(safe_config_rel("sub/../escape"), None);
-        assert_eq!(safe_config_rel("/abs/path"), None);
-        assert_eq!(safe_config_rel("a\\b"), None);
-        assert_eq!(safe_config_rel("a\0b"), None);
-        assert_eq!(safe_config_rel(""), None);
-        assert_eq!(capability_path(Path::new("sub/state.txt")), "config/sub/state.txt");
-        assert_eq!(base.join("plugins"), Path::new("/srv/root/plugins"));
+    fn config_name_validation_rejects_traversal_absolute_and_nested() {
+        assert_eq!(config_name_from_path("state"), Some("state".to_string()));
+        assert_eq!(config_name_from_path("state.toml"), Some("state".to_string()));
+        assert_eq!(config_name_from_path("lobby.toml"), Some("lobby".to_string()));
+        for bad in [
+            "",
+            ".toml",
+            "../escape",
+            "sub/nested.txt",
+            "/abs/path",
+            "a\\b",
+            "a\0b",
+            "./state",
+            "a.b",
+            "a.toml.toml",
+        ] {
+            assert_eq!(config_name_from_path(bad), None, "should reject {bad:?}");
+        }
+        assert_eq!(config_capability_path("lobby"), "config/lobby.toml");
     }
 
     #[test]
@@ -1136,26 +1373,25 @@ mod tests {
     }
 
     #[test]
-    fn host_callbacks_collect_registration_requests_and_enforce_capabilities() {
-        let root = std::env::temp_dir().join(format!(
-            "qexed_native_host_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut capabilities = Capabilities::default();
-        capabilities.fs_write.push("config/**".to_string());
-        capabilities.fs_read.push("config/**".to_string());
-        let state = Arc::new(NativeHostState {
-            id: PluginId::new("test.native"),
-            core: CoreSdk::new(),
-            paths: PluginPaths::new(&root, "test.native"),
-            capabilities,
-            registrations: Mutex::new(Vec::new()),
-            active: AtomicBool::new(true),
+    fn host_callbacks_collect_registration_requests_and_drive_core_config_events() {
+        let root = temp_root("callbacks");
+        let events = EventBus::new();
+        let host = Arc::new(PluginConfigHost::new(&root, events.clone()));
+        host.attach();
+        let saves = Arc::new(Mutex::new(Vec::<PluginConfigSave>::new()));
+        let recorded = saves.clone();
+        events.subscribe::<PluginConfigSave, _>(EventPriority::Monitor, move |event| {
+            recorded.lock().unwrap().push(event.clone());
         });
+        let state = mock_state("test.native", host.clone(), events.clone());
+        let bridge = state.clone();
+        events.subscribe_for_plugin::<PluginConfigRead, _>(
+            "test.native",
+            EventPriority::Normal,
+            move |event| {
+                inject_read(&bridge, event);
+            },
+        );
         let api = host_api_for(&state);
         let ud = api.user_data;
         assert_eq!(
@@ -1173,55 +1409,101 @@ mod tests {
         );
         assert_eq!(state.registrations.lock().unwrap().len(), 2);
 
-        let file = b"caller.txt";
-        let content = b"hello";
+        let file = b"caller.toml";
+        let json = br#"{"motd":"hello"}"#;
+        // 插件发送 JSON 保存事件；核心独占 JSON→TOML 转换与落盘。
         assert_eq!(
-            unsafe { (api.config_write.unwrap())(ud, file.as_ptr(), file.len(), content.as_ptr(), content.len()) },
+            unsafe { (api.config_write.unwrap())(
+                ud, file.as_ptr(), file.len(), json.as_ptr(), json.len(),
+            ) },
             NATIVE_OK
         );
-        assert_eq!(
-            std::fs::read(root.join("plugins/test.native/config/caller.txt")).unwrap(),
-            content
-        );
-        let mut buffer = vec![0u8; 32];
+        assert_eq!(saves.lock().unwrap().len(), 1);
+        assert_eq!(saves.lock().unwrap()[0].plugin_id, "test.native");
+        assert_eq!(saves.lock().unwrap()[0].name, "caller");
+        assert_eq!(saves.lock().unwrap()[0].content, "{\"motd\":\"hello\"}");
+        let disk = std::fs::read_to_string(root.join("plugins/test.native/config/caller.toml")).unwrap();
+        assert!(disk.contains("motd = \"hello\""), "core wrote TOML: {disk}");
+        assert!(!disk.contains('{'), "plugin did not write raw JSON: {disk}");
+
+        // `config_read` 只从核心事件缓存取规范化 JSON，不直接读 .toml 文件。
+        let mut buffer = vec![0u8; 64];
         let read = unsafe { (api.config_read.unwrap())(ud, file.as_ptr(), file.len(), buffer.as_mut_ptr(), buffer.len()) };
-        assert_eq!(read, content.len() as i64);
-        assert_eq!(&buffer[..read as usize], content);
+        assert_eq!(read, json.len() as i64);
+        assert_eq!(&buffer[..read as usize], json);
+        assert_eq!(host.cached("test.native", "caller").unwrap().as_deref(), Some(std::str::from_utf8(json).unwrap()));
 
-        // `config/**` 对多级路径生效。
-        let nested = b"sub/nested.txt";
+        // 核心保存回执与 config_read 均向原生插件注入了 PluginConfigRead。
+        let injected = MOCK_INJECTIONS.get().unwrap().lock().unwrap();
+        assert!(injected.iter().any(|e| {
+            e.plugin_id == "test.native" && e.name == "caller" && e.content.as_deref() == Some(std::str::from_utf8(json).unwrap())
+        }), "injections: {injected:?}");
+        assert!(injected.iter().all(|e| e.plugin_id == "test.native"));
+        drop(injected);
+
+        // 非法路径/穿越名与非法 JSON 均被拒绝。
+        for bad in [b"../escape".as_slice(), b"/abs".as_slice(), b"sub/nested.txt".as_slice()] {
+            assert_eq!(
+                unsafe { (api.config_write.unwrap())(ud, bad.as_ptr(), bad.len(), json.as_ptr(), json.len()) },
+                -1
+            );
+            assert_eq!(
+                unsafe { (api.config_read.unwrap())(ud, bad.as_ptr(), bad.len(), buffer.as_mut_ptr(), buffer.len()) },
+                NATIVE_ERR
+            );
+        }
+        assert!(!root.join("plugins/test.native/escape").exists());
+        // 非法 JSON 仍会发出保存事件，但核心拒绝并返回回执错误，config_write 返回 -1。
         assert_eq!(
-            unsafe { (api.config_write.unwrap())(ud, nested.as_ptr(), nested.len(), content.as_ptr(), content.len()) },
+            unsafe { (api.config_write.unwrap())(ud, b"broken".as_ptr(), 6, b"not-json".as_ptr(), 8) },
+            -1
+        );
+        assert_eq!(saves.lock().unwrap().len(), 2);
+        assert_eq!(saves.lock().unwrap().last().unwrap().content, "not-json");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_config_events_are_isolated_between_plugins() {
+        let root = temp_root("isolation");
+        let events = EventBus::new();
+        let host = Arc::new(PluginConfigHost::new(&root, events.clone()));
+        host.attach();
+        let saves = Arc::new(Mutex::new(Vec::<PluginConfigSave>::new()));
+        let recorded = saves.clone();
+        events.subscribe::<PluginConfigSave, _>(EventPriority::Monitor, move |event| {
+            recorded.lock().unwrap().push(event.clone());
+        });
+        host.save_config("a.plugin", "main", r#"{"owner":"A"}"#).unwrap();
+        host.save_config("b.plugin", "main", r#"{"owner":"B"}"#).unwrap();
+        host.publish_plugin_configs("a.plugin");
+        host.publish_plugin_configs("b.plugin");
+
+        let state_a = mock_state("a.plugin", host.clone(), events.clone());
+        let state_b = mock_state("b.plugin", host.clone(), events.clone());
+        let api_a = host_api_for(&state_a);
+        let api_b = host_api_for(&state_b);
+
+        let name = b"main.toml";
+        let mut buf_a = vec![0u8; 64];
+        let len_a = unsafe { (api_a.config_read.unwrap())(api_a.user_data, name.as_ptr(), name.len(), buf_a.as_mut_ptr(), buf_a.len()) };
+        assert_eq!(len_a, 13);
+        assert_eq!(&buf_a[..len_a as usize], br#"{"owner":"A"}"#);
+        let mut buf_b = vec![0u8; 64];
+        let len_b = unsafe { (api_b.config_read.unwrap())(api_b.user_data, name.as_ptr(), name.len(), buf_b.as_mut_ptr(), buf_b.len()) };
+        assert_eq!(len_b, 13);
+        assert_eq!(&buf_b[..len_b as usize], br#"{"owner":"B"}"#);
+
+        // A 的保存事件不能改写 B 的配置；事件 plugin_id 强制为 A。
+        let payload = br#"{"owner":"A2"}"#;
+        assert_eq!(
+            unsafe { (api_a.config_write.unwrap())(api_a.user_data, name.as_ptr(), name.len(), payload.as_ptr(), payload.len()) },
             NATIVE_OK
         );
-        assert_eq!(
-            std::fs::read(root.join("plugins/test.native/config/sub/nested.txt")).unwrap(),
-            content
-        );
-        let mut nested_buffer = vec![0u8; 32];
-        let nested_read = unsafe {
-            (api.config_read.unwrap())(
-                ud,
-                nested.as_ptr(),
-                nested.len(),
-                nested_buffer.as_mut_ptr(),
-                nested_buffer.len(),
-            )
-        };
-        assert_eq!(nested_read, content.len() as i64);
-        assert_eq!(&nested_buffer[..nested_read as usize], content);
-
-        let escape = b"../escape";
-        assert_eq!(
-            unsafe { (api.config_write.unwrap())(ud, escape.as_ptr(), escape.len(), content.as_ptr(), content.len()) },
-            -1
-        );
-        assert!(!root.join("plugins/test.native/escape").exists());
-        let abs = b"/abs";
-        assert_eq!(
-            unsafe { (api.config_write.unwrap())(ud, abs.as_ptr(), abs.len(), content.as_ptr(), content.len()) },
-            -1
-        );
+        assert_eq!(saves.lock().unwrap().last().unwrap().plugin_id, "a.plugin");
+        assert_eq!(host.cached("a.plugin", "main").unwrap().as_deref(), Some("{\"owner\":\"A2\"}"));
+        assert_eq!(host.cached("b.plugin", "main").unwrap().as_deref(), Some("{\"owner\":\"B\"}"));
+        assert!(std::fs::read_to_string(root.join("plugins/b.plugin/config/main.toml")).unwrap().contains("owner = \"B\""));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1,0 +1,9 @@
+id = "qexed.database.mysql"
+version = "0.1.0"
+api = "0.1"
+runtime = "native"
+entry = "qexed_database_mysql"
+
+[capabilities]
+"fs.read" = ["config/**"]
+net = true

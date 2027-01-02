@@ -27,8 +27,15 @@ pub enum AuthError {
     #[error("session server returned unexpected status: {0}")]
     SessionServerStatus(reqwest::StatusCode),
 
-    /// HTTP 传输层错误。
-    #[error("http error: {0}")]
+    /// 会话服务器通信失败（连接错误、超时、响应体读取失败）。
+    ///
+    /// 故意不携带 `reqwest::Error`：其 Display/Debug 包含完整请求 URL，
+    /// 会泄露 26.4+ 的 `serverId=authenticationDigest`。
+    #[error("authentication servers are unavailable")]
+    SessionServerUnavailable,
+
+    /// HTTP 客户端构造错误（不含请求 URL）。
+    #[error("authentication servers are unavailable")]
     Http(#[from] reqwest::Error),
 
     /// UUID 或会话服务器响应 JSON 解析失败。

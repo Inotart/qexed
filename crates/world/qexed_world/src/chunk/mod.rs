@@ -151,60 +151,80 @@ impl Chunk {
             return;
         }
         let seed = biome_zoom_seed(generator.seed);
-        let grid = DensityVolume::with_step(6, self.height / 4 + 2, 6,
-            (self.chunk_x << 4) - 4, self.min_y - 4, (self.chunk_z << 4) - 4, 4, 4, 4);
+        let grid = DensityVolume::with_step(
+            6,
+            self.height / 4 + 2,
+            6,
+            (self.chunk_x << 4) - 4,
+            self.min_y - 4,
+            (self.chunk_z << 4) - 4,
+            4,
+            4,
+            4,
+        );
         let mut names = Vec::<String>::new();
         let mut ids = Vec::with_capacity(grid.size());
-        generator.biome_source.fill_quarts(&grid, &generator.climate, ctx, |name| {
-            let id = names.iter().position(|s| s == name).unwrap_or_else(|| {
-                names.push(name.to_owned());
-                names.len() - 1
+        generator
+            .biome_source
+            .fill_quarts(&grid, &generator.climate, ctx, |name| {
+                let id = names.iter().position(|s| s == name).unwrap_or_else(|| {
+                    names.push(name.to_owned());
+                    names.len() - 1
+                });
+                ids.push(id as u16);
             });
-            ids.push(id as u16);
-        });
 
         // Each corner belongs to up to eight 4³ cells. Compute its offsets once.
         let mut jitter = Vec::with_capacity(grid.size());
         for x in 0..grid.size_x {
             for z in 0..grid.size_z {
                 for y in 0..grid.size_y {
-                    jitter.push(biome_fiddle(seed, grid.block_x(x)>>2, grid.block_y(y)>>2, grid.block_z(z)>>2));
+                    jitter.push(biome_fiddle(
+                        seed,
+                        grid.block_x(x) >> 2,
+                        grid.block_y(y) >> 2,
+                        grid.block_z(z) >> 2,
+                    ));
                 }
             }
         }
         // Same bit order and strict comparison as BiomeSource::quart_at_block.
-        let offsets: [usize;8] = std::array::from_fn(|i| grid.index_unchecked(
-            (i >> 2) as i32, ((i >> 1) & 1) as i32, (i & 1) as i32));
+        let offsets: [usize; 8] = std::array::from_fn(|i| {
+            grid.index_unchecked((i >> 2) as i32, ((i >> 1) & 1) as i32, (i & 1) as i32)
+        });
         for qx in 0..5 {
             for qz in 0..5 {
-                for qy in 0..grid.size_y-1 {
-                    let base = grid.index_unchecked(qx,qy,qz);
-                    let corners = offsets.map(|offset| ids[base+offset]);
+                for qy in 0..grid.size_y - 1 {
+                    let base = grid.index_unchecked(qx, qy, qz);
+                    let corners = offsets.map(|offset| ids[base + offset]);
                     let uniform = corners.iter().all(|&id| id == corners[0]);
                     let x0 = qx * 4 - 2;
                     let y0 = qy * 4 - 2;
                     let z0 = qz * 4 - 2;
-                    for y in y0.max(0)..(y0+4).min(self.height) {
-                        for z in z0.max(0)..(z0+4).min(16) {
-                            let row = ((y*16 + z)*16) as usize;
+                    for y in y0.max(0)..(y0 + 4).min(self.height) {
+                        for z in z0.max(0)..(z0 + 4).min(16) {
+                            let row = ((y * 16 + z) * 16) as usize;
                             let start = x0.max(0) as usize;
-                            let end = (x0+4).min(16) as usize;
+                            let end = (x0 + 4).min(16) as usize;
                             if uniform {
-                                self.biome_cells[row+start..row+end].fill(corners[0]);
+                                self.biome_cells[row + start..row + end].fill(corners[0]);
                                 continue;
                             }
                             for x in start..end {
                                 let mut best = f64::INFINITY;
                                 let mut id = corners[0];
                                 for (i, &offset) in offsets.iter().enumerate() {
-                                    let [fx,fy,fz] = jitter[base+offset];
-                                    let dx = (x as i32-x0) as f64*0.25 - (i>>2) as f64 + fx;
-                                    let dy = (y-y0) as f64*0.25 - ((i>>1)&1) as f64 + fy;
-                                    let dz = (z-z0) as f64*0.25 - (i&1) as f64 + fz;
-                                    let d = dz*dz + dy*dy + dx*dx;
-                                    if d < best { best=d; id=corners[i]; }
+                                    let [fx, fy, fz] = jitter[base + offset];
+                                    let dx = (x as i32 - x0) as f64 * 0.25 - (i >> 2) as f64 + fx;
+                                    let dy = (y - y0) as f64 * 0.25 - ((i >> 1) & 1) as f64 + fy;
+                                    let dz = (z - z0) as f64 * 0.25 - (i & 1) as f64 + fz;
+                                    let d = dz * dz + dy * dy + dx * dx;
+                                    if d < best {
+                                        best = d;
+                                        id = corners[i];
+                                    }
                                 }
-                                self.biome_cells[row+x] = id;
+                                self.biome_cells[row + x] = id;
                             }
                         }
                     }
@@ -391,9 +411,14 @@ pub fn fill_chunk(
             // Surface noise and preliminary surface depend only on X/Z. The biome
             // and stone/water depths, however, must be refreshed at every solid Y.
             let mut rt = MaterialRuntime::new(
-                system, ctx, block_x, block_z,
-                column.surface_gradient_x, column.surface_gradient_z,
-                surface_biome, surface_biome_id,
+                system,
+                ctx,
+                block_x,
+                block_z,
+                column.surface_gradient_x,
+                column.surface_gradient_z,
+                surface_biome,
+                surface_biome_id,
             );
             let mut solid_above_depth = 0;
             let mut fluid_height = i32::MIN;
@@ -405,70 +430,78 @@ pub fn fill_chunk(
             let min_block_y = column.min_block_y;
 
             if top >= 0 {
-            for y in (0..=top as usize).rev() {
-                let block_y = min_block_y + y as i32;
-                let in_range = block_y >= min_gen_y && block_y <= max_gen_y;
-                let carved = match (carving_mask, carve_base) {
-                    (Some(m), Some(base)) => m.is_carved_at(base, block_y),
-                    _ => false,
-                };
-                let noise_block = column.blocks[y];
-                if noise_block == AIR {
-                    solid_above_depth = 0;
-                    fluid_height = i32::MIN;
-                    carved_top_block &= carved;
-                } else if noise_block != SOLID {
-                    if fluid_height == i32::MIN {
-                        fluid_height = block_y + 1;
-                    }
-                    if in_range {
-                        chunk.set_block(x, block_y, z, noise_block.unwrap());
-                    }
-                    carved_top_block &= carved;
-                } else {
-                    if y as i32 <= next_ceiling_y {
-                        next_ceiling_y = column.get_ceiling_below_index(y as i32);
-                    }
-                    solid_above_depth += 1;
-                    if in_range {
-                        let solid_below_depth = y as i32 - next_ceiling_y + 1;
-                        let local_y = (block_y - chunk.min_y) as usize;
-                        let id = chunk.biome_cells[(local_y << 8) | biome_col] as usize;
-                        rt.biome = &biome_palette[id];
-                        rt.biome_id = palette_ids[id];
-                        rt.update_y(solid_above_depth, solid_below_depth, fluid_height, block_y);
-                        let mut block = rule.try_apply(&mut rt);
-                        if carved && !block.is_some_and(|s| {
-                            data.block_tags.contains("minecraft:uncarvable", data.blocks.name(s))
-                        }) {
-                            let aquifer_block = noise_chunk
-                                .aquifer
-                                .compute_substance(block_x, block_y, block_z, 0.0, rt.ctx);
-                            if aquifer_block == AIR {
-                                carved_top_block |= solid_above_depth == 1;
-                                continue;
-                            }
-                            if aquifer_block != SOLID {
-                                carved_top_block |= solid_above_depth == 1;
-                                chunk.set_block(x, block_y, z, aquifer_block.unwrap());
-                                continue;
-                            }
+                for y in (0..=top as usize).rev() {
+                    let block_y = min_block_y + y as i32;
+                    let in_range = block_y >= min_gen_y && block_y <= max_gen_y;
+                    let carved = match (carving_mask, carve_base) {
+                        (Some(m), Some(base)) => m.is_carved_at(base, block_y),
+                        _ => false,
+                    };
+                    let noise_block = column.blocks[y];
+                    if noise_block == AIR {
+                        solid_above_depth = 0;
+                        fluid_height = i32::MIN;
+                        carved_top_block &= carved;
+                    } else if noise_block != SOLID {
+                        if fluid_height == i32::MIN {
+                            fluid_height = block_y + 1;
                         }
-                        if carved_top_block {
-                            if block == Some(dirt) {
-                                rt.update_y(1, solid_below_depth, fluid_height, block_y);
-                                block = rule.try_apply(&mut rt);
-                            }
-                            carved_top_block = false;
+                        if in_range {
+                            chunk.set_block(x, block_y, z, noise_block.unwrap());
                         }
-                        if let Some(state) = block
-                            && state != air
-                        {
-                            chunk.set_block(x, block_y, z, state);
+                        carved_top_block &= carved;
+                    } else {
+                        if y as i32 <= next_ceiling_y {
+                            next_ceiling_y = column.get_ceiling_below_index(y as i32);
+                        }
+                        solid_above_depth += 1;
+                        if in_range {
+                            let solid_below_depth = y as i32 - next_ceiling_y + 1;
+                            let local_y = (block_y - chunk.min_y) as usize;
+                            let id = chunk.biome_cells[(local_y << 8) | biome_col] as usize;
+                            rt.biome = &biome_palette[id];
+                            rt.biome_id = palette_ids[id];
+                            rt.update_y(
+                                solid_above_depth,
+                                solid_below_depth,
+                                fluid_height,
+                                block_y,
+                            );
+                            let mut block = rule.try_apply(&mut rt);
+                            if carved
+                                && !block.is_some_and(|s| {
+                                    data.block_tags
+                                        .contains("minecraft:uncarvable", data.blocks.name(s))
+                                })
+                            {
+                                let aquifer_block = noise_chunk
+                                    .aquifer
+                                    .compute_substance(block_x, block_y, block_z, 0.0, rt.ctx);
+                                if aquifer_block == AIR {
+                                    carved_top_block |= solid_above_depth == 1;
+                                    continue;
+                                }
+                                if aquifer_block != SOLID {
+                                    carved_top_block |= solid_above_depth == 1;
+                                    chunk.set_block(x, block_y, z, aquifer_block.unwrap());
+                                    continue;
+                                }
+                            }
+                            if carved_top_block {
+                                if block == Some(dirt) {
+                                    rt.update_y(1, solid_below_depth, fluid_height, block_y);
+                                    block = rule.try_apply(&mut rt);
+                                }
+                                carved_top_block = false;
+                            }
+                            if let Some(state) = block
+                                && state != air
+                            {
+                                chunk.set_block(x, block_y, z, state);
+                            }
                         }
                     }
                 }
-            }
             }
             if surface_biome == "minecraft:frozen_ocean"
                 || surface_biome == "minecraft:deep_frozen_ocean"

@@ -1,13 +1,21 @@
 //! `plugin.toml` 清单、运行时分层与能力清单。
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::KernelError;
 
 /// 当前内核插件 API 版本（语义化）。
 pub const KERNEL_API_VERSION: &str = "0.1";
+
+/// 单主接口：区块读取/存档 `.mca`（默认内置提供者 `qexed.chunk.reader`）。
+pub const INTERFACE_CHUNK_READER: &str = "qexed.chunk_reader";
+/// 单主接口：区块生成（默认内置提供者 `qexed.world.vanilla`）。
+pub const INTERFACE_CHUNK_SOURCE: &str = "qexed.chunk_source";
 
 /// 插件运行时分层（与设计文档第 3 节一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -18,14 +26,14 @@ pub enum PluginRuntime {
     Static,
     /// T1：原生 `cdylib`（版本化 ABI）。
     Native,
+    /// T1/D：MIT 许可内核进程内原生动态库插件（`dll`/`so`/`dylib`，稳定 C ABI）。
+    Dylib,
     /// T2：WASM（核心模块批量 ABI / 组件模型冷接口）。
     Wasm,
     /// T3：JVM（Bukkit 桥）。
     Jvm,
     /// T4：脚本（不进热循环）。
     Script,
-    /// 外部进程插件（隔离运行，宿主通过 stdin/stdout 帧协议调用）。
-    Process,
 }
 
 /// 插件依赖项：插件 id + 版本约束（当前仅保存，供后续 semver 解析）。
@@ -38,12 +46,75 @@ pub struct PluginDependency {
     pub version: String,
 }
 
-/// 插件提供的服务名列表。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 插件提供的服务/接口名列表。
+///
+/// 清单支持两种写法，二者等价地填充 [`Self::interfaces`]：
+/// - 顶层数组（单主接口契约的推荐写法）：`provides = ["qexed.chunk_reader"]`；
+/// - 表写法（兼容既有 `[provides] services = [...]`）：
+///   ```toml
+///   [provides]
+///   services = ["qexed:chunk_source"]
+///   interfaces = ["qexed.chunk_source"]
+///   ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Provides {
     /// 服务名（用于加载期拓扑/权限校验；运行期取用走类型化 [`crate::ServiceRegistry`]）。
     #[serde(default)]
     pub services: Vec<String>,
+    /// 声明提供的接口 ID 列表（如 `qexed.chunk_reader`、`qexed.chunk_source`）。
+    /// 单主接口按此列表收集候选并选出唯一主提供者。
+    #[serde(default)]
+    pub interfaces: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for Provides {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ProvidesVisitor;
+
+        impl<'de> Visitor<'de> for ProvidesVisitor {
+            type Value = Provides;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a list of interface ids or a table with `services`/`interfaces`")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut interfaces = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    interfaces.push(item);
+                }
+                Ok(Provides {
+                    services: Vec::new(),
+                    interfaces,
+                })
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut provides = Provides::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "services" => provides.services = map.next_value()?,
+                        "interfaces" => provides.interfaces = map.next_value()?,
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(provides)
+            }
+        }
+
+        deserializer.deserialize_any(ProvidesVisitor)
+    }
 }
 
 /// 插件需要的服务名列表。
@@ -288,18 +359,62 @@ impl PluginManifest {
                 self.id
             )));
         }
-        if self.runtime == PluginRuntime::Process
+        if self.runtime == PluginRuntime::Wasm
             && self
                 .entry
                 .as_deref()
                 .is_none_or(|entry| entry.trim().is_empty())
         {
             return Err(KernelError::InvalidManifest(format!(
-                "process plugin `{}` requires non-empty `entry` command",
+                "wasm plugin `{}` requires non-empty `entry` module path",
                 self.id
             )));
         }
+        if self.runtime == PluginRuntime::Dylib {
+            let entry = self.entry.as_deref().map(str::trim).unwrap_or("");
+            if entry.is_empty() || entry.contains('\0') {
+                return Err(KernelError::InvalidManifest(format!(
+                    "dylib plugin `{}` requires non-empty executable `entry` library path",
+                    self.id
+                )));
+            }
+            let ext = Path::new(entry)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase);
+            let supported = matches!(ext.as_deref(), Some("dll" | "so" | "dylib"));
+            if !supported {
+                return Err(KernelError::InvalidManifest(format!(
+                    "dylib plugin `{}` entry `{entry}` must be a .dll/.so/.dylib library",
+                    self.id
+                )));
+            }
+        }
+        let mut seen_interfaces = std::collections::BTreeSet::new();
+        for interface in &self.provides.interfaces {
+            let trimmed = interface.trim();
+            if trimmed.is_empty()
+                || interface.contains('\0')
+                || interface.chars().any(char::is_whitespace)
+            {
+                return Err(KernelError::InvalidManifest(format!(
+                    "plugin `{}` provides invalid empty or whitespace interface id `{interface}`",
+                    self.id
+                )));
+            }
+            if !seen_interfaces.insert(interface.as_str()) {
+                return Err(KernelError::InvalidManifest(format!(
+                    "plugin `{}` provides duplicate interface id `{interface}`",
+                    self.id
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// 清单声明提供的接口 ID 列表（默认空；用于单主接口候选收集）。
+    pub fn provided_interfaces(&self) -> &[String] {
+        &self.provides.interfaces
     }
 
     /// 依赖项迭代器（id, version）。
@@ -360,29 +475,65 @@ tick_budget_ms = 2.0
     }
 
     #[test]
-    fn parses_process_runtime_and_requires_entry() {
+    fn parses_wasm_runtime_and_requires_entry() {
         let manifest = PluginManifest::parse_toml(
             r#"
 id = "acme.worldgen"
 version = "0.1.0"
 api = "0.1"
-runtime = "process"
-entry = "bin/acme-worldgen"
+runtime = "wasm"
+entry = "acme_worldgen.wasm"
 "#,
         )
-        .expect("process manifest");
-        assert_eq!(manifest.runtime, PluginRuntime::Process);
-        assert_eq!(manifest.entry.as_deref(), Some("bin/acme-worldgen"));
+        .expect("wasm manifest");
+        assert_eq!(manifest.runtime, PluginRuntime::Wasm);
+        assert_eq!(manifest.entry.as_deref(), Some("acme_worldgen.wasm"));
 
         let missing_entry = PluginManifest::parse_toml(
             r#"
 id = "acme.worldgen"
 version = "0.1.0"
 api = "0.1"
-runtime = "process"
+runtime = "wasm"
 "#,
         );
         assert!(missing_entry.is_err());
+    }
+
+    #[test]
+    fn parses_dylib_runtime_and_requires_executable_entry() {
+        let manifest = PluginManifest::parse_toml(
+            r#"
+id = "acme.dylib_demo"
+version = "0.1.0"
+api = "0.1"
+runtime = "dylib"
+entry = "libacme_dylib_demo.so"
+"#,
+        )
+        .expect("dylib manifest");
+        assert_eq!(manifest.runtime, PluginRuntime::Dylib);
+        assert_eq!(manifest.entry.as_deref(), Some("libacme_dylib_demo.so"));
+
+        for bad in [
+            "",
+            r#"id = "acme.dylib_demo"
+version = "0.1.0"
+runtime = "dylib"
+"#,
+            r#"id = "acme.dylib_demo"
+version = "0.1.0"
+runtime = "dylib"
+entry = "   "
+"#,
+            r#"id = "acme.dylib_demo"
+version = "0.1.0"
+runtime = "dylib"
+entry = "plugin.wasm"
+"#,
+        ] {
+            assert!(PluginManifest::parse_toml(bad).is_err(), "bad manifest: {bad}");
+        }
     }
 
     #[test]
@@ -405,6 +556,60 @@ runtime = "process"
         assert!(api_compatible("0.1"));
         assert!(api_compatible("0.1.3"));
         assert!(!api_compatible("0.2"));
+    }
+
+    #[test]
+    fn parses_provides_interfaces_as_array_or_table_and_validates_them() {
+        let inline = PluginManifest::parse_toml(
+            r#"
+id = "qexed.chunk.reader"
+version = "0.1.0"
+runtime = "static"
+provides = ["qexed.chunk_reader"]
+"#,
+        )
+        .expect("inline provides array");
+        assert_eq!(
+            inline.provided_interfaces(),
+            &["qexed.chunk_reader".to_string()]
+        );
+
+        let table = PluginManifest::parse_toml(
+            r#"
+id = "acme.reader"
+version = "0.1.0"
+[provides]
+services = ["qexed:play_hooks"]
+interfaces = ["qexed.chunk_reader", "acme.custom"]
+"#,
+        )
+        .expect("provides table");
+        assert_eq!(table.provides.services, vec!["qexed:play_hooks"]);
+        assert_eq!(
+            table.provided_interfaces(),
+            &["qexed.chunk_reader".to_string(), "acme.custom".to_string()]
+        );
+
+        for bad in [
+            r#"id = "bad.empty"
+version = "0.1.0"
+provides = [""]
+"#,
+            r#"id = "bad.space"
+version = "0.1.0"
+provides = ["   "]
+"#,
+            r#"id = "bad.dup"
+version = "0.1.0"
+provides = ["qexed.chunk_reader", "qexed.chunk_reader"]
+"#,
+        ] {
+            let err = PluginManifest::parse_toml(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("interface"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]

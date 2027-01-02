@@ -4,7 +4,7 @@ use crate::noise::perlin::{LayerNoise, Noise, NoiseStack, SmearedPerlinNoise};
 use crate::noise::random::RandomSource;
 
 const BASE_SCALE: f64 = 684.412;
-const LIMIT_FACTOR: f64 = 0.99998474;
+const LIMIT_FACTOR: f64 = 0.9999847412109375;
 const MAIN_FACTOR: f64 = 12.75;
 const LIMIT_FIRST_OCTAVE: i32 = -15;
 const MAIN_FIRST_OCTAVE: i32 = -7;

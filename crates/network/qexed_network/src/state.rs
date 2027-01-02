@@ -7,16 +7,18 @@
 //! 克隆句柄，任意一侧修改配置，另一侧立即看到并使用。
 
 use std::fmt;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use aes::Aes128;
 use bytes::BytesMut;
 use cfb8::{Decryptor, Encryptor, cipher::Array, cipher::KeyIvInit};
+use qexed_packet_id_table::Stage;
 
 use crate::error::TcpConnectError;
 use crate::hook::PacketHook;
 use crate::protocol::{ProtocolVersion, ProtocolVersionError};
+use crate::raw_packet_hook::{RawHookOutcome, RawPacketHook, normalize_stages};
 use crate::translator::PacketTranslator;
 
 /// 默认最大包长（8 MiB），与改造前读写两侧的默认值一致。
@@ -54,10 +56,21 @@ struct EncryptionState {
     decrypter: Option<Decryptor<Aes128>>,
 }
 
+struct RawHookEntry {
+    plugin_id: String,
+    hook: Arc<dyn RawPacketHook>,
+    /// 注册/配置期声明的阶段集合（已排序去重）；空集合表示任何阶段都不触发。
+    stages: Vec<Stage>,
+    enabled: bool,
+}
+
 struct Inner {
     /// 协议版本共享句柄。允许通过 [`ConnectionState::set_protocol_version`] 替换句柄，
     /// 因此放在 `RwLock` 中；所有共享同一 state 的读写侧每次都读取最新句柄。
     protocol_version: RwLock<ProtocolVersion>,
+    /// 当前协议阶段（默认 `Stage::Handshake`），仅用于宿主侧 hook 路由，
+    /// 绝不作为每包参数传给插件。
+    stage: AtomicU8,
     /// 压缩阈值：`>= 0` 为启用（`Some(threshold)`），`-1` 为关闭（`None`）。
     compression_threshold: AtomicI32,
     /// 最大包长（字节）。
@@ -70,6 +83,9 @@ struct Inner {
     /// 可选的连接级包钩子：面向权威语义帧（translator 之前出站 / 之后入站）。
     /// 默认 `None`，零行为变化。
     hook: RwLock<Option<Arc<dyn PacketHook>>>,
+    /// 按注册顺序排列的原始字节 hook 链；默认空，零行为变化。
+    /// 每次帧分发先按当前 `stage` 与 `enabled` 过滤出快照，再在锁外依次调用。
+    raw_hooks: RwLock<Vec<RawHookEntry>>,
 }
 
 /// 单条连接的共享状态。
@@ -118,11 +134,13 @@ impl ConnectionState {
         Self {
             inner: Arc::new(Inner {
                 protocol_version: RwLock::new(version),
+                stage: AtomicU8::new(Stage::Handshake as u8),
                 compression_threshold: AtomicI32::new(COMPRESSION_DISABLED),
                 max_packet_size: AtomicUsize::new(MAX_PACKET_SIZE),
                 encryption: Mutex::new(EncryptionState::default()),
                 translator: RwLock::new(None),
                 hook: RwLock::new(None),
+                raw_hooks: RwLock::new(Vec::new()),
             }),
         }
     }
@@ -182,6 +200,23 @@ impl ConnectionState {
     /// 当前有效协议号；代理模式未解析时返回错误。
     pub fn effective_protocol(&self) -> Result<u32, ProtocolVersionError> {
         self.protocol_version().effective_protocol()
+    }
+
+    // ---------------- connection stage (host-side hook routing only) ----------------
+
+    /// 当前协议阶段，默认 [`Stage::Handshake`]。
+    ///
+    /// 该阶段只用于宿主侧的原始字节 hook 路由，不参与协议号计算，
+    /// 也**不会**传给任何 hook 回调。
+    pub fn stage(&self) -> Stage {
+        stage_from_u8(self.inner.stage.load(Ordering::SeqCst))
+    }
+
+    /// 切换当前协议阶段（例如 Configuration → Play）。
+    ///
+    /// 切换后**下一帧**的 hook 路由立即按新阶段生效；已分发中的帧快照不受影响。
+    pub fn set_stage(&self, stage: Stage) {
+        self.inner.stage.store(stage as u8, Ordering::SeqCst);
     }
 
     // ---------------- compression ----------------
@@ -295,6 +330,219 @@ impl ConnectionState {
     /// 清除连接级包钩子（恢复默认直通行为）。
     pub fn clear_packet_hook(&self) {
         self.set_packet_hook(None);
+    }
+
+    // ---------------- optional raw packet hooks (byte frame, stage-routed) ----------------
+    //
+    // 阶段在注册/配置期声明；回调签名始终只有 `&mut Vec<u8>`，零状态参数。
+    // 所有变更都在「下一帧」分发时生效（帧分发前取一次快照，锁外调用），
+    // 因此运行时重载不会死锁，也不会撕裂当前帧。
+
+    /// 注册或替换一个原始字节 hook，并声明其生效阶段集合。
+    ///
+    /// - `plugin_id`：插件标识，重复注册会替换同 ID 的旧 hook（保持在链中的位置）；
+    /// - `stages`：生效阶段集合，传 [`Stage::ALL`] 表示全阶段；
+    ///   空切片表示该 hook 不在任何阶段触发；
+    /// - 回调按注册顺序依次接收**同一个**宿主独占可写 `&mut Vec<u8>`，
+    ///   原地改写路径下指针与容量不变；任一 hook 返回 `Drop` 则立即停止后续 hook。
+    ///
+    /// 插件通过核心配置事件收到 `stages` 配置后调用本 API；阶段、方向、协议号、
+    /// 包名、会话等信息不会进入每包回调参数。注册后下一帧立即生效。
+    pub fn set_raw_packet_hook(
+        &self,
+        plugin_id: impl Into<String>,
+        hook: Arc<dyn RawPacketHook>,
+        stages: &[Stage],
+    ) {
+        let plugin_id = plugin_id.into();
+        let stages = normalize_stages(stages);
+        let mut guard = self
+            .inner
+            .raw_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.iter_mut().find(|entry| entry.plugin_id == plugin_id) {
+            entry.hook = hook;
+            entry.stages = stages;
+            entry.enabled = true;
+        } else {
+            guard.push(RawHookEntry {
+                plugin_id,
+                hook,
+                stages,
+                enabled: true,
+            });
+        }
+    }
+
+    /// 运行时调整已注册 hook 的生效阶段集合；返回是否存在该 `plugin_id`。
+    ///
+    /// 下一帧立即生效，无需重建连接或重新注册回调。
+    pub fn set_raw_packet_hook_stages(&self, plugin_id: &str, stages: &[Stage]) -> bool {
+        let stages = normalize_stages(stages);
+        let mut guard = self
+            .inner
+            .raw_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.iter_mut().find(|entry| entry.plugin_id == plugin_id) {
+            entry.stages = stages;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 启用已注册 hook（不修改其阶段集合）；返回是否存在该 `plugin_id`。
+    /// 下一帧立即生效。
+    pub fn enable_raw_packet_hook(&self, plugin_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .raw_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.iter_mut().find(|entry| entry.plugin_id == plugin_id) {
+            entry.enabled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 禁用已注册 hook（保留登记项与阶段集合）；返回是否存在该 `plugin_id`。
+    /// 下一帧立即停止触发，可通过 [`Self::enable_raw_packet_hook`] 恢复。
+    pub fn disable_raw_packet_hook(&self, plugin_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .raw_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.iter_mut().find(|entry| entry.plugin_id == plugin_id) {
+            entry.enabled = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 移除指定 `plugin_id` 的原始字节 hook；返回此前是否登记过。
+    pub fn clear_raw_packet_hook(&self, plugin_id: &str) -> bool {
+        let mut guard = self
+            .inner
+            .raw_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|entry| entry.plugin_id != plugin_id);
+        guard.len() != before
+    }
+
+    /// 清除全部原始字节 hook（回滚到默认零行为变化）。
+    pub fn clear_raw_packet_hooks(&self) {
+        self.inner
+            .raw_hooks
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// 查询指定 `plugin_id` 的 hook 实例。
+    pub fn raw_packet_hook(&self, plugin_id: &str) -> Option<Arc<dyn RawPacketHook>> {
+        let guard = self
+            .inner
+            .raw_hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .find(|entry| entry.plugin_id == plugin_id)
+            .map(|entry| entry.hook.clone())
+    }
+
+    /// 查询指定 `plugin_id` 声明的生效阶段集合（已排序去重）。
+    pub fn raw_packet_hook_stages(&self, plugin_id: &str) -> Option<Vec<Stage>> {
+        let guard = self
+            .inner
+            .raw_hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .find(|entry| entry.plugin_id == plugin_id)
+            .map(|entry| entry.stages.clone())
+    }
+
+    /// 查询指定 `plugin_id` 是否处于启用状态。
+    pub fn raw_packet_hook_enabled(&self, plugin_id: &str) -> Option<bool> {
+        let guard = self
+            .inner
+            .raw_hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .find(|entry| entry.plugin_id == plugin_id)
+            .map(|entry| entry.enabled)
+    }
+
+    /// 已登记的原始字节 hook 数量（含禁用项）。
+    pub fn raw_packet_hook_count(&self) -> usize {
+        self.inner
+            .raw_hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// 当前阶段是否存在需要调用的原始字节 hook。
+    ///
+    /// 默认无 hook 时仅一次空 Vec 判断，不做分配、不拷贝帧字节。
+    pub fn has_active_raw_packet_hooks(&self) -> bool {
+        let guard = self
+            .inner
+            .raw_hooks
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            return false;
+        }
+        let stage = self.stage();
+        guard
+            .iter()
+            .any(|entry| entry.enabled && entry.stages.contains(&stage))
+    }
+
+    /// 按当前阶段与注册顺序执行原始字节 hook 链；返回 `Ok(false)` 表示丢帧。
+    ///
+    /// 所有 hook 共享同一个 `buf`：原地改写零拷贝，指针/容量不变；
+    /// 扩容由 hook 自身（`Vec::reserve`）或 [`crate::CAbiRawPacketHook`] 的两段式兜底完成。
+    /// 只在同步帧路径调用，锁在调用前释放。
+    pub(crate) fn run_raw_packet_hooks(&self, buf: &mut Vec<u8>) -> Result<bool, TcpConnectError> {
+        let hooks: Vec<Arc<dyn RawPacketHook>> = {
+            let guard = self
+                .inner
+                .raw_hooks
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.is_empty() {
+                return Ok(true);
+            }
+            let stage = self.stage();
+            guard
+                .iter()
+                .filter(|entry| entry.enabled && entry.stages.contains(&stage))
+                .map(|entry| entry.hook.clone())
+                .collect()
+        };
+
+        for hook in hooks {
+            match hook.on_raw_packet(buf) {
+                RawHookOutcome::Keep | RawHookOutcome::Modified => {}
+                RawHookOutcome::Drop => return Ok(false),
+                RawHookOutcome::Error(err) => return Err(err.into()),
+            }
+        }
+        Ok(true)
     }
 
     /// 写侧出站转译钩子入口（压缩与加密之前）；`Ok(None)` 表示跳过该帧。
@@ -510,12 +758,24 @@ impl Default for ConnectionState {
 impl fmt::Debug for ConnectionState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionState")
+            .field("stage", &self.stage())
             .field("protocol_version", &self.protocol_version().get())
             .field("compression_threshold", &self.compression_threshold())
             .field("max_packet_size", &self.max_packet_size())
             .field("encryption_enabled", &self.is_encryption_enabled())
             .field("translator", &self.translator().is_some())
             .field("packet_hook", &self.packet_hook().is_some())
+            .field("raw_packet_hooks", &self.raw_packet_hook_count())
             .finish()
+    }
+}
+
+fn stage_from_u8(raw: u8) -> Stage {
+    match raw {
+        0 => Stage::Handshake,
+        1 => Stage::Status,
+        2 => Stage::Login,
+        3 => Stage::Configuration,
+        _ => Stage::Play,
     }
 }

@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use qexed_entity::{AttributeKind, EntityKind, EntityTypeFacts};
+
 use crate::codec::{add_entity_payload, entity_health_payload};
 use crate::mob_attributes;
 use crate::player::ItemStack;
@@ -14,26 +16,26 @@ use crate::registry::Registry;
 use crate::rules::ServerRules;
 use crate::weather::Weather;
 
-/// 26.4.1 官方 `BuiltInRegistries.ENTITY_TYPE` ID（由 `joined-26.4.1.jar` 静态注册序离线导出）。
-pub const ENTITY_ITEM: i32 = 74;
-pub const ENTITY_EXPERIENCE_ORB: i32 = 50;
-pub const ENTITY_PIG: i32 = 103;
-pub const ENTITY_COW: i32 = 30;
-pub const ENTITY_SHEEP: i32 = 116;
-pub const ENTITY_CHICKEN: i32 = 26;
-pub const ENTITY_GOAT: i32 = 64;
-pub const ENTITY_HORSE: i32 = 68;
-pub const ENTITY_WOLF: i32 = 154;
-pub const ENTITY_RABBIT: i32 = 113;
-pub const ENTITY_ZOMBIE: i32 = 156;
-pub const ENTITY_SKELETON: i32 = 120;
-pub const ENTITY_SPIDER: i32 = 129;
-pub const ENTITY_CREEPER: i32 = 32;
-pub const ENTITY_ENDERMAN: i32 = 42;
-pub const ENTITY_SLIME: i32 = 122;
-pub const ENTITY_DROWNED: i32 = 39;
-pub const ENTITY_HUSK: i32 = 69;
-pub const ENTITY_STRAY: i32 = 133;
+/// 26.4.1 官方 `BuiltInRegistries.ENTITY_TYPE` ID（由 `qexed_entity` 779 生成注册表提供）。
+pub const ENTITY_ITEM: i32 = EntityKind::Item.id() as i32;
+pub const ENTITY_EXPERIENCE_ORB: i32 = EntityKind::ExperienceOrb.id() as i32;
+pub const ENTITY_PIG: i32 = EntityKind::Pig.id() as i32;
+pub const ENTITY_COW: i32 = EntityKind::Cow.id() as i32;
+pub const ENTITY_SHEEP: i32 = EntityKind::Sheep.id() as i32;
+pub const ENTITY_CHICKEN: i32 = EntityKind::Chicken.id() as i32;
+pub const ENTITY_GOAT: i32 = EntityKind::Goat.id() as i32;
+pub const ENTITY_HORSE: i32 = EntityKind::Horse.id() as i32;
+pub const ENTITY_WOLF: i32 = EntityKind::Wolf.id() as i32;
+pub const ENTITY_RABBIT: i32 = EntityKind::Rabbit.id() as i32;
+pub const ENTITY_ZOMBIE: i32 = EntityKind::Zombie.id() as i32;
+pub const ENTITY_SKELETON: i32 = EntityKind::Skeleton.id() as i32;
+pub const ENTITY_SPIDER: i32 = EntityKind::Spider.id() as i32;
+pub const ENTITY_CREEPER: i32 = EntityKind::Creeper.id() as i32;
+pub const ENTITY_ENDERMAN: i32 = EntityKind::Enderman.id() as i32;
+pub const ENTITY_SLIME: i32 = EntityKind::Slime.id() as i32;
+pub const ENTITY_DROWNED: i32 = EntityKind::Drowned.id() as i32;
+pub const ENTITY_HUSK: i32 = EntityKind::Husk.id() as i32;
+pub const ENTITY_STRAY: i32 = EntityKind::Stray.id() as i32;
 
 /// 自然生成尝试间隔（tick，10 秒）。
 pub const SPAWN_INTERVAL_TICKS: u64 = 200;
@@ -198,23 +200,39 @@ fn mob_drop_meta(entity_type: i32) -> Option<(&'static str, i32, i32, i32)> {
     Some(entry)
 }
 
-/// 26.4.1 精确最大生命：史莱姆/岩浆怪按默认大型（size=4，16 HP）；其余查原版属性表。
-pub fn mob_max_health(entity_type: i32) -> Option<f32> {
-    let meta = mob_attributes::meta(entity_type)?;
-    if !meta.has_attributes {
+/// 由 `qexed_entity` 779 注册表查询实体事实；非法/越界 ID 返回 `None`。
+fn entity_facts(entity_type: i32) -> Option<EntityTypeFacts> {
+    EntityTypeFacts::from_id(u16::try_from(entity_type).ok()?)
+}
+
+/// 活体默认属性查询；非活体返回 `None`，生成表缺失的属性回退全局默认值。
+fn living_attribute(entity_type: i32, attribute: AttributeKind) -> Option<f64> {
+    let facts = entity_facts(entity_type)?;
+    if !facts.has_attributes() {
         return None;
     }
-    Some(match entity_type {
-        122 | 83 => mob_attributes::cube_max_health(mob_attributes::CUBE_DEFAULT_SIZE),
-        _ => meta.max_health,
+    Some(facts.attribute(attribute).unwrap_or_else(|| attribute.default_value()))
+}
+
+/// 26.4.1 精确最大生命：史莱姆/岩浆怪按默认大型（size=4，16 HP）；其余查 `EntityTypeFacts`。
+pub fn mob_max_health(entity_type: i32) -> Option<f32> {
+    let facts = entity_facts(entity_type)?;
+    if !facts.has_attributes() {
+        return None;
+    }
+    Some(match facts.kind() {
+        EntityKind::Slime | EntityKind::MagmaCube => {
+            mob_attributes::cube_max_health(mob_attributes::CUBE_DEFAULT_SIZE)
+        }
+        _ => facts.max_health() as f32,
     })
 }
 
 pub fn mob_kind(entity_type: i32) -> Option<(bool, f32, &'static str, i32, i32, i32)> {
-    let meta = mob_attributes::meta(entity_type)?;
     let max_health = mob_max_health(entity_type)?;
+    let hostile = entity_facts(entity_type).is_some_and(EntityTypeFacts::is_hostile);
     let (drop, min, max, xp) = mob_drop_meta(entity_type).unwrap_or(("", 0, 0, 0));
-    Some((meta.hostile, max_health, drop, min, max, xp))
+    Some((hostile, max_health, drop, min, max, xp))
 }
 
 /// 确定性伪随机（0..1000），按 tick/种子/区域桶生成，不依赖全局 RNG。
@@ -580,33 +598,30 @@ pub fn centered_spawn_position(block_x: i32, block_y: i32, block_z: i32) -> (f64
     )
 }
 
-/// 26.4.1 实体碰撞箱 `(width, height)`（精确取自 `EntityTypes`；史莱姆/岩浆怪按默认 size=4 缩放，
-/// 尺寸公式另见 `mob_attributes::cube_width/cube_height`）。
+/// 26.4.1 实体碰撞箱 `(width, height)`（由 `EntityTypeFacts::dimensions` 提供；
+/// 史莱姆/岩浆怪按默认 size=4 缩放，尺寸公式另见 `mob_attributes::cube_width/cube_height`）。
 pub fn mob_dimensions(entity_type: i32) -> (f64, f64) {
-    if matches!(entity_type, ENTITY_SLIME | 83)
-        && let Some(meta) = mob_attributes::meta(entity_type)
-    {
-        let size = mob_attributes::CUBE_DEFAULT_SIZE;
-        return (
-            f64::from(meta.width * size as f32),
-            f64::from(meta.height * size as f32),
-        );
+    let Some(facts) = entity_facts(entity_type) else {
+        return (0.6, 1.8);
+    };
+    let dims = facts.dimensions();
+    if matches!(facts.kind(), EntityKind::Slime | EntityKind::MagmaCube) {
+        let scale = mob_attributes::CUBE_DEFAULT_SIZE as f32;
+        return (f64::from(dims.width * scale), f64::from(dims.height * scale));
     }
-    mob_attributes::meta(entity_type)
-        .map(|meta| (f64::from(meta.width), f64::from(meta.height)))
-        .unwrap_or((0.6, 1.8))
+    (f64::from(dims.width), f64::from(dims.height))
 }
 
 /// 实体视平线高度（精确 `EntityType.getDimensions().eyeHeight()`；史莱姆/岩浆怪按默认 size 缩放）。
 pub fn mob_eye_height(entity_type: i32) -> f64 {
-    if matches!(entity_type, ENTITY_SLIME | 83)
-        && let Some(meta) = mob_attributes::meta(entity_type)
-    {
-        return f64::from(meta.eye_height * mob_attributes::CUBE_DEFAULT_SIZE as f32);
+    let Some(facts) = entity_facts(entity_type) else {
+        return 1.53;
+    };
+    let eye = facts.eye_height();
+    if matches!(facts.kind(), EntityKind::Slime | EntityKind::MagmaCube) {
+        return f64::from(eye * mob_attributes::CUBE_DEFAULT_SIZE as f32);
     }
-    mob_attributes::meta(entity_type)
-        .map(|meta| f64::from(meta.eye_height))
-        .unwrap_or(1.53)
+    f64::from(eye)
 }
 
 /// 生物短名 → 26.4.1 实体类型 ID（全部有原版属性表的活体实体）。
@@ -619,48 +634,39 @@ pub fn mob_kind_by_name(raw: &str) -> Option<(i32, bool, f32)> {
 }
 
 pub fn is_hostile(entity_type: i32) -> bool {
-    mob_attributes::meta(entity_type).is_some_and(|meta| meta.has_attributes && meta.hostile)
+    entity_facts(entity_type).is_some_and(|f| f.has_attributes() && f.is_hostile())
 }
 
 pub fn is_natural_mob(entity_type: i32) -> bool {
     mob_kind(entity_type).is_some()
 }
 
-/// 26.4.1 属性封装：护甲/韧性/击退抗性/移动速度。
+/// 26.4.1 属性封装：护甲/韧性/击退抗性/移动速度（查 `EntityTypeFacts::default_attributes`）。
 pub fn mob_armor(entity_type: i32) -> f32 {
-    match entity_type {
-        122 | 83 => {
+    match entity_facts(entity_type).map(EntityTypeFacts::kind) {
+        Some(EntityKind::Slime | EntityKind::MagmaCube) => {
             mob_attributes::cube_armor(entity_type, mob_attributes::CUBE_DEFAULT_SIZE)
         }
-        _ => mob_attributes::meta(entity_type)
-            .filter(|meta| meta.has_attributes)
-            .map(|meta| meta.armor)
-            .unwrap_or(0.0),
+        _ => living_attribute(entity_type, AttributeKind::Armor).unwrap_or(0.0) as f32,
     }
 }
 
 pub fn mob_armor_toughness(entity_type: i32) -> f32 {
-    mob_attributes::meta(entity_type)
-        .filter(|meta| meta.has_attributes)
-        .map(|meta| meta.armor_toughness)
-        .unwrap_or(0.0)
+    living_attribute(entity_type, AttributeKind::ArmorToughness).unwrap_or(0.0) as f32
 }
 
 pub fn mob_knockback_resistance(entity_type: i32) -> f32 {
-    mob_attributes::meta(entity_type)
-        .filter(|meta| meta.has_attributes)
-        .map(|meta| meta.knockback_resistance)
-        .unwrap_or(0.0)
+    living_attribute(entity_type, AttributeKind::KnockbackResistance).unwrap_or(0.0) as f32
 }
 
 pub fn mob_movement_speed(entity_type: i32) -> f32 {
-    if matches!(entity_type, 122 | 83) {
+    if matches!(
+        entity_facts(entity_type).map(EntityTypeFacts::kind),
+        Some(EntityKind::Slime | EntityKind::MagmaCube)
+    ) {
         return mob_attributes::cube_movement_speed(mob_attributes::CUBE_DEFAULT_SIZE);
     }
-    mob_attributes::meta(entity_type)
-        .filter(|meta| meta.has_attributes)
-        .map(|meta| meta.movement_speed)
-        .unwrap_or(0.0)
+    living_attribute(entity_type, AttributeKind::MovementSpeed).unwrap_or(0.0) as f32
 }
 
 pub fn is_raining(weather: Weather) -> bool {
@@ -669,7 +675,7 @@ pub fn is_raining(weather: Weather) -> bool {
 
 /// 白天阳光下会灼烧的生物类型（26.4.1 `burns_in_daylight` 实体标签）。
 pub fn burns_in_daylight(entity_type: i32) -> bool {
-    mob_attributes::meta(entity_type).is_some_and(|meta| meta.burns_in_daylight)
+    entity_facts(entity_type).is_some_and(EntityTypeFacts::burns_in_daylight)
 }
 
 pub fn is_daytime(tick: u64) -> bool {
@@ -678,13 +684,12 @@ pub fn is_daytime(tick: u64) -> bool {
 
 /// 敌对生物近距离攻击伤害（26.4.1 `ATTACK_DAMAGE` 基础值；史莱姆/岩浆怪按默认 size=4）。
 pub fn mob_attack_damage(entity_type: i32) -> f32 {
-    match entity_type {
-        122 | 83 => mob_attributes::cube_attack_damage(entity_type, mob_attributes::CUBE_DEFAULT_SIZE),
-        ENTITY_CREEPER => 0.0, // 苦力怕仅爆炸伤害，无近战攻击
-        _ => mob_attributes::meta(entity_type)
-            .filter(|meta| meta.has_attributes)
-            .map(|meta| meta.attack_damage)
-            .unwrap_or(0.0),
+    match entity_facts(entity_type).map(EntityTypeFacts::kind) {
+        Some(EntityKind::Slime | EntityKind::MagmaCube) => {
+            mob_attributes::cube_attack_damage(entity_type, mob_attributes::CUBE_DEFAULT_SIZE)
+        }
+        Some(EntityKind::Creeper) => 0.0, // 苦力怕仅爆炸伤害，无近战攻击
+        _ => living_attribute(entity_type, AttributeKind::AttackDamage).unwrap_or(0.0) as f32,
     }
 }
 

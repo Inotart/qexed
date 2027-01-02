@@ -9,7 +9,7 @@
 //! - `QEXED_ONLINE_MODE`（默认 `false`；`true`/`1` 启用正版校验）
 //! - `QEXED_COMPRESSION_THRESHOLD`（默认 `256`；负数关闭压缩）
 //! - `QEXED_KICK_MESSAGE`（默认 `This server is not accepting players yet.`；仅用于防御性兜底断开文案）
-//! - `QEXED_MIN_PROTOCOL`（默认 `4`）
+//! - `QEXED_MIN_PROTOCOL`（默认 `779`）
 //! - `QEXED_MAX_PROTOCOL`（默认 `779`）
 
 use std::error::Error;
@@ -55,7 +55,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let compression_threshold =
         env_i32("QEXED_COMPRESSION_THRESHOLD", defaults.compression_threshold)?;
     let kick_message = env_string("QEXED_KICK_MESSAGE", &defaults.kick_message);
-    let min_protocol = env_i32("QEXED_MIN_PROTOCOL", 4)?;
+    // 当前默认仅 779；多协议由外部裸字节插件/代理承担。
+    let min_protocol = env_i32("QEXED_MIN_PROTOCOL", 779)?;
     let max_protocol = env_i32("QEXED_MAX_PROTOCOL", 779)?;
 
     let settings = ServerSettings {

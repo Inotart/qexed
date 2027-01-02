@@ -84,7 +84,9 @@ pub fn resolve(
         },
     };
     let motd = resolve_string(&env, props, "QEXED_MOTD", "motd", &defaults.motd);
-    let online_mode = resolve_bool(&env, props, "QEXED_ONLINE_MODE", "online-mode", false)?;
+    // 与 ServerSettings::default() / 原版及 Paper 语义一致：缺省 `online-mode=true`；
+    // `server.properties` 的 `online-mode` 或 `QEXED_ONLINE_MODE` 可显式关闭（如 Velocity 后端）。
+    let online_mode = resolve_bool(&env, props, "QEXED_ONLINE_MODE", "online-mode", true)?;
     let compression_threshold = resolve_i32(
         &env,
         props,
@@ -93,7 +95,8 @@ pub fn resolve(
         defaults.compression_threshold,
     )?;
     let max_players = resolve_u32(&env, props, "QEXED_MAX_PLAYERS", "max-players", 20)?;
-    let min_protocol = env_i32(&env, "QEXED_MIN_PROTOCOL", 4)?;
+    // 未启用外部字节插件时服务端仅支持最新 779；QEXED_MIN_PROTOCOL 可显式放宽。
+    let min_protocol = env_i32(&env, "QEXED_MIN_PROTOCOL", 779)?;
     let max_protocol = env_i32(&env, "QEXED_MAX_PROTOCOL", 779)?;
     let kick_message = resolve_string(
         &env,
@@ -426,14 +429,14 @@ mod tests {
     }
 
     #[test]
-    fn defaults_without_server_properties_preserve_legacy_values() {
+    fn defaults_without_server_properties_match_vanilla_online_mode() {
         let config = resolve(no_env, None, None).unwrap();
         assert_eq!(config.bind, "0.0.0.0:25565");
         assert_eq!(config.motd, "A Qexed Server");
-        assert!(!config.online_mode);
+        assert!(config.online_mode);
         assert_eq!(config.compression_threshold, 256);
         assert_eq!(config.max_players, 20);
-        assert_eq!(config.min_protocol, 4);
+        assert_eq!(config.min_protocol, 779);
         assert_eq!(config.max_protocol, 779);
         assert_eq!(config.root, PathBuf::from("."));
         assert_eq!(config.plugins_dir, PathBuf::from("./plugins"));
@@ -526,6 +529,18 @@ proxies:
 
         let invalid_enabled = "proxies:\n  velocity:\n    enabled: maybe\n    secret: abc\n";
         assert!(resolve(no_env, None, Some(invalid_enabled)).is_err());
+    }
+
+    #[test]
+    fn online_mode_is_enabled_by_property_and_overridable_by_env() {
+        let props = Properties::parse("online-mode=true\n").unwrap();
+        assert!(resolve(no_env, Some(&props), None).unwrap().online_mode);
+
+        let env = |key: &str| match key {
+            "QEXED_ONLINE_MODE" => Some("false".to_string()),
+            _ => None,
+        };
+        assert!(!resolve(env, Some(&props), None).unwrap().online_mode);
     }
 
     #[test]

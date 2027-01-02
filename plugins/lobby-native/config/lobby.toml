@@ -1,0 +1,135 @@
+# qexed.lobby.native · MIT 自研大厅配置（UTF-8 / LF）
+# 全部字段可选，缺省值均为安全保守值（不主动跨服、不刷屏、不修改世界）。
+# 经 host_api.config_read("lobby.toml") 读取；受 capabilities "fs.read" = ["config/**"] 约束。
+# 占位符仅在插件自身输出的文本中渲染（宿主统一占位符渲染需 E7）。
+
+enable = true
+# 默认大厅目标（入服兜底路由与 /lobby 提示使用；权威首服路由仍由 Velocity 决定）。
+default_lobby = ""
+# 本服在代理中的 ServerName（bungeecord:main ServerName 响应与同服预检）。
+proxy_server_id = ""
+status_refresh_interval_ms = 5000
+config_poll_interval_ms = 10000
+
+[preflight]
+# ProxyConnect 预检：服务器名合法性 / 已知服务器 / 状态 / 同服检查。
+enable = true
+block_unavailable = true
+strict_known_servers = false
+block_same_server = true
+# 代理模式开关的真值检测需 E10；此处仅检查 proxy_server_id 是否配置。
+require_proxy = false
+
+[status_menu]
+# 若已通过 qexed_menus.toml 配置静态大厅菜单，可在此填写菜单 ID，/lobby 直接 OpenMenu。
+enable_status_menu = false
+menu_id = ""
+# 对 bungeecord:main 的 GetServers / ServerName 子通道回显响应（Java writeUTF 语义）。
+bungeecord_channel = "bungeecord:main"
+send_get_servers_response = true
+send_server_name_response = true
+
+[boss_bar]
+# 现有 ABI 每次下发 ADD 包（flags=0），无增量 UPDATE_* / flags / 每玩家可见性（需 E8）。
+enable = false
+id = "qexed_lobby_status"
+title = "大厅 · {online_servers}/{total_servers} 在线"
+color = "blue"
+overlay = "notched_6"
+interval_ms = 10000
+
+[announcement]
+# 周期公告：SetActionBar / SetTitleFull 已落地；全服 SystemChat 广播需 E11。
+enable = false
+interval_ms = 30000
+action_bar = "欢迎来到大厅 · {servers}"
+titles = []
+
+# [[announcement.titles]]
+# title = "欢迎来到大厅"
+# subtitle = "{player_name}"
+# fade_in = 10
+# stay = 70
+# fade_out = 20
+
+[guard]
+# 大厅世界保护：启动/重载时 RegisterEditRegion（运行时内存态，跨维度/持久化需核对宿主）。
+enable = false
+warn_on_exit = false
+warning_message = "你已离开大厅保护区域"
+
+# [[guard.regions]]
+# id = "lobby_arena"
+# dimension = "minecraft:overworld"
+# min_x = 240
+# max_x = 270
+# min_y = 20
+# max_y = 80
+# min_z = 140
+# max_z = 170
+# allow_player_break = false
+# allow_player_place = false
+# allow_plugin_write = true
+# runtime_only = true
+
+[npc]
+# 实体为内存态：PlayerJoin 时按 key 重新 EntityUpsert（重连/重启后自动恢复）。
+upsert_on_join = false
+unknown_interaction_message = false
+
+# [[npc.entities]]
+# key = "lobby_signin"
+# dimension = "minecraft:overworld"
+# entity_type = "minecraft:villager"
+# x = 253.0
+# y = 30.0
+# z = 151.0
+# yaw = 180.0
+# pitch = 0.0
+# display_name = "{\"text\":\"每日签到\",\"color\":\"gold\",\"bold\":true}"
+# main_hand_event = "signin"
+# off_hand_event = "signin"
+# attack_event = "signin"
+
+# [[npc.interactions]]
+# key = "lobby_signin"
+# action = "signin"
+# kind = "message"          # message | proxy_connect | teleport | menu
+# target = ""
+# message = "欢迎 {player_name} 签到！"
+
+[fallback]
+# 入服兜底大厅路由：仅建议用于非大厅后端；权威路由由 Velocity 配置。
+enable = false
+# 玩家所在维度命中该列表时视为已在大厅，不再触发兜底跨服。
+lobby_dimensions = ["minecraft:overworld"]
+message = "正在将你送回大厅 {server}..."
+
+# 自定义状态通道（替代 bungeecord:main 的代理状态透传；E5 落地后可直接消费代理帧）。
+status_channel = "qexed:lobby_status"
+
+[servers]
+# 初始状态；运行期可由 status_channel 的 `id=online` 文本或 JSON 更新。
+# 代理 GetServers 响应直达插件需 E5；本插件不做主动 TCP 探测（Capabilities.net=false）。
+list = []
+
+# [[servers.list]]
+# id = "lobby"
+# display_name = "大厅"
+# status = "online"         # unknown | online | offline | disabled | maintenance
+# aliases = ["hub"]
+# allowed = true
+
+[messages]
+lobby_usage = "用法：/lobby [status|refresh]"
+server_usage = "用法：/server <服务器名>"
+server_list_header = "可用服务器 ({online_servers}/{total_servers})："
+server_list_empty = "尚未配置服务器列表。"
+server_unknown = "未知服务器：{server}"
+server_unavailable = "服务器 {server} 当前状态：{status}"
+connecting = "正在发送你到 {server}..."
+invalid_server_name = "服务器名无效"
+proxy_disabled = "代理模式未启用，无法跨服跳转"
+already_there = "你已经在服务器 {server}"
+status_refreshed = "大厅状态已刷新：{online_servers}/{total_servers} 在线"
+npc_unknown = "该 NPC 交互尚未配置"

@@ -114,8 +114,16 @@ const LIMIT: u64 = 500_000_000;
 
 impl TargetPoint {
     fn indexable(&self) -> bool {
-        [self.temperature,self.humidity,self.continentalness,self.erosion,self.depth,self.weirdness]
-            .iter().all(|v| v.unsigned_abs() <= LIMIT)
+        [
+            self.temperature,
+            self.humidity,
+            self.continentalness,
+            self.erosion,
+            self.depth,
+            self.weirdness,
+        ]
+        .iter()
+        .all(|v| v.unsigned_abs() <= LIMIT)
     }
 }
 
@@ -127,7 +135,14 @@ struct Node {
 
 impl ParameterPoint {
     fn axes(&self) -> [Parameter; 6] {
-        [self.temperature, self.humidity, self.continentalness, self.erosion, self.depth, self.weirdness]
+        [
+            self.temperature,
+            self.humidity,
+            self.continentalness,
+            self.erosion,
+            self.depth,
+            self.weirdness,
+        ]
     }
 }
 
@@ -135,7 +150,11 @@ impl Node {
     fn build<T>(entries: &[(ParameterPoint, T)], indices: &mut [usize]) -> Self {
         if indices.len() == 1 {
             let first = indices[0];
-            return Self { bounds: entries[first].0.clone(), first, children: None };
+            return Self {
+                bounds: entries[first].0.clone(),
+                first,
+                children: None,
+            };
         }
         // Split on the widest spread of interval centres, not interval width:
         // an unconstrained climate axis offers no useful separation.
@@ -153,10 +172,13 @@ impl Node {
             let p = entries[i].0.axes()[axis];
             p.min + p.max
         });
-        let (a,b) = indices.split_at_mut(mid);
+        let (a, b) = indices.split_at_mut(mid);
         let a = Self::build(entries, a);
         let b = Self::build(entries, b);
-        let union = |p: Parameter, q: Parameter| Parameter {min:p.min.min(q.min), max:p.max.max(q.max)};
+        let union = |p: Parameter, q: Parameter| Parameter {
+            min: p.min.min(q.min),
+            max: p.max.max(q.max),
+        };
         let p = &a.bounds;
         let q = &b.bounds;
         let bounds = ParameterPoint {
@@ -168,23 +190,34 @@ impl Node {
             weirdness: union(p.weirdness, q.weirdness),
             offset: p.offset.abs().min(q.offset.abs()),
         };
-        Self { bounds, first: a.first.min(b.first), children: Some(Box::new([a,b])) }
+        Self {
+            bounds,
+            first: a.first.min(b.first),
+            children: Some(Box::new([a, b])),
+        }
     }
 
     // The original scan picks the first entry on a tie. The lexicographic
     // lower bound accounts for both that index and the minimum offset cost.
     fn search(&self, target: &TargetPoint, best: &mut (i64, usize)) {
-        let Some([a,b]) = self.children.as_deref() else {
+        let Some([a, b]) = self.children.as_deref() else {
             *best = (*best).min((self.bounds.fitness(target), self.first));
             return;
         };
         let key = |n: &Self| (n.bounds.fitness(target), n.first);
-        let mut nodes = [(key(a),a), (key(b),b)];
-        if nodes[1].0 < nodes[0].0 { nodes.swap(0,1); }
+        let mut nodes = [(key(a), a), (key(b), b)];
+        if nodes[1].0 < nodes[0].0 {
+            nodes.swap(0, 1);
+        }
         for (bound, child) in nodes {
-            if bound >= *best { break; }
-            if child.children.is_none() { *best = bound; }
-            else { child.search(target, best); }
+            if bound >= *best {
+                break;
+            }
+            if child.children.is_none() {
+                *best = bound;
+            } else {
+                child.search(target, best);
+            }
         }
     }
 }
@@ -192,14 +225,22 @@ impl Node {
 impl<T> ParameterList<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Self {
         let mut by_depth = Vec::new();
-        if entries.len() > 8 && entries.iter().all(|(p,_)| {
-            p.offset.unsigned_abs() <= LIMIT && p.axes().iter().all(|a| {
-                a.min <= a.max && a.min.unsigned_abs() <= LIMIT && a.max.unsigned_abs() <= LIMIT
+        if entries.len() > 8
+            && entries.iter().all(|(p, _)| {
+                p.offset.unsigned_abs() <= LIMIT
+                    && p.axes().iter().all(|a| {
+                        a.min <= a.max
+                            && a.min.unsigned_abs() <= LIMIT
+                            && a.max.unsigned_abs() <= LIMIT
+                    })
             })
-        }) {
+        {
             let mut groups = std::collections::BTreeMap::new();
-            for (i,(p,_)) in entries.iter().enumerate() {
-                groups.entry((p.depth.min, p.depth.max)).or_insert_with(Vec::new).push(i);
+            for (i, (p, _)) in entries.iter().enumerate() {
+                groups
+                    .entry((p.depth.min, p.depth.max))
+                    .or_insert_with(Vec::new)
+                    .push(i);
             }
             for mut indices in groups.into_values() {
                 by_depth.push(Node::build(&entries, &mut indices));
@@ -225,33 +266,55 @@ impl<T> ParameterList<T> {
         if !self.by_depth.is_empty() && target.indexable() {
             let mut best = (i64::MAX, usize::MAX);
             for tree in &self.by_depth {
-                if tree.bounds.fitness(target) <= best.0 { tree.search(target, &mut best); }
+                if tree.bounds.fitness(target) <= best.0 {
+                    tree.search(target, &mut best);
+                }
             }
             return &self.entries[best.1].1;
         }
-        &self.entries.iter().min_by_key(|(p,_)| p.fitness(target)).expect("empty climate parameter list").1
+        &self
+            .entries
+            .iter()
+            .min_by_key(|(p, _)| p.fitness(target))
+            .expect("empty climate parameter list")
+            .1
     }
 
     /// Within a depth group the Y penalty is identical for every entry. When
     /// only depth changes we need one winner per group, not one search per Y.
     pub(super) fn resolve_column(&self, column: &[TargetPoint], mut emit: impl FnMut(&T)) {
         let first = &column[0];
-        if self.by_depth.is_empty() || !column.iter().all(|t| t.indexable()
-            && t.temperature == first.temperature && t.humidity == first.humidity
-            && t.continentalness == first.continentalness && t.erosion == first.erosion
-            && t.weirdness == first.weirdness) {
-            for t in column { emit(self.find_value(t)); }
+        if self.by_depth.is_empty()
+            || !column.iter().all(|t| {
+                t.indexable()
+                    && t.temperature == first.temperature
+                    && t.humidity == first.humidity
+                    && t.continentalness == first.continentalness
+                    && t.erosion == first.erosion
+                    && t.weirdness == first.weirdness
+            })
+        {
+            for t in column {
+                emit(self.find_value(t));
+            }
             return;
         }
-        let candidates: Vec<_> = self.by_depth.iter().map(|tree| {
-            let mut best = (i64::MAX, usize::MAX);
-            tree.search(first, &mut best);
-            let depth = tree.bounds.depth;
-            (best.0 - sq(depth.distance(first.depth)), depth, best.1)
-        }).collect();
+        let candidates: Vec<_> = self
+            .by_depth
+            .iter()
+            .map(|tree| {
+                let mut best = (i64::MAX, usize::MAX);
+                tree.search(first, &mut best);
+                let depth = tree.bounds.depth;
+                (best.0 - sq(depth.distance(first.depth)), depth, best.1)
+            })
+            .collect();
         for t in column {
-            let (_, i) = candidates.iter().map(|&(base, depth, i)|
-                (base + sq(depth.distance(t.depth)), i)).min().unwrap();
+            let (_, i) = candidates
+                .iter()
+                .map(|&(base, depth, i)| (base + sq(depth.distance(t.depth)), i))
+                .min()
+                .unwrap();
             emit(&self.entries[i].1);
         }
     }
@@ -268,9 +331,16 @@ mod tests {
     use crate::{data::VanillaData, generator::BiomeSource};
 
     fn check_column(list: &ParameterList<usize>, targets: &[TargetPoint]) {
-        let expected: Vec<_> = targets.iter().map(|t| {
-            list.entries().iter().min_by_key(|(p, _)| p.fitness(t)).unwrap().1
-        }).collect();
+        let expected: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                list.entries()
+                    .iter()
+                    .min_by_key(|(p, _)| p.fitness(t))
+                    .unwrap()
+                    .1
+            })
+            .collect();
         let mut actual = Vec::new();
         list.resolve_column(targets, |&i| actual.push(i));
         assert_eq!(actual, expected);
@@ -282,14 +352,36 @@ mod tests {
     #[test]
     fn index_keeps_first_tie_across_depth_groups_and_offsets() {
         let zero = Parameter { min: 0, max: 1 };
-        let point = ParameterPoint { temperature:zero, humidity:zero, continentalness:zero, erosion:zero, depth:zero, weirdness:zero, offset:0 };
-        let list = ParameterList::new((0..19).map(|i| {
-            let mut p = point.clone();
-            if i == 0 { p.depth = Parameter { min: 5, max: 6 }; }
-            else { p.offset = if i % 2 == 0 { -5 } else { 5 }; }
-            (p, i)
-        }).collect());
-        let mut targets = [-1,0,1,4,5,6].map(|depth| TargetPoint {temperature:0, humidity:0, continentalness:0, erosion:0, depth, weirdness:0});
+        let point = ParameterPoint {
+            temperature: zero,
+            humidity: zero,
+            continentalness: zero,
+            erosion: zero,
+            depth: zero,
+            weirdness: zero,
+            offset: 0,
+        };
+        let list = ParameterList::new(
+            (0..19)
+                .map(|i| {
+                    let mut p = point.clone();
+                    if i == 0 {
+                        p.depth = Parameter { min: 5, max: 6 };
+                    } else {
+                        p.offset = if i % 2 == 0 { -5 } else { 5 };
+                    }
+                    (p, i)
+                })
+                .collect(),
+        );
+        let mut targets = [-1, 0, 1, 4, 5, 6].map(|depth| TargetPoint {
+            temperature: 0,
+            humidity: 0,
+            continentalness: 0,
+            erosion: 0,
+            depth,
+            weirdness: 0,
+        });
         assert_eq!(*list.find_value(&targets[1]), 0);
         check_column(&list, &targets);
         targets[2].humidity = 20;
@@ -301,14 +393,42 @@ mod tests {
     #[test]
     fn indexed_overworld_matches_linear_scan_including_interval_edges() {
         let data = VanillaData::bundled().unwrap();
-        let BiomeSource::MultiNoise { params } = BiomeSource::from_world_preset(&data, "normal", "overworld").unwrap() else {panic!()};
+        let BiomeSource::MultiNoise { params } =
+            BiomeSource::from_world_preset(&data, "normal", "overworld").unwrap()
+        else {
+            panic!()
+        };
         // Compare indices (not names): many distinct entries name the same biome.
-        let list = ParameterList::new(params.entries.into_iter().enumerate().map(|(i, (p, _))| (p,i)).collect());
+        let list = ParameterList::new(
+            params
+                .entries
+                .into_iter()
+                .enumerate()
+                .map(|(i, (p, _))| (p, i))
+                .collect(),
+        );
         assert!(!list.by_depth.is_empty());
         for (p, _) in list.entries().iter().step_by(97) {
             for end in [false, true] {
-                let [temperature, humidity, continentalness, erosion, _, weirdness] = p.axes().map(|a| if end {a.max} else {a.min});
-                let column = [-12000,-1,0,1,2000,5000,8999,9000,9999,10000,11000,19000].map(|depth| TargetPoint {temperature, humidity, continentalness, erosion, depth, weirdness});
+                let [
+                    temperature,
+                    humidity,
+                    continentalness,
+                    erosion,
+                    _,
+                    weirdness,
+                ] = p.axes().map(|a| if end { a.max } else { a.min });
+                let column = [
+                    -12000, -1, 0, 1, 2000, 5000, 8999, 9000, 9999, 10000, 11000, 19000,
+                ]
+                .map(|depth| TargetPoint {
+                    temperature,
+                    humidity,
+                    continentalness,
+                    erosion,
+                    depth,
+                    weirdness,
+                });
                 check_column(&list, &column);
             }
         }

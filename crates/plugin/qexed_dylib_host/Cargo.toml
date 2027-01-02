@@ -1,0 +1,22 @@
+[package]
+name = "qexed_dylib_host"
+version.workspace = true
+authors.workspace = true
+description = "MIT-licensed in-process native dynamic library plugin runtime for qexed (stable C ABI v1)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+# libloading 0.8.9（MIT/Apache-2.0）已在 Cargo.lock 与离线缓存中。
+libloading = "0.8"
+log.workspace = true
+qexed_kernel.workspace = true
+qexed_native_abi = { path = "../qexed_native_abi" }
+qexed_sdk_core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

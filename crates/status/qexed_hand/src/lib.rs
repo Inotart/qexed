@@ -2,21 +2,15 @@
 //!
 //! 每连接流程（共享一个 [`ConnectionState`]，读写两侧同步协议号 / 压缩 / 加密）：
 //! 1. 读 `minecraft:intention` 握手（proxy 状态，handshake 包 ID 按参考协议查表）；
-//! 2. 校验 `protocol_version` 是否在 `settings.supported_protocols` 内：
+//! 2. 校验 `protocol_version` 是否在 `settings.supported_protocols` 内，且 Login/Play
+//!    仅接受 779 权威基准协议（自维护转译层已移除，由外部字节插件承担旧协议适配）：
 //!    - 不支持：`next_state == 2|3` 时按客户端协议发 `login_disconnect` 后关闭；
 //!      `next_state == 1` 直接关闭；
 //!    - 支持：`accept_client_protocol` 后读写两侧立即按该协议查表；
 //! 3. 分流：
 //!    - `next_state == 1` → [`qexed_status::handle_status`]；
-//!    - `next_state == 2|3` → [`qexed_login::handle_login`] 成功后按协议分流：
-//!      779 走 779 基准 Configuration → Play；778 经 `qexed_translate` 默认 IdentityStep
-//!      链走同一 779 基准 Configuration → Play；764..=777 经含
-//!      `ProtocolStepLegacy` 的转译链完成 779 基准 Configuration → Play（权威快照投影、
-//!      764/765 单帧 NBT registry_data 与 Play login 重编码）；
-//!      340 无 Configuration，Login 成功后注册含 `ProtocolStep340` 的 `Stage::Play`
-//!      转译链，经 779 权威基准 Play 帧投影进入 1.12.2 Play；G1..G13 共 37 个协议
-//!      注册 `ProtocolStepLegacyPlay::chain_excluding_for(protocol)` 经同一 779 基准进 Play
-//!      （4..=779 全 54 协议无配置阶段踢出）；
+//!    - `next_state == 2|3` → [`qexed_login::handle_login`] 成功后按 779 基准
+//!      Configuration → Play 直连流程；
 //!    - 其它 → 关闭并返回错误。
 //!
 //! 所有错误路径仅关闭当前连接，不影响 accept 循环。
@@ -310,7 +304,11 @@ async fn handle_connection_inner(
     state.set_packet_hook(hooks.packet_hook());
 
     // ── 2) 协议支持检查 ──
-    if !settings.supported_protocols.contains(&protocol) {
+    // Status 按 supported_protocols 接受探测；Login/Configuration/Play 仅支持 779
+    // 权威基准直连（无内建转译链），其它协议在握手阶段即按不支持协议断开。
+    if !settings.supported_protocols.contains(&protocol)
+        || (matches!(next_state, 2 | 3) && protocol != 779)
+    {
         match next_state {
             // Status 没有断开包：不支持时直接关闭。
             1 => return Ok(()),
@@ -349,6 +347,8 @@ async fn handle_connection_inner(
             Ok(())
         }
         2 | 3 => {
+            // Velocity modern forwarding 的转发地址经 LoginHooks::on_forwarded_address
+            // 由 HookRegistry 分发给 WorldLoginGate，写入 PlayWorld 供 IP 子通道返回。
             let login_hooks: &dyn LoginHooks = hooks.login_hooks().unwrap_or(&NoopLoginHooks);
             let outcome = qexed_login::handle_login_with_hooks(
                 &mut packets,
@@ -361,22 +361,9 @@ async fn handle_connection_inner(
             .await;
 
             match outcome {
-                // 340 与 G1..G13 共 37 个协议：无 Configuration、无 login_acknowledged；
-                // Login 完成后注册 Stage::Play 的真实跳转译链，779 基准帧投影为客户端协议帧。
+                // 779 之外的直进 Play 协议在无转译链情况下无法投影；此处仅保留
+                // 直接调用 Play 的兜底路径（当前 779 门控下不会命中）。
                 Ok(qexed_login::LoginOutcome::EnteredPlay(profile)) => {
-                    let chain = if protocol == 340 {
-                        qexed_translate::ProtocolStep340::chain_excluding()
-                    } else {
-                        qexed_translate::ProtocolStepLegacyPlay::chain_excluding_for(protocol)
-                    };
-                    let translator = Arc::new(
-                        qexed_translate::NetworkTranslator::with_chain_for_stage(
-                            protocol,
-                            chain,
-                            Stage::Play,
-                        ),
-                    );
-                    state.set_translator(Some(translator.clone()));
                     let play_hooks: &dyn PlayHooks =
                         hooks.play_hooks().unwrap_or(&NoopPlayHooks);
                     qexed_play::handle_play_with_hooks(
@@ -388,7 +375,6 @@ async fn handle_connection_inner(
                         play_hooks,
                     )
                     .await?;
-                    let _ = translator;
                 }
                 Ok(qexed_login::LoginOutcome::EnteredConfiguration(profile)) => {
                     let configuration_hooks: &dyn ConfigurationHooks =
@@ -398,6 +384,8 @@ async fn handle_connection_inner(
                     match protocol {
                         // 779：779 原生基准配置流程 → Play。
                         779 => {
+                            // 连接级语言查询：把 TCP 对端地址关联到玩家 UUID 的 locale 条目。
+                            qexed_configuration::client_locales().bind_peer(peer, profile.uuid);
                             qexed_configuration::handle_configuration_with_hooks(
                                 &mut packets,
                                 &mut sink,
@@ -406,67 +394,6 @@ async fn handle_connection_inner(
                                 configuration_hooks,
                             )
                             .await?;
-                            qexed_play::handle_play_with_hooks(
-                                &mut packets,
-                                &mut sink,
-                                &profile,
-                                protocol,
-                                &settings,
-                                play_hooks,
-                            )
-                            .await?;
-                        }
-                        // 778：配置阶段就注册转译器，779 权威帧由钩子按 778 表写出/
-                        // 客户端回应按 778 表读入并升级为 779；配置完成后切到 Play 阶段继续。
-                        778 => {
-                            let translator = Arc::new(
-                                qexed_translate::NetworkTranslator::with_default_chain_for_stage(
-                                    778,
-                                    qexed_packet_id_table::Stage::Configuration,
-                                ),
-                            );
-                            state.set_translator(Some(translator.clone()));
-                            qexed_configuration::handle_configuration_with_hooks(
-                                &mut packets,
-                                &mut sink,
-                                &settings,
-                                &profile,
-                                configuration_hooks,
-                            )
-                            .await?;
-                            translator.set_stage(qexed_packet_id_table::Stage::Play);
-                            qexed_play::handle_play_with_hooks(
-                                &mut packets,
-                                &mut sink,
-                                &profile,
-                                protocol,
-                                &settings,
-                                play_hooks,
-                            )
-                            .await?;
-                        }
-                        // 764..=777：配置阶段注册含 ProtocolStepLegacy 的转译链，
-                        // 779 权威帧由钩子按目标协议快照投影后写出；配置完成后切 Play 阶段继续。
-                        764..=777 => {
-                            let chain =
-                                qexed_translate::ProtocolStepLegacy::chain_excluding_for(protocol);
-                            let translator = Arc::new(
-                                qexed_translate::NetworkTranslator::with_chain_for_stage(
-                                    protocol,
-                                    chain,
-                                    qexed_packet_id_table::Stage::Configuration,
-                                ),
-                            );
-                            state.set_translator(Some(translator.clone()));
-                            qexed_configuration::handle_configuration_with_hooks(
-                                &mut packets,
-                                &mut sink,
-                                &settings,
-                                &profile,
-                                configuration_hooks,
-                            )
-                            .await?;
-                            translator.set_stage(qexed_packet_id_table::Stage::Play);
                             qexed_play::handle_play_with_hooks(
                                 &mut packets,
                                 &mut sink,

@@ -4,8 +4,6 @@
 
 use md5::{Digest, Md5};
 
-use crate::math;
-
 pub const GOLDEN_RATIO_64: i64 = -7046029254386353131;
 pub const SILVER_RATIO_64: i64 = 7640891576956012809;
 
@@ -159,6 +157,9 @@ impl LegacyRandomSource {
         self.next_bits(24) as f32 * 5.9604645e-8f32
     }
 
+    /// Java `LegacyRandomSource` inherits `BitRandomSource.nextBoolean()` = `next(1) != 0`,
+    /// i.e. bit 47 of the 48-bit LCG state (one LCG step per call).
+    #[inline]
     pub fn next_bool(&mut self) -> bool {
         self.next_bits(1) != 0
     }
@@ -275,6 +276,7 @@ impl XoroshiroRandomSource {
         self.next_bits(24) as f32 * 5.9604645e-8f32
     }
 
+    /// Java `XoroshiroRandomSource.nextBoolean()` = `(nextLong() & 1L) != 0` (LSB).
     pub fn next_bool(&mut self) -> bool {
         (self.rng.next_long() & 1) != 0
     }
@@ -420,9 +422,23 @@ pub enum PositionalRandomFactory {
     Legacy { seed: i64 },
 }
 
+/// `Mth.getSeed(int, int, int)` in vanilla 26.4.1 bytecode:
+/// `x * 3129871` is a 32-bit `imul` sign-extended via `i2l` *before* the XOR,
+/// whereas `z * 116129781L` is a 64-bit `lmul`. For `|x| > 686` the 32-bit
+/// product overflows and differs from `((x as i64) * 3129871)`.
+#[inline]
+fn vanilla_pos_seed(x: i32, y: i32, z: i32) -> i64 {
+    let mut s = (x.wrapping_mul(3129871) as i64) ^ (z as i64).wrapping_mul(116129781) ^ (y as i64);
+    s = s
+        .wrapping_mul(s)
+        .wrapping_mul(42317861)
+        .wrapping_add(s.wrapping_mul(11));
+    s >> 16
+}
+
 impl PositionalRandomFactory {
     pub fn at(&self, x: i32, y: i32, z: i32) -> RandomSource {
-        let pos_seed = math::seed(x, y, z);
+        let pos_seed = vanilla_pos_seed(x, y, z);
         match *self {
             PositionalRandomFactory::Xoroshiro { lo, hi } => {
                 RandomSource::Xoroshiro(XoroshiroRandomSource::from_halves(pos_seed ^ lo, hi))
@@ -437,7 +453,7 @@ impl PositionalRandomFactory {
     /// `RandomSource`; hot path for rejected ore vein rolls.
     #[inline]
     pub fn next_float_at(&self, x: i32, y: i32, z: i32) -> f32 {
-        let pos_seed = math::seed(x, y, z);
+        let pos_seed = vanilla_pos_seed(x, y, z);
         match *self {
             PositionalRandomFactory::Xoroshiro { lo, hi } => {
                 let mut rng = Xoroshiro128PlusPlus::new(pos_seed ^ lo, hi);
@@ -455,7 +471,7 @@ impl PositionalRandomFactory {
     /// `next_float()` draw, yielding the same subsequent state.
     #[inline]
     pub fn at_after_one_float(&self, x: i32, y: i32, z: i32) -> RandomSource {
-        let pos_seed = math::seed(x, y, z);
+        let pos_seed = vanilla_pos_seed(x, y, z);
         match *self {
             PositionalRandomFactory::Xoroshiro { lo, hi } => {
                 let mut rng = Xoroshiro128PlusPlus::new(pos_seed ^ lo, hi);
@@ -586,6 +602,8 @@ impl WorldgenRandom {
         ((upper as i64) << 32).wrapping_add(lower as i64)
     }
 
+    /// Inherited `BitRandomSource.nextBoolean()` = `next(1) != 0`, which yields
+    /// the sign bit of `nextLong()` for a wrapped Xoroshiro source.
     pub fn next_bool(&mut self) -> bool {
         self.next(1) != 0
     }

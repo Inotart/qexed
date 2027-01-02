@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_openai_api"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Optional MIT native cdylib plugin providing async chat/responses/decisions API access via async-openai 0.43.0"
+repository = "https://github.com/qexed/qexed"
+
+[lib]
+# Windows MSVC 产出 `qexed_openai_api.dll`，Linux 产出 `libqexed_openai_api.so`；
+# `plugin.toml` 的 `entry = "qexed_openai_api"` 由 NativeLoader 解析。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qexed_native_abi = { path = "../../crates/plugin/qexed_native_abi" }
+qexed_plugin_api = { path = "../../crates/plugin/qexed_plugin_api" }
+qexed_config = { path = "../../crates/config/qexed_config" }
+qexed_kernel = { path = "../../crates/kernel/qexed_kernel" }
+# 离线缓存中的 async-openai 0.43.0（MIT）：三个协议均为该版本真实端点。
+async-openai = { version = "0.43.0", default-features = false, features = [
+    "rustls",
+    "chat-completion",
+    "responses",
+    "decisions",
+] }
+# 与 async-openai 0.43.0 内部 reqwest 0.13 同版本，用于构造带超时的 HTTP 客户端。
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+libloading = "0.8"
+
+[lints.clippy]
+# 禁止 println!/print!/eprintln!/eprint!；日志一律经 host_api.log 输出。
+disallowed_macros = "deny"
+too_many_arguments = "allow"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

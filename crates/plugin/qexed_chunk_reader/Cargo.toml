@@ -1,0 +1,18 @@
+[package]
+name = "qexed_chunk_reader"
+version = "0.0.1"
+authors = ["InotArt"]
+description = "Default MIT chunk reader plugin contract and Anvil .mca implementation for qexed (provides qexed.chunk_reader)"
+documentation = "https://doc.qexed.com"
+repository = "https://github.com/qexed/qexed"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+qexed_kernel = { path = "../../kernel/qexed_kernel" }
+qexed_play_env = { path = "../../status/qexed_play_env" }
+qexed_world = { path = "../../world/qexed_world" }
+thiserror = "2"
+
+[lints.clippy]
+disallowed_macros = "deny"

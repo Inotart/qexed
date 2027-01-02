@@ -1,0 +1,13 @@
+# 内建 /list 命令插件清单（MIT）。
+id = "qexed.cmd.list"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_cmd_list::ListPlugin"
+
+[dependencies]
+"qexed.cmd.api" = "^0.1"
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0

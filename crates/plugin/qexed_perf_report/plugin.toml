@@ -1,0 +1,12 @@
+# 内置性能统计插件清单：注册 /perf，触发真实进程内有界采样并输出报告。
+id = "qexed.perf.report"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_perf_report::QexedPerfReportPlugin"
+
+[capabilities]
+net = false
+"fs.write" = ["reports/perf/**"]
+env = ["QEXED_PERF_REPORT_DIR"]
+tick_budget_ms = 1.0

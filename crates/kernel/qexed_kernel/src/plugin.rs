@@ -285,6 +285,49 @@ impl PluginContext {
         id
     }
 
+    /// 订阅核心定向推送给本插件的 [`crate::config_events::PluginConfigRead`]。
+    ///
+    /// 仅接收 `plugin_id` 等于本插件的事件；禁用/卸载/失败回滚时自动取消订阅。
+    pub fn subscribe_config_read<F>(&mut self, handler: F) -> SubscriptionId
+    where
+        F: Fn(&mut crate::config_events::PluginConfigRead) + Send + Sync + 'static,
+    {
+        let id = self
+            .shared
+            .events
+            .subscribe_for_plugin(self.id.as_str(), EventPriority::Normal, handler);
+        self.subscriptions.push(id);
+        id
+    }
+
+    /// 向核心发送 [`crate::config_events::PluginConfigSave`] 请求持久化本插件配置。
+    ///
+    /// `plugin_id` 由上下文强制为本插件，防止越权写其他插件配置；返回是否有核心宿主处理。
+    pub fn send_config_save(&self, name: impl Into<String>, content: impl Into<String>) -> bool {
+        let mut event = crate::config_events::PluginConfigSave {
+            plugin_id: self.id.as_str().to_string(),
+            name: name.into(),
+            content: content.into(),
+        };
+        self.shared.events.publish(&mut event) > 0
+    }
+
+    /// 请求核心读取并定向推送本插件指定配置的 [`crate::config_events::PluginConfigRead`]。
+    pub fn request_config_read(&self, name: &str) -> bool {
+        let Ok(host) = self.require::<crate::config_host::PluginConfigHost>() else {
+            return false;
+        };
+        host.publish_read(self.id.as_str(), name);
+        true
+    }
+
+    /// 查询核心事件缓存中本插件已收到的配置 JSON。
+    pub fn cached_config(&self, name: &str) -> Option<Option<String>> {
+        self.require::<crate::config_host::PluginConfigHost>()
+            .ok()
+            .and_then(|host| host.cached(self.id.as_str(), name))
+    }
+
     /// 注册 tick 系统（失败/禁用时由宿主自动注销）。
     pub fn register_system(
         &mut self,

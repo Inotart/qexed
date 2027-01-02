@@ -4,19 +4,32 @@
 //! `redstone_wire[east|north|south|west=none|side|up,power=0..15]` 连接属性与衰减传播，
 //! 以及带 `powered`/`lit` 属性的受电方块（红石灯、铁门、木门、活板门、栅栏门等）。
 //! 简化边界：仅考虑 6 邻域与相邻一格的爬坡连接、不含对角线与垂直线形连接、
-//! 不含活塞推拉与红石火把烧断延迟；每 tick 最多迭代若干轮并去重，保证不会因环路震荡卡死。
+//! 不含活塞推拉；红石火把 2 tick 延迟/60 tick 8 次烧毁与中继器档位×2 游戏刻
+//! 已按 26.4.1 字节码对齐；每 tick 最多迭代若干轮并去重，保证不会因环路震荡卡死。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::registry::Registry;
 
-/// 单 tick 红石队列处理上限（与 26.4.1 红石更新收敛语义一致的工程上界）。
+/// 单 tick 红石队列处理上限（工程上界，非原版 `CollectingNeighborUpdater` 语义）。
 pub const MAX_REDSTONE_UPDATES_PER_TICK: usize = 256;
 /// 红石更新队列硬容量上限，防止异常回路无限堆积导致连接超时。
 /// （放置热路径每个方块入队自身+6 邻域，批量重建时需要更大余量。）
 pub const MAX_REDSTONE_QUEUE_LEN: usize = 16384;
 /// Wiki "Redstone comparator"：比较器后沿/侧沿信号传播固定延迟 2 game tick。
 pub const COMPARATOR_DELAY_TICKS: u64 = 2;
+/// 26.4.1 `RepeaterBlock.getDelay` = `DELAY * 2`（1 档 = 2 游戏刻）。
+pub const REPEATER_TICKS_PER_DELAY: u64 = 2;
+/// 26.4.1 `RedstoneTorchBlock.TOGGLE_DELAY` = 2 游戏刻。
+pub const TORCH_TOGGLE_DELAY_TICKS: u64 = 2;
+/// 26.4.1 `RedstoneTorchBlock.RECENT_TOGGLE_TIMER` = 60 游戏刻。
+pub const TORCH_RECENT_TOGGLE_WINDOW_TICKS: u64 = 60;
+/// 26.4.1 `RedstoneTorchBlock.MAX_RECENT_TOGGLES` = 8 次熄灭烧毁。
+pub const TORCH_MAX_RECENT_TOGGLES: usize = 8;
+/// 26.4.1 `RedstoneTorchBlock.RESTART_DELAY` = 160 游戏刻。
+pub const TORCH_RESTART_DELAY_TICKS: u64 = 160;
+/// 26.4.1 `DispenserBlock.TRIGGER_DURATION` = 4 游戏刻。
+pub const DISPENSER_TRIGGER_TICKS: u64 = 4;
 
 /// 6 邻域偏移。
 pub const NEIGHBORS: [(i32, i32, i32); 6] = [
@@ -198,13 +211,18 @@ pub fn placement_state_for_yaw(registry: &Registry, name: &str, yaw: f32) -> Opt
     state_id_with_props(registry, name, &[("facing", facing)])
 }
 
-/// 中继器延迟（1..4 tick）。
+/// 中继器档位（1..4，对应 `RepeaterBlock.DELAY` 属性）。
 pub fn repeater_delay(props: &HashMap<&str, &str>) -> u32 {
     props
         .get("delay")
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1)
         .clamp(1, 4)
+}
+
+/// 26.4.1 `RepeaterBlock.getDelay` = `DELAY * 2` 游戏刻。
+pub fn repeater_delay_game_ticks(props: &HashMap<&str, &str>) -> u64 {
+    u64::from(repeater_delay(props)) * REPEATER_TICKS_PER_DELAY
 }
 
 /// 右键切换中继器延迟：1 → 2 → 3 → 4 → 1。
@@ -223,9 +241,12 @@ pub fn next_repeater_delay_state(registry: &Registry, name: &str) -> Option<u32>
     state_id_with_props(registry, name, &[("delay", &next)])
 }
 
-/// 原版 `BlockState.isRedstoneConductor` 的近似：26.4.1 默认谓词为 `isCollisionShapeFullBlock`，
-/// 即完整碰撞立方体（石头、玻璃、发光石、红石灯、熔炉等）均可传导强红石信号；
-/// 非完整方块（空气/流体、台阶、楼梯、墙、栅栏、门、按钮、压力板、漏斗、箱子、红石粉等）不导电。
+/// 原版 `BlockState.isRedstoneConductor` 的近似：26.4.1 默认谓词为 `isCollisionShapeFullBlock`
+/// （`BlockBehaviour$Properties` invokedynamic #5），即完整碰撞立方体均可传导强红石信号；
+/// **玻璃 / 着色玻璃 / 观察者 / 靶子**均使用该默认谓词（Blocks 字节码 `4100-4119`、
+/// `27997-28016`、`20519-20524`、`25817-25843`），是红石导体；
+/// 非完整方块（空气/流体、台阶、楼梯、墙、栅栏、门、按钮、压力板、漏斗、箱子、
+/// 耕地 `FarmLandBlock`、堆肥桶、讲台、钟、蛋糕、红石粉等）不导电。
 pub fn is_redstone_conductor(base: &str) -> bool {
     let short = base.strip_prefix("minecraft:").unwrap_or(base);
     !matches!(
@@ -236,16 +257,12 @@ pub fn is_redstone_conductor(base: &str) -> bool {
             | "water"
             | "lava"
             | "bubble_column"
-            | "glass"
-            | "tinted_glass"
             | "fire"
             | "soul_fire"
             | "redstone_wire"
             | "lever"
             | "repeater"
             | "comparator"
-            | "observer"
-            | "target"
             | "daylight_detector"
             | "hopper"
             | "chest"
@@ -268,6 +285,11 @@ pub fn is_redstone_conductor(base: &str) -> bool {
             | "bamboo"
             | "cactus"
             | "scaffolding"
+            | "farmland"
+            | "composter"
+            | "lectern"
+            | "bell"
+            | "cake"
     ) && !short.ends_with("_slab")
         && !short.ends_with("_stairs")
         && !short.ends_with("_wall")
@@ -432,13 +454,48 @@ pub fn wire_is_dot(props: &HashMap<&str, &str>) -> bool {
         .all(|key| !wire_side_connected(props, key))
 }
 
-/// 26.4.1 `shouldConnectTo`（含方向）：默认 `isSignalSource && direction != null`；
-/// 中继器仅沿 facing 轴连接（RepeaterBlock.shouldRedstoneWireConnectTo）；
-/// 观察者仅正面（facing）连接（ObserverBlock.shouldRedstoneWireConnectTo）。
-fn wire_should_connect_to_dir(base: &str, props: &HashMap<&str, &str>, dir: &str) -> bool {
+/// 26.4.1 `BlockBehaviour.isSignalSource`（`BlockState.isSignalSource()`）。
+/// 用于 `shouldRedstoneWireConnectTo`、`SignalGetter.getControlInputSignal` 等方向化判定。
+pub fn is_signal_source(base: &str) -> bool {
+    match base {
+        "minecraft:redstone_block"
+        | "minecraft:redstone_torch"
+        | "minecraft:redstone_wall_torch"
+        | "minecraft:comparator"
+        | "minecraft:repeater"
+        | "minecraft:observer"
+        | "minecraft:lever"
+        | "minecraft:trapped_chest"
+        | "minecraft:daylight_detector"
+        | "minecraft:target"
+        | "minecraft:detector_rail"
+        | "minecraft:sculk_sensor"
+        | "minecraft:calibrated_sculk_sensor"
+        | "minecraft:jukebox"
+        | "minecraft:lightning_rod"
+        | "minecraft:lectern"
+        | "minecraft:tripwire_hook" => true,
+        _ => base.ends_with("_button") || base.ends_with("_pressure_plate"),
+    }
+}
+
+/// 26.4.1 `BlockBehaviour.shouldRedstoneWireConnectTo`：
+/// 默认 `isSignalSource() && direction != null`；中继器仅沿 facing 轴连接
+/// （`RepeaterBlock.shouldRedstoneWireConnectTo`）；观察者仅正面连接
+/// （`ObserverBlock.shouldRedstoneWireConnectTo`）。
+/// `direction=None` 对应 `RedstoneWireBlock.shouldConnectTo(level, pos)` 的无方向版本，
+/// 按字节码 994–1017 只有红石粉本身返回 `true`。
+fn wire_connects_to_base_dir(
+    base: &str,
+    props: &HashMap<&str, &str>,
+    dir: Option<&str>,
+) -> bool {
     if is_redstone_wire(base) {
         return true;
     }
+    let Some(dir) = dir else {
+        return false;
+    };
     match base {
         "minecraft:repeater" => {
             let facing = props.get("facing").copied().unwrap_or("north");
@@ -446,24 +503,19 @@ fn wire_should_connect_to_dir(base: &str, props: &HashMap<&str, &str>, dir: &str
             dir == facing || dir == opposite
         }
         "minecraft:observer" => props.get("facing").copied() == Some(dir),
-        "minecraft:redstone_block"
-        | "minecraft:redstone_torch"
-        | "minecraft:redstone_wall_torch"
-        | "minecraft:comparator"
-        | "minecraft:lever"
-        | "minecraft:trapped_chest"
-        | "minecraft:daylight_detector"
-        | "minecraft:target"
-        | "minecraft:detector_rail"
-        | "minecraft:tripwire_hook"
-        | "minecraft:tripwire"
-        | "minecraft:sculk_sensor"
-        | "minecraft:calibrated_sculk_sensor" => true,
-        _ => {
-            base.ends_with("_button")
-                || base.ends_with("_pressure_plate")
-        }
+        _ => is_signal_source(base),
     }
+}
+
+fn wire_should_connect_to_dir(base: &str, props: &HashMap<&str, &str>, dir: &str) -> bool {
+    wire_connects_to_base_dir(base, props, Some(dir))
+}
+
+/// 26.4.1 `RedstoneWireBlock.shouldConnectTo(level, pos)`（direction=null）：
+/// 等价于 `BlockState.isSignalSource()`，用于爬坡邻格上方与下坡邻格下方的判定。
+fn wire_is_signal_source(name: &str) -> bool {
+    let (base, props) = parse_state_name(name);
+    wire_connects_to_base_dir(base, &props, None)
 }
 
 fn wire_should_connect_to_name_dir(name: &str, dir: &str) -> bool {
@@ -503,7 +555,7 @@ fn wire_connect_side(
 ) -> &'static str {
     if can_climb
         && neighbor.is_some_and(wire_support_survive)
-        && neighbor_above.is_some_and(|above| wire_should_connect_to_name_dir(above, dir))
+        && neighbor_above.is_some_and(wire_is_signal_source)
     {
         return if neighbor.is_some_and(wire_face_sturdy_back) {
             WIRE_CONNECTION_UP
@@ -517,7 +569,7 @@ fn wire_connect_side(
         }
         let (base, _) = parse_state_name(name);
         if !is_redstone_conductor(base)
-            && neighbor_below.is_some_and(|below| is_redstone_wire(parse_state_name(below).0))
+            && neighbor_below.is_some_and(wire_is_signal_source)
         {
             return WIRE_CONNECTION_SIDE;
         }
@@ -525,10 +577,10 @@ fn wire_connect_side(
     WIRE_CONNECTION_NONE
 }
 
-/// 红石粉是否与相邻方块建立视觉连接（对应原版 `RedStoneWireBlock.shouldConnectTo`，
+/// 红石粉是否与相邻方块建立视觉连接（对应原版 `RedstoneWireBlock.shouldConnectTo`，
 /// 不含方向约束；带方向的判定见 [`wire_should_connect_to_dir`]）。
 pub fn wire_connects_to(base: &str, props: &HashMap<&str, &str>) -> bool {
-    wire_should_connect_to_dir(base, props, "")
+    wire_connects_to_base_dir(base, props, None)
 }
 
 /// 某一方向的红石粉连接值（对应 26.4.1 `RedStoneWireBlock.getConnectingSide`）：
@@ -776,6 +828,13 @@ fn redstone_is_diode(base: &str) -> bool {
 /// 非红石粉按 [`strong_signal`] 处理（与所有方向一致）。
 pub fn signal_toward(name: &str, offset_dir: u8) -> u8 {
     let (base, props) = parse_state_name(name);
+    if base == "minecraft:redstone_torch" {
+        // 26.4.1 `RedstoneTorchBlock.getSignal`：direction == UP 时不输出信号。
+        if offset_dir == 1 {
+            return 0;
+        }
+        return if props.get("lit") == Some(&"true") { 15 } else { 0 };
+    }
     if base == "minecraft:redstone_wall_torch" {
         let facing = props.get("facing").copied().unwrap_or("north");
         let dir_name = match offset_dir {
@@ -791,6 +850,21 @@ pub fn signal_toward(name: &str, offset_dir: u8) -> u8 {
             return 0;
         }
         return if props.get("lit") == Some(&"true") { 15 } else { 0 };
+    }
+    if base == "minecraft:observer" {
+        // 26.4.1 `ObserverBlock.getSignal`：仅 `direction == FACING` 时输出 ownSignal。
+        let facing = props.get("facing").copied().unwrap_or("north");
+        let dir_name = match offset_dir {
+            2 => "north",
+            3 => "south",
+            4 => "west",
+            5 => "east",
+            _ => "",
+        };
+        if facing == dir_name && props.get("powered") == Some(&"true") {
+            return 15;
+        }
+        return 0;
     }
     // 26.4.1 `DiodeBlock.getSignal`：二极管仅在 `direction == FACING` 时输出
     // ownSignal（facing=输入侧，输出在 `FACING.getOpposite()`；接收方读取时
@@ -897,7 +971,12 @@ pub fn is_powered_consumer(base: &str) -> bool {
             | "minecraft:sticky_piston"
             | "minecraft:bell"
             | "minecraft:hopper"
-    )
+    ) || base.ends_with("copper_bulb")
+}
+
+/// 26.4.1 `BlockState.hasAnalogOutputSignal`：容器与铜灯（lit ? 15 : 0）。
+pub fn has_analog_output_signal(base: &str) -> bool {
+    is_comparator_readable_container(base) || base.ends_with("copper_bulb")
 }
 
 /// 方块状态输出的强信号强度（0..=15）。
@@ -909,6 +988,14 @@ pub fn strong_signal(state_name: &str) -> u8 {
     }
     match base {
         "minecraft:redstone_block" => 15,
+        // 26.4.1 `JukeboxBlock.ownSignal` / `getAnalogOutputSignal`：有唱片（播放中）输出 15。
+        "minecraft:jukebox" => {
+            if props.get("has_record") == Some(&"true") {
+                15
+            } else {
+                0
+            }
+        }
         "minecraft:redstone_torch" | "minecraft:redstone_wall_torch" => {
             if props.get("lit") == Some(&"true") {
                 15
@@ -923,7 +1010,9 @@ pub fn strong_signal(state_name: &str) -> u8 {
                 0
             }
         }
-        "minecraft:lever" => {
+        "minecraft:lever"
+        | "minecraft:lectern"
+        | "minecraft:tripwire_hook" => {
             if props.get("powered") == Some(&"true") {
                 15
             } else {

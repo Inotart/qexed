@@ -45,14 +45,14 @@ fn prepare_fence_terrain(guard: &mut ChildGuard, stdout_path: &Path) {
         "/setblock 10 66 9 air",
     ];
     let expected = [
-        "[console] 已将 (8, 63, 9) 设置为 minecraft:stone",
-        "[console] 已将 (9, 63, 9) 设置为 minecraft:stone",
-        "[console] 已将 (10, 63, 9) 设置为 minecraft:stone",
-        "[console] 已将 (8, 64, 9) 设置为 minecraft:air",
-        "[console] 已将 (9, 64, 9) 设置为 minecraft:air",
-        "[console] 已将 (10, 64, 9) 设置为 minecraft:air",
-        "[console] 已将 (10, 65, 9) 设置为 minecraft:air",
-        "[console] 已将 (10, 66, 9) 设置为 minecraft:air",
+        "已将 (8, 63, 9) 设置为 minecraft:stone",
+        "已将 (9, 63, 9) 设置为 minecraft:stone",
+        "已将 (10, 63, 9) 设置为 minecraft:stone",
+        "已将 (8, 64, 9) 设置为 minecraft:air",
+        "已将 (9, 64, 9) 设置为 minecraft:air",
+        "已将 (10, 64, 9) 设置为 minecraft:air",
+        "已将 (10, 65, 9) 设置为 minecraft:air",
+        "已将 (10, 66, 9) 设置为 minecraft:air",
     ];
     let mut stdin = guard.0.stdin.take().expect("server stdin");
     for command in commands {
@@ -90,6 +90,9 @@ fn start_server(port: u16) -> ChildGuard {
         .env("QEXED_BIND", format!("127.0.0.1:{port}"))
         .env("QEXED_ROOT", &root)
         .env("QEXED_CONFIG_ROOT", &root)
+        // 离线测试语义：headless 26.4.1 客户端无 Mojang 会话，显式关闭正版校验；
+        // server.properties 缺省 / 生产默认仍为 online-mode=true。
+        .env("QEXED_ONLINE_MODE", "false")
         .env("QEXED_PLAY_VIEW_RADIUS", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(stdout))

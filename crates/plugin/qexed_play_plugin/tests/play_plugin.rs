@@ -3,12 +3,16 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use bytes::BytesMut;
 use qexed_kernel::{
-    KernelError, Plugin, PluginContext, PluginId, PluginManifest,
+    EventBus, KernelError, Plugin, PluginContext, PluginId, PluginManifest,
 };
 use qexed_hand::ConnectionHooks;
 use qexed_packet::net_types::GameProfile;
-use qexed_plugin::{LoginHooks, PluginManager, StaticLoader};
+use qexed_play_world::codec::{
+    BUNGEECORD_CHANNEL_MODERN, SERVERBOUND_CUSTOM_PAYLOAD, write_string, write_varint,
+};
+use qexed_plugin::{HookRegistry, LoginHooks, PluginManager, StaticLoader};
 use qexed_play_plugin::{PLAY_PROTOCOL, PlayWorldPlugin, WorldLoginGate};
 use qexed_play_world::PlayWorld;
 use qexed_protocol::{MAX_PROTOCOL, MIN_PROTOCOL, PROTOCOL_COUNT};
@@ -339,4 +343,63 @@ fn invalid_version_plugin_does_not_change_primary_version() {
     let play = ConnectionHooks::play_hooks(&hooks).expect("play hooks registered");
     assert_eq!(play.tick_interval(), Some(std::time::Duration::from_millis(40)));
     assert!(manager.shutdown().is_empty());
+}
+
+#[test]
+fn velocity_forwarded_address_reaches_play_world_ip_response() {
+    let core = CoreSdk::new();
+    let world = PlayWorld::with_view_radius(core.clone(), 0);
+    world.reset_plugin_message_state();
+
+    let registry = HookRegistry::new(EventBus::new());
+    let gate: Arc<dyn LoginHooks> = Arc::new(WorldLoginGate::new(core.clone(), world.clone()));
+    registry.register_login(PluginId::new(PlayWorldPlugin::ID), gate);
+
+    let profile = GameProfile {
+        username: "ProxyPlayer".to_string(),
+        ..GameProfile::default()
+    };
+    let uuid = profile.uuid;
+    world.spawn_frames_for(&uuid, &profile.username);
+
+    // 未注入转发地址时 `IP` 回退到 loopback。
+    assert_eq!(
+        world.player_remote_address(&uuid),
+        ("127.0.0.1".to_string(), 25565)
+    );
+
+    // 登录期 Velocity 验签通过后，经 HookRegistry -> WorldLoginGate 写入 PlayWorld。
+    registry
+        .login_hooks()
+        .expect("login gate registered")
+        .on_forwarded_address(779, &profile, "203.0.113.7:54321");
+    assert_eq!(
+        world.player_remote_address(&uuid),
+        ("203.0.113.7".to_string(), 54321)
+    );
+
+    // `bungeecord:main` `IP` 子通道：Java writeUTF("IP") + writeUTF(host) + i32(port)。
+    let mut body = Vec::new();
+    body.extend_from_slice(&2_u16.to_be_bytes());
+    body.extend_from_slice(b"IP");
+    let mut frame = Vec::new();
+    write_varint(&mut frame, SERVERBOUND_CUSTOM_PAYLOAD);
+    write_string(&mut frame, BUNGEECORD_CHANNEL_MODERN);
+    frame.extend_from_slice(&body);
+    let frames = world.handle_inbound_for(&uuid, &BytesMut::from(&frame[..]));
+    let expected_ip = b"\x00\x02IP\x00\x0b203.0.113.7\x00\x00\xd4\x31";
+    PlayWorld::assert_plugin_message_frame(&frames, BUNGEECORD_CHANNEL_MODERN, expected_ip);
+
+    // 主版本不在原生世界家族时闸门停用，不注入地址（保持旧协议零行为变化）。
+    let owner = PluginId::new("test.version");
+    assert_eq!(core.set_primary_protocol(&owner, 763).unwrap(), 763);
+    world.clear_plugin_message_state_for(&uuid);
+    registry
+        .login_hooks()
+        .expect("login gate registered")
+        .on_forwarded_address(763, &profile, "198.51.100.9:1234");
+    assert_eq!(
+        world.player_remote_address(&uuid),
+        ("127.0.0.1".to_string(), 25565)
+    );
 }

@@ -258,10 +258,14 @@ pub struct NoiseSampler {
 impl Sampler for NoiseSampler {
     fn sample_volume(&self, _ctx: &mut SamplerContext, out: &mut [f32], volume: &DensityVolume) {
         if self.y_scale == 0.0 && volume.size_y > 1 {
-            let plane = DensityVolume { size_y: 1, ..*volume };
+            let plane = DensityVolume {
+                size_y: 1,
+                ..*volume
+            };
             let n = plane.size();
             out[..n].fill(0.0);
-            self.noise.add_to_volume(&mut out[..n], &plane, self.xz_scale, 0.0, 1.0);
+            self.noise
+                .add_to_volume(&mut out[..n], &plane, self.xz_scale, 0.0, 1.0);
             let height = volume.stride_z();
             for i in (0..n).rev() {
                 let value = out[i];
@@ -306,10 +310,20 @@ impl Sampler for ShiftedXzNoiseSampler {
                 // A zero Y scale alone is insufficient: data packs may provide
                 // Y-dependent shifts. Only broadcast identical inputs.
                 let end = index + volume.size_y as usize;
-                if self.y_scale == 0.0 && volume.size_y > 1
-                    && out[index..end].iter().all(|v| v.to_bits() == out[index].to_bits())
-                    && shift_z_buf[index..end].iter().all(|v| v.to_bits() == shift_z_buf[index].to_bits()) {
-                    let value = self.noise.get(base_x + out[index] as f64, 0.0, base_z + shift_z_buf[index] as f64);
+                if self.y_scale == 0.0
+                    && volume.size_y > 1
+                    && out[index..end]
+                        .iter()
+                        .all(|v| v.to_bits() == out[index].to_bits())
+                    && shift_z_buf[index..end]
+                        .iter()
+                        .all(|v| v.to_bits() == shift_z_buf[index].to_bits())
+                {
+                    let value = self.noise.get(
+                        base_x + out[index] as f64,
+                        0.0,
+                        base_z + shift_z_buf[index] as f64,
+                    );
                     out[index..end].fill(value);
                     index = end;
                     continue;
@@ -1187,35 +1201,25 @@ impl FinalDensityFused {
                 let one_minus_az = 1.0 - az;
                 let base = cell_volume.index_unchecked(x / 4, 0, z / 4);
                 let start = volume.index_unchecked(x, 0, z);
-                let mut first_m = linear_at(
-                    main_cell, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                );
-                let mut first_in = linear_at(
-                    input, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                );
-                let mut first_t = linear_at(
-                    thickness, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                );
-                let mut first_a =
-                    linear_at(a, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
-                let mut first_b =
-                    linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_m =
+                    linear_at(main_cell, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_in =
+                    linear_at(input, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_t =
+                    linear_at(thickness, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_a = linear_at(a, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_b = linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
                 let column = &mut out[start..start + size_y];
                 for (gy, group) in column.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let next = base + gy + 1;
-                    let next_m = linear_at(
-                        main_cell, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                    );
-                    let next_in = linear_at(
-                        input, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                    );
-                    let next_t = linear_at(
-                        thickness, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                    );
-                    let next_a =
-                        linear_at(a, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
-                    let next_b =
-                        linear_at(b, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_m =
+                        linear_at(main_cell, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_in =
+                        linear_at(input, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_t =
+                        linear_at(thickness, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_a = linear_at(a, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_b = linear_at(b, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
                     let step_m = (next_m - first_m) * 0.125;
                     let step_in = (next_in - first_in) * 0.125;
                     let step_t = (next_t - first_t) * 0.125;
@@ -1333,8 +1337,7 @@ impl NoodleFused {
 
     fn fused_cell_volume(&self, volume: &DensityVolume) -> Option<DensityVolume> {
         let inputs = self.fused_upscale_inputs.as_ref()?;
-        let cell_volume =
-            linear_484_cell_volume(volume, inputs[0].x, inputs[0].y, inputs[0].z)?;
+        let cell_volume = linear_484_cell_volume(volume, inputs[0].x, inputs[0].y, inputs[0].z)?;
         for input in &inputs[1..] {
             if linear_484_cell_volume(volume, input.x, input.y, input.z)? != cell_volume {
                 return None;
@@ -1354,9 +1357,7 @@ impl NoodleFused {
         let mut thickness = ctx.take_buf(n);
         let mut a = ctx.take_buf(n);
         let mut b = ctx.take_buf(n);
-        inputs[0]
-            .input
-            .sample_volume(ctx, &mut input, cell_volume);
+        inputs[0].input.sample_volume(ctx, &mut input, cell_volume);
         inputs[1]
             .input
             .sample_volume(ctx, &mut thickness, cell_volume);
@@ -1400,29 +1401,21 @@ impl NoodleFused {
                 let one_minus_az = 1.0 - az;
                 let base = cell_volume.index_unchecked(x / 4, 0, z / 4);
                 let start = volume.index_unchecked(x, 0, z);
-                let mut first_in = linear_at(
-                    input, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                );
-                let mut first_t = linear_at(
-                    thickness, base, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                );
-                let mut first_a =
-                    linear_at(a, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
-                let mut first_b =
-                    linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_in =
+                    linear_at(input, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_t =
+                    linear_at(thickness, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_a = linear_at(a, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                let mut first_b = linear_at(b, base, sx, sz, one_minus_ax, ax, one_minus_az, az);
                 let column = &mut out[start..start + size_y];
                 for (gy, group) in column.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                     let next = base + gy + 1;
-                    let next_in = linear_at(
-                        input, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                    );
-                    let next_t = linear_at(
-                        thickness, next, sx, sz, one_minus_ax, ax, one_minus_az, az,
-                    );
-                    let next_a =
-                        linear_at(a, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
-                    let next_b =
-                        linear_at(b, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_in =
+                        linear_at(input, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_t =
+                        linear_at(thickness, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_a = linear_at(a, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
+                    let next_b = linear_at(b, next, sx, sz, one_minus_ax, ax, one_minus_az, az);
                     let step_in = (next_in - first_in) * 0.125;
                     let step_t = (next_t - first_t) * 0.125;
                     let step_a = (next_a - first_a) * 0.125;
@@ -1822,13 +1815,7 @@ pub(crate) struct LinearLattice {
 
 impl LinearLattice {
     #[inline]
-    pub(crate) fn sample_impl(
-        &self,
-        ctx: &mut SamplerContext,
-        x: i32,
-        y: i32,
-        z: i32,
-    ) -> f32 {
+    pub(crate) fn sample_impl(&self, ctx: &mut SamplerContext, x: i32, y: i32, z: i32) -> f32 {
         if y < self.min_y || y >= self.min_y + self.height || (x & 3 | y & 7 | z & 3) == 0 {
             return self.sampler.sample_value(ctx, x, y, z);
         }
@@ -1875,15 +1862,15 @@ impl LinearLattice {
             let v10 = vertices[start + sx];
             let v01 = vertices[start + sz];
             let v11 = vertices[start + sz + sx];
-            let b0 = (1.0 - az) * ((1.0 - ax) * v00 + ax * v10)
-                + az * ((1.0 - ax) * v01 + ax * v11);
+            let b0 =
+                (1.0 - az) * ((1.0 - ax) * v00 + ax * v10) + az * ((1.0 - ax) * v01 + ax * v11);
             let s1 = start + 1;
             let v00 = vertices[s1];
             let v10 = vertices[s1 + sx];
             let v01 = vertices[s1 + sz];
             let v11 = vertices[s1 + sz + sx];
-            let b1 = (1.0 - az) * ((1.0 - ax) * v00 + ax * v10)
-                + az * ((1.0 - ax) * v01 + ax * v11);
+            let b1 =
+                (1.0 - az) * ((1.0 - ax) * v00 + ax * v10) + az * ((1.0 - ax) * v01 + ax * v11);
             (b0, b1)
         };
         cell.lc_valid = true;
@@ -2962,10 +2949,7 @@ impl<'a> CompileContext<'a> {
     }
 
     /// Recognizes `add(min(squeeze(upscale(main)), noodle), beardifier)`.
-    fn try_compile_final_density(
-        &mut self,
-        df: &Arc<Df>,
-    ) -> WorldResult<Option<Arc<dyn Sampler>>> {
+    fn try_compile_final_density(&mut self, df: &Arc<Df>) -> WorldResult<Option<Arc<dyn Sampler>>> {
         let Df::Binary {
             op: BinaryOp::Add,
             left,
@@ -3388,12 +3372,11 @@ impl<'a> CompileContext<'a> {
                     let min_y = self.vertical.min_y & !7;
                     let height = (self.vertical.height + (self.vertical.min_y & 7) + 7) & !7;
                     if (x.cell_size, y.cell_size, z.cell_size) == (4, 8, 4)
-                        && [x.mode,y.mode,z.mode] == [UpscaleMode::InterpolateLinear;3]
+                        && [x.mode, y.mode, z.mode] == [UpscaleMode::InterpolateLinear; 3]
                         && matches!(input.as_ref(), Df::RangeChoice { .. })
                     {
-                        let grid = DensityVolume::with_step(
-                            5, height / 8 + 1, 5, 0, min_y, 0, 4, 8, 4,
-                        );
+                        let grid =
+                            DensityVolume::with_step(5, height / 8 + 1, 5, 0, min_y, 0, 4, 8, 4);
                         Arc::new(LinearLattice {
                             cache_id,
                             sampler,
@@ -3405,7 +3388,10 @@ impl<'a> CompileContext<'a> {
                             grid,
                         })
                     } else {
-                        sampler.input = Arc::new(CacheSampler {cache_id, input: sampler.input});
+                        sampler.input = Arc::new(CacheSampler {
+                            cache_id,
+                            input: sampler.input,
+                        });
                         Arc::new(sampler)
                     }
                 }

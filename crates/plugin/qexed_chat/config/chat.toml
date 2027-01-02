@@ -1,0 +1,15 @@
+# `chat.toml` 示例默认配置
+
+> **仓库内该文件仅作示例与语义文档，不参与运行时加载。**
+> 运行时由核心从 `<QEXED_ROOT>/plugins/qexed.chat/config/*.toml` 读取并解析，
+> 再经 `qexed_kernel::PluginConfigRead` 定向推送给 `qexed.chat`；
+> 无文件时插件使用内嵌默认值（与下方各字段默认值一致）。
+
+# 聊天行模板，须包含 {name} 与 {message}；非默认模板会短路 ExternalEvent::Chat。
+format = "<{name}> {message}"
+# 单条消息字符上限，范围 1..=256（与 26.4.1 stringUtf8(256) 对齐）。
+max_length = 256
+# 每 10 秒每玩家消息数上限；0 为不限速，最大 200。
+rate_limit_per_10s = 0
+# 结构层签名策略：allow_unsigned / require_valid / strip_signature / reject。
+sign_policy = "allow_unsigned"

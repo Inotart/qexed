@@ -2,6 +2,12 @@
 
 use super::*;
 
+const DEBUG_EDITOR_SAVE_SUFFIX: &str = "_debug_editor";
+fn test_world_editor_enabled() -> bool {
+    std::env::var_os("QEXED_TEST_WORLD_EDITOR")
+        .is_some_and(|v| v == "1" || v == "true")
+}
+
 thread_local! {
     static SEED_OVERRIDE: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
@@ -18,6 +24,65 @@ impl Drop for SeedOverrideGuard {
 }
 
 impl PlayWorld {
+    /// 调试世界编辑器（`QEXED_TEST_WORLD_EDITOR=1`）独立存档根目录：
+    /// 位于正式存档同级目录 `<level>_debug_editor`，与正式 `<level>/region/*.mca` 完全隔离。
+    pub fn debug_editor_save_root(save_dir: &Path) -> PathBuf {
+        if Self::is_debug_editor_save_root(save_dir) {
+            return save_dir.to_path_buf();
+        }
+        let name = save_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("world");
+        let parent = save_dir.parent().unwrap_or_else(|| Path::new(""));
+        parent.join(format!("{name}{DEBUG_EDITOR_SAVE_SUFFIX}"))
+    }
+
+    /// 路径是否已为调试世界独立存档根目录。
+    pub fn is_debug_editor_save_root(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(DEBUG_EDITOR_SAVE_SUFFIX))
+    }
+
+    /// 当前生效的存档目录：调试模式下强制切换到独立 debug 根，确保
+    /// 空白区块与 `playerdata` 均不会写入正式主世界存档。
+    pub(super) fn effective_save_dir(&self) -> Option<PathBuf> {
+        let save = self.save_dir.as_ref()?;
+        if self.test_world_editor.load(Ordering::Relaxed) {
+            Some(Self::debug_editor_save_root(save))
+        } else {
+            Some(save.to_path_buf())
+        }
+    }
+
+    /// 读取已持久化的区块 NBT：`CoreSdk` 提供的单主服务 `Arc<dyn ChunkReader>`
+    /// （`qexed.chunk_reader`）优先；服务缺失或读取失败时回退现有直接 Anvil `.mca` 路径。
+    /// `save` 由调用方传入 `effective_save_dir()`，保持调试存档隔离语义不变。
+    pub(super) fn read_disk_chunk(
+        &self,
+        save: &Path,
+        dimension: &str,
+        cx: i32,
+        cz: i32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if let Some(reader) = self.core.chunk_reader() {
+            match reader.read_chunk(dimension, cx, cz) {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => {
+                    log::warn!(
+                        "[qexed_play_world] chunk reader failed for {dimension} ({cx}, {cz}): {err}; falling back to .mca"
+                    );
+                }
+            }
+        }
+        let region =
+            qexed_world::region::region_path(&dimension::region_dir(save, dimension), cx, cz);
+        qexed_world::region::read_chunk(&region, cx.rem_euclid(32), cz.rem_euclid(32))
+            .map_err(|err| err.to_string())
+    }
+
     /// 临时覆盖本次构造的世界随机种子（C2：确定性用例）。
     /// 守卫 Drop 时自动恢复，避免跨测试污染线程局部状态。
     pub fn seed_override_for_tests(seed: i64) -> SeedOverrideGuard {
@@ -113,11 +178,20 @@ impl PlayWorld {
             inner: Mutex::new(WorkQueue::new()),
             cond: Condvar::new(),
         });
+        let test_world_editor = test_world_editor_enabled();
+        // 调试世界编辑器启用时，所有存档读写重定向到独立 debug 根；
+        // 正式 `<level>/region/*.mca` 绝不会收到 void 空白区块。
+        let save_dir = if test_world_editor {
+            save_dir.map(|dir| Self::debug_editor_save_root(&dir))
+        } else {
+            save_dir
+        };
         let world = Arc::new(Self {
             core,
             registry,
-            view_radius: view_radius.clamp(0, 3),
+            view_radius: view_radius.clamp(0, 15),
             save_dir,
+            test_world_editor: std::sync::atomic::AtomicBool::new(test_world_editor),
             players: PlayerTable::new(),
 online_players: AtomicUsize::new(0),
             chunks: (0..region::CHUNK_SHARDS)
@@ -146,6 +220,7 @@ online_players: AtomicUsize::new(0),
         last_projectile_tick: AtomicU64::new(u64::MAX),
         xp_orbs: OrbStore::new(),
         last_orb_tick: AtomicU64::new(u64::MAX),
+        hangings: paintings::MemoryHangingEntityStore::new(),
         tnt_fuses: Mutex::new(HashMap::new()),
         last_tnt_tick: AtomicU64::new(u64::MAX),
         last_prune_tick: AtomicU64::new(u64::MAX),
@@ -326,6 +401,47 @@ online_players: AtomicUsize::new(0),
         }
     }
 
+    /// 取可用于下发客户端的区块：主世界若缓存/存档中为 void 空区块
+    /// （历史测试世界编辑器落盘或异常注入），则从原版区块引擎重新生成并替换缓存，
+    /// 同时标脏以便持久化线程修复 `.mca`，避免客户端看到「天空 + 零星方块平台」。
+    /// 仅影响存档模式且未注入自定义区块源的场景；调试模式与纯内存/自定义源保持原行为。
+    pub(super) fn chunk_for_client(
+        &self,
+        dimension: &str,
+        cx: i32,
+        cz: i32,
+    ) -> Option<Arc<ChunkData>> {
+        let chunk = self.chunk_arc(dimension, cx, cz)?;
+        let editor_mode = self.test_world_editor.load(Ordering::Relaxed);
+        let custom_source = self
+            .chunk_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !dimension::is_vanilla(dimension)
+            || editor_mode
+            || self.save_dir.is_none()
+            || custom_source
+            || (chunk.has_vanilla_terrain() && chunk.has_valid_client_heightmaps())
+        {
+            return Some(chunk);
+        }
+        // 引擎不可用或重生成失败时不能返回 None：否则 `build_chunk_payload` 会静默丢弃
+        // 已缓存/已读盘的区块。仅在引擎重生成成功且地形/高度图有效时才替换缓存并标脏修复。
+        let Ok(nbt) = self.core.generate_chunk_in(dimension, cx, cz) else {
+            return Some(chunk);
+        };
+        let Ok(mut regenerated) = ChunkData::from_nbt(&nbt, self.registry) else {
+            return Some(chunk);
+        };
+        if !regenerated.has_vanilla_terrain() || !regenerated.has_valid_client_heightmaps() {
+            return Some(chunk);
+        }
+        regenerated.dirty = true;
+        self.replace_chunk(dimension, cx, cz, regenerated);
+        self.chunk_arc(dimension, cx, cz)
+    }
+
     /// 后台生成单个区块并编码为 779 帧；若所有等待者都已走远/离开/切换维度则跳过。
     pub(super) fn build_chunk_payload(
         &self,
@@ -345,7 +461,7 @@ online_players: AtomicUsize::new(0),
             return None;
         }
         self.chunk_in(dimension, coord.0, coord.1).ok()?;
-        let chunk = self.chunk_arc(dimension, coord.0, coord.1)?;
+        let chunk = self.chunk_for_client(dimension, coord.0, coord.1)?;
         Some(chunk.level_chunk_with_light_payload())
     }
 

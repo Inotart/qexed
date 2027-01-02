@@ -105,9 +105,9 @@ impl MicroWorld {
             view_radius,
             save_dir,
         );
-        // 严格方块测试场景默认 64 次红石更新/tick，保障 ≤3ms/tick；
+        // 严格方块测试场景默认 48 次红石更新/tick，保障并发负载下仍 ≤3ms/tick；
         // 正常服务端仍为 256。
-        world.set_redstone_budget_for_tests(64);
+        world.set_redstone_budget_for_tests(48);
         // E1：运行时再校验一次 37,840 状态零漂移，防止「表对但运行时取错 ID」。
         #[cfg(debug_assertions)]
         {

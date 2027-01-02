@@ -10,6 +10,8 @@ edition.workspace = true
 
 [dependencies]
 qexed_kernel.workspace = true
+qexed_wasm_host.workspace = true
+qexed_dylib_host = { path = "../qexed_dylib_host" }
 qexed_sdk_core.workspace = true
 qexed_native_abi = { path = "../qexed_native_abi" }
 libloading = "0.8"
@@ -19,6 +21,7 @@ qexed_status.workspace = true
 qexed_login.workspace = true
 qexed_configuration.workspace = true
 qexed_play.workspace = true
+qexed_play_world.workspace = true
 qexed_network.workspace = true
 qexed_packet.workspace = true
 bytes.workspace = true
@@ -29,11 +32,6 @@ uuid.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 qexed_log.workspace = true
-
-[[bin]]
-name = "qexed-test-process-plugin"
-path = "src/bin/process_fixture.rs"
-test = false
 
 [lints]
 workspace = true

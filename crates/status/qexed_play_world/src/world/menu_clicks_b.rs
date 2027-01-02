@@ -243,7 +243,7 @@ impl PlayWorld {
                             .map(|info| info.name)
                             .unwrap_or("");
                         let mut leftover = stack;
-                        if brewing::is_potion_item_name(item_name) {
+                        if super::status_effects::is_brewing_potion_input_26_4_1(item_name) {
                             if let Some(bottle) = state.bottles.iter_mut().find(|bottle| {
                                 bottle.is_empty()
                                     || (bottle.item == leftover.item
@@ -252,7 +252,7 @@ impl PlayWorld {
                             }) {
                                 leftover = quick_move_into(std::slice::from_mut(bottle), leftover);
                             }
-                        } else if brewing::is_blaze_powder(&leftover)
+                        } else if super::status_effects::is_brewing_fuel_26_4_1(item_name)
                             && (state.fuel.is_empty()
                                 || (state.fuel.item == leftover.item
                                     && state.fuel.count < crate::player::MAX_STACK))
@@ -261,7 +261,7 @@ impl PlayWorld {
                                 std::slice::from_mut(&mut state.fuel),
                                 leftover,
                             );
-                        } else if brewing::is_brewing_ingredient(item_name)
+                        } else if super::status_effects::is_brewing_reagent_26_4_1(item_name)
                             && (state.ingredient.is_empty()
                                 || (state.ingredient.item == leftover.item
                                     && state.ingredient.count < crate::player::MAX_STACK))
@@ -283,16 +283,28 @@ impl PlayWorld {
                     || self
                         .registry
                         .item(cursor.item)
-                        .is_some_and(|info| brewing::is_potion_item_name(info.name));
+                        .is_some_and(|info| super::status_effects::is_brewing_potion_input_26_4_1(info.name));
                 if cursor_ok {
                     apply_furnace_slot_click(&mut state.bottles[index], cursor, right);
                 }
             }
             3 => {
-                apply_furnace_slot_click(&mut state.ingredient, cursor, right);
+                let ingredient_ok = cursor.is_empty()
+                    || self
+                        .registry
+                        .item(cursor.item)
+                        .is_some_and(|info| super::status_effects::is_brewing_reagent_26_4_1(info.name));
+                if ingredient_ok {
+                    apply_furnace_slot_click(&mut state.ingredient, cursor, right);
+                }
             }
             4 => {
-                if cursor.is_empty() || brewing::is_blaze_powder(cursor) {
+                let fuel_ok = cursor.is_empty()
+                    || self
+                        .registry
+                        .item(cursor.item)
+                        .is_some_and(|info| super::status_effects::is_brewing_fuel_26_4_1(info.name));
+                if fuel_ok {
                     apply_furnace_slot_click(&mut state.fuel, cursor, right);
                 }
             }

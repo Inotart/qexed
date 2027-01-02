@@ -1,0 +1,9 @@
+id = "qexed.lobby.native"
+version = "0.1.0"
+api = "0.1"
+runtime = "native"
+entry = "qexed_lobby_native"
+
+[capabilities]
+"fs.read" = ["config/**"]
+tick_budget_ms = 50.0

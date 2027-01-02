@@ -10,6 +10,7 @@ edition.workspace = true
 
 [dependencies]
 qexed_kernel.workspace = true
+qexed_chunk_reader.workspace = true
 qexed_protocol.workspace = true
 thiserror.workspace = true
 

@@ -69,10 +69,13 @@ fn wait_for_done(stdout_path: &Path, timeout: Duration) {
 }
 
 fn console_lines(stdout_path: &Path) -> Vec<String> {
-    std::fs::read_to_string(stdout_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.split_once("[console] ").map(|(_, text)| text.to_string()))
+    let text = std::fs::read_to_string(stdout_path).unwrap_or_default();
+    let Some((_, rest)) = text.split_once("Done (") else {
+        return Vec::new();
+    };
+    rest.lines()
+        .filter_map(|line| line.split_once("[qexed_server] ").map(|(_, text)| text.to_string()))
+        .filter(|line| !line.starts_with("qexed_server ") && !line.starts_with("Done ("))
         .collect()
 }
 
@@ -94,8 +97,27 @@ fn wait_for_console_lines(stdout_path: &Path, expected: usize, timeout: Duration
     }
 }
 
-fn start_server(label: &str) -> (ChildGuard, Option<ChildStdin>, PathBuf, u16, u16) {
+fn wait_for_console_line(stdout_path: &Path, needle: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if console_lines(stdout_path).iter().any(|line| line.contains(needle)) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "console did not emit `{needle}` within {timeout:?}; stdout:\n{}",
+                std::fs::read_to_string(stdout_path).unwrap_or_default()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn start_server(label: &str, ops_json: Option<&str>) -> (ChildGuard, Option<ChildStdin>, PathBuf, u16, u16) {
     let root = temp_root(label);
+    if let Some(ops) = ops_json {
+        std::fs::write(root.join("ops.json"), ops).unwrap();
+    }
     let game_port = free_port();
     let rcon_port = free_port();
     std::fs::write(
@@ -195,14 +217,19 @@ async fn rcon_and_stdin_console_share_playworld_commands() {
     ];
 
     // ── 通道一：RCON ──
-    let (_rcon_guard, _rcon_stdin, _rcon_stdout, _rcon_game, rcon_port) = start_server("rcon");
+    let (_rcon_guard, _rcon_stdin, _rcon_stdout, _rcon_game, rcon_port) =
+        start_server("rcon", None);
     let rcon_outputs = rcon_call(rcon_port, "consolepass", &commands).await;
 
-    assert!(
-        rcon_outputs[0].contains("Available commands: help, list, version, plugins, tps"),
-        "{:?}",
-        rcon_outputs[0]
-    );
+    for name in [
+        "help", "list", "version", "plugins", "tps", "op", "deop", "say", "reload", "stop",
+    ] {
+        assert!(
+            rcon_outputs[0].contains(&format!("System chat: /{name} ")),
+            "missing `/{name}` in {:?}",
+            rcon_outputs[0]
+        );
+    }
     assert!(rcon_outputs[1].starts_with("There are 0 of a max of 20 players online:"));
     assert!(rcon_outputs[2].contains("This server is running qexed version"));
     assert!(rcon_outputs[3].starts_with("Server Plugins ("));
@@ -224,7 +251,7 @@ async fn rcon_and_stdin_console_share_playworld_commands() {
 
     // ── 通道二：stdin 控制台（全新世界，执行同一批命令） ──
     let (_stdin_guard, mut stdin, stdin_stdout, _stdin_game, _stdin_rcon) =
-        start_server("stdin");
+        start_server("stdin", None);
     let mut stdin = stdin.take().expect("child stdin");
     for command in commands {
         writeln!(stdin, "{command}").unwrap();
@@ -246,4 +273,149 @@ async fn rcon_and_stdin_console_share_playworld_commands() {
 
 fn temp_root_of(stdout_path: &Path) -> &Path {
     stdout_path.parent().unwrap_or(stdout_path)
+}
+
+/// 验证 10 个 `qexed.cmd.*` 内建插件经 RCON 与 stdin 统一分发（含真实 `ops.json`、
+/// 全服广播回调、`reload`、`stop` 优雅关闭）。
+#[tokio::test]
+async fn rcon_and_stdin_console_dispatch_builtin_command_plugins() {
+    const OPS_JSON: &str =
+        r#"[{"uuid":"","name":"Steve","level":4,"bypassesPlayerLimit":false}]"#;
+
+    // ── 通道一：RCON ──
+    let (mut rcon_guard, _rcon_stdin, rcon_stdout, _rcon_game, rcon_port) =
+        start_server("cmd_rcon", Some(OPS_JSON));
+    let rcon_outputs = rcon_call(
+        rcon_port,
+        "consolepass",
+        &[
+            "help",
+            "help say",
+            "list",
+            "version",
+            "plugins",
+            "tps",
+            "say hello everyone",
+            "deop Steve",
+            "deop Steve",
+            "op Steve",
+            "reload",
+            "stop",
+        ],
+    )
+    .await;
+    assert!(
+        rcon_outputs[0].contains("System chat: /help "),
+        "{:?}",
+        rcon_outputs[0]
+    );
+    for name in [
+        "help", "list", "version", "plugins", "tps", "op", "deop", "say", "reload", "stop",
+    ] {
+        assert!(
+            rcon_outputs[0].contains(&format!("System chat: /{name} ")),
+            "missing `/{name}` in {:?}",
+            rcon_outputs[0]
+        );
+    }
+    assert!(
+        rcon_outputs[1].starts_with("System chat: /say <message>"),
+        "{:?}",
+        rcon_outputs[1]
+    );
+    assert_eq!(
+        rcon_outputs[2],
+        "There are 0 of a max of 20 players online:"
+    );
+    assert_eq!(
+        rcon_outputs[3],
+        "This server is running qexed version 0.0.1 (Minecraft 26.4.1 / protocol 779)"
+    );
+    // 内建 21 个 = 原 17 个 + perf.report / permission / code_of_conduct / language。
+    assert!(rcon_outputs[4].starts_with("Server Plugins (21):"), "{}", rcon_outputs[4]);
+    for id in [
+        "qexed.chat",
+        "qexed.chat.console",
+        "qexed.cmd.api",
+        "qexed.cmd.help",
+        "qexed.cmd.list",
+        "qexed.cmd.version",
+        "qexed.cmd.plugins",
+        "qexed.cmd.tps",
+        "qexed.cmd.op",
+        "qexed.cmd.say",
+        "qexed.cmd.reload",
+        "qexed.cmd.stop",
+        "qexed.perf.report",
+        "qexed.permission",
+        "qexed.code_of_conduct",
+        "qexed.language",
+    ] {
+        assert!(rcon_outputs[4].contains(id), "missing `{id}` in {}", rcon_outputs[4]);
+    }
+    assert_eq!(
+        rcon_outputs[5],
+        "TPS from last 1m, 5m, 15m: 0.0, 0.0, 0.0"
+    );
+    assert_eq!(rcon_outputs[6], "[Server] hello everyone");
+    assert_eq!(rcon_outputs[7], "Made Steve no longer a server operator");
+    assert_eq!(rcon_outputs[8], "Unknown player `Steve`");
+    assert_eq!(rcon_outputs[9], "Unknown player `Steve`");
+    assert_eq!(rcon_outputs[10], "Reload complete");
+    assert_eq!(rcon_outputs[11], "Stopping the server");
+    let exit = rcon_guard.0.wait().unwrap();
+    assert!(exit.success(), "RCON /stop must exit cleanly: {exit}");
+    assert_eq!(
+        std::fs::read_to_string(rcon_stdout.parent().unwrap().join("ops.json"))
+            .unwrap_or_default()
+            .trim(),
+        "[]"
+    );
+    let _ = std::fs::remove_dir_all(temp_root_of(&rcon_stdout));
+
+    // ── 通道二：stdin 控制台（全新进程，同一批命令） ──
+    let (mut stdin_guard, stdin, stdin_stdout, _stdin_game, _stdin_rcon) =
+        start_server("cmd_stdin", Some(OPS_JSON));
+    let mut stdin = stdin.expect("child stdin");
+    for command in [
+        "help",
+        "list",
+        "version",
+        "plugins",
+        "tps",
+        "say from stdin",
+        "deop Steve",
+        "deop Steve",
+        "op Steve",
+        "reload",
+        "stop",
+    ] {
+        writeln!(stdin, "{command}").unwrap();
+        stdin.flush().unwrap();
+    }
+    for line in [
+        "System chat: /help [command]",
+        "There are 0 of a max of 20 players online:",
+        "This server is running qexed version 0.0.1 (Minecraft 26.4.1 / protocol 779)",
+        // 内建 21 个 = 原 17 个 + perf.report / permission / code_of_conduct / language。
+        "Server Plugins (21):",
+        "TPS from last 1m, 5m, 15m: 0.0, 0.0, 0.0",
+        "[Server] from stdin",
+        "Made Steve no longer a server operator",
+        "Unknown player `Steve`",
+        "Unknown player `Steve`",
+        "Reload complete",
+        "Stopping the server",
+    ] {
+        wait_for_console_line(&stdin_stdout, line, Duration::from_secs(15));
+    }
+    let exit = stdin_guard.0.wait().unwrap();
+    assert!(exit.success(), "stdin /stop must exit cleanly: {exit}");
+    let stdout = std::fs::read_to_string(&stdin_stdout).unwrap_or_default();
+    assert_eq!(
+        stdout.matches("console requested stop").count(),
+        1,
+        "plugin /stop shutdown callback must fire once (no console fallback): {stdout}"
+    );
+    let _ = std::fs::remove_dir_all(temp_root_of(&stdin_stdout));
 }

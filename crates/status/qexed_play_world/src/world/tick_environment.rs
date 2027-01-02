@@ -66,6 +66,53 @@ fn strong_power_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(
     STRONG_POWER_CACHE.get_or_init(std::sync::Mutex::default)
 }
 
+/// 26.4.1 计划刻（`Level.scheduleTick`）在独占文件内的最小落地：
+/// 红石火把 2 tick 翻转 / 160 tick 复燃，发射器/投掷器 4 tick 触发刻。
+/// 按世界实例+坐标键控，不改动共享 `PlayWorld` 结构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduledRedstoneEvent {
+    TorchTick,
+    DispenserDispense,
+}
+
+static SCHEDULED_REDSTONE_EVENTS: OnceLock<
+    std::sync::Mutex<Vec<(u64, String, i32, i32, i32, ScheduledRedstoneEvent)>>,
+> = OnceLock::new();
+
+fn scheduled_redstone_events(
+) -> &'static std::sync::Mutex<Vec<(u64, String, i32, i32, i32, ScheduledRedstoneEvent)>> {
+    SCHEDULED_REDSTONE_EVENTS.get_or_init(std::sync::Mutex::default)
+}
+
+/// 26.4.1 `RedstoneTorchBlock.RECENT_TOGGLES`：同一火把在 60 游戏刻内的熄灭时刻。
+static TORCH_TOGGLES: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), Vec<u64>>>,
+> = OnceLock::new();
+
+fn torch_toggles(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), Vec<u64>>> {
+    TORCH_TOGGLES.get_or_init(std::sync::Mutex::default)
+}
+
+fn schedule_redstone_event(
+    dimension: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    at_tick: u64,
+    event: ScheduledRedstoneEvent,
+) {
+    let mut events = scheduled_redstone_events()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !events
+        .iter()
+        .any(|e| e.1 == dimension && e.2 == x && e.3 == y && e.4 == z && e.5 == event)
+    {
+        events.push((at_tick, dimension.to_string(), x, y, z, event));
+    }
+}
+
 /// 单个方块在流体判定中的缓存信息（等价原版 `BlockState` + `FluidState` 查询）。
 #[derive(Debug, Clone, Copy)]
 struct FluidCellInfo {
@@ -1154,6 +1201,43 @@ impl PlayWorld {
         value.clamp(0, 15) as u8
     }
 
+    /// 26.4.1 `Direction` 水平方向名 → Qexed 偏移方向索引（0=DOWN..5=EAST）。
+    fn facing_offset_dir(facing: &str) -> u8 {
+        match facing {
+            "north" => 2,
+            "south" => 3,
+            "west" => 4,
+            "east" => 5,
+            _ => 2,
+        }
+    }
+
+    /// 水平偏移 `(dx, dz)` → 26.4.1 方向名。
+    fn horizontal_dir_name(dx: i32, dz: i32) -> &'static str {
+        match (dx, dz) {
+            (0, -1) => "north",
+            (0, 1) => "south",
+            (-1, 0) => "west",
+            (1, 0) => "east",
+            _ => "north",
+        }
+    }
+
+    /// 26.4.1 `BlockState.hasAnalogOutputSignal` 的当前模拟输出（容器填充度 / 铜灯亮灭）。
+    fn analog_output_at(&self, dimension: &str, x: i32, y: i32, z: i32, base: &str) -> u8 {
+        if base.ends_with("copper_bulb") {
+            // 26.4.1 `CopperBulbBlock.getAnalogOutputSignal`：lit ? 15 : 0。
+            return self
+                .state_name_at(dimension, x, y, z)
+                .and_then(|name| {
+                    let (_, props) = redstone::parse_state_name(&name);
+                    props.get("lit").copied().map(|v| if v == "true" { 15 } else { 0 })
+                })
+                .unwrap_or(0);
+        }
+        self.container_signal_at(dimension, x, y, z, base)
+    }
+
     /// 比较器后沿输入信号：比较器模式用容器填充度（原版 `hasAnalogOutputSignal`
     /// 无条件覆盖数字信号，故陷阱箱打开时不激活背朝它的比较器），
     /// 中继器模式用数字强信号（陷阱箱打开时以访问数激活背朝它的中继器）。
@@ -1175,24 +1259,43 @@ impl PlayWorld {
             return 0;
         };
         let (back_base, _) = redstone::parse_state_name(&back_name);
-        if analog && redstone::is_comparator_readable_container(back_base) {
-            return self.container_signal_at(dimension, bx, by, bz, back_base);
+        if analog && redstone::has_analog_output_signal(back_base) {
+            return self.analog_output_at(dimension, bx, by, bz, back_base);
         }
-        let mut input = self.neighbor_signal(dimension, bx, by, bz);
+        let dir = Self::facing_offset_dir(facing);
+        // 26.4.1 `DiodeBlock.getInputSignal` → `level.getSignal(pos.relative(FACING), FACING)`，
+        // 方向化读取含导体弱充能，不接收背向二极管输出。
+        let mut input = self.neighbor_signal(dimension, bx, by, bz, dir);
         if input < 15 && redstone::is_redstone_conductor(back_base) {
-            let behind = self.neighbor_signal(dimension, bx + dx, by + dy, bz + dz);
+            let behind = self.neighbor_signal(dimension, bx + dx, by + dy, bz + dz, dir);
             input = input.max(behind);
         }
         input
     }
 
-    /// 比较器两侧输入最大值（原版只接受强供电信号，红石粉按自身功率计入）。
+    /// 26.4.1 `DiodeBlock.getAlternateSignal` → `SignalGetter.getControlInputSignal(pos, sideDir, false)`：
+    /// 比较器侧输入只接受红石块、红石粉与定向 `isSignalSource` 的 `getDirectSignal`，
+    /// 弱充能导体（非信号源）不作为侧输入。
     fn comparator_side_input(&self, dimension: &str, x: i32, y: i32, z: i32, facing: &str) -> u8 {
         let (dx, _, dz) = redstone::facing_offset(facing);
-        // 左右两侧为水平朝向向量的垂直方向。
-        let left = self.neighbor_signal(dimension, x - dz, y, z + dx);
-        let right = self.neighbor_signal(dimension, x + dz, y, z - dx);
-        left.max(right)
+        let side_signal = |sx: i32, sz: i32| -> u8 {
+            let Some(name) = self.state_name_at(dimension, sx, y, sz) else {
+                return 0;
+            };
+            let (base, _) = redstone::parse_state_name(&name);
+            if base == "minecraft:redstone_block" {
+                return 15;
+            }
+            if redstone::is_redstone_wire(base) {
+                return redstone::strong_signal(&name);
+            }
+            if !redstone::is_signal_source(base) {
+                return 0;
+            }
+            let dir = Self::facing_offset_dir(Self::horizontal_dir_name(sx - x, sz - z));
+            self.signal_toward_at(dimension, sx, y, sz, dir, true)
+        };
+        side_signal(x - dz, z + dx).max(side_signal(x + dz, z - dx))
     }
 
     /// 比较器当前目标输出（0..=15），与 `powered` 状态无关，用于计算 2 tick 后的状态更新。
@@ -1211,8 +1314,16 @@ impl PlayWorld {
         redstone::comparator_output_signal(rear, side, mode)
     }
 
-    /// 邻居方块向外提供的信号强度（与纯状态函数不同，能读取比较器模拟输出与容器物品）。
-    fn neighbor_signal(&self, dimension: &str, x: i32, y: i32, z: i32) -> u8 {
+    /// 26.4.1 `SignalGetter.getSignal(neighborPos, offsetDir)`：方向化信号强度
+    /// （能读取比较器模拟输出、陷阱箱访问数与红石导体弱充能）。
+    fn neighbor_signal(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        offset_dir: u8,
+    ) -> u8 {
         let Some(name) = self.state_name_at(dimension, x, y, z) else {
             return 0;
         };
@@ -1221,19 +1332,30 @@ impl PlayWorld {
             return self.trapped_chest_open_signal(dimension, x, y, z);
         }
         if redstone::is_comparator(base) {
-            // 原版比较器 `powered` 为 false 时输出信号为 0，延迟到期后按 OutputSignal 发射。
-            if props.get("powered") != Some(&"true") {
+            // 原版比较器 `powered` 为 false 时输出信号为 0，延迟到期后按 OutputSignal 发射；
+            // 26.4.1 `ComparatorBlock.getSignal` 仅沿 FACING 方向输出模拟强度。
+            if props.get("powered") != Some(&"true")
+                || offset_dir != Self::facing_offset_dir(props.get("facing").copied().unwrap_or("north"))
+            {
                 return 0;
             }
             return self.comparator_target_output(dimension, x, y, z, &props);
         }
-        redstone::strong_signal(&name)
+        self.signal_toward_at(dimension, x, y, z, offset_dir, true)
     }
 
     /// 26.4.1 `SignalGetter.getDirectSignalTo(pos)`：各方向邻居向 `pos` 提供的
-    /// 直接（强充能）信号最大值。红石粉指向 `pos` 时按连接属性定向输出、
-    /// 站立红石火把仅向下、拉杆/按钮/红石块向所有方向、二极管沿输出方向。
-    fn direct_signal_into(&self, dimension: &str, x: i32, y: i32, z: i32) -> u8 {
+    /// 直接（强充能/弱充能来源）信号最大值。
+    /// `should_signal` 对应 `RedstoneWireBlock.shouldSignal`：红石粉自身求值期间为 false
+    /// （避免粉→导体→粉反馈自持），其它消费者求值时为 true（粉→上方导体提供弱充能）。
+    fn direct_signal_into(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        should_signal: bool,
+    ) -> u8 {
         const DIRS: [(u8, i32, i32, i32); 6] = [
             (0, 0, -1, 0),
             (1, 0, 1, 0),
@@ -1248,11 +1370,14 @@ impl PlayWorld {
                 continue;
             };
             let (base, props) = redstone::parse_state_name(&name);
-            // 红石粉不提供直接强充能信号：原版红石粉求值期间 `shouldSignal=false`，
-            // 且粉→上方导体的强充能会与导体→粉的反馈形成自持环路，原版通过
-            // `RedstoneWireBlock.getSignal` 的连接门控与求值顺序避免。
+            // 26.4.1 `RedstoneWireBlock.getDirectSignal` = shouldSignal ? getSignal : 0；
+            // `getSignal(dir=UP)` 无条件返回 ownSignal，水平方向按朝向目标侧连接属性门控。
             let direct = if redstone::is_redstone_wire(base) {
-                0
+                if should_signal {
+                    redstone::signal_toward(&name, dir)
+                } else {
+                    0
+                }
             } else if base == "minecraft:redstone_torch" {
                 if dir == 0 && props.get("lit") == Some(&"true") {
                     15
@@ -1260,15 +1385,9 @@ impl PlayWorld {
                     0
                 }
             } else if base == "minecraft:redstone_wall_torch" {
-                let facing = props.get("facing").copied().unwrap_or("north");
-                let dir_name = match dir {
-                    2 => "north",
-                    3 => "south",
-                    4 => "west",
-                    5 => "east",
-                    _ => "",
-                };
-                if facing != dir_name && props.get("lit") == Some(&"true") {
+                // 26.4.1 `RedstoneWallTorchBlock` 继承 `RedstoneTorchBlock.getDirectSignal`：
+                // 仅 `direction == DOWN` 才返回 `getSignal`（与 `facing` 水平侧无关）。
+                if dir == 0 && props.get("lit") == Some(&"true") {
                     15
                 } else {
                     0
@@ -1309,9 +1428,9 @@ impl PlayWorld {
         strong
     }
 
-    /// 邻居方块向指定方向（目标→源偏移方向 0=DOWN..5=EAST）提供的信号强度。
+    /// 26.4.1 `SignalGetter.getSignal(neighborPos, offsetDir)`：
     /// 红石粉按 `getSignal` 连接属性定向输出；比较器按模拟输出、陷阱箱按访问数；
-    /// 红石导体按 `getSignal` 叠加 `getDirectSignalTo` 强充能信号。
+    /// 红石导体按 `getSignal` 叠加 `getDirectSignalTo` 强/弱充能信号。
     fn signal_toward_at(
         &self,
         dimension: &str,
@@ -1319,6 +1438,7 @@ impl PlayWorld {
         sy: i32,
         sz: i32,
         offset_dir: u8,
+        should_signal: bool,
     ) -> u8 {
         let Some(name) = self.state_name_at(dimension, sx, sy, sz) else {
             return 0;
@@ -1328,7 +1448,9 @@ impl PlayWorld {
             return self.trapped_chest_open_signal(dimension, sx, sy, sz);
         }
         if redstone::is_comparator(base) {
-            if props.get("powered") != Some(&"true") {
+            if props.get("powered") != Some(&"true")
+                || offset_dir != Self::facing_offset_dir(props.get("facing").copied().unwrap_or("north"))
+            {
                 return 0;
             }
             return self.comparator_target_output(dimension, sx, sy, sz, &props);
@@ -1338,7 +1460,7 @@ impl PlayWorld {
             return own;
         }
         // 26.4.1 `SignalGetter.getSignal`：红石导体额外叠加 `getDirectSignalTo` 强充能。
-        own.max(self.direct_signal_into(dimension, sx, sy, sz))
+        own.max(self.direct_signal_into(dimension, sx, sy, sz, should_signal))
     }
 
     /// Wiki "Redstone dust" / 26.4.1 `DefaultRedstoneWireEvaluator.calculateTargetStrength`：
@@ -1363,7 +1485,16 @@ impl PlayWorld {
             if redstone::is_redstone_wire(redstone::parse_state_name(&nb_name).0) {
                 continue;
             }
-            block_signal = block_signal.max(self.signal_toward_at(dimension, nx, ny, nz, dir));
+            // 26.4.1 `RedstoneWireBlock.getBlockSignal`：求值期间 shouldSignal=false，
+            // 屏蔽所有红石粉的 direct signal，仅非粉邻居参与 `getBestNeighborSignal`。
+            block_signal = block_signal.max(self.signal_toward_at(
+                dimension,
+                nx,
+                ny,
+                nz,
+                dir,
+                false,
+            ));
             if block_signal >= 15 {
                 return 15;
             }
@@ -1387,19 +1518,21 @@ impl PlayWorld {
             let nb_conductor = nb_name.as_deref().is_some_and(|nb| {
                 redstone::is_redstone_conductor(redstone::parse_state_name(nb).0)
             });
-            if nb_conductor {
+            // 26.4.1 `RedstoneWireEvaluator.getIncomingWireSignal`（字节码 61–96）：
+            // neighbor 是导体时，检查**当前粉正上方** `(x, y+1, z)` 是否非导体，
+            // 才允许从 `(nx, y+1, nz)` 取上坡粉信号；否则禁止穿过导体斜上取信号。
+            let above_center = self.state_name_at(dimension, x, y + 1, z);
+            let center_conductor = above_center.as_deref().is_some_and(|name| {
+                redstone::is_redstone_conductor(redstone::parse_state_name(name).0)
+            });
+            if nb_conductor && !center_conductor {
                 let above = self.state_name_at(dimension, nx, y + 1, nz);
-                let above_conductor = above
-                    .as_deref()
-                    .is_some_and(|name| {
-                        redstone::is_redstone_conductor(redstone::parse_state_name(name).0)
-                    });
-                if !above_conductor
-                    && let Some(up_name) = above
-                {
+                if let Some(up_name) = above {
                     incoming_wire = incoming_wire.max(wire_power(&up_name));
                 }
-            } else if let Some(down) = self.state_name_at(dimension, nx, y - 1, nz) {
+            } else if !nb_conductor
+                && let Some(down) = self.state_name_at(dimension, nx, y - 1, nz)
+            {
                 incoming_wire = incoming_wire.max(wire_power(&down));
             }
         }
@@ -1408,6 +1541,149 @@ impl PlayWorld {
             15
         } else {
             block_signal.max(from_wire)
+        }
+    }
+
+    /// 26.4.1 `SignalGetter.hasNeighborSignal(pos)`：6 邻域 `getSignal > 0`。
+    fn has_neighbor_signal(&self, dimension: &str, x: i32, y: i32, z: i32) -> bool {
+        const DIRS: [(u8, i32, i32, i32); 6] = [
+            (0, 0, -1, 0),
+            (1, 0, 1, 0),
+            (2, 0, 0, -1),
+            (3, 0, 0, 1),
+            (4, -1, 0, 0),
+            (5, 1, 0, 0),
+        ];
+        DIRS.iter().any(|&(dir, dx, dy, dz)| {
+            self.signal_toward_at(dimension, x + dx, y + dy, z + dz, dir, true) > 0
+        })
+    }
+
+    /// 26.4.1 `RedstoneTorchBlock.hasNeighborSignal` /
+    /// `RedstoneWallTorchBlock.hasNeighborSignal`：
+    /// 落地火把检查下方方块向 DOWN 的信号；墙挂火把检查支撑墙沿 facing 反方向的信号。
+    fn torch_has_neighbor_signal(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        base: &str,
+        props: &std::collections::HashMap<&str, &str>,
+    ) -> bool {
+        if base == "minecraft:redstone_wall_torch" {
+            let facing = props.get("facing").copied().unwrap_or("north");
+            let (dx, dy, dz) = redstone::facing_offset(facing);
+            let back = (x - dx, y - dy, z - dz);
+            let offset_dir = Self::facing_offset_dir(Self::horizontal_dir_name(-dx, -dz));
+            self.signal_toward_at(dimension, back.0, back.1, back.2, offset_dir, true) > 0
+        } else {
+            self.signal_toward_at(dimension, x, y - 1, z, 0, true) > 0
+        }
+    }
+
+    /// 26.4.1 `RedstoneTorchBlock.tick`（96–184）中的 `isToggledTooFrequently`（330–375）：
+    /// 60 游戏刻内同一坐标 ≥ 8 次熄灭即烧毁。`record_extinguish=true` 时登记一次熄灭。
+    fn torch_toggled_too_frequently(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        tick: u64,
+        record_extinguish: bool,
+    ) -> bool {
+        let key = (self as *const PlayWorld as usize, dimension.to_string(), x, y, z);
+        let mut map = torch_toggles().lock().unwrap_or_else(|e| e.into_inner());
+        let times = map.entry(key).or_default();
+        while let Some(&first) = times.first() {
+            if tick.saturating_sub(first) > redstone::TORCH_RECENT_TOGGLE_WINDOW_TICKS {
+                times.remove(0);
+            } else {
+                break;
+            }
+        }
+        if record_extinguish {
+            times.push(tick);
+        }
+        times.len() >= redstone::TORCH_MAX_RECENT_TOGGLES
+    }
+
+    /// 26.4.1 `RedstoneTorchBlock.tick`：2 tick 计划刻到期后按 `hasNeighborSignal`
+    /// 翻转，并在 60 tick 内 8 次熄灭时烧毁（levelEvent 1502 + 160 tick 后复燃尝试）。
+    fn torch_block_tick(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        tick: u64,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return;
+        };
+        let (base, props) = redstone::parse_state_name(name);
+        if !redstone::is_redstone_torch(base) {
+            return;
+        }
+        let signal = self.torch_has_neighbor_signal(dimension, x, y, z, base, &props);
+        let lit = props.get("lit") == Some(&"true");
+        let next_lit = if lit {
+            if signal {
+                if self.torch_toggled_too_frequently(dimension, x, y, z, tick, true) {
+                    out.entry(dimension.to_string()).or_default().push((
+                        crate::codec::PACKET_LEVEL_EVENT,
+                        crate::codec::level_event_payload(1502, (x, y, z), 0, false),
+                    ));
+                    schedule_redstone_event(
+                        dimension,
+                        x,
+                        y,
+                        z,
+                        tick + redstone::TORCH_RESTART_DELAY_TICKS,
+                        ScheduledRedstoneEvent::TorchTick,
+                    );
+                }
+                Some(false)
+            } else {
+                None
+            }
+        } else if !signal {
+            if self.torch_toggled_too_frequently(dimension, x, y, z, tick, false) {
+                None
+            } else {
+                Some(true)
+            }
+        } else {
+            None
+        };
+        if let Some(lit) = next_lit
+            && let Some(next) = redstone::set_bool_prop(self.registry, name, "lit", lit)
+            && next != state
+            && self.set_block_in(dimension, x, y, z, next).is_some()
+        {
+            out.entry(dimension.to_string())
+                .or_default()
+                .push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next)));
+            self.enqueue_redstone(dimension, x, y, z);
+        }
+    }
+
+    /// 26.4.1 `DispenserBlock.neighborChanged` / `tick` 的 `triggered` 状态：
+    /// 上升沿时置 `triggered=true` 并调度 4 tick 后触发刻；触发刻复位 `triggered=false`。
+    /// 实际物品弹射行为仍属待办（需接入 dispenser 方块实体）。
+    fn dispenser_tick(&self, dimension: &str, x: i32, y: i32, z: i32) {
+        if let Some(state) = self.get_block_in(dimension, x, y, z)
+            && let Some(name) = self.registry.block_state_name(state)
+            && let Some(next) = redstone::set_bool_prop(self.registry, name, "triggered", false)
+            && next != state
+            && self.set_block_in(dimension, x, y, z, next).is_some()
+        {
+            self.enqueue_redstone(dimension, x, y, z);
         }
     }
 
@@ -1453,31 +1729,23 @@ impl PlayWorld {
                     self.state_name_at(&dimension, nx, ny, nz)
                 })
             } else if redstone::is_redstone_torch(base) {
-                // 26.4.1 `RedstoneTorchBlock.hasNeighborSignal`：落地火把检查下方方块向 DOWN
-                // 的信号；墙挂红石火把检查支撑墙方块沿 facing 反方向发出的信号。
-                let powered = if base == "minecraft:redstone_wall_torch" {
-                    let facing = props.get("facing").copied().unwrap_or("north");
-                    let (dx, dy, dz) = redstone::facing_offset(facing);
-                    let back = (x - dx, y - dy, z - dz);
-                    // 支撑墙位于火把的 opposite(facing) 偏移方向；
-                    // 传入偏移方向后红石粉按 opposite(offset) 读取连接。
-                    let offset_dir = match facing {
-                        "north" => 3,
-                        "south" => 2,
-                        "east" => 4,
-                        "west" => 5,
-                        _ => 2,
-                    };
-                    self.signal_toward_at(&dimension, back.0, back.1, back.2, offset_dir) > 0
-                } else {
-                    let below = (x, y - 1, z);
-                    self.signal_toward_at(&dimension, below.0, below.1, below.2, 0) > 0
-                };
+                // 26.4.1 `RedstoneTorchBlock.neighborChanged`（186–210）：
+                // 状态与 `hasNeighborSignal` 不一致时仅 `scheduleTick(pos, this, 2)`，
+                // 2 游戏刻后在 `tick` 中按信号重算并处理 60 tick / 8 次烧毁。
+                let powered = self.torch_has_neighbor_signal(&dimension, x, y, z, base, &props);
                 if (props.get("lit") == Some(&"true")) == powered {
-                    redstone::set_bool_prop(self.registry, name, "lit", !powered)
-                } else {
-                    None
+                    let due = self.world_tick.load(Ordering::Relaxed).max(1)
+                        + redstone::TORCH_TOGGLE_DELAY_TICKS;
+                    schedule_redstone_event(
+                        &dimension,
+                        x,
+                        y,
+                        z,
+                        due,
+                        ScheduledRedstoneEvent::TorchTick,
+                    );
                 }
+                None
             } else if redstone::is_repeater(base) {
                 let facing = props.get("facing").copied().unwrap_or("north");
                 let (dx, _, dz) = redstone::facing_offset(facing);
@@ -1521,7 +1789,8 @@ impl PlayWorld {
                     let want = self.diode_rear_input(&dimension, x, y, z, facing, false) > 0;
                     let current = props.get("powered") == Some(&"true");
                     if current != want {
-                        let delay = redstone::repeater_delay(&props) as u64;
+                        // 26.4.1 `RepeaterBlock.getDelay` = `DELAY * 2` 游戏刻。
+                        let delay = redstone::repeater_delay_game_ticks(&props);
                         self.schedule_repeater(
                             &dimension,
                             x,
@@ -1550,6 +1819,53 @@ impl PlayWorld {
                 // 容器物品量变化时 `powered` 可能不变，但模拟输出强度会变，需驱动下游重新求值。
                 self.enqueue_redstone_neighbors(&dimension, x, y, z);
                 None
+            } else if base.ends_with("copper_bulb") {
+                // 26.4.1 `CopperBulbBlock.checkAndFlip`（63–114）：仅上升沿翻转 LIT，
+                // POWERED 跟随 hasNeighborSignal。
+                let active = self.has_neighbor_signal(&dimension, x, y, z);
+                let powered = props.get("powered") == Some(&"true");
+                if active == powered {
+                    None
+                } else if active {
+                    let lit = props.get("lit") == Some(&"true");
+                    redstone::state_id_with_props(
+                        self.registry,
+                        name,
+                        &[("powered", "true"), ("lit", if lit { "false" } else { "true" })],
+                    )
+                } else {
+                    redstone::set_bool_prop(self.registry, name, "powered", false)
+                }
+            } else if base == "minecraft:hopper" {
+                // 26.4.1 `HopperBlock.checkPoweredState`（223–251）：enabled = !hasNeighborSignal。
+                let enabled = !self.has_neighbor_signal(&dimension, x, y, z);
+                if (props.get("enabled") == Some(&"true")) == enabled {
+                    None
+                } else {
+                    redstone::set_bool_prop(self.registry, name, "enabled", enabled)
+                }
+            } else if base == "minecraft:dispenser" || base == "minecraft:dropper" {
+                // 26.4.1 `DispenserBlock.neighborChanged`（156–213）：
+                // 自身或上方有邻居信号且未触发时，调度 4 tick 触发刻并置 triggered=true。
+                let active = self.has_neighbor_signal(&dimension, x, y, z)
+                    || self.has_neighbor_signal(&dimension, x, y + 1, z);
+                let triggered = props.get("triggered") == Some(&"true");
+                if active && !triggered {
+                    schedule_redstone_event(
+                        &dimension,
+                        x,
+                        y,
+                        z,
+                        self.world_tick.load(Ordering::Relaxed).max(1)
+                            + redstone::DISPENSER_TRIGGER_TICKS,
+                        ScheduledRedstoneEvent::DispenserDispense,
+                    );
+                    redstone::set_bool_prop(self.registry, name, "triggered", true)
+                } else if !active && triggered {
+                    redstone::set_bool_prop(self.registry, name, "triggered", false)
+                } else {
+                    None
+                }
             } else if redstone::is_powered_consumer(base)
                 || base.ends_with("_door")
                 || base.ends_with("_trapdoor")
@@ -1575,7 +1891,7 @@ impl PlayWorld {
                         (5, 1, 0, 0),
                     ];
                     let mut active = DIRS.iter().any(|&(dir, dx, dy, dz)| {
-                        self.signal_toward_at(&dimension, x + dx, y + dy, z + dz, dir) > 0
+                        self.signal_toward_at(&dimension, x + dx, y + dy, z + dz, dir, true) > 0
                     });
                     // 26.4.1 `DoorBlock.neighborChanged`：同时检查另一半格位置邻居信号，
                     // 使信号源贴在任意半格旁都能驱动整扇门。
@@ -1593,6 +1909,7 @@ impl PlayWorld {
                                     other_y + dy,
                                     z + dz,
                                     dir,
+                                    true,
                                 ) > 0
                             });
                     }
@@ -1623,7 +1940,7 @@ impl PlayWorld {
             // 相邻机构，如拉杆→石块→火把）。导体无自身状态，用强充能快照
             // 检测变化后再入队邻域，避免无限乒乓。
             if redstone::is_redstone_conductor(base) {
-                let now = self.direct_signal_into(&dimension, x, y, z);
+                let now = self.direct_signal_into(&dimension, x, y, z, true);
                 let key = (
                     self as *const PlayWorld as usize,
                     dimension.to_string(),
@@ -1766,6 +2083,32 @@ impl PlayWorld {
                     .or_default()
                     .push((PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next)));
                 self.enqueue_redstone(&dimension, x, y, z);
+            }
+        }
+        let due_events: Vec<(String, i32, i32, i32, ScheduledRedstoneEvent)> = {
+            let mut events = scheduled_redstone_events()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut due = Vec::new();
+            let mut keep = Vec::with_capacity(events.len());
+            for entry in events.drain(..) {
+                if entry.0 <= tick {
+                    due.push((entry.1, entry.2, entry.3, entry.4, entry.5));
+                } else {
+                    keep.push(entry);
+                }
+            }
+            *events = keep;
+            due
+        };
+        for (dimension, x, y, z, event) in due_events {
+            match event {
+                ScheduledRedstoneEvent::TorchTick => {
+                    self.torch_block_tick(&dimension, x, y, z, tick, &mut out);
+                }
+                ScheduledRedstoneEvent::DispenserDispense => {
+                    self.dispenser_tick(&dimension, x, y, z);
+                }
             }
         }
         if REDSTONE_PROPAGATING.with(|flag| flag.replace(true)) {

@@ -106,8 +106,9 @@ impl ScenarioReport {
         serde_json::to_string(&value).unwrap_or_else(|_| "{\"scenario\":\"ERROR\"}".to_string())
     }
 
-    pub fn print(&self, json: bool) -> bool {
-        qexed_log::stdout_line(&if json {
+    /// 生成单行报告（JSON 或人类可读格式），由调用方决定输出通道。
+    pub fn format_line(&self, json: bool) -> String {
+        if json {
             self.json_line()
         } else {
             format!(
@@ -126,8 +127,7 @@ impl ScenarioReport {
                 self.detail,
                 if self.pass { "STRICT_OK" } else { "STRICT_FAIL" }
             )
-        });
-        self.pass
+        }
     }
 }
 

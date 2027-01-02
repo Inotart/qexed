@@ -1561,6 +1561,15 @@ impl PlayWorld {
         out
     }
 
+    /// 测试观测：指定引燃 TNT 实体的当前垂直速度（格/tick）。
+    pub fn primed_tnt_vertical_velocity_for_tests(&self, entity_id: i32) -> Option<f64> {
+        PRIMED_TNT_ENTITIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(self.world_addr(), entity_id))
+            .map(|tnt| tnt.vy)
+    }
+
     /// 推进引燃 TNT 实体：每 tick 递减 fuse 并同步 `set_entity_data`（客户端闪烁/膨胀），
     /// fuse 归零时发送 `explode` + 音效、移除实体并结算方块/生物/玩家伤害。
     fn tick_primed_tnt_entities_for(&self, actor: &Uuid, tick: u64) -> ReplyFrames {
@@ -1603,7 +1612,9 @@ impl PlayWorld {
                 entity.vy = 0.0;
                 on_ground = true;
             } else {
-                entity.vy = (entity.vy - 0.04) * 0.98;
+                // 原版 `PrimedTnt.tick`：`applyGravity()`（0.04）→ move → `delta *= getAirDrag()`（0.98）；
+                // 若 move 触地，`onGround` 时再乘 `(0.7, -0.5, 0.7)`（垂直速度归零）。
+                entity.vy -= 0.04;
                 let candidate = entity.center_y + entity.vy;
                 let mut landed = None;
                 if entity.vy < 0.0 {
@@ -1625,7 +1636,10 @@ impl PlayWorld {
                         entity.vy = 0.0;
                         on_ground = true;
                     }
-                    None => entity.center_y = candidate,
+                    None => {
+                        entity.center_y = candidate;
+                        entity.vy *= 0.98;
+                    }
                 }
             }
             if (entity.center_y - old_center).abs() > 0.001 {
@@ -1672,6 +1686,7 @@ impl PlayWorld {
                 entity.x,
                 entity.center_y.floor() as i32,
                 entity.z,
+                entity.center_y + explosions::PRIMED_TNT_EXPLOSION_Y_OFFSET,
                 tick,
             );
             frames.extend(own);
@@ -1681,7 +1696,54 @@ impl PlayWorld {
         frames
     }
 
-    /// 结算一次 TNT 爆炸：破坏球形半径内非抗性方块、伤害生物与玩家。
+    /// 26.4.1 `ServerExplosion#hurtEntities`：爆炸对同维度其他 `PrimedTnt` 施加
+    /// `normalize(entity.position() - center) * (1 - distance / (radius * 2)) * seenPercent`
+    /// 冲量，经 `Entity#pushFromExplosion` → `addDeltaMovement` 累加到实体 delta。
+    /// 当前 `PrimedTntEntity` 的 X/Z 绑定整数格，故仅累加垂直分量 `vy`。
+    fn push_primed_tnt_by_explosion(&self, dim: &str, center: (f64, f64, f64)) {
+        let solid_at = |x: i32, y: i32, z: i32| -> bool {
+            self.get_block_in(dim, x, y, z)
+                .and_then(|id| self.registry.block_state_name(id))
+                .is_some_and(|name| {
+                    !matches!(
+                        name.split('[').next().unwrap_or(name),
+                        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                    ) && crate::fluid::fluid_at(name).is_none()
+                })
+        };
+        let mut guard = PRIMED_TNT_ENTITIES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let addr = self.world_addr();
+        let samples = 5_u32;
+        for ((world_addr, _), tnt) in guard.iter_mut() {
+            if *world_addr != addr || tnt.dimension != dim {
+                continue;
+            }
+            let entity_position = (tnt.x as f64 + 0.5, tnt.center_y, tnt.z as f64 + 0.5);
+            // 近似原版 `ServerExplosion#getSeenPercent` 的视线遮挡衰减。
+            let clear = (1..=samples)
+                .filter(|i| {
+                    let t = *i as f64 / (samples as f64 + 1.0);
+                    let px = (center.0 + (entity_position.0 - center.0) * t).floor() as i32;
+                    let py = (center.1 + (entity_position.1 - center.1) * t).floor() as i32;
+                    let pz = (center.2 + (entity_position.2 - center.2) * t).floor() as i32;
+                    !solid_at(px, py, pz)
+                })
+                .count() as f64;
+            let seen_percent = clear / samples as f64;
+            if let Some((_, dy, _)) = explosions::explosion_entity_knockback(
+                center,
+                entity_position,
+                explosions::EXPLOSION_RADIUS,
+                seen_percent,
+            ) {
+                tnt.vy += dy;
+            }
+        }
+    }
+
+    /// 结算一次 TNT 爆炸：破坏球形半径内非抗性方块、伤害生物与玩家、推动附近引燃 TNT。
     /// 返回 `(actor_frames, broadcast_frames)`；其中玩家伤害经盾牌判定并带 damage_event。
     fn detonate_explosion_at(
         &self,
@@ -1690,8 +1752,11 @@ impl PlayWorld {
         x: i32,
         y: i32,
         z: i32,
+        center_y: f64,
         tick: u64,
     ) -> (ReplyFrames, ReplyFrames) {
+        // 原版 `ServerExplosion#explode` 先 `hurtEntities()` 再 `interactWithBlocks()`。
+        self.push_primed_tnt_by_explosion(dim, (x as f64 + 0.5, center_y, z as f64 + 0.5));
         let mut frames = ReplyFrames::new();
         let mut broadcast = ReplyFrames::new();
         let air = u32::from(AIR_STATE_ID);
@@ -1867,7 +1932,15 @@ impl PlayWorld {
             if !detonate {
                 continue;
             }
-            let (own, near) = self.detonate_explosion_at(actor, &dim, x, y, z, tick);
+            let (own, near) = self.detonate_explosion_at(
+                actor,
+                &dim,
+                x,
+                y,
+                z,
+                y as f64 + 0.5 + explosions::PRIMED_TNT_EXPLOSION_Y_OFFSET,
+                tick,
+            );
             frames.extend(own);
             broadcast.extend(near);
         }

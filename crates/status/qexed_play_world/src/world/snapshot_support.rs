@@ -234,6 +234,59 @@ impl PlayWorld {
         self.seed
     }
 
+    /// 将指定区域方块导出为零依赖 `.rs` 结构文件（测试世界编辑器 `/testworld_export`）。
+    pub fn export_test_world_rs(&self, args: &[&str]) -> Result<String, String> {
+        let name = args.first().copied().ok_or("用法：/testworld_export <名称> [x1 y1 z1 x2 y2 z2]")?;
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err("结构名称仅允许字母数字、下划线和连字符".into());
+        }
+        let coords: [i32; 6] = if args.len() >= 7 {
+            let mut vals = [0_i32; 6];
+            for (i, raw) in args[1..7].iter().enumerate() {
+                vals[i] = raw.parse().map_err(|_| format!("无效坐标：{raw}"))?;
+            }
+            vals
+        } else {
+            [0, 60, 0, 15, 80, 15]
+        };
+        let (min, max) = (
+            (coords[0].min(coords[3]), coords[1].min(coords[4]), coords[2].min(coords[5])),
+            (coords[0].max(coords[3]), coords[1].max(coords[4]), coords[2].max(coords[5])),
+        );
+        if (max.0 - min.0) as i64 * (max.1 - min.1) as i64 * (max.2 - min.2) as i64 > 1_000_000 {
+            return Err("导出区域过大（上限 1,000,000 格）".into());
+        }
+        let mut editor = qexed_test_world_editer::BlockEditor::new(name);
+        for x in min.0..=max.0 {
+            for y in min.1..=max.1 {
+                for z in min.2..=max.2 {
+                    if let Some(id) = self.get_block_in("minecraft:overworld", x, y, z)
+                        && let Some(state) = self.registry.block_state_name(id)
+                        && state != "minecraft:air"
+                    {
+                        editor.set(x, y, z, state);
+                    }
+                }
+            }
+        }
+        let dir = std::env::var_os("QEXED_TEST_WORLD_EXPORT_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.save_dir.as_ref().map(|s| s.join("test_structures")))
+            .unwrap_or_else(|| std::path::PathBuf::from("test_structures"));
+        let path = dir.join(format!("{name}.rs"));
+        editor.write_rs(&path).map_err(|e| e.to_string())?;
+        Ok(format!("已导出 {} 个方块到 {}", editor.len(), path.display()))
+    }
+
+    /// 测试用：打开/关闭测试世界编辑器模式。
+    pub fn set_test_world_editor_mode_for_tests(&self, enabled: bool) {
+        self.test_world_editor
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// 同步收敛一次红石队列（严格放置结构后调用，不推进 tick）。
     pub fn propagate_redstone_now_for_tests(&self) {
         self.propagate_redstone_now();

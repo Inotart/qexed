@@ -194,14 +194,17 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
     }
 
     pub async fn send_raw<B: AsRef<[u8]>>(&mut self, payload: B) -> Result<(), TcpConnectError> {
-        // 明文 `VarInt(id) + body` 先经出站转译钩子，再走压缩 + 长度前缀 + CFB8 加密。
+        // 明文 `VarInt(id) + body` 先经出站转译钩子，再走压缩 + 长度前缀 + CFB8 加密；
+        // 压缩后的原始帧体在 encode_frame 内先经原始字节 hook。
         let Some(payload) = self
             .state
             .translate_outbound(BytesMut::from(payload.as_ref()))?
         else {
             return Ok(());
         };
-        let frame = self.encode_frame(&payload)?;
+        let Some(frame) = self.encode_frame(&payload)? else {
+            return Ok(());
+        };
         self.send_encoded_frame(frame).await
     }
 
@@ -220,7 +223,10 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
         &self,
         payload: B,
     ) -> Result<Bytes, TcpConnectError> {
-        Ok(self.encode_frame(payload.as_ref())?.freeze())
+        Ok(self
+            .encode_frame(payload.as_ref())?
+            .map(BytesMut::freeze)
+            .unwrap_or_default())
     }
 
     pub async fn flush(&mut self) -> Result<(), TcpConnectError> {
@@ -245,7 +251,8 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
         self.writer
     }
 
-    fn encode_frame(&self, payload: &[u8]) -> Result<BytesMut, TcpConnectError> {
+    /// 压缩后、加长度前缀与加密前的原始字节帧 hook 入口；`Ok(None)` 表示丢帧。
+    fn encode_frame(&self, payload: &[u8]) -> Result<Option<BytesMut>, TcpConnectError> {
         let max_packet_size = self.state.max_packet_size();
         if payload.len() > max_packet_size {
             return Err(TcpConnectError::PacketTooLarge {
@@ -261,6 +268,15 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
             None => body.extend_from_slice(payload),
         }
 
+        if self.state.has_active_raw_packet_hooks() {
+            // 宿主独占可写 Vec<u8>：整条 hook 链共享同一缓冲，原地改写零拷贝。
+            let mut raw = body.to_vec();
+            if !self.state.run_raw_packet_hooks(&mut raw)? {
+                return Ok(None);
+            }
+            body = BytesMut::from(raw.as_slice());
+        }
+
         if body.len() > max_packet_size {
             return Err(TcpConnectError::PacketTooLarge {
                 size: body.len(),
@@ -271,7 +287,7 @@ impl<W: AsyncWrite + Unpin> PacketSink<W> {
         let mut frame = BytesMut::with_capacity(varint_len(body.len() as i32) + body.len());
         write_varint(body.len() as i32, &mut frame);
         frame.extend_from_slice(&body);
-        Ok(frame)
+        Ok(Some(frame))
     }
 
     fn write_compressed_body(

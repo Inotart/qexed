@@ -14,6 +14,26 @@ pub const SOURCE_PLAYER: i32 = 7;
 pub const SOURCE_AMBIENT: i32 = 8;
 pub const SOURCE_UI: i32 = 10;
 
+/// 26.4.1 `JukeboxSongPlayer.play` / `stop` 的 level event 类型：
+/// `1010` 的 `data` 为 `jukebox_song` 注册表 ID；`1011` 的 `data` 为 0。
+pub const EVENT_JUKEBOX_PLAY: i32 = 1010;
+pub const EVENT_JUKEBOX_STOP_PLAY: i32 = 1011;
+
+/// 唱片机播放/停止的 `minecraft:level_event` 帧（非全局事件）。
+pub fn jukebox_play_frame(pos: (i32, i32, i32), song_id: i32) -> (&'static str, Vec<u8>) {
+    (
+        crate::codec::PACKET_LEVEL_EVENT,
+        crate::codec::level_event_payload(EVENT_JUKEBOX_PLAY, pos, song_id, false),
+    )
+}
+
+pub fn jukebox_stop_frame(pos: (i32, i32, i32)) -> (&'static str, Vec<u8>) {
+    (
+        crate::codec::PACKET_LEVEL_EVENT,
+        crate::codec::level_event_payload(EVENT_JUKEBOX_STOP_PLAY, pos, 0, false),
+    )
+}
+
 /// 主世界背景音乐曲目（原版 26.4.1 `soundevent` 注册表资源名）。
 const OVERWORLD_MUSIC: &[&str] = &[
     "minecraft:music.overworld.meadow",

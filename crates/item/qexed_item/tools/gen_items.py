@@ -8,11 +8,12 @@ Usage:
 
 Authoritative read-only inputs:
     crates/status/qexed_play_world/data/779/registry_779.gz   (item IDs + block state IDs)
-    crates/status/qexed_translate/data/official/26.4.1.json   (registry orders)
     crates/protocol/qexed_protocol_test/headless_client/build/runtime-libs/26.4.1/joined-26.4.1.jar
         - tools/ItemDump.java bootstraps the vanilla 26.4.1 classes and dumps item
           component facts (stack size, durability, food, tool, weapon, equippable,
           attributes, rarity, fuel, ...), item classes and enchantment IDs.
+        - Registry orders (formerly official/26.4.1.json) are exported from the same
+          jar's BuiltInRegistries by ItemDump.java under the "official" key.
         - item/block/damage_type/entity_type tags and cooking fuel providers are
           read directly from the jar JSON resources.
 """
@@ -38,7 +39,6 @@ ROOT = Path(__file__).resolve().parents[4]
 REGISTRY_GZ = ROOT / "crates/status/qexed_play_world/data/779/registry_779.gz"
 JAR = ROOT / "crates/protocol/qexed_protocol_test/headless_client/build/runtime-libs/26.4.1/joined-26.4.1.jar"
 RUNTIME_LIBS = JAR.parent
-OFFICIAL_JSON = ROOT / "crates/status/qexed_translate/data/official/26.4.1.json"
 DUMP_JAVA = CRATE / "tools/ItemDump.java"
 OUT_DIR = CRATE / "src/generated"
 
@@ -127,8 +127,19 @@ def load_registry_items() -> list[tuple[int, str, int]]:
     return items
 
 
-def load_official() -> dict:
-    return json.loads(OFFICIAL_JSON.read_text(encoding="utf-8"))
+def load_official(dump: dict) -> dict:
+    """Registry orders exported from joined-26.4.1.jar's BuiltInRegistries.
+
+    Normalized to bare (namespace-stripped) names, matching the former
+    official/26.4.1.json schema so generated output is byte-identical.
+    """
+    raw = dump["official"]
+    official = {key: [strip_ns(n) for n in raw[key]] for key in (
+        "items", "entities", "attributes", "creative_mode_tab", "potions", "data_component_type")}
+    assert len(official["items"]) == 1686
+    assert len(official["attributes"]) == 40
+    assert len(official["data_component_type"]) == 123
+    return official
 
 
 def find_jdk() -> Path:
@@ -824,8 +835,8 @@ pub use registry::*;
 
 def load_all() -> dict:
     reg_items = load_registry_items()
-    official = load_official()
     dump = run_item_dump()
+    official = load_official(dump)
     with zipfile.ZipFile(JAR) as z:
         tags = {
             "block": load_tag_names(z, "block"),

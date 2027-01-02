@@ -1,0 +1,3 @@
+[build]
+# 复用主仓 target 缓存（独立 workspace 不修改根 Cargo.toml）。
+target-dir = "../../target"

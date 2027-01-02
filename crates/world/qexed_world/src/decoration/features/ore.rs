@@ -1,4 +1,6 @@
-﻿//! `ore` and `scattered_ore` features.
+//! `ore` and `scattered_ore` features.
+
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -44,6 +46,15 @@ pub fn parse(data: &VanillaData, config: &Value, scattered: bool) -> WorldResult
     }
 }
 
+#[cfg(test)]
+use crate::decoration::placement::prof;
+
+/// Process-wide cache of `QEXED_ORE_DEBUG` (debug logging only, no RNG impact).
+fn ore_debug() -> bool {
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("QEXED_ORE_DEBUG").is_some())
+}
+
 fn should_skip_air_check(random: &mut WorldgenRandom, discard: f32) -> bool {
     if discard <= 0.0 {
         true
@@ -52,6 +63,13 @@ fn should_skip_air_check(random: &mut WorldgenRandom, discard: f32) -> bool {
     } else {
         random.next_float() >= discard
     }
+}
+
+fn java_math_round(v: f32) -> i32 {
+    // ScatteredOreFeature.getRandomPlacementInOneAxisRelativeToOrigin uses
+    // `Math.round(float)` = `(int) Math.floor(a + 0.5f)` (half toward +inf),
+    // whereas Rust's `f32::round` rounds halves away from zero.
+    (v + 0.5).floor() as i32
 }
 
 fn is_adjacent_to_air(level: &dyn LevelView, x: i32, y: i32, z: i32) -> bool {
@@ -94,6 +112,10 @@ pub fn place_ore(
     origin_z: i32,
 ) -> bool {
     let dir = (random.next_float() * std::f32::consts::PI) as f64;
+    #[cfg(test)]
+    let t_init = prof::start();
+    #[cfg(test)]
+    prof::inc(&prof::ORE_CALLS[0]);
     let spread_xy = size as f32 / 8.0;
     let max_radius = ((size as f32 / 16.0 * 2.0 + 1.0) / 2.0).ceil() as i32;
     let sin_dir = dir.sin();
@@ -118,7 +140,9 @@ pub fn place_ore(
         y_start,
         i32::MAX,
     ) {
-        if std::env::var_os("QEXED_ORE_DEBUG").is_some() {
+        #[cfg(test)]
+        prof::add(&prof::ORE_NS[0], t_init);
+        if ore_debug() {
             log::info!(
                 "ore skip origin=({origin_x},{origin_y},{origin_z}) y_start={y_start} h=({},{},{})",
                 level.get_height(HeightmapType::OceanFloorWg, origin_x, origin_z),
@@ -128,6 +152,8 @@ pub fn place_ore(
         }
         return false;
     }
+    #[cfg(test)]
+    prof::add(&prof::ORE_NS[0], t_init);
     do_place_ore(
         level, targets, size, discard, random, x0, x1, z0, z1, y0, y1, x_start, z_start, size_xz,
     )
@@ -151,7 +177,21 @@ fn do_place_ore(
     size_xz: i32,
 ) -> bool {
     let mut placed = 0;
-    let mut data_pts = vec![0.0f64; (size as usize) * 4];
+    #[cfg(test)]
+    let t_pts = prof::start();
+    #[cfg(test)]
+    prof::inc(&prof::ORE_CALLS[1]);
+    // Stack-allocated fast path for bundled vanilla ore sizes (size <= 64,
+    // size_xz^2 <= 512); identical contents, avoids 3 heap allocations/call.
+    let mut data_pts_stack = [0.0f64; 64 * 4];
+    let mut data_pts_heap: Vec<f64> = Vec::new();
+    let pts_len = (size.max(0) as usize) * 4;
+    let data_pts: &mut [f64] = if pts_len <= data_pts_stack.len() {
+        &mut data_pts_stack[..pts_len]
+    } else {
+        data_pts_heap.resize(pts_len, 0.0);
+        &mut data_pts_heap
+    };
     let mut max_radius = 0.0f64;
 
     for i in 0..size {
@@ -160,8 +200,10 @@ fn do_place_ore(
         let yy = crate::math::lerp_d(step as f64, y0, y1);
         let zz = crate::math::lerp_d(step as f64, z0, z1);
         let ss = random.next_double() * size as f64 / 16.0;
-        let sin_val = mth_sin((std::f32::consts::PI * step) as f64) as f64;
-        let r = ((sin_val + 1.0) * ss + 1.0) / 2.0;
+        let sin_val = mth_sin((std::f32::consts::PI * step) as f64);
+        // OreFeature.doPlace computes `(Mth.sin(...) + 1.0f)` in f32 before
+        // widening to double; doing the addition in f64 shifts radius bits.
+        let r = (((sin_val + 1.0) as f64) * ss + 1.0) / 2.0;
         let idx = (i as usize) * 4;
         data_pts[idx] = xx;
         data_pts[idx + 1] = yy;
@@ -171,6 +213,12 @@ fn do_place_ore(
     }
 
     let step_dist = mth_length3(x1 - x0, y1 - y0, z1 - z0) / size as f64;
+    #[cfg(test)]
+    prof::add(&prof::ORE_NS[1], t_pts);
+    #[cfg(test)]
+    let t_prune = prof::start();
+    #[cfg(test)]
+    prof::inc(&prof::ORE_CALLS[2]);
     for i in 0..(size - 1) {
         let idx = (i as usize) * 4;
         if data_pts[idx + 3] <= 0.0 {
@@ -203,13 +251,34 @@ fn do_place_ore(
     let grid_max_x = x_start + size_xz - 1;
     let grid_max_z = z_start + size_xz - 1;
     let n = (size_xz as usize) * (size_xz as usize);
-    let mut column_min_y = vec![i32::MAX; n];
-    let mut column_max_y = vec![i32::MIN; n];
+    #[cfg(test)]
+    prof::add(&prof::ORE_NS[2], t_prune);
+    #[cfg(test)]
+    let t_col_alloc = prof::start();
+    #[cfg(test)]
+    prof::inc(&prof::ORE_CALLS[3]);
+    let mut column_min_stack = [i32::MAX; 512];
+    let mut column_max_stack = [i32::MIN; 512];
+    let mut column_min_heap: Vec<i32> = Vec::new();
+    let mut column_max_heap: Vec<i32> = Vec::new();
+    let (column_min_y, column_max_y): (&mut [i32], &mut [i32]) = if n <= column_min_stack.len() {
+        (&mut column_min_stack[..n], &mut column_max_stack[..n])
+    } else {
+        column_min_heap.resize(n, i32::MAX);
+        column_max_heap.resize(n, i32::MIN);
+        (&mut column_min_heap, &mut column_max_heap)
+    };
     let mut touched_min_x = size_xz;
     let mut touched_max_x = -1;
     let mut touched_min_z = size_xz;
     let mut touched_max_z = -1;
 
+    #[cfg(test)]
+    prof::add(&prof::ORE_NS[3], t_col_alloc);
+    #[cfg(test)]
+    let t_col_loop = prof::start();
+    #[cfg(test)]
+    prof::inc(&prof::ORE_CALLS[4]);
     for ix in 0..size {
         let idx = (ix as usize) * 4;
         let r = data_pts[idx + 3];
@@ -253,6 +322,8 @@ fn do_place_ore(
         }
     }
 
+    #[cfg(test)]
+    prof::add(&prof::ORE_NS[4], t_col_loop);
     for grid_x in touched_min_x..=touched_max_x {
         let xx = x_start + grid_x;
         let row_offset = grid_x * size_xz;
@@ -264,15 +335,41 @@ fn do_place_ore(
             }
             let y_max = column_max_y[index];
             let zx = z_start + grid_z;
-            let can_write_whole_column = level.ensure_can_write(xx, y_min, zx)
-                && (y_max == y_min || level.ensure_can_write(xx, y_max, zx));
+            let can_write_whole_column = {
+                #[cfg(test)]
+                let t = prof::start();
+                #[cfg(test)]
+                prof::inc(&prof::ORE_CALLS[5]);
+                let v = level.ensure_can_write(xx, y_min, zx)
+                    && (y_max == y_min || level.ensure_can_write(xx, y_max, zx));
+                #[cfg(test)]
+                prof::add(&prof::ORE_NS[5], t);
+                v
+            };
             for y in y_min..=y_max {
-                if !(can_write_whole_column || level.ensure_can_write(xx, y, zx)) {
+                #[cfg(test)]
+                let t_ecw = prof::start();
+                #[cfg(test)]
+                prof::inc(&prof::ORE_CALLS[5]);
+                let can_write = can_write_whole_column || level.ensure_can_write(xx, y, zx);
+                #[cfg(test)]
+                prof::add(&prof::ORE_NS[5], t_ecw);
+                if !can_write {
                     continue;
                 }
+                #[cfg(test)]
+                let t_gb = prof::start();
+                #[cfg(test)]
+                prof::inc(&prof::ORE_CALLS[6]);
                 let block_state = level.get_block(xx, y, zx);
+                #[cfg(test)]
+                prof::add(&prof::ORE_NS[6], t_gb);
                 let mut matched = None;
                 {
+                    #[cfg(test)]
+                    let t_rt = prof::start();
+                    #[cfg(test)]
+                    prof::inc(&prof::ORE_CALLS[7]);
                     let data = level.data();
                     for target_state in targets {
                         if target_state
@@ -283,17 +380,26 @@ fn do_place_ore(
                             break;
                         }
                     }
+                    #[cfg(test)]
+                    prof::add(&prof::ORE_NS[7], t_rt);
                 }
-                if let Some(new_state) = matched
-                    && check_air_exposure(level, random, discard, xx, y, zx)
-                {
-                    level.set_block(xx, y, zx, new_state);
-                    placed += 1;
+                if let Some(new_state) = matched {
+                    #[cfg(test)]
+                    let t_air = prof::start();
+                    #[cfg(test)]
+                    prof::inc(&prof::ORE_CALLS[8]);
+                    let ok = check_air_exposure(level, random, discard, xx, y, zx);
+                    if ok {
+                        level.set_block(xx, y, zx, new_state);
+                        placed += 1;
+                    }
+                    #[cfg(test)]
+                    prof::add(&prof::ORE_NS[8], t_air);
                 }
             }
         }
     }
-    if std::env::var_os("QEXED_ORE_DEBUG").is_some() {
+    if ore_debug() {
         log::info!(
             "ore state={} origin=({x0:.1},{y0:.1},{z0:.1}) size={size} placed={placed} touched=({touched_min_x}..{touched_max_x},{touched_min_z}..{touched_max_z}) grid={size_xz}",
             level.data().blocks.name(targets[0].state)
@@ -315,9 +421,9 @@ pub fn place_scattered_ore(
     let number_of_tries = random.next_int_bound(size + 1);
     for i in 0..number_of_tries {
         let max_dist = i.min(7);
-        let xd = ((random.next_float() - random.next_float()) * max_dist as f32).round() as i32;
-        let yd = ((random.next_float() - random.next_float()) * max_dist as f32).round() as i32;
-        let zd = ((random.next_float() - random.next_float()) * max_dist as f32).round() as i32;
+        let xd = java_math_round((random.next_float() - random.next_float()) * max_dist as f32);
+        let yd = java_math_round((random.next_float() - random.next_float()) * max_dist as f32);
+        let zd = java_math_round((random.next_float() - random.next_float()) * max_dist as f32);
         let tx = origin_x + xd;
         let ty = origin_y + yd;
         let tz = origin_z + zd;

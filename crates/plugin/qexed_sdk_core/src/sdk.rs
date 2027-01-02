@@ -11,10 +11,11 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use qexed_chunk_reader::ChunkReader;
 use qexed_kernel::{
     Capabilities, ChunkSource, DifferentialOutcome, EngineMode, PluginId, RawId, RedstoneEngine,
-    RedstoneMiddleware, RedstoneRegion, RegistrySnapshot, WorldCreateRequest, WorldDescriptor,
-    WorldSource,
+    RedstoneMiddleware, RedstoneRegion, RegistrySnapshot, ServiceRegistry, WorldCreateRequest,
+    WorldDescriptor, WorldSource,
 };
 use qexed_protocol::ServerVersion;
 
@@ -42,6 +43,11 @@ struct CoreSdkInner {
     server_version: Arc<ServerVersion>,
     /// 当前显式设置主版本的插件（`None` 表示默认/未覆盖）。
     version_owner: RwLock<Option<PluginId>>,
+    /// 内核服务注册表绑定：动态解析单主接口 `qexed.chunk_reader` 的 `Arc<dyn ChunkReader>`，
+    /// 使第三方顶替与卸载回滚自动生效（由 `PlayWorldPlugin` 在 `on_register` 绑定）。
+    chunk_reader_services: RwLock<Option<ServiceRegistry>>,
+    /// 显式注入的区块读取器覆盖（无内核服务时的测试/宿主扩展通道）。
+    chunk_reader_override: RwLock<Option<Arc<dyn ChunkReader>>>,
 }
 
 /// Core SDK 门面（`Clone` 共享同一份内部状态）。
@@ -71,6 +77,8 @@ impl CoreSdk {
                 server_commands: ServerCommandRegistry::new(),
                 server_version: Arc::new(ServerVersion::default_server()),
                 version_owner: RwLock::new(None),
+                chunk_reader_services: RwLock::new(None),
+                chunk_reader_override: RwLock::new(None),
             }),
         }
     }
@@ -636,6 +644,36 @@ impl CoreSdk {
         batch.tick_batch(ctx, states)
     }
 
+    // ── 区块读取服务（单主接口 `qexed.chunk_reader`） ──
+
+    /// 绑定内核服务注册表，使 [`Self::chunk_reader`] 动态反映 `qexed.chunk_reader`
+    /// 单主接口的当前主提供者（第三方顶替 / 卸载回滚自动生效）。
+    pub fn bind_chunk_reader_services(&self, services: ServiceRegistry) {
+        *self.write_chunk_reader_services() = Some(services);
+    }
+
+    /// 解除内核服务注册表绑定（宿主插件清理时调用）。
+    pub fn unbind_chunk_reader_services(&self) {
+        *self.write_chunk_reader_services() = None;
+    }
+
+    /// 显式设置/替换区块读取器覆盖；传 `None` 撤销覆盖（测试 / 宿主扩展通道）。
+    pub fn set_chunk_reader(&self, reader: Option<Arc<dyn ChunkReader>>) {
+        *self.write_chunk_reader_override() = reader;
+    }
+
+    /// 当前生效的区块读取器：优先内核服务（单主接口选中者），其次显式覆盖。
+    /// 两者均不可用返回 `None`，调用方回退默认 Anvil `.mca` 读取路径。
+    #[must_use]
+    pub fn chunk_reader(&self) -> Option<Arc<dyn ChunkReader>> {
+        if let Some(services) = self.read_chunk_reader_services().clone()
+            && let Some(reader) = services.get::<dyn ChunkReader>()
+        {
+            return Some(reader);
+        }
+        self.read_chunk_reader_override().clone()
+    }
+
     // ── 回滚 ──
 
     /// 移除插件在 Core SDK 中的全部注册：行为槽声明（并重新拍平）、红石中间件、
@@ -693,6 +731,8 @@ impl CoreSdk {
         self.inner.server_commands.clear();
         *self.write_version_owner() = None;
         self.inner.server_version.clear();
+        *self.write_chunk_reader_services() = None;
+        *self.write_chunk_reader_override() = None;
     }
 
     // ── 插件服务端命令（RCON / 控制台钩子） ──
@@ -719,6 +759,19 @@ impl CoreSdk {
     /// 调用插件命令；未注册返回 `None`。
     pub fn invoke_server_command(&self, name: &str, args: &[&str]) -> Option<String> {
         self.inner.server_commands.invoke(name, args)
+    }
+
+    /// Tab 补全候选（仅插件命令名与参数候选，去重排序）。
+    ///
+    /// `completed` 为已确认 token（含命令名；为空时补全命令名），`token` 为当前 token 前缀，
+    /// `players` 为在线玩家名；调用方按 `token` 再过滤一次亦幂等。
+    pub fn server_command_suggestions(
+        &self,
+        completed: &[&str],
+        token: &str,
+        players: &[String],
+    ) -> Vec<String> {
+        self.inner.server_commands.suggestions(completed, token, players)
     }
 
     // ── 锁辅助 ──
@@ -818,6 +871,34 @@ impl CoreSdk {
     fn write_version_owner(&self) -> RwLockWriteGuard<'_, Option<PluginId>> {
         self.inner
             .version_owner
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn read_chunk_reader_services(&self) -> RwLockReadGuard<'_, Option<ServiceRegistry>> {
+        self.inner
+            .chunk_reader_services
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_chunk_reader_services(&self) -> RwLockWriteGuard<'_, Option<ServiceRegistry>> {
+        self.inner
+            .chunk_reader_services
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn read_chunk_reader_override(&self) -> RwLockReadGuard<'_, Option<Arc<dyn ChunkReader>>> {
+        self.inner
+            .chunk_reader_override
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_chunk_reader_override(&self) -> RwLockWriteGuard<'_, Option<Arc<dyn ChunkReader>>> {
+        self.inner
+            .chunk_reader_override
             .write()
             .unwrap_or_else(|err| err.into_inner())
     }

@@ -1,0 +1,24 @@
+[package]
+name = "qexed_brand"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT qexed brand plugin: Configuration server_brand and Play minecraft:brand fallback echo"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+qexed_configuration.workspace = true
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+qexed_play_world.workspace = true
+bytes.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+qexed_plugin_example.workspace = true
+qexed_sdk_core.workspace = true
+
+[lints]
+workspace = true

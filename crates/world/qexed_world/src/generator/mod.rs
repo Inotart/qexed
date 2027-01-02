@@ -108,10 +108,15 @@ impl<'a> WorldGenerator<'a> {
         // climate of all 17x17 source chunks cannot change the carving mask.
         let possible = biome_source.possible_biomes();
         let carvers = |id: &str| data.raw("biome", id).and_then(|v| v.get("carvers"));
-        let common_carver_biome = possible.first().filter(|first| {
-            let list = carvers(first);
-            possible.iter().all(|id| id.starts_with("minecraft:") && carvers(id) == list)
-        }).cloned();
+        let common_carver_biome = possible
+            .first()
+            .filter(|first| {
+                let list = carvers(first);
+                possible
+                    .iter()
+                    .all(|id| id.starts_with("minecraft:") && carvers(id) == list)
+            })
+            .cloned();
         let vertical = VerticalAnchors {
             min_y: settings.noise_settings.min_y,
             height: settings.noise_settings.height,
@@ -225,9 +230,11 @@ impl<'a> WorldGenerator<'a> {
             &anchor_ctx,
             min_y,
             height,
-            |sx, sz| self.common_carver_biome.clone().unwrap_or_else(|| {
-                biome_source.get_noise_biome(sx << 2, 0, sz << 2, climate, ctx)
-            }),
+            |sx, sz| {
+                self.common_carver_biome.clone().unwrap_or_else(|| {
+                    biome_source.get_noise_biome(sx << 2, 0, sz << 2, climate, ctx)
+                })
+            },
         )
     }
 }

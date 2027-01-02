@@ -3,7 +3,25 @@ name: crypto-dependency-dedup
 on:
   push:
     branches: [r1]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "plugins/**"
+      - "fuzz/**"
+      - "rust-toolchain*"
+      - ".cargo/**"
+      - ".github/workflows/crypto-dedup.yml"
   pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/**"
+      - "plugins/**"
+      - "fuzz/**"
+      - "rust-toolchain*"
+      - ".cargo/**"
+      - ".github/workflows/crypto-dedup.yml"
   workflow_dispatch:
 
 jobs:

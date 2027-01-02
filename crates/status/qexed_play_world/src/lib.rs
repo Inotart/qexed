@@ -13,11 +13,13 @@ pub mod beacon;
 pub mod block_entities;
 pub mod border;
 pub mod brewing;
+pub mod chat;
 pub mod codec;
 pub mod commands;
 pub mod containers;
 pub mod crafting;
 pub mod durability;
+pub mod debug_stick;
 pub mod drops;
 pub mod enchantment;
 pub mod enchanting;
@@ -30,6 +32,7 @@ pub mod furnace;
 pub mod grindstone;
 pub mod hooks;
 pub mod light;
+pub mod locate;
 pub mod menus;
 pub mod mob_attributes;
 pub mod nbt_chunk;
@@ -60,7 +63,16 @@ pub use block_entities::BlockEntity;
 pub use crafting::{CraftingGrid, match_grid};
 pub use dimension::{OVERWORLD, THE_END, THE_NETHER};
 pub use furnace::FurnaceState;
-pub use hooks::{supports_native_world, PlayWorldHooks, TRANSLATED_NATIVE_PROTOCOLS};
+pub use chat::{
+    ChatContext, ChatDispatch, ChatHook, ChatOutcome, DEFAULT_CHAT_FORMAT,
+    DEFAULT_MAX_CHAT_LENGTH, LastSeenUpdate, MESSAGE_SIGNATURE_BYTES, SignPolicy, SignedChatInfo,
+    decode_signed_chat_info,
+};
+pub use hooks::{
+    CustomPayloadContext, CustomPayloadHook, CustomPayloadOutcome, MINECRAFT_BRAND_CHANNEL,
+    decode_brand_payload, encode_brand_payload, supports_native_world, PlayWorldHooks,
+    TRANSLATED_NATIVE_PROTOCOLS,
+};
 pub use nbt_chunk::ChunkData;
 pub use player::{GameMode, Inventory, ItemStack, PlayerSession};
 pub use registry::Registry;

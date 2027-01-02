@@ -27,7 +27,7 @@
 //! 表述为 5 服真服性能；时间阈值只是首轮基线的宽松 smoke 线，P1 优化后再按实测收紧。
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::process;
 
 use qexed_bench_plugins::playworld_bench::{alloc, options::Options, scenarios};
@@ -35,36 +35,56 @@ use qexed_bench_plugins::playworld_bench::{alloc, options::Options, scenarios};
 #[global_allocator]
 static ALLOC: alloc::CountingAlloc = alloc::CountingAlloc;
 
+/// 独立 CLI 的结构化输出直通标准流（无日志前缀），保持 `--json` 机器可解析。
+fn emit_stdout(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn emit_stderr(msg: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{msg}");
+    let _ = err.flush();
+}
+
 fn main() {
-    let opt = Options::parse();
+    let opt = match Options::parse() {
+        Ok(opt) => opt,
+        Err(err) => {
+            emit_stderr(&err);
+            process::exit(2);
+        }
+    };
     qexed_play_world::external_bridge::uninstall();
     let reports = match scenarios::run_all(&opt) {
         Ok(reports) => reports,
         Err(err) => {
-            qexed_log::stderr_line(&format!("bench error: {err}"));
+            emit_stderr(&format!("bench error: {err}"));
             process::exit(1);
         }
     };
     let mut out_file = opt.out.as_ref().map(|path| {
         File::create(path).unwrap_or_else(|err| {
-            qexed_log::stderr_line(&format!("cannot create --out file `{path}`: {err}"));
+            emit_stderr(&format!("cannot create --out file `{path}`: {err}"));
             process::exit(2);
         })
     });
     let mut failed = 0_usize;
     for report in &reports {
-        if !report.print(opt.json) {
+        emit_stdout(&report.format_line(opt.json));
+        if !report.pass {
             failed += 1;
         }
         if let Some(file) = out_file.as_mut()
             && let Err(err) = writeln!(file, "{}", report.json_line())
         {
-            qexed_log::stderr_line(&format!("cannot write --out file: {err}"));
+            emit_stderr(&format!("cannot write --out file: {err}"));
             process::exit(1);
         }
     }
     if opt.strict && failed > 0 {
-        qexed_log::stderr_line(&format!("strict failure: {failed}/{} scenarios failed", reports.len()));
+        emit_stderr(&format!("strict failure: {failed}/{} scenarios failed", reports.len()));
         process::exit(1);
     }
 }

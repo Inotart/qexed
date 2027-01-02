@@ -1,12 +1,20 @@
 pub mod config;
 pub mod error;
+pub mod plugin;
 pub mod service;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use qexed_config::Config;
 use qexed_doc::{DocField, DocSchema, interpolate};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::RwLock;
+
+pub use plugin::{PLUGIN_ID, QexedLanguagePlugin};
+pub use service::{
+    ClientLocaleLookup, DEFAULT_CLIENT_LOCALE, DEFAULT_LOCALE, LanguageService,
+    LocalLanguageService, canonical_locale,
+};
 
 /// 内置简体中文翻译（编译期嵌入，离线兜底：语言服务器与本地缓存都缺失时仍可显示中文）。
 pub const ZH_CN_JSON: &str = include_str!("locales/zh-CN.json");
@@ -17,8 +25,8 @@ pub const EN_JSON: &str = include_str!("locales/en.json");
 
 /// 按语言选择编译期内嵌的兜底翻译 json：zh-CN 系用中文表，其余一律英文表。
 pub fn embedded_json(language: &str) -> &'static str {
-    match language {
-        "zh-CN" | "zh" | "zh-Hans" => ZH_CN_JSON,
+    match service::canonical_locale(language).as_str() {
+        "zh-CN" => ZH_CN_JSON,
         _ => EN_JSON,
     }
 }
@@ -70,18 +78,28 @@ impl Translations {
         })
     }
 
+    /// 序列化为翻译 json。
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&self.map)
+    }
+
     /// 查翻译；命中返回文本，未命中返回 None（调用方决定是否回退显示 key）。
     pub fn get(&self, key: &str) -> Option<&str> {
         self.map.get(key).map(String::as_str)
     }
 
-    /// 查翻译，未命中回退返回 key 本身（与 LanguageConfig.server_url 缺失时的约定一致）。
+    /// 查翻译，未命中回退返回 key 本身。
     /// 返回 String：命中时克隆表内文本，未命中时归还 key，避免生命周期纠缠。
     pub fn t(&self, key: &str) -> String {
         self.map
             .get(key)
             .cloned()
             .unwrap_or_else(|| key.to_string())
+    }
+
+    /// 合并另一份翻译表（同 key 以后者覆盖）。
+    pub fn extend(&mut self, other: Self) {
+        self.map.extend(other.map);
     }
 
     pub fn len(&self) -> usize {
@@ -93,72 +111,113 @@ impl Translations {
     }
 }
 
-static CURRENT: RwLock<Option<Translations>> = RwLock::new(None);
+static GLOBAL_SERVICE: OnceLock<Arc<LocalLanguageService>> = OnceLock::new();
 
-/// 全局翻译查询：查当前语言表（init 装载；缓存/远程来源），未命中回退 key 本身。
-/// init 之前调用时懒加载内嵌 zh-CN 兜底。
+/// 进程全局语言服务（`qexed.language` 插件默认持有同一实例）。
+pub fn global_service() -> &'static Arc<LocalLanguageService> {
+    GLOBAL_SERVICE.get_or_init(|| Arc::new(LocalLanguageService::new()))
+}
+
+/// 全局翻译查询：查当前语言表（内嵌与运行时注入表），未命中回退 `en_us`/内嵌默认，
+/// 最终回退 key 本身。默认语言为 `zh-CN`；插件 `set_locale` 会同步切换。
 pub fn t(key: &str) -> String {
-    {
-        let guard = CURRENT.read().unwrap();
-        if let Some(table) = guard.as_ref() {
-            return table.t(key);
-        }
-    }
-    // init 前兜底：解析失败则置空表（查询全部回退 key），不重复尝试。
-    let parsed = Translations::from_json(ZH_CN_JSON).unwrap_or_default();
-    let text = parsed.t(key);
-    *CURRENT.write().unwrap() = Some(parsed);
-    text
+    let service = global_service();
+    service.t(key, &service.current_locale())
+}
+
+/// 按客户端身份查翻译（经核心 `client_locales()` 桥接，未记录回退 `en_us`）。
+pub fn t_for_client(key: &str, client: &str) -> String {
+    global_service().t_for_client(key, client)
+}
+
+/// 设置当前默认语言（同步影响全局 `t` 与 `qexed_log` 日志前缀）。
+pub fn set_locale(locale: &str) {
+    global_service().set_locale(locale);
+}
+
+/// 当前默认语言。
+pub fn current_locale() -> String {
+    global_service().current_locale()
+}
+
+/// 已装载的语言列表（排序）。
+pub fn available_locales() -> Vec<String> {
+    global_service().available_locales()
+}
+
+/// 注入核心 `qexed_configuration::client_locales()` 桥接（见 README 接线示例）。
+pub fn attach_client_locales(lookup: Arc<dyn ClientLocaleLookup>) {
+    global_service().attach_client_locales(lookup);
 }
 
 /// 语言文件本地存储目录：`<config-path>/languages/`，目录布局与
-/// qexed_language_server 的数据树同构（qexed/<commit>/...、<author>/<plugin>/<commit>/...），
-/// 既作下载缓存，也可直接交给 qexed_language_server --root 提供服务。
+/// qexed_language_server 的数据树同构；既作缓存，也可直接交给
+/// `qexed_language_server --root` 提供服务。写入由核心/宿主或可选更新插件负责。
 pub fn storage_dir() -> Result<PathBuf, error::LanguageError> {
     let base = qexed_config::config_path()?;
     Ok(base.join("languages"))
 }
 
-/// 全局语言服务初始化。
+/// 全局语言服务初始化（本地优先，无网络）。
 ///
-/// * `commit` —— 本体构建 commit（主 crate 传 `shadow::SHORT_COMMIT`），决定语言文件版本路由。
+/// * `commit` —— 本体构建 commit，决定本地缓存目录 `<config>/languages/qexed/{commit}/`；
 /// * `language_override` —— `--language` 启动参数，覆盖配置文件里的 language。
 ///
-/// 流程：加载配置 → 解析目标语言 → 缓存命中/远程拉取本体翻译 → 装全局表。
-/// 全源失败时以内嵌 zh-CN 兜底，进程照常启动。
-pub async fn init(
+/// 流程：加载配置 → 解析目标语言 → 命中本地缓存则注入运行时表 → 设置当前语言。
+/// 本地缓存缺失时保持编译期内嵌兜底，进程照常启动。
+pub fn init(
     commit: &str,
     language_override: Option<&str>,
 ) -> Result<(), error::LanguageError> {
-    let config = config::LanguageConfig::load_and_create_default(true)?;
+    let config = config::LanguageConfig::load_and_create_default(false).unwrap_or_default();
     let language = language_override
         .map(str::to_string)
         .unwrap_or_else(|| config.language.clone());
-    service::run(&config, commit, &language).await
+    let service = global_service();
+    if !config.enable {
+        service.set_locale(DEFAULT_LOCALE);
+        return Ok(());
+    }
+    let canonical = service::canonical_locale(&language);
+    if let Ok(path) = service::qexed_cache_path(commit, &canonical)
+        && let Ok(Some(table)) = service::load_cached_translations(&path)
+    {
+        service.set_table(&canonical, table);
+    }
+    service.set_locale(&canonical);
+    Ok(())
 }
 
-/// 按语言加载本体翻译表（不改动全局表）：缓存 → 远程 → 内嵌 zh-CN 兜底。
+/// 按语言加载本体翻译表（不改动全局表）：本地缓存 → 内嵌 zh-CN/en 兜底。
 /// 离线工具用（如 doc_to_mdx 生成多语言文档）。
-pub async fn load_translations(
+pub fn load_translations(
     commit: &str,
     language: &str,
 ) -> Result<Translations, error::LanguageError> {
-    let config = config::LanguageConfig::load_and_create_default(false)?;
-    Ok(service::load_translations(&config, commit, language).await)
+    let canonical = service::canonical_locale(language);
+    if let Ok(path) = service::qexed_cache_path(commit, &canonical)
+        && let Some(table) = service::load_cached_translations(&path)?
+    {
+        return Ok(table);
+    }
+    Ok(service::embedded_translations(&canonical))
 }
 
-/// 按需拉取插件翻译（插件系统加载插件后调用），写入本地缓存并返回翻译表。
-/// 三级回退：plugin_server_url[plugin] → plugin_author_server_url[author] → server_url。
-pub async fn ensure_plugin_translations(
+/// 按需读取插件翻译的本地缓存（不改动全局表）：缓存缺失时以内嵌表兜底。
+/// 在线拉取交由可选插件 `qexed.language.update` 完成。
+pub fn ensure_plugin_translations(
     author: &str,
     plugin: &str,
     commit: &str,
     language: &str,
 ) -> Result<Translations, error::LanguageError> {
-    let config = config::LanguageConfig::load_and_create_default(false)?;
-    let cache = service::plugin_cache_path(author, plugin, commit, language)?;
-    let body = service::fetch_plugin(&config, author, plugin, commit, language);
-    service::ensure_translations(cache, body).await
+    let canonical = service::canonical_locale(language);
+    if let Ok(path) = service::plugin_cache_path(author, plugin, commit, &canonical)
+        && let Some(table) = service::load_cached_translations(&path)?
+    {
+        return Ok(table);
+    }
+    Ok(service::embedded_translations(&canonical))
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +231,13 @@ pub async fn ensure_plugin_translations(
 
 /// 用全局翻译表（`t`）汉化一份 schema（就地修改）。
 pub fn translate_schema(schema: &mut DocSchema) {
-    translate_schema_with(schema, &t);
+    let service = global_service();
+    translate_schema_with(schema, &|key| service.t(key, &service.current_locale()));
+}
+
+/// 按指定语言汉化一份 schema（就地修改）。
+pub fn translate_schema_for_locale(schema: &mut DocSchema, locale: &str) {
+    translate_schema_with(schema, &|key| global_service().t(key, locale));
 }
 
 /// 用指定翻译函数汉化一份 schema（就地修改）。
@@ -195,7 +260,7 @@ where
 
 /// 用全局翻译表汉化单个字段（递归处理 sub）。
 pub fn translate_field(field: &mut DocField) {
-    translate_field_with(field, &t);
+    translate_field_with(field, &|key| t(key));
 }
 
 /// 用指定翻译函数汉化单个字段（递归处理 sub）。
@@ -230,6 +295,18 @@ mod tests {
         );
         // 回退语义:未命中原样返回 key
         assert_eq!(table.t("qexed.not.exist.key"), "qexed.not.exist.key");
+    }
+
+    #[test]
+    fn embedded_en_parses_and_translates() {
+        let table = Translations::from_json(EN_JSON).unwrap();
+        assert_eq!(table.len(), Translations::from_json(ZH_CN_JSON).unwrap().len());
+        assert_eq!(
+            table.t("qexed.server.started"),
+            "Qexed server started, listening on %{addr}"
+        );
+        assert_eq!(embedded_json("zh_cn"), ZH_CN_JSON);
+        assert_eq!(embedded_json("en_us"), EN_JSON);
     }
 
     #[test]
@@ -273,6 +350,15 @@ mod tests {
     fn global_t_falls_back_to_key() {
         assert_eq!(t("qexed.server.stopping"), "Qexed 服务器正在关闭");
         assert_eq!(t("totally.unknown"), "totally.unknown");
+    }
+
+    #[test]
+    fn global_t_language_switch_is_restorable() {
+        let previous = current_locale();
+        set_locale("en_us");
+        assert_eq!(t("qexed.server.stopping"), "Qexed server is shutting down");
+        set_locale(&previous);
+        assert_eq!(t("qexed.server.stopping"), "Qexed 服务器正在关闭");
     }
 
     // ---- DocSchema / DocField 汉化 -----------------------------------------
@@ -374,5 +460,15 @@ mod tests {
         schema.key = String::new();
         translate_schema_with(&mut schema, &embedded_t);
         assert!(schema.document.is_none());
+    }
+
+    #[test]
+    fn translate_schema_for_locale_uses_requested_language() {
+        let mut zh = sample_schema();
+        let mut en = sample_schema();
+        translate_schema_for_locale(&mut zh, "zh_cn");
+        translate_schema_for_locale(&mut en, "en_us");
+        assert_eq!(zh.document.as_deref(), Some("日志"));
+        assert_eq!(en.document.as_deref(), Some("Log"));
     }
 }

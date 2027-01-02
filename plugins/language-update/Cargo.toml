@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_language_update"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Optional MIT plugin for qexed: async online language document/translation updates"
+repository = "https://github.com/qexed/qexed"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+qexed_kernel = { path = "../../crates/kernel/qexed_kernel" }
+qexed_language = { path = "../../crates/language/qexed_language" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+log = "0.4"
+
+[dev-dependencies]
+# 本地 mock HTTP server（仅测试，不访问外网）。
+tokio = { version = "1", features = ["net", "io-util"] }
+
+[lints.clippy]
+disallowed_macros = "deny"
+too_many_arguments = "allow"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

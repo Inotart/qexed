@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "qexed_database"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Optional MIT native cdylib plugin providing unified async database connection pool and backend extension SPI for qexed"
+repository = "https://github.com/qexed/qexed"
+
+[lib]
+# Windows MSVC 产出 `qexed_database.dll`，Linux 产出 `libqexed_database.so`；
+# `plugin.toml` 的 `entry = "qexed_database"` 由 NativeLoader 解析。
+# 同时提供 `rlib`，便于 `qexed_permission` 等可选依赖插件直接复用 `DatabaseStore`。
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+qexed_native_abi = { path = "../../crates/plugin/qexed_native_abi" }
+qexed_plugin_api = { path = "../../crates/plugin/qexed_plugin_api" }
+# 仅使用冻结的 qexed_config 1.0.0 现有公开 API（路径校验）；TOML 解析全由核心承担。
+qexed_config = { path = "../../crates/config/qexed_config" }
+# 核心事件契约（PluginConfigRead / PluginConfigSave）。
+qexed_kernel = { path = "../../crates/kernel/qexed_kernel" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# 集成测试直接通过 libloading 加载产出的 cdylib，只依赖 ABI 类型定义。
+libloading = "0.8"
+
+[lints.clippy]
+# 禁止 println!/print!/eprintln!/eprint!；日志一律经 host_api.log 输出。
+disallowed_macros = "deny"
+too_many_arguments = "allow"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

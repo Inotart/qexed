@@ -284,6 +284,28 @@ impl PlayWorld {
         self.note_block_entities(dimension, cx, cz, entry);
     }
 
+    /// 替换已有区块缓存（用于把历史 void/残缺区块修复为引擎重生成的完整地形）。
+    /// 与 `insert_chunk` 的「已存在则保留」语义不同，这里必须真正覆盖旧 `Arc`。
+    pub(super) fn replace_chunk(&self, dimension: &str, cx: i32, cz: i32, data: ChunkData) {
+        let key = (dimension.to_string(), cx, cz);
+        let mut guard = self
+            .chunk_shard(dimension, cx, cz)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                CACHED_CHUNK_COUNT.fetch_add(1, Ordering::Relaxed);
+                let entry = slot.insert(Arc::new(data));
+                self.note_block_entities(dimension, cx, cz, entry);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
+                *entry = Arc::new(data);
+                self.note_block_entities(dimension, cx, cz, entry);
+            }
+        }
+    }
+
     /// 在单分片锁内按写时复制修改区块，返回 `f` 的结果。
     pub(super) fn with_chunk_mut<R>(
         &self,
@@ -403,27 +425,72 @@ impl PlayWorld {
         }
     }
 
-    /// 单飞保护内的实际加载路径：存档优先，其次自定义维度 void / 区块引擎生成。
+    /// 单飞保护内的实际加载路径：存档优先（经地形校验），其次调试 void / 自定义维度 / 区块引擎生成。
     pub(super) fn load_chunk_in(&self, dimension: &str, cx: i32, cz: i32) -> Result<(), String> {
         let dimension = dimension.to_string();
-        if let Some(save) = &self.save_dir {
-            let region = qexed_world::region::region_path(
-                &dimension::region_dir(save, &dimension),
-                cx,
-                cz,
-            );
-            let local_x = cx.rem_euclid(32);
-            let local_z = cz.rem_euclid(32);
-            if let Ok(Some(bytes)) = qexed_world::region::read_chunk(&region, local_x, local_z)
-                && let Ok(data) = ChunkData::from_nbt(&bytes, self.registry) {
+        let vanilla = dimension::is_vanilla(&dimension);
+        let editor_mode = self.test_world_editor.load(Ordering::Relaxed);
+        let base_isolated = self
+            .save_dir
+            .as_deref()
+            .is_some_and(Self::is_debug_editor_save_root);
+        let mut stale_disk_chunk = false;
+
+        // 调试模式从正式存档根启动时禁止读取生产 `.mca`；只有独立 debug 根允许读盘。
+        // 正式模式下，主世界三维度读盘后必须通过 `has_vanilla_terrain()` + 高度图校验，
+        // 历史 void/残缺 .mca 直接丢弃并回退引擎重生成，随后标脏覆写该磁盘区块。
+        let disk_save = self.effective_save_dir();
+        if let Some(save) = disk_save.as_deref()
+            && (!editor_mode || base_isolated)
+            && let Ok(Some(bytes)) = self.read_disk_chunk(save, &dimension, cx, cz)
+        {
+            match ChunkData::from_nbt(&bytes, self.registry) {
+                Ok(data) => {
+                    let valid = !vanilla
+                        || editor_mode
+                        || (data.has_vanilla_terrain() && data.has_valid_client_heightmaps());
+                    if valid {
+                        self.insert_chunk(&dimension, cx, cz, data);
+                        return Ok(());
+                    }
+                    // 残缺磁盘区块：先确认当前引擎能否重新生成完整原版地形；
+                    // 能则替换并标脏覆写 .mca（不删除用户文件），不能则保留原磁盘数据
+                    // （兼容无区块引擎的纯内存/单测空气区块夹具）。
+                    if let Ok(nbt) = self.core.generate_chunk_in(&dimension, cx, cz)
+                        && let Ok(mut regenerated) = ChunkData::from_nbt(&nbt, self.registry)
+                        && regenerated.has_vanilla_terrain()
+                        && regenerated.has_valid_client_heightmaps()
+                    {
+                        log::warn!(
+                            "[qexed_play_world] regenerate empty/incomplete {dimension} chunk ({cx}, {cz}) from .mca"
+                        );
+                        regenerated.dirty = true;
+                        self.insert_chunk(&dimension, cx, cz, regenerated);
+                        return Ok(());
+                    }
+                    log::warn!(
+                        "[qexed_play_world] no vanilla chunk engine for {dimension} ({cx}, {cz}); keeping .mca data"
+                    );
                     self.insert_chunk(&dimension, cx, cz, data);
                     return Ok(());
                 }
+                Err(err) => {
+                    log::warn!(
+                        "[qexed_play_world] invalid {dimension} chunk ({cx}, {cz}) in .mca: {err}; regenerating"
+                    );
+                    stale_disk_chunk = true;
+                }
+            }
+        }
+        // 测试世界编辑器或未隔离的调试模式：空白场地不落生产存档，也不生成原版地形。
+        if editor_mode {
+            self.insert_chunk(&dimension, cx, cz, ChunkData::void(cx, cz, self.registry));
+            return Ok(());
         }
         // 自定义维度为插件通过 `world_set_blocks` 自建的纯 void 场馆：不调用区块引擎，
         // 避免回退 Overworld 地形生成（地下深板岩洞/临时生成区块超时）。
         // 存档优先、按维度分隔的缓存与脏区块持久化路径保持原样。
-        if !dimension::is_vanilla(&dimension) {
+        if !vanilla {
             self.insert_chunk(&dimension, cx, cz, ChunkData::void(cx, cz, self.registry));
             return Ok(());
         }
@@ -437,7 +504,10 @@ impl PlayWorld {
         {
             match source(&dimension, cx, cz) {
                 Ok(Some(bytes)) => {
-                    let data = ChunkData::from_nbt(&bytes, self.registry)?;
+                    let mut data = ChunkData::from_nbt(&bytes, self.registry)?;
+                    if stale_disk_chunk {
+                        data.dirty = true;
+                    }
                     self.insert_chunk(&dimension, cx, cz, data);
                     return Ok(());
                 }
@@ -446,7 +516,11 @@ impl PlayWorld {
             }
         }
         let nbt = self.core.generate_chunk_in(&dimension, cx, cz)?;
-        let data = ChunkData::from_nbt(&nbt, self.registry)?;
+        let mut data = ChunkData::from_nbt(&nbt, self.registry)?;
+        if stale_disk_chunk {
+            // 不删除用户存档文件：重生成的完整地形标脏，由持久化线程覆写该残缺 .mca。
+            data.dirty = true;
+        }
         self.insert_chunk(&dimension, cx, cz, data);
         Ok(())
     }
@@ -526,7 +600,7 @@ impl PlayWorld {
 
     /// 将一个标脏区块同步写回该维度 `.mca`（仅在 `flush_dirty_chunks` 中调用）。
     pub(super) fn persist_chunk_now(&self, dimension: &str, cx: i32, cz: i32) -> bool {
-        if self.save_dir.is_none() {
+        if self.effective_save_dir().is_none() {
             return false;
         }
         let Some(dimension) = dimension::normalize(dimension) else {
@@ -549,14 +623,28 @@ impl PlayWorld {
 
     /// 把已编码的 26.4.1 命名 NBT 写入该维度 `.mca`（磁盘写保持串行，避免同文件竞态）。
     pub(super) fn write_chunk_nbt(&self, dimension: &str, cx: i32, cz: i32, bytes: &[u8]) -> bool {
-        let Some(save) = &self.save_dir else {
+        let Some(save) = self.effective_save_dir() else {
             return false;
         };
         let Some(dimension) = dimension::normalize(dimension) else {
             return false;
         };
+        // 最后一道隔离闸门：调试模式必须已经重定向到独立 debug 根，
+        // 否则绝不允许把 void 空白区块写进正式主世界 `region/r.x.z.mca`。
+        let editor_mode = self.test_world_editor.load(Ordering::Relaxed);
+        if editor_mode
+            && !Self::is_debug_editor_save_root(&save)
+        {
+            log::warn!(
+                "[qexed_play_world] refuse chunk write to non-isolated save dir in test world editor mode"
+            );
+            return false;
+        }
+        // 注意：自定义区块源（如微型世界 void 夹具）允许在显式存档目录中持久化编辑；
+        // 调试世界隔离由上面的 `editor_mode` 闸门与 `effective_save_dir()` 重定向保证，
+        // 禁止在此按「非原版地形」一刀切拦截，否则存档卸载/重载会丢失玩家编辑。
         let region = qexed_world::region::region_path(
-            &dimension::region_dir(save, &dimension),
+            &dimension::region_dir(&save, &dimension),
             cx,
             cz,
         );
@@ -568,7 +656,7 @@ impl PlayWorld {
     /// 扫描内存区块缓存中的 `dirty` 标记并批量刷盘；编辑热路径不触碰本函数。
     /// 由定时持久化线程、区块卸载与 `on_exit` 调用；内存表示与 `.mca` 结构解耦。
     pub fn flush_dirty_chunks(&self) -> usize {
-        if self.save_dir.is_none() {
+        if self.effective_save_dir().is_none() {
             return 0;
         }
         let mut batch: Vec<(String, i32, i32)> = Vec::new();
@@ -1411,17 +1499,16 @@ impl PlayWorld {
             cz,
             section_y,
             || {
-                if let Some(save) = &self.save_dir {
-                    let region = qexed_world::region::region_path(
-                        &dimension::region_dir(save, &dim),
-                        cx,
-                        cz,
-                    );
-                    if let Ok(Some(bytes)) =
-                        qexed_world::region::read_chunk(&region, cx.rem_euclid(32), cz.rem_euclid(32))
-                    {
-                        return Some(bytes);
-                    }
+                let editor_mode = self.test_world_editor.load(Ordering::Relaxed);
+                let base_isolated = self
+                    .save_dir
+                    .as_deref()
+                    .is_some_and(Self::is_debug_editor_save_root);
+                if let Some(save) = self.effective_save_dir()
+                    && (!editor_mode || base_isolated)
+                    && let Ok(Some(bytes)) = self.read_disk_chunk(&save, &dim, cx, cz)
+                {
+                    return Some(bytes);
                 }
                 if !dimension::is_vanilla(&dim) {
                     return None;

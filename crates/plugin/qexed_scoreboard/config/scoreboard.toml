@@ -1,0 +1,34 @@
+# qexed_scoreboard 默认配置（MIT）。
+#
+# 静态内建插件通过 `include_str!("../config/scoreboard.toml")` 内嵌默认值，
+# 并在启用时优先读取 `<root>/plugins/qexed.scoreboard/config/scoreboard.toml`（若存在）。
+# 动态插件（native / WASM）对应 `host_api.config_read("scoreboard.toml")`。
+# 所有字段均可省略（#[serde(default)]），非法字段值按安全降级处理，不会导致插件启动失败。
+
+# 是否启用默认侧栏提供者；关闭后第三方 ScoreboardHook 仍可注册并生效。
+enable = true
+
+# objective 内部名：≤16 字符，仅允许 A-Z a-z 0-9 - + . _
+objective = "qexed_lobby"
+
+# 侧栏标题（objective display name，纯文本组件安全降级，≤64 字符）。
+title = "Qexed Lobby"
+
+# 侧栏行模板（最多 15 行，单行 ≤64 字符）。
+# 行按分数降序显示：第一行分数最高。支持原生占位符与 [extra_tokens] 自定义替换。
+lines = [
+    "Player: %player_name%",
+    "Online: %online_players%/%max_players%",
+    "",
+    "Welcome to Qexed",
+]
+
+# 默认提供者刷新周期（秒）；仅作为 tick 接线的时间基准，本插件不直接驱动网络发送。
+refresh_secs = 5
+
+# 显示槽；当前仅 "sidebar" 对应 SET_DISPLAY_SLOT sidebar（id=1）。
+slot = "sidebar"
+
+# 自定义占位符：`%key%` -> 值；不会覆盖原生占位符。
+[extra_tokens]
+# server = "lobby-1"

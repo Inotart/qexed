@@ -1,0 +1,38 @@
+# `config/chat.toml`（经 host_api.config_read 读取；全部字段可选且安全默认）
+#
+# 现有 T1 Native ABI v1 边界（审计 E11）：
+#   ExternalEvent::Chat 返回非空动作会短路宿主默认 `<name> text` 全服广播；
+#   但 ExternalAction::SystemMessage 只写入事件玩家的 out，其他玩家看不到。
+#   因此本插件的格式化聊天、join/leave 模板目前仅事件玩家可见；
+#   全服广播需要宿主最小扩展 E11（BroadcastMessage 或允许 Chat/Join/Leave 动作广播，
+#   并在 pw/world/session.rs:517 消费 PlayerLeave 返回动作）。
+#
+# 超限静默拒绝：返回空文本 SystemMessage 作为短路哨兵，宿主只给事件玩家发空帧，
+# 不触发默认全服广播；同样依赖 E11 才能做到零帧拒绝。
+#
+# 模板支持 %message%、%player_name% / {player}、%player_uuid%、
+# %player_dimension%、%player_language%、%player_group%、%online_players%、
+# %max_players%、%lobby_online_servers% / {online_servers}、
+# %lobby_total_servers% / {total_servers}、%lobby_servers% / {servers}
+# 以及 [placeholders].extra_tokens 中的自定义 token（%key% 与 {key} 两种写法）。
+
+enable = true
+format = "<%player_name%> [%player_group%] %message%"
+join = "%player_name% 加入了 %server_name%（在线 %online_players%）"
+leave = "%player_name% 离开了 %server_name%"
+join_enable = true
+# 宿主当前丢弃 PlayerLeave 返回动作（pw/world/session.rs:517），默认关闭以免误导。
+leave_enable = false
+max_message_length = 256
+
+[rate_limit]
+enable = true
+max_messages = 5
+window_ms = 5000
+
+[placeholders]
+max_players = 100
+online_servers = 0
+total_servers = 0
+servers_summary = "未配置后端"
+extra_tokens = { server_name = "浅屿闲游" }

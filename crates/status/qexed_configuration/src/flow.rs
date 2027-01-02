@@ -33,7 +33,10 @@ use qexed_status::ServerSettings;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::hooks::{ConfigurationHooks, NoopConfigurationHooks};
-use crate::{ConfigurationError, kick_player_baseline};
+use crate::{
+    ClientLocaleKey, ClientLocaleRegistry, ConfigurationError, client_locales,
+    kick_player_baseline, normalize_client_locale,
+};
 
 const BASELINE_PROTOCOL: i32 = 779;
 const MC_VERSION: &str = "26.4.1";
@@ -114,6 +117,59 @@ fn read_string(payload: &[u8], cursor: &mut usize) -> Result<String, Configurati
             "invalid string: {err}"
         ))),
     }
+}
+
+/// 读取单个字节（用于 `client_information` 的 i8 / u8 / bool 字段）。
+fn read_u8(payload: &[u8], cursor: &mut usize) -> Result<u8, ConfigurationError> {
+    let byte = *payload
+        .get(*cursor)
+        .ok_or_else(|| ConfigurationError::InvalidData("truncated byte".into()))?;
+    *cursor += 1;
+    Ok(byte)
+}
+
+fn read_bool(payload: &[u8], cursor: &mut usize) -> Result<bool, ConfigurationError> {
+    Ok(read_u8(payload, cursor)? != 0)
+}
+
+/// 解析 779 `ServerboundClientInformationPacket` 的 `locale`，并校验整帧其余字段。
+///
+/// 线格式（26.4.1 `ClientInformation#<init>(FriendlyByteBuf)`）：
+/// `locale: String`（UTF-8，VarInt 长度）、`view_distance: i8`、`chat_visibility: VarInt`、
+/// `chat_colors: bool`、`skin_parts: u8`、`main_hand: VarInt`、`text_filtering: bool`、
+/// `allow_server_listings: bool`。
+///
+/// 任意字段截断/非法返回 `Err`（旁路帧被安全忽略，语言保持
+/// [`crate::DEFAULT_CLIENT_LOCALE`] 或上一次有效值）；空/非法 locale 回退
+/// [`crate::DEFAULT_CLIENT_LOCALE`]；允许尾部扩展字节。
+pub fn parse_client_information_locale(payload: &[u8]) -> Result<String, ConfigurationError> {
+    let mut cursor = 0_usize;
+    let raw_locale = read_string(payload, &mut cursor)?;
+    read_u8(payload, &mut cursor)?; // view_distance (i8)
+    read_varint(payload, &mut cursor)?; // chat_visibility
+    read_bool(payload, &mut cursor)?; // chat_colors
+    read_u8(payload, &mut cursor)?; // skin_parts (u8)
+    read_varint(payload, &mut cursor)?; // main_hand
+    read_bool(payload, &mut cursor)?; // text_filtering
+    read_bool(payload, &mut cursor)?; // allow_server_listings
+    Ok(normalize_client_locale(&raw_locale).to_string())
+}
+
+/// 把 `client_information` 中的语言写入核心表并触发钩子订阅；非法/截断帧安全忽略。
+fn observe_client_information(
+    payload: &[u8],
+    hooks: &dyn ConfigurationHooks,
+    locale_key: &ClientLocaleKey,
+) {
+    let Ok(locale) = parse_client_information_locale(payload) else {
+        return;
+    };
+    let locales: &ClientLocaleRegistry = match hooks.client_locales() {
+        Some(locales) => locales,
+        None => client_locales(),
+    };
+    locales.record(locale_key.clone(), &locale);
+    hooks.on_client_information(&locale);
 }
 
 fn hex_decode(hex: &str) -> Result<Vec<u8>, ConfigurationError> {
@@ -286,6 +342,7 @@ async fn wait_known_packs<R, W>(
     packets: &mut PacketStream<R>,
     sink: &mut PacketSink<W>,
     hooks: &dyn ConfigurationHooks,
+    locale_key: &ClientLocaleKey,
 ) -> Result<bool, ConfigurationError>
 where
     R: AsyncRead + Unpin,
@@ -317,7 +374,10 @@ where
                 if name == Some("minecraft:select_known_packs") {
                     return Ok(accepts_core(&parse_known_packs(&payload)?));
                 }
-                // 旁路包（client_information / keep_alive / pong / custom_payload 等）跳过。
+                if name == Some("minecraft:client_information") {
+                    observe_client_information(&payload, hooks, locale_key);
+                }
+                // 其余旁路包（keep_alive / pong / custom_payload 等）跳过。
             }
         }
         if Instant::now() >= next_keep_alive {
@@ -334,6 +394,7 @@ where
 async fn wait_finish_configuration<R: AsyncRead + Unpin>(
     packets: &mut PacketStream<R>,
     hooks: &dyn ConfigurationHooks,
+    locale_key: &ClientLocaleKey,
 ) -> Result<(), ConfigurationError> {
     // 宽容循环：客户端可能先发 custom_payload("minecraft:mod_list") 等旁路包，跳过直到 ack。
     let deadline = Instant::now() + FINISH_CONFIG_TIMEOUT;
@@ -353,6 +414,9 @@ async fn wait_finish_configuration<R: AsyncRead + Unpin>(
                 if name == Some("minecraft:finish_configuration") {
                     return Ok(());
                 }
+                if name == Some("minecraft:client_information") {
+                    observe_client_information(&payload, hooks, locale_key);
+                }
             }
         }
     }
@@ -362,6 +426,7 @@ async fn configuration_inner<R, W>(
     packets: &mut PacketStream<R>,
     sink: &mut PacketSink<W>,
     hooks: &dyn ConfigurationHooks,
+    locale_key: &ClientLocaleKey,
 ) -> Result<(), ConfigurationError>
 where
     R: AsyncRead + Unpin,
@@ -399,7 +464,7 @@ where
         sink.flush().await?;
 
         // 4) 客户端 known_packs 协商
-        let accepts_core_pack = wait_known_packs(packets, sink, hooks).await?;
+        let accepts_core_pack = wait_known_packs(packets, sink, hooks, locale_key).await?;
         !accepts_core_pack
     };
 
@@ -424,7 +489,7 @@ where
     // 7) finish_configuration + 等客户端 ack
     send_frame(sink, "minecraft:finish_configuration", Vec::new(), hooks).await?;
     sink.flush().await?;
-    wait_finish_configuration(packets, hooks).await
+    wait_finish_configuration(packets, hooks, locale_key).await
 }
 
 /// 779 基准 Configuration 全流程；成功后连接保持、交由上层移交 Play。
@@ -466,8 +531,35 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let _ = (settings, profile);
-    let result = configuration_inner(packets, sink, hooks).await;
+    handle_configuration_with_client_locales(
+        packets,
+        sink,
+        settings,
+        profile,
+        hooks,
+        client_locales(),
+    )
+    .await
+}
+
+/// 与 [`handle_configuration_with_hooks`] 一致，但将解析到的客户端语言写入指定的
+/// [`ClientLocaleRegistry`]（隔离测试或插件自有语言表）；其余钩子与帧语义不变。
+pub async fn handle_configuration_with_client_locales<R, W>(
+    packets: &mut PacketStream<R>,
+    sink: &mut PacketSink<W>,
+    settings: &ServerSettings,
+    profile: &GameProfile,
+    hooks: &dyn ConfigurationHooks,
+    locales: &ClientLocaleRegistry,
+) -> Result<(), ConfigurationError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let _ = settings;
+    let wrapped = LocaleScopedHooks { hooks, locales };
+    let locale_key = ClientLocaleKey::uuid(profile.uuid);
+    let result = configuration_inner(packets, sink, &wrapped, &locale_key).await;
     if result.is_err() {
         // 以 779 权威帧发送，避免 778 客户端注册 translator 后先按 778 查 ID 再二次转译。
         let _ = kick_player_baseline(sink, "configuration failed").await;
@@ -475,6 +567,33 @@ where
         let _ = sink.shutdown().await;
     }
     result
+}
+
+struct LocaleScopedHooks<'a> {
+    hooks: &'a dyn ConfigurationHooks,
+    locales: &'a ClientLocaleRegistry,
+}
+
+impl ConfigurationHooks for LocaleScopedHooks<'_> {
+    fn server_brand(&self) -> std::borrow::Cow<'_, str> {
+        self.hooks.server_brand()
+    }
+
+    fn on_outbound_frame(&self, name: &str, payload: &mut Vec<u8>) {
+        self.hooks.on_outbound_frame(name, payload);
+    }
+
+    fn on_inbound_frame(&self, name: &str, payload: &[u8]) {
+        self.hooks.on_inbound_frame(name, payload);
+    }
+
+    fn on_client_information(&self, locale: &str) {
+        self.hooks.on_client_information(locale);
+    }
+
+    fn client_locales(&self) -> Option<&ClientLocaleRegistry> {
+        Some(self.locales)
+    }
 }
 
 #[cfg(test)]
@@ -516,6 +635,76 @@ mod tests {
             .any(|t| t[0] == "minecraft:is_fire" && !t[1].as_array().unwrap().is_empty()));
         let sound_tags = tags["minecraft:block_sound_set"].as_array().unwrap();
         assert!(sound_tags.iter().any(|t| t[0] == "minecraft:sounds_wooden"));
+    }
+
+    #[test]
+    fn configuration_registries_match_26_4_1_synchronized_dynamic_registries() {
+        // 26.4.1 `RegistryDataLoader.SYNCHRONIZED_REGISTRIES`（javap -c -p 常量池）：
+        // 客户端仅在 Configuration 阶段同步这 34 个动态注册表；
+        // `minecraft:item` / `minecraft:data_component_type` / `minecraft:potion` /
+        // `minecraft:creative_mode_tab` 均为客户端内建静态注册表，绝不下发。
+        let vanilla = [
+            "minecraft:worldgen/biome",
+            "minecraft:chat_type",
+            "minecraft:trim_pattern",
+            "minecraft:trim_material",
+            "minecraft:wolf_variant",
+            "minecraft:wolf_sound_variant",
+            "minecraft:pig_variant",
+            "minecraft:pig_sound_variant",
+            "minecraft:frog_variant",
+            "minecraft:cat_variant",
+            "minecraft:cat_sound_variant",
+            "minecraft:cow_variant",
+            "minecraft:cow_sound_variant",
+            "minecraft:chicken_variant",
+            "minecraft:chicken_sound_variant",
+            "minecraft:zombie_nautilus_variant",
+            "minecraft:painting_variant",
+            "minecraft:sulfur_cube_archetype",
+            "minecraft:dimension_type",
+            "minecraft:damage_type",
+            "minecraft:banner_pattern",
+            "minecraft:enchantment",
+            "minecraft:jukebox_song",
+            "minecraft:instrument",
+            "minecraft:test_environment",
+            "minecraft:test_instance",
+            "minecraft:dialog",
+            "minecraft:world_clock",
+            "minecraft:timeline",
+            "minecraft:decorated_pot_pattern",
+            "minecraft:block_transformer",
+            "minecraft:worldgen/block_state_provider",
+            "minecraft:block_sound_set",
+            "minecraft:dispense_behavior",
+        ];
+        let regs = registries_doc()["registries"].as_object().unwrap();
+        assert_eq!(regs.len(), vanilla.len());
+        let mut sent: Vec<&str> = regs.keys().map(String::as_str).collect();
+        sent.sort_unstable();
+        let mut expected = vanilla.to_vec();
+        expected.sort_unstable();
+        assert_eq!(sent, expected);
+        for static_registry in [
+            "minecraft:item",
+            "minecraft:data_component_type",
+            "minecraft:potion",
+            "minecraft:creative_item",
+            "minecraft:creative_mode_tab",
+        ] {
+            assert!(!regs.contains_key(static_registry), "{static_registry} must not be sent");
+        }
+
+        // 客户端内置 48 项 potion 静态注册表，update_tags 必须为其绑定 5 个标签。
+        let potion_tags = tags_doc()["registries"]["minecraft:potion"]
+            .as_array()
+            .unwrap();
+        assert_eq!(potion_tags.len(), 5);
+        for tag in potion_tags {
+            let ids = tag[1].as_array().unwrap();
+            assert!(ids.iter().all(|id| (0..48).contains(&(id.as_i64().unwrap() as i32))));
+        }
     }
 
     #[test]

@@ -20,6 +20,8 @@
 //! [`HotEventTable`] 的稠密切片批量分发，协议/行为插件使用扁平槽表。
 
 pub mod budget;
+pub mod config_events;
+pub mod config_host;
 pub mod engine;
 pub mod error;
 pub mod event;
@@ -27,6 +29,7 @@ pub mod events;
 pub mod manifest;
 pub mod paths;
 pub mod plugin;
+pub mod primary;
 pub mod registry;
 pub mod schedule;
 pub mod service;
@@ -39,6 +42,8 @@ pub use engine::{
     PathRequest, RedstoneChange, RedstoneEngine, RedstoneMiddleware, RedstoneRegion,
     ScheduledRedstoneTick, SignalChange,
 };
+pub use config_events::{PluginConfigRead, PluginConfigSave};
+pub use config_host::{ConfigHostError, PluginConfigHost};
 pub use error::KernelError;
 pub use event::{
     ColdHandler, Event, EventBus, EventPriority, HotCallback, HotEventTable, SubscriptionId,

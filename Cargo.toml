@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/cli/*",
     "crates/doc/*",
     "crates/config/*",
     "crates/data_analysis/*",
@@ -12,6 +13,7 @@ members = [
     "crates/world/*",
     "crates/kernel/*",
     "crates/plugin/*",
+    "crates/plugin/qexed_brand",
     "crates/block/*",
     "crates/item/*",
     "crates/entity/*",
@@ -74,6 +76,7 @@ qexed_doc = { version = "1.0.0", path = "crates/doc/qexed_doc" }
 qexed_doc_macros = { version = "1.0.0", path = "crates/doc/qexed_doc_macros", default-features = false }
 
 qexed_language.path = "crates/language/qexed_language"
+qexed_line_editor.path = "crates/cli/qexed_line_editor"
 qexed_log.path = "crates/log/qexed_log"
 
 qexed_protocol.path = "crates/protocol/qexed_protocol"
@@ -91,15 +94,17 @@ qexed_play_registry.path = "crates/status/qexed_play_registry"
 qexed_play_admin.path = "crates/status/qexed_play_admin"
 qexed_play_env.path = "crates/status/qexed_play_env"
 qexed_protocol_test.path = "crates/protocol/qexed_protocol_test"
-qexed_translate = { path = "crates/status/qexed_translate" }
 qexed_world.path = "crates/world/qexed_world"
 qexed_kernel.path = "crates/kernel/qexed_kernel"
 qexed_plugin.path = "crates/plugin/qexed_plugin"
 qexed_plugin_example.path = "crates/plugin/qexed_plugin_example"
 qexed_sdk_core.path = "crates/plugin/qexed_sdk_core"
 qexed_plugin_api.path = "crates/plugin/qexed_plugin_api"
+qexed_wasm_host.path = "crates/plugin/qexed_wasm_host"
 qexed_play_plugin.path = "crates/plugin/qexed_play_plugin"
 qexed_world_plugin.path = "crates/plugin/qexed_world_plugin"
+qexed_brand.path = "crates/plugin/qexed_brand"
+qexed_chunk_reader.path = "crates/plugin/qexed_chunk_reader"
 qexed_block.path = "crates/block/qexed_block"
 qexed_item.path = "crates/item/qexed_item"
 qexed_entity.path = "crates/entity/qexed_entity"
@@ -135,6 +140,12 @@ tokio = { version = "1", features = [
     "sync",
 ] }
 tklog = "0.3"
+# T2 内核态 WASM 插件运行时（离线缓存可用 wasmtime 48.0.7；未采用 wasmi）。
+wasmtime = { version = "48.0.7", default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "std",
+] }
 
 # 加密哈希原语统一到 digest 0.11 世代，避免 sha2/md-5/digest/block-buffer/crypto-common
 # 在 workspace 内编译两份（qexed_world 曾锁 0.10 导致全套重复编译）。

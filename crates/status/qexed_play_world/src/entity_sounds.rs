@@ -13,7 +13,14 @@
 //! - `Player.attack`：`PLAYER_ATTACK_STRONG/WEAK/CRIT/SWEEP/KNOCKBACK/NODAMAGE` 均为服务端
 //!   `Level.playSound(null, x, y, z, sound, PLAYERS)`（volume 1.0 / pitch 1.0），声源 `PLAYERS(7)`。
 
+use qexed_entity::EntityTypeFacts;
+
 use crate::sound::sound_frame;
+use crate::spawning::{
+    ENTITY_CHICKEN, ENTITY_COW, ENTITY_CREEPER, ENTITY_DROWNED, ENTITY_ENDERMAN, ENTITY_GOAT,
+    ENTITY_HORSE, ENTITY_HUSK, ENTITY_PIG, ENTITY_RABBIT, ENTITY_SHEEP, ENTITY_SKELETON,
+    ENTITY_SLIME, ENTITY_SPIDER, ENTITY_STRAY, ENTITY_WOLF, ENTITY_ZOMBIE,
+};
 use crate::world::ReplyFrames;
 
 /// 26.4.1 `SoundSource` 枚举序号（`MASTER=0 … UI=10`）。
@@ -74,45 +81,59 @@ const fn profile(
     }
 }
 
-/// 26.4.1 `EntityType` 实体类型 ID → 受伤/死亡音效（全部 `BuiltInRegistries.ENTITY_TYPE` ID）。
+/// 26.4.1 `EntityType` 实体类型 ID → 受伤/死亡音效（全部由 `qexed_entity` 779 注册表提供）。
 /// 未在表中列出的实体回退到 `entity.generic.hurt/death`（`NEUTRAL`，volume 1.0）。
+/// 声源按 `EntityTypeFacts::is_hostile()` 判定，与 `Monster.getSoundSource() = HOSTILE` 一致。
 pub fn mob_sound_profile(entity_type: i32) -> MobSoundProfile {
-    let neutral = |hurt, death| profile(hurt, death, SOURCE_NEUTRAL, 1.0);
-    let hostile = |hurt, death| profile(hurt, death, SOURCE_HOSTILE, 1.0);
+    let source = sound_source_for(entity_type);
+    let sound = |hurt, death| profile(hurt, death, source, 1.0);
     match entity_type {
         // 26.4.1 被动生物（Animal/AgeableMob，默认 NEUTRAL，volume 1.0）。
-        26 => neutral("minecraft:entity.chicken.hurt", "minecraft:entity.chicken.death"),
-        30 => neutral("minecraft:entity.cow.hurt", "minecraft:entity.cow.death"),
-        64 => neutral("minecraft:entity.goat.hurt", "minecraft:entity.goat.death"),
-        68 => neutral("minecraft:entity.horse.hurt", "minecraft:entity.horse.death"),
-        103 => neutral("minecraft:entity.pig.hurt", "minecraft:entity.pig.death"),
-        113 => neutral("minecraft:entity.rabbit.hurt", "minecraft:entity.rabbit.death"),
-        116 => neutral("minecraft:entity.sheep.hurt", "minecraft:entity.sheep.death"),
+        ENTITY_CHICKEN => sound("minecraft:entity.chicken.hurt", "minecraft:entity.chicken.death"),
+        ENTITY_COW => sound("minecraft:entity.cow.hurt", "minecraft:entity.cow.death"),
+        ENTITY_GOAT => sound("minecraft:entity.goat.hurt", "minecraft:entity.goat.death"),
+        ENTITY_HORSE => sound("minecraft:entity.horse.hurt", "minecraft:entity.horse.death"),
+        ENTITY_PIG => sound("minecraft:entity.pig.hurt", "minecraft:entity.pig.death"),
+        ENTITY_RABBIT => sound("minecraft:entity.rabbit.hurt", "minecraft:entity.rabbit.death"),
+        ENTITY_SHEEP => sound("minecraft:entity.sheep.hurt", "minecraft:entity.sheep.death"),
         // Wolf.getSoundVolume() = 0.4f。
-        154 => profile(
+        ENTITY_WOLF => profile(
             "minecraft:entity.wolf.hurt",
             "minecraft:entity.wolf.death",
-            SOURCE_NEUTRAL,
+            source,
             0.4,
         ),
         // 26.4.1 敌对生物（Monster.getSoundSource() = HOSTILE，volume 1.0）。
-        32 => hostile("minecraft:entity.creeper.hurt", "minecraft:entity.creeper.death"),
-        39 => hostile("minecraft:entity.drowned.hurt", "minecraft:entity.drowned.death"),
-        42 => hostile("minecraft:entity.enderman.hurt", "minecraft:entity.enderman.death"),
-        69 => hostile("minecraft:entity.husk.hurt", "minecraft:entity.husk.death"),
-        120 => hostile("minecraft:entity.skeleton.hurt", "minecraft:entity.skeleton.death"),
-        129 => hostile("minecraft:entity.spider.hurt", "minecraft:entity.spider.death"),
-        133 => hostile("minecraft:entity.stray.hurt", "minecraft:entity.stray.death"),
-        156 => hostile("minecraft:entity.zombie.hurt", "minecraft:entity.zombie.death"),
+        ENTITY_CREEPER => sound("minecraft:entity.creeper.hurt", "minecraft:entity.creeper.death"),
+        ENTITY_DROWNED => sound("minecraft:entity.drowned.hurt", "minecraft:entity.drowned.death"),
+        ENTITY_ENDERMAN => sound("minecraft:entity.enderman.hurt", "minecraft:entity.enderman.death"),
+        ENTITY_HUSK => sound("minecraft:entity.husk.hurt", "minecraft:entity.husk.death"),
+        ENTITY_SKELETON => sound("minecraft:entity.skeleton.hurt", "minecraft:entity.skeleton.death"),
+        ENTITY_SPIDER => sound("minecraft:entity.spider.hurt", "minecraft:entity.spider.death"),
+        ENTITY_STRAY => sound("minecraft:entity.stray.hurt", "minecraft:entity.stray.death"),
+        ENTITY_ZOMBIE => sound("minecraft:entity.zombie.hurt", "minecraft:entity.zombie.death"),
         // AbstractCubeMob.getSoundSource() = HOSTILE；getSoundVolume() = 0.4f × size。
         // NaturalMob 未跟踪史莱姆尺寸，按原版常见中型 size=2 取 0.8。
-        122 => profile(
+        ENTITY_SLIME => profile(
             "minecraft:entity.slime.hurt",
             "minecraft:entity.slime.death",
-            SOURCE_HOSTILE,
+            source,
             0.8,
         ),
         _ => profile(SOUND_GENERIC_HURT, SOUND_GENERIC_DEATH, SOURCE_NEUTRAL, 1.0),
+    }
+}
+
+/// `EntityTypeFacts::is_hostile()` → `LivingEntity.getSoundSource()`（`HOSTILE` / `NEUTRAL`）。
+fn sound_source_for(entity_type: i32) -> i32 {
+    if u16::try_from(entity_type)
+        .ok()
+        .and_then(EntityTypeFacts::from_id)
+        .is_some_and(EntityTypeFacts::is_hostile)
+    {
+        SOURCE_HOSTILE
+    } else {
+        SOURCE_NEUTRAL
     }
 }
 

@@ -1,6 +1,7 @@
 //! 出生帧、区块帧、实体帧与维度查询（`PlayWorld` 分片实现，零行为变更）。
 
 use super::*;
+use paintings::HangingEntityStore;
 
 impl PlayWorld {
     /// 将 v4 WASM 插件的世界编辑广播给当前维度在线玩家（不回环给插件）。
@@ -70,8 +71,10 @@ impl PlayWorld {
         let entries: Vec<(i32, i32, Arc<ChunkData>)> = coords
             .iter()
             .filter_map(|&coord| {
-                self.chunk_arc(dimension, coord.0, coord.1)
-                    .map(|chunk| (coord.0, coord.1, chunk))
+                let chunk = self
+                    .chunk_for_client(dimension, coord.0, coord.1)
+                    .or_else(|| self.chunk_arc(dimension, coord.0, coord.1))?;
+                Some((coord.0, coord.1, chunk))
             })
             .collect();
         if entries.len() <= 1 {
@@ -227,8 +230,8 @@ impl PlayWorld {
                 (false, session.dimension.clone())
             } else {
                 let mut session = PlayerSession::new(username, self.registry);
-                let loaded = match &self.save_dir {
-                    Some(save) => load_player_data(save, uuid, self.registry, &mut session),
+                let loaded = match self.effective_save_dir() {
+                    Some(save) => load_player_data(&save, uuid, self.registry, &mut session),
                     None => false,
                 };
                 session.username = username.to_string();
@@ -250,6 +253,13 @@ impl PlayWorld {
             let session = players.get_mut(uuid).expect("session inserted");
             if fresh_unpositioned {
                 session.position = (8.5, spawn_y as f64, 8.5);
+                if self.test_world_editor.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Some(stick) = self.registry.item_id("minecraft:debug_stick")
+                {
+                    session.game_mode = crate::player::GameMode::Creative;
+                    let slot = session.inventory.selected_index();
+                    session.inventory.set(slot, crate::player::ItemStack::new(stick, 1));
+                }
             }
             let cx = i32::try_from((session.position.0.floor() as i64).div_euclid(16))
                 .unwrap_or(0);
@@ -527,7 +537,112 @@ impl PlayWorld {
                 frames.extend(o.spawn_frames());
             }
         });
+        // 挂墙装饰实体（画 / 物品展示框 / 发光展示框）：与受管实体使用同一 4 区块追踪盒，
+        // 重连 / 入服 / 切维度时按区块补发 HangingEntity 专用 add_entity(data=朝向) + set_entity_data。
+        for dcx in -PLAYER_TRACKING_CHUNKS..=PLAYER_TRACKING_CHUNKS {
+            for dcz in -PLAYER_TRACKING_CHUNKS..=PLAYER_TRACKING_CHUNKS {
+                frames.extend(self.hanging_spawn_frames_in(dimension, cx + dcx, cz + dcz));
+            }
+        }
         frames
+    }
+
+    /// 指定区块内挂墙装饰实体的重连补发帧（`add_entity` + `set_entity_data`）。
+    pub(super) fn hanging_spawn_frames_in(&self, dimension: &str, cx: i32, cz: i32) -> ReplyFrames {
+        let mut frames = ReplyFrames::new();
+        self.hangings.for_each_in_chunk(dimension, cx, cz, &mut |state| {
+            debug_assert_eq!(state.chunk_coords(), (cx, cz));
+            frames.extend(state.spawn_frames());
+        });
+        frames
+    }
+
+    /// 指定区块卸载时按 `state.chunk_coords()` 过滤并下发的 `remove_entities` 帧。
+    pub(super) fn hanging_remove_frames_in(&self, dimension: &str, cx: i32, cz: i32) -> ReplyFrames {
+        let mut frames = ReplyFrames::new();
+        self.hangings.for_each_in_chunk(dimension, cx, cz, &mut |state| {
+            debug_assert_eq!(state.chunk_coords(), (cx, cz));
+            frames.push(state.remove_frame());
+        });
+        frames
+    }
+
+    /// 挂墙实体视距同步：区块卸载/离开追踪盒时发出 `remove_frame()`，
+    /// 重新进入追踪盒时补发 `spawn_frames()`。实体表为空时快路径零开销。
+    /// 由 `BroadcastFlushGuard` 在入站帧/tick 入口与出口驱动，避免直接改动
+    /// 移动/会话流送分片。
+    pub(super) fn flush_hanging_views(&self) {
+        if self.hangings.is_empty() {
+            return;
+        }
+        let addr = self.world_addr();
+        let mut views = HANGING_VIEWS.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        views.retain(|&(world_addr, _), _| world_addr == addr);
+        let mut online = HashSet::new();
+        self.players.fold_shards((), |_, map| {
+            for (&uuid, session) in map.iter() {
+                online.insert(uuid);
+                let mut view_chunks = Vec::new();
+                let mut desired: HashMap<i32, paintings::HangingEntityState> = HashMap::new();
+                for dcx in -PLAYER_TRACKING_CHUNKS..=PLAYER_TRACKING_CHUNKS {
+                    for dcz in -PLAYER_TRACKING_CHUNKS..=PLAYER_TRACKING_CHUNKS {
+                        let (cx, cz) = (session.center.0 + dcx, session.center.1 + dcz);
+                        view_chunks.push((cx, cz));
+                        self.hangings.for_each_in_chunk(&session.dimension, cx, cz, &mut |state| {
+                            debug_assert_eq!(state.chunk_coords(), (cx, cz));
+                            desired.insert(state.entity_id, state.clone());
+                        });
+                    }
+                }
+                let view_set: HashSet<(i32, i32)> = view_chunks.into_iter().collect();
+                let key = (addr, uuid);
+                let mut frames = ReplyFrames::new();
+                if let Some((previous_dim, previous)) = views.get(&key) {
+                    if previous_dim != &session.dimension {
+                        for state in previous.values() {
+                            frames.push(state.remove_frame());
+                        }
+                        for state in desired.values() {
+                            frames.extend(state.spawn_frames());
+                        }
+                    } else {
+                        // 离开追踪盒的区块：按 `state.chunk_coords()` 发 `remove_frame()`。
+                        let mut removed_chunks: HashSet<(i32, i32)> = HashSet::new();
+                        for state in previous.values() {
+                            let coords = state.chunk_coords();
+                            if !view_set.contains(&coords) {
+                                removed_chunks.insert(coords);
+                            }
+                        }
+                        for (cx, cz) in removed_chunks {
+                            frames.extend(self.hanging_remove_frames_in(&session.dimension, cx, cz));
+                        }
+                        for state in previous.values() {
+                            let coords = state.chunk_coords();
+                            let needs_remove = if view_set.contains(&coords) {
+                                // 仍在追踪盒但已从实体表移除（如被击落）。
+                                !desired.contains_key(&state.entity_id)
+                            } else {
+                                // 区块卸载且实体已不在表中，补发最后一次 remove。
+                                self.hangings.get(state.entity_id).is_none()
+                            };
+                            if needs_remove {
+                                frames.push(state.remove_frame());
+                            }
+                        }
+                        for state in desired.values() {
+                            if !previous.contains_key(&state.entity_id) {
+                                frames.extend(state.spawn_frames());
+                            }
+                        }
+                    }
+                }
+                views.insert(key, (session.dimension.clone(), desired));
+                self.broadcasts.push_broadcast(uuid, frames);
+            }
+        });
+        views.retain(|&(_, uuid), _| online.contains(&uuid));
+        HANGING_VIEWS.with(|slot| *slot.borrow_mut() = views);
     }
 
     /// 玩家当前维度键；未进入世界返回 `None`。

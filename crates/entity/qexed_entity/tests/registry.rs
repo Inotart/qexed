@@ -201,13 +201,16 @@ fn attributes_metadata_and_instances_are_exact() {
     let mut inst = AttributeInstance::new(hp);
     assert_eq!(inst.value(), 20.0);
     inst.set_base_value(2000.0);
-    assert_eq!(inst.base_value(), 1024.0);
+    // AttributeInstance#setBaseValue stores raw; RangedAttribute#sanitizeValue clamps on getValue.
+    assert_eq!(inst.base_value(), 2000.0);
+    assert_eq!(inst.value(), 1024.0);
     inst.set_base_value(10.0);
     inst.add_modifier(AttributeModifier::new("add", 4.0, AttributeOperation::AddValue));
     inst.add_modifier(AttributeModifier::new("base", 0.5, AttributeOperation::AddMultipliedBase));
     inst.add_modifier(AttributeModifier::new("total", 0.25, AttributeOperation::AddMultipliedTotal));
-    // (10 + 4 + 10*0.5) * 1.25 = 23.75
-    assert_eq!(inst.value(), 23.75);
+    // ((10 + 4) * (1 + 0.5)) * 1.25 = 26.25 (AttributeInstance#calculateValue).
+    assert_eq!(inst.raw_value(), 26.25);
+    assert_eq!(inst.value(), 26.25);
     assert!(inst.remove_modifier("base"));
     assert_eq!(inst.modifiers().len(), 2);
     inst.clear_modifiers();

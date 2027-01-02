@@ -1,0 +1,47 @@
+# `plugins/qexed.permission/config/permissions.toml` 示例（仅文档参考，由核心解析 TOML 并推送规范化 JSON）
+#
+# 无此配置 / 空配置 = 原版语义：仅按 ops.json 的 OP level 0..4 门控命令，非 OP 只能执行 level 0 命令。
+# 声明 enable = true 或任意 [groups.*] / [users.*] 即启用类 LuckPerms 精细权限模式。
+# 本插件不直接读盘、不依赖 TOML 解析库。
+
+enable = false
+default_group = "default"
+allow_by_default = false
+denied_message = "You do not have permission to run `{command}`"
+
+# 可选：检测到 `qexed.database` 服务时是否把玩家组/节点覆盖持久化到数据库。
+# 省略时检测到服务即启用；设为 false 强制仅内存；无数据库插件时始终内存独立工作。
+# [database]
+# enabled = true
+# table = "qexed_permissions"
+
+# 覆盖命令所需的 OP level（0..4），仅对列出的命令生效。
+# [command_levels]
+# version = 2
+# seed = 2
+# reload = 2
+
+# 命令 → 权限节点映射（精细权限模式下使用）。
+# [command_nodes]
+# lobby = "lobby.use"
+# "lobby.status" = "lobby.status"
+
+# [groups.default]
+# permissions = ["help", "list", "plugins", "spawn", "version", "seed", "tps"]
+# denied = []
+# inherits = []
+
+# [groups.vip]
+# permissions = ["group.default", "gamemode.*", "tp", "give"]
+# denied = ["stop"]
+# inherits = ["default"]
+
+# [groups.admin]
+# permissions = ["*"]
+# denied = ["stop"]
+# inherits = []
+
+# [users.Steve]
+# group = "vip"
+# permissions = ["time"]
+# denied = ["gamemode.spectator"]

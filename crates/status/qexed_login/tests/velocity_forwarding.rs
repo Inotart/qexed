@@ -114,7 +114,7 @@ fn forwarded_profile() -> GameProfile {
 }
 
 fn forwarded_data(secret: &str) -> Vec<u8> {
-    encode_velocity_forwarding(secret, "203.0.113.7", &forwarded_profile(), 1).unwrap()
+    encode_velocity_forwarding(secret, "203.0.113.7:54321", &forwarded_profile(), 1).unwrap()
 }
 
 fn settings(velocity: Option<VelocityForwarding>, online_mode: bool) -> ServerSettings {
@@ -164,11 +164,16 @@ fn decode<T: qexed_packet::PacketCodec + Default>(payload: &[u8]) -> T {
 
 struct RecordingHooks {
     seen_profile: Arc<Mutex<Option<GameProfile>>>,
+    seen_address: Arc<Mutex<Option<(Uuid, String)>>>,
 }
 
 impl LoginHooks for RecordingHooks {
     fn on_profile(&self, _protocol: i32, profile: &mut GameProfile) {
         *self.seen_profile.lock().unwrap() = Some(profile.clone());
+    }
+
+    fn on_forwarded_address(&self, _protocol: i32, profile: &GameProfile, address: &str) {
+        *self.seen_address.lock().unwrap() = Some((profile.uuid, address.to_string()));
     }
 }
 
@@ -183,8 +188,10 @@ async fn velocity_forwarding_777_accepts_signed_profile_and_verifies_query() {
     let mut packets = PacketStream::with_connection_state(server_read, server_state.clone());
     let mut sink = PacketSink::with_connection_state(server_write, server_state);
     let seen_profile = Arc::new(Mutex::new(None));
+    let seen_address = Arc::new(Mutex::new(None));
     let hooks = RecordingHooks {
         seen_profile: seen_profile.clone(),
+        seen_address: seen_address.clone(),
     };
     let settings = settings(
         Some(VelocityForwarding {
@@ -248,6 +255,77 @@ async fn velocity_forwarding_777_accepts_signed_profile_and_verifies_query() {
     assert_eq!(profile, forwarded_profile());
     // hooks.on_profile 在转发档案之后调用，看到的是转发档案。
     assert_eq!(seen_profile.lock().unwrap().as_ref(), Some(&forwarded_profile()));
+    // 验签通过的 Velocity 转发地址（含端口）经 LoginHooks 传出。
+    assert_eq!(
+        seen_address.lock().unwrap().as_ref(),
+        Some(&(forwarded_profile().uuid, "203.0.113.7:54321".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn velocity_forwarding_direct_play_delivers_forwarded_address() {
+    let protocol = 401;
+    let (client_io, server_io) = tokio::io::duplex(8192);
+    let (server_read, server_write) = tokio::io::split(server_io);
+    let (client_read, mut client_write) = tokio::io::split(client_io);
+    let server_state = ConnectionState::new(protocol);
+    let mut packets = PacketStream::with_connection_state(server_read, server_state.clone());
+    let mut sink = PacketSink::with_connection_state(server_write, server_state);
+    let seen_profile = Arc::new(Mutex::new(None));
+    let seen_address = Arc::new(Mutex::new(None));
+    let hooks = RecordingHooks {
+        seen_profile: seen_profile.clone(),
+        seen_address: seen_address.clone(),
+    };
+    let settings = settings(
+        Some(VelocityForwarding {
+            secret: SECRET.to_string(),
+        }),
+        false,
+    );
+    let auth = authenticator();
+    let server = tokio::spawn(async move {
+        handle_login_with_hooks(&mut packets, &mut sink, &settings, &auth, None, &hooks).await
+    });
+
+    client_write
+        .write_all(&hello_frame(protocol, "ProxyPlayer"))
+        .await
+        .unwrap();
+    client_write.flush().await.unwrap();
+    let mut client_packets =
+        PacketStream::with_connection_state(client_read, ConnectionState::new(protocol));
+
+    let query_frame = read_frame(&mut client_packets).await;
+    assert_eq!(
+        query_frame.id,
+        packet_id(protocol, Direction::Clientbound, "minecraft:custom_query")
+    );
+    client_write
+        .write_all(&custom_query_answer_frame(
+            protocol,
+            VELOCITY_QUERY_MESSAGE_ID,
+            Some(&forwarded_data(SECRET)),
+        ))
+        .await
+        .unwrap();
+    client_write.flush().await.unwrap();
+
+    let finished_frame = read_frame(&mut client_packets).await;
+    assert_eq!(
+        finished_frame.id,
+        packet_id(protocol, Direction::Clientbound, "minecraft:login_finished")
+    );
+    let outcome = server.await.unwrap().unwrap();
+    let LoginOutcome::EnteredPlay(profile) = outcome else {
+        panic!("expected EnteredPlay, got {outcome:?}");
+    };
+    assert_eq!(profile, forwarded_profile());
+    assert_eq!(seen_profile.lock().unwrap().as_ref(), Some(&profile));
+    assert_eq!(
+        seen_address.lock().unwrap().as_ref(),
+        Some(&(profile.uuid, "203.0.113.7:54321".to_string()))
+    );
 }
 
 #[tokio::test]

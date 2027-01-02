@@ -1,11 +1,15 @@
 //! Selector/sequence features (`random_selector`, `simple_random_selector`,
 //! `weighted_random_selector`, `sequence`, `random_boolean_selector`).
 
+use std::sync::Arc;
+
 use serde_json::Value;
 
-use crate::decoration::features::{FeatureRegistry, ParsedFeature};
+use crate::decoration::features::{CompiledSelector, FeatureRegistry, ParsedFeature};
 use crate::decoration::level_view::LevelView;
 use crate::decoration::placement::place_no_biome_check;
+#[cfg(test)]
+use crate::decoration::placement::prof;
 use crate::decoration::providers::weighted_entries;
 use crate::error::{WorldError, WorldResult};
 use crate::noise::random::WorldgenRandom;
@@ -73,7 +77,21 @@ fn place_ref(
     z: i32,
 ) -> bool {
     let data = level.data();
-    match reg.resolve_placed(data, v, hint) {
+    #[cfg(test)]
+    let t_res = prof::start();
+    #[cfg(test)]
+    {
+        prof::inc(&prof::SEL_RESOLVE_CALLS);
+        if v.is_string() {
+            prof::inc(&prof::SEL_STR);
+        } else {
+            prof::inc(&prof::SEL_INLINE);
+        }
+    }
+    let resolved = reg.resolve_placed(data, v, hint);
+    #[cfg(test)]
+    prof::add(&prof::SEL_RESOLVE_NS, t_res);
+    match resolved {
         Some(pf) => place_no_biome_check(level, reg, &pf, random, [x, y, z]),
         None => false,
     }
@@ -91,17 +109,13 @@ pub fn place_random_selector(
     z: i32,
 ) -> bool {
     for (i, (f, chance)) in features.iter().enumerate() {
+        #[cfg(test)]
+        let t_fmt = prof::start();
+        let hint = format!("random_selector#{i}");
+        #[cfg(test)]
+        prof::add(&prof::SEL_FORMAT_NS, t_fmt);
         if random.next_float() < *chance {
-            return place_ref(
-                level,
-                reg,
-                f,
-                &format!("random_selector#{i}"),
-                random,
-                x,
-                y,
-                z,
-            );
+            return place_ref(level, reg, f, &hint, random, x, y, z);
         }
     }
     place_ref(
@@ -130,16 +144,12 @@ pub fn place_simple_random_selector(
         return false;
     }
     let index = random.next_int_bound(features.len() as i32) as usize;
-    place_ref(
-        level,
-        reg,
-        &features[index],
-        &format!("simple_random_selector#{index}"),
-        random,
-        x,
-        y,
-        z,
-    )
+    #[cfg(test)]
+    let t_fmt = prof::start();
+    let hint = format!("simple_random_selector#{index}");
+    #[cfg(test)]
+    prof::add(&prof::SEL_FORMAT_NS, t_fmt);
+    place_ref(level, reg, &features[index], &hint, random, x, y, z)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,16 +179,14 @@ pub fn place_weighted_random_selector(
         }
     }
     match chosen {
-        Some((i, v)) => place_ref(
-            level,
-            reg,
-            v,
-            &format!("weighted_random_selector#{i}"),
-            random,
-            x,
-            y,
-            z,
-        ),
+        Some((i, v)) => {
+            #[cfg(test)]
+            let t_fmt = prof::start();
+            let hint = format!("weighted_random_selector#{i}");
+            #[cfg(test)]
+            prof::add(&prof::SEL_FORMAT_NS, t_fmt);
+            place_ref(level, reg, v, &hint, random, x, y, z)
+        }
         None => false,
     }
 }
@@ -194,7 +202,12 @@ pub fn place_sequence(
     z: i32,
 ) -> bool {
     for (i, f) in features.iter().enumerate() {
-        if !place_ref(level, reg, f, &format!("sequence#{i}"), random, x, y, z) {
+        #[cfg(test)]
+        let t_fmt = prof::start();
+        let hint = format!("sequence#{i}");
+        #[cfg(test)]
+        prof::add(&prof::SEL_FORMAT_NS, t_fmt);
+        if !place_ref(level, reg, f, &hint, random, x, y, z) {
             return false;
         }
     }
@@ -218,4 +231,113 @@ pub fn place_random_boolean_selector(
         feature_false
     };
     place_ref(level, reg, v, "random_boolean_selector", random, x, y, z)
+}
+
+fn place_compiled(
+    pf: Option<&Arc<crate::decoration::features::PlacedFeature>>,
+    level: &mut dyn LevelView,
+    reg: &FeatureRegistry,
+    random: &mut WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    match pf {
+        Some(pf) => place_no_biome_check(level, reg, pf, random, [x, y, z]),
+        None => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_random_selector_compiled(
+    sel: &CompiledSelector,
+    level: &mut dyn LevelView,
+    reg: &FeatureRegistry,
+    random: &mut WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    for (opt, chance) in sel.features.iter().zip(&sel.chances) {
+        if random.next_float() < *chance {
+            return place_compiled(opt.as_ref(), level, reg, random, x, y, z);
+        }
+    }
+    place_compiled(sel.default.as_ref(), level, reg, random, x, y, z)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_simple_random_selector_compiled(
+    sel: &CompiledSelector,
+    level: &mut dyn LevelView,
+    reg: &FeatureRegistry,
+    random: &mut WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if sel.features.is_empty() {
+        return false;
+    }
+    let index = random.next_int_bound(sel.features.len() as i32) as usize;
+    place_compiled(sel.features[index].as_ref(), level, reg, random, x, y, z)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_weighted_random_selector_compiled(
+    sel: &CompiledSelector,
+    level: &mut dyn LevelView,
+    reg: &FeatureRegistry,
+    random: &mut WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if sel.total_weight <= 0 {
+        return false;
+    }
+    let mut selection = random.next_int_bound(sel.total_weight);
+    for (opt, weight) in sel.features.iter().zip(&sel.weights) {
+        selection -= *weight;
+        if selection < 0 {
+            return place_compiled(opt.as_ref(), level, reg, random, x, y, z);
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_sequence_compiled(
+    sel: &CompiledSelector,
+    level: &mut dyn LevelView,
+    reg: &FeatureRegistry,
+    random: &mut WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    for opt in &sel.features {
+        if !place_compiled(opt.as_ref(), level, reg, random, x, y, z) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn place_random_boolean_selector_compiled(
+    sel: &CompiledSelector,
+    level: &mut dyn LevelView,
+    reg: &FeatureRegistry,
+    random: &mut WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let pf = if random.next_bool() {
+        &sel.feature_true
+    } else {
+        &sel.feature_false
+    };
+    place_compiled(pf.as_ref(), level, reg, random, x, y, z)
 }

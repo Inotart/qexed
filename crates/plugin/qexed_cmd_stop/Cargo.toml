@@ -1,0 +1,17 @@
+[package]
+name = "qexed_cmd_stop"
+version.workspace = true
+authors.workspace = true
+description = "MIT builtin plugin providing the /stop server command"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+qexed_cmd_api = { path = "../qexed_cmd_api" }
+qexed_kernel.workspace = true
+qexed_sdk_core.workspace = true
+
+[lints]
+workspace = true

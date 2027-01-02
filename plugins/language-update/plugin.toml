@@ -1,0 +1,18 @@
+# 可选非内置多语言在线更新插件清单（MIT）。
+# 选型：runtime = "static" 表示进程内 Rust 插件，实现 qexed_kernel::Plugin；
+# 它不是 qexed_server 默认注册的内置插件，需由运营方/宿主显式启用。
+id = "qexed.language.update"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_language_update::QexedLanguageUpdatePlugin"
+
+[dependencies]
+"qexed.language" = "^0.1"
+
+[provides]
+services = ["qexed.language.update"]
+
+[capabilities]
+net = true
+tick_budget_ms = 1.0

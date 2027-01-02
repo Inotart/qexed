@@ -1,0 +1,72 @@
+# `config/permissions.toml`（经 host_api.config_read 读取；全部字段可选且安全默认）
+#
+# 权限节点来自 ExternalEvent::Command 的命令名与子命令，例如：
+#   /lobby        -> 节点 "lobby"
+#   /lobby status -> 优先匹配 "lobby.status"，否则回退 "lobby"
+#   /gamemode     -> 节点 "gamemode"
+# 支持通配符：
+#   "*"         全部节点
+#   "prefix.*"  匹配 prefix.<任意>（如 "lobby.*" 匹配 "lobby.status"）
+#   "group.<名>" 递归继承该组的 permissions / denied / inherits（带环检测）
+# denied 列表优先于 permissions（op 列表中的玩家不受 denied 限制）。
+# allow_by_default = false 表示未在权限集中显式允许的命令一律拒绝（fail-closed）。
+
+enable = true
+default_group = "default"
+allow_by_default = false
+denied_message = "你没有权限执行 %command%（组：%player_group%，%server_name%）。"
+config_poll_interval_ms = 10000
+
+# OP 列表：玩家 UUID、用户名（大小写不敏感）或 "group:<组名>"；OP 绕过所有拒绝节点。
+op = ["00000000-0000-0000-0000-000000000004"]
+
+[placeholders]
+extra_tokens = { server_name = "浅屿闲游", contact = "@admin" }
+
+[groups.default]
+permissions = ["help", "list", "plugins", "version", "lobby", "server", "group.guest"]
+denied = [
+    "gamemode",
+    "give",
+    "tp",
+    "teleport",
+    "clear",
+    "op",
+    "deop",
+    "stop",
+    "summon",
+    "effect",
+    "xp",
+    "time",
+    "weather",
+    "setblock",
+    "gamerule",
+    "worldborder",
+    "ban",
+    "kick",
+    "whitelist",
+]
+inherits = []
+
+[groups.guest]
+permissions = ["chat.*"]
+denied = []
+inherits = []
+
+[groups.vip]
+permissions = ["lobby.*", "server.*", "group.default"]
+denied = ["lobby.refresh"]
+inherits = ["default"]
+
+[groups.admin]
+permissions = ["*"]
+# 继承链中的 denied 会向下传播；admin 不继承 default 的 denied 列表。
+denied = ["stop"]
+inherits = []
+
+# users 键可用玩家 UUID 或用户名（大小写不敏感）；优先按 UUID 精确匹配。
+[users."00000000-0000-0000-0000-000000000002"]
+group = "vip"
+
+[users."00000000-0000-0000-0000-000000000003"]
+group = "admin"

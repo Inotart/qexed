@@ -1,0 +1,14 @@
+# 默认区块读取插件清单（`runtime = "static"`）。
+# 通过 `provides` 声明单主接口 `qexed.chunk_reader`，可被第三方顶替。
+id = "qexed.chunk.reader"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_chunk_reader::ChunkReaderPlugin"
+
+provides = ["qexed.chunk_reader"]
+
+[capabilities]
+"fs.read" = ["**/region/r.*.*.mca"]
+net = false
+tick_budget_ms = 50.0

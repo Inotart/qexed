@@ -1,0 +1,6 @@
+# 独立 workspace 构建产物不入库
+/target/
+*.dll
+*.so
+*.dylib
+*.pdb

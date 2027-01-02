@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use crate::data::VanillaData;
 use crate::density::SamplerContext;
 use crate::error::{WorldError, WorldResult};
-use crate::generator::climate::{ClimateSampler, Parameter, ParameterList, ParameterPoint, TargetPoint, quantize_coord};
+use crate::generator::climate::{
+    ClimateSampler, Parameter, ParameterList, ParameterPoint, TargetPoint, quantize_coord,
+};
 use crate::volume::DensityVolume;
 
 pub enum BiomeSource {
@@ -18,11 +20,23 @@ pub enum BiomeSource {
 impl BiomeSource {
     /// Batch the six climate channels on a quart lattice (Y contiguous). The
     /// caller supplies one extra sample on each face for Voronoi selection.
-    pub(crate) fn fill_quarts(&self, volume: &DensityVolume, climate: &ClimateSampler,
-        ctx: &mut SamplerContext, mut emit: impl FnMut(&str)) {
+    pub(crate) fn fill_quarts(
+        &self,
+        volume: &DensityVolume,
+        climate: &ClimateSampler,
+        ctx: &mut SamplerContext,
+        mut emit: impl FnMut(&str),
+    ) {
         if let Self::MultiNoise { params } = self {
-            let channels = [&climate.temperature, &climate.humidity, &climate.continentalness,
-                &climate.erosion, &climate.depth, &climate.weirdness].map(|s| {
+            let channels = [
+                &climate.temperature,
+                &climate.humidity,
+                &climate.continentalness,
+                &climate.erosion,
+                &climate.depth,
+                &climate.weirdness,
+            ]
+            .map(|s| {
                 let mut values = vec![0.0; volume.size()];
                 s.sample_volume(ctx, &mut values, volume);
                 values
@@ -31,10 +45,23 @@ impl BiomeSource {
             let mut column = Vec::with_capacity(height);
             for start in (0..volume.size()).step_by(height) {
                 column.clear();
-                for i in start..start+height {
-                    let [temperature, humidity, continentalness, erosion, depth, weirdness] =
-                        channels.each_ref().map(|c| quantize_coord(c[i]));
-                    column.push(TargetPoint {temperature,humidity,continentalness,erosion,depth,weirdness});
+                for i in start..start + height {
+                    let [
+                        temperature,
+                        humidity,
+                        continentalness,
+                        erosion,
+                        depth,
+                        weirdness,
+                    ] = channels.each_ref().map(|c| quantize_coord(c[i]));
+                    column.push(TargetPoint {
+                        temperature,
+                        humidity,
+                        continentalness,
+                        erosion,
+                        depth,
+                        weirdness,
+                    });
                 }
                 params.resolve_column(&column, |name| emit(name));
             }
@@ -42,8 +69,13 @@ impl BiomeSource {
             for x in 0..volume.size_x {
                 for z in 0..volume.size_z {
                     for y in 0..volume.size_y {
-                        emit(&self.get_noise_biome(volume.block_x(x)>>2, volume.block_y(y)>>2,
-                            volume.block_z(z)>>2, climate, ctx));
+                        emit(&self.get_noise_biome(
+                            volume.block_x(x) >> 2,
+                            volume.block_y(y) >> 2,
+                            volume.block_z(z) >> 2,
+                            climate,
+                            ctx,
+                        ));
                     }
                 }
             }
@@ -123,8 +155,9 @@ impl BiomeSource {
                         erosion: parse_param(p, "erosion")?,
                         depth: parse_param(p, "depth")?,
                         weirdness: parse_param(p, "weirdness")?,
-                        offset: (p.get("offset").and_then(Value::as_f64).unwrap_or(0.0) * 10000.0)
-                            as i64,
+                        offset: quantize_coord(
+                            p.get("offset").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                        ),
                     };
                     entries.push((pp, biome));
                 }

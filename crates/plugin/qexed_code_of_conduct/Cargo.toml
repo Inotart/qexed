@@ -1,0 +1,27 @@
+[package]
+name = "qexed_code_of_conduct"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT code-of-conduct plugin: 26.4.1 (779) Configuration code-of-conduct codec, locale selection, version tracking and replaceable hook"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+qexed_config.workspace = true
+qexed_configuration.workspace = true
+qexed_kernel.workspace = true
+qexed_packet_id_table.workspace = true
+qexed_plugin.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+qexed_plugin_example.workspace = true
+
+[lints]
+workspace = true

@@ -1422,10 +1422,7 @@ pub fn run_all(opt: &Options) -> Result<Vec<ScenarioReport>, String> {
             "chaos-play" => chaos_play(opt, &meta)?,
             "entity-sync" => entity_sync(opt, &meta)?,
             "external-bridge" => external_bridge_bench(opt, &meta)?,
-            other => {
-                qexed_log::stderr_line(&format!("unknown scenario: {other}"));
-                std::process::exit(2);
-            }
+            other => return Err(format!("unknown scenario: {other}")),
         };
         all.extend(reports);
     }

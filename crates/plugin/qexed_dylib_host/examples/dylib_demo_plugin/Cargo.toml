@@ -1,0 +1,20 @@
+[package]
+name = "qexed_dylib_demo_plugin"
+version = "0.0.1"
+authors = ["InotArt"]
+description = "MIT cdylib example plugin for qexed_dylib_host (T1 native C ABI v1)"
+repository = "https://github.com/qexed/qexed"
+license = "MIT"
+edition = "2024"
+publish = false
+
+# 独立包：由 qexed_dylib_host 集成测试通过 `cargo build --manifest-path` 编译到临时目录。
+[workspace]
+
+[lib]
+name = "qexed_dylib_demo_plugin"
+crate-type = ["cdylib"]
+
+[dependencies]
+qexed_native_abi = { path = "../../../qexed_native_abi" }
+serde_json = "1"

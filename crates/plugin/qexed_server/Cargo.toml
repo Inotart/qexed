@@ -10,10 +10,29 @@ edition.workspace = true
 
 [dependencies]
 qexed_auth.workspace = true
-qexed_bukkit_host = { path = "../qexed_bukkit_host" }
+qexed_brand.workspace = true
+qexed_chat = { path = "../qexed_chat" }
+qexed_chat_console = { path = "../qexed_chat_console" }
+qexed_chunk_reader.workspace = true
+qexed_code_of_conduct = { path = "../qexed_code_of_conduct" }
+qexed_cmd_api = { path = "../qexed_cmd_api" }
+qexed_cmd_help = { path = "../qexed_cmd_help" }
+qexed_cmd_list = { path = "../qexed_cmd_list" }
+qexed_cmd_op = { path = "../qexed_cmd_op" }
+qexed_cmd_plugins = { path = "../qexed_cmd_plugins" }
+qexed_cmd_reload = { path = "../qexed_cmd_reload" }
+qexed_cmd_say = { path = "../qexed_cmd_say" }
+qexed_cmd_stop = { path = "../qexed_cmd_stop" }
+qexed_cmd_tps = { path = "../qexed_cmd_tps" }
+qexed_cmd_version = { path = "../qexed_cmd_version" }
+qexed_configuration.workspace = true
 qexed_hand.workspace = true
 qexed_kernel.workspace = true
+qexed_language.workspace = true
+qexed_line_editor.workspace = true
 qexed_log.workspace = true
+qexed_perf_report = { path = "../qexed_perf_report" }
+qexed_permission = { path = "../qexed_permission" }
 qexed_play_plugin.workspace = true
 qexed_play_world.workspace = true
 qexed_plugin.workspace = true

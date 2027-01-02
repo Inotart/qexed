@@ -82,9 +82,8 @@ fn index(lx: i32, lz: i32) -> usize {
 
 fn location(data: &[u8], i: usize) -> (usize, usize) {
     let off = i * 4;
-    let sector = ((data[off] as usize) << 16)
-        | ((data[off + 1] as usize) << 8)
-        | (data[off + 2] as usize);
+    let sector =
+        ((data[off] as usize) << 16) | ((data[off + 1] as usize) << 8) | (data[off + 2] as usize);
     let count = data[off + 3] as usize;
     (sector, count)
 }
@@ -219,10 +218,8 @@ mod tests {
 
     #[test]
     fn region_roundtrip_returns_original_nbt_bytes() {
-        let dir = std::env::temp_dir().join(format!(
-            "qexed_region_roundtrip_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("qexed_region_roundtrip_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = region_path(&dir, 2, -2);

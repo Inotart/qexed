@@ -1,0 +1,20 @@
+[package]
+name = "qexed_scoreboard"
+version.workspace = true
+authors.workspace = true
+description = "MIT scoreboard plugin: 26.4.1 (779) sidebar codec, placeholder rendering and replaceable ScoreboardHook"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_plugin_api.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

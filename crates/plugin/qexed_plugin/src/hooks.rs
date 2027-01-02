@@ -4,7 +4,11 @@
 //! - 顺序：同一钩子按插件注册顺序依次调用（通常等于依赖拓扑启用顺序）；
 //! - Status / Configuration / Play 观测与改写：依次调用，前一个插件的修改对后一个可见；
 //! - Login：`on_login_begin` 遇到首个 `Err(reason)` 立即拒绝；其余依次调用；
-//! - Configuration 品牌：后注册且返回非默认值的插件覆盖前者，无覆盖时保持 `"qexed"`；
+//! - Configuration 品牌：后注册非空品牌覆盖前者（无覆盖时保持 `"qexed"`）；
+//! - Custom Payload hook：按通道注册，默认兜底最后，常规 hook 按优先级/后注册优先并顶替兜底；
+//!   `bind_play_world` 后与 `PlayWorld` 同步，插件移除时自动回滚；
+//! - Chat hook：默认兜底（`qexed.chat`）最后，常规 hook 按优先级/后注册优先并顶替兜底；
+//!   `bind_play_world` 后与 `PlayWorld` 同步，插件移除时自动恢复默认聊天；
 //! - PacketHook：按注册顺序链式处理，任一返回 `Ok(None)` 即丢帧；
 //! - Play tick：间隔取所有插件的最小值；`on_tick` 帧按插件顺序拼接；
 //! - `on_clientbound` / `on_serverbound` 返回 `false`：任一插件丢弃即丢弃（仍通知其余插件观测）；
@@ -32,20 +36,76 @@ use qexed_login::{LoginError, LoginHooks, LoginOutcome};
 use qexed_network::PacketHook;
 use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
+use qexed_play_world::{ChatHook, CustomPayloadHook, PlayWorld};
 use qexed_status::StatusHooks;
 use serde_json::Value;
 
 /// 默认服务器品牌（与 `NoopConfigurationHooks` 一致）。
 const DEFAULT_BRAND: &str = "qexed";
 
+/// 单个插件在单个通道上的自定义载荷 hook 登记项（含默认/优先级与归属）。
+#[derive(Clone)]
+struct CustomPayloadHookRegistration {
+    plugin: PluginId,
+    channel: String,
+    priority: i32,
+    is_default: bool,
+    hook: CustomPayloadHook,
+}
+
+impl CustomPayloadHookRegistration {
+    fn apply(&self, world: &PlayWorld) {
+        if self.is_default {
+            world.register_default_custom_payload_hook(&self.channel, self.plugin.as_str(), self.hook.clone());
+        } else {
+            world.register_custom_payload_hook_with_priority(
+                &self.channel,
+                self.plugin.as_str(),
+                self.priority,
+                self.hook.clone(),
+            );
+        }
+    }
+
+    fn remove(&self, world: &PlayWorld) {
+        world.unregister_custom_payload_hook_on(&self.channel, self.plugin.as_str());
+    }
+}
+
+/// 单个插件的 chat hook 登记项（含默认兜底与优先级归属）。
+#[derive(Clone)]
+struct ChatHookRegistration {
+    plugin: PluginId,
+    priority: i32,
+    is_default: bool,
+    hook: ChatHook,
+}
+
+impl ChatHookRegistration {
+    fn apply(&self, world: &PlayWorld) {
+        if self.is_default {
+            world.register_default_chat_hook(self.plugin.as_str(), self.hook.clone());
+        } else {
+            world.register_chat_hook(self.plugin.as_str(), self.priority, self.hook.clone());
+        }
+    }
+
+    fn remove(&self, world: &PlayWorld) {
+        world.unregister_chat_hook(self.plugin.as_str());
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     status: Vec<(PluginId, Arc<dyn StatusHooks>)>,
     login: Vec<(PluginId, Arc<dyn LoginHooks>)>,
-    configuration: Vec<(PluginId, Arc<dyn ConfigurationHooks>)>,
+    configuration: Vec<(PluginId, i32, Arc<dyn ConfigurationHooks>)>,
     play: Vec<(PluginId, Arc<dyn PlayHooks>)>,
     connection: Vec<(PluginId, Arc<dyn ConnectionHooks>)>,
     packet_hooks: Vec<(PluginId, Arc<dyn PacketHook>)>,
+    custom_payload_hooks: Vec<CustomPayloadHookRegistration>,
+    chat_hooks: Vec<ChatHookRegistration>,
+    play_world: Option<Arc<PlayWorld>>,
 }
 
 impl Inner {
@@ -56,12 +116,24 @@ impl Inner {
             + self.play.len()
             + self.connection.len()
             + self.packet_hooks.len()
+            + self.custom_payload_hooks.len()
+            + self.chat_hooks.len()
     }
 }
 
 fn upsert<T: ?Sized>(list: &mut Vec<(PluginId, Arc<T>)>, plugin: PluginId, hook: Arc<T>) {
     list.retain(|(id, _)| *id != plugin);
     list.push((plugin, hook));
+}
+
+fn upsert_configuration(
+    list: &mut Vec<(PluginId, i32, Arc<dyn ConfigurationHooks>)>,
+    plugin: PluginId,
+    priority: i32,
+    hook: Arc<dyn ConfigurationHooks>,
+) {
+    list.retain(|(id, _, _)| *id != plugin);
+    list.push((plugin, priority, hook));
 }
 
 fn remove_entries<T: ?Sized>(list: &mut Vec<(PluginId, Arc<T>)>, plugin: &PluginId) -> usize {
@@ -161,13 +233,23 @@ impl HookRegistry {
         upsert(&mut self.write().login, plugin.into(), hook);
     }
 
-    /// 注册（或替换）Configuration 钩子。
+    /// 注册（或替换）Configuration 钩子（默认优先级 0；同优先级后注册覆盖）。
     pub fn register_configuration(
         &self,
         plugin: impl Into<PluginId>,
         hook: Arc<dyn ConfigurationHooks>,
     ) {
-        upsert(&mut self.write().configuration, plugin.into(), hook);
+        upsert_configuration(&mut self.write().configuration, plugin.into(), 0, hook);
+    }
+
+    /// 注册带显式优先级的 Configuration 钩子（数值越大越晚聚合，可覆盖低优先级品牌）。
+    pub fn register_configuration_with_priority(
+        &self,
+        plugin: impl Into<PluginId>,
+        priority: i32,
+        hook: Arc<dyn ConfigurationHooks>,
+    ) {
+        upsert_configuration(&mut self.write().configuration, plugin.into(), priority, hook);
     }
 
     /// 注册（或替换）Play 钩子。
@@ -189,20 +271,201 @@ impl HookRegistry {
         upsert(&mut self.write().packet_hooks, plugin.into(), hook);
     }
 
+    /// 绑定 779 原生 PlayWorld：把已登记的全部 custom_payload hook 同步到该世界。
+    /// 重复绑定同一世界为空操作；绑定新世界前先从旧世界注销。
+    pub fn bind_play_world(&self, world: Arc<PlayWorld>) {
+        let mut guard = self.write();
+        if guard.play_world.as_ref().is_some_and(|current| Arc::ptr_eq(current, &world)) {
+            return;
+        }
+        if let Some(old) = guard.play_world.take() {
+            for reg in &guard.custom_payload_hooks {
+                reg.remove(&old);
+            }
+            for reg in &guard.chat_hooks {
+                reg.remove(&old);
+            }
+        }
+        for reg in &guard.custom_payload_hooks {
+            reg.apply(&world);
+        }
+        for reg in &guard.chat_hooks {
+            reg.apply(&world);
+        }
+        guard.play_world = Some(world);
+    }
+
+    /// 解绑 PlayWorld 并注销本注册表登记的全部 custom_payload / chat hook。
+    pub fn unbind_play_world(&self) {
+        let mut guard = self.write();
+        if let Some(world) = guard.play_world.take() {
+            for reg in &guard.custom_payload_hooks {
+                reg.remove(&world);
+            }
+            for reg in &guard.chat_hooks {
+                reg.remove(&world);
+            }
+        }
+    }
+
+    /// 注册常规（非默认）自定义载荷 hook；同 `(plugin, channel)` 重复注册即替换。
+    pub fn register_custom_payload_hook(
+        &self,
+        plugin: impl Into<PluginId>,
+        channel: impl Into<String>,
+        hook: CustomPayloadHook,
+    ) {
+        self.register_custom_payload_hook_inner(plugin.into(), channel.into(), 0, false, hook);
+    }
+
+    /// 注册带优先级的常规自定义载荷 hook（数值越大越先调用）。
+    pub fn register_custom_payload_hook_with_priority(
+        &self,
+        plugin: impl Into<PluginId>,
+        channel: impl Into<String>,
+        priority: i32,
+        hook: CustomPayloadHook,
+    ) {
+        self.register_custom_payload_hook_inner(plugin.into(), channel.into(), priority, false, hook);
+    }
+
+    /// 注册默认/兜底自定义载荷 hook：仅当同通道无常规 hook 时生效。
+    pub fn register_default_custom_payload_hook(
+        &self,
+        plugin: impl Into<PluginId>,
+        channel: impl Into<String>,
+        hook: CustomPayloadHook,
+    ) {
+        self.register_custom_payload_hook_inner(plugin.into(), channel.into(), 0, true, hook);
+    }
+
+    fn register_custom_payload_hook_inner(
+        &self,
+        plugin: PluginId,
+        channel: String,
+        priority: i32,
+        is_default: bool,
+        hook: CustomPayloadHook,
+    ) {
+        let mut guard = self.write();
+        guard
+            .custom_payload_hooks
+            .retain(|reg| reg.plugin != plugin || reg.channel != channel);
+        if let Some(world) = guard.play_world.as_ref() {
+            world.unregister_custom_payload_hook_on(&channel, plugin.as_str());
+        }
+        let reg = CustomPayloadHookRegistration {
+            plugin,
+            channel,
+            priority,
+            is_default,
+            hook,
+        };
+        if let Some(world) = guard.play_world.as_ref() {
+            reg.apply(world);
+        }
+        guard.custom_payload_hooks.push(reg);
+    }
+
+    /// 注册常规（非默认）chat hook；同 `plugin` 重复注册即替换并抑制默认兜底 hook。
+    pub fn register_chat_hook(&self, plugin: impl Into<PluginId>, hook: ChatHook) {
+        self.register_chat_hook_inner(plugin.into(), 0, false, hook);
+    }
+
+    /// 注册带优先级的常规 chat hook（数值越大越先调用）。
+    pub fn register_chat_hook_with_priority(
+        &self,
+        plugin: impl Into<PluginId>,
+        priority: i32,
+        hook: ChatHook,
+    ) {
+        self.register_chat_hook_inner(plugin.into(), priority, false, hook);
+    }
+
+    /// 注册默认/兜底 chat hook：仅当无常规 chat hook 时生效（供 `qexed.chat` 使用）。
+    pub fn register_default_chat_hook(&self, plugin: impl Into<PluginId>, hook: ChatHook) {
+        self.register_chat_hook_inner(plugin.into(), 0, true, hook);
+    }
+
+    fn register_chat_hook_inner(
+        &self,
+        plugin: PluginId,
+        priority: i32,
+        is_default: bool,
+        hook: ChatHook,
+    ) {
+        let mut guard = self.write();
+        guard.chat_hooks.retain(|reg| reg.plugin != plugin);
+        if let Some(world) = guard.play_world.as_ref() {
+            world.unregister_chat_hook(plugin.as_str());
+        }
+        let reg = ChatHookRegistration {
+            plugin,
+            priority,
+            is_default,
+            hook,
+        };
+        if let Some(world) = guard.play_world.as_ref() {
+            reg.apply(world);
+        }
+        guard.chat_hooks.push(reg);
+    }
+
     /// 移除某插件的全部钩子；返回移除的钩子数量（插件禁用/卸载/失败回滚使用）。
     pub fn remove_plugin(&self, plugin: &PluginId) -> usize {
         let mut guard = self.write();
+        let before = guard.custom_payload_hooks.len();
+        let world = guard.play_world.clone();
+        guard.custom_payload_hooks.retain(|reg| {
+            if &reg.plugin == plugin {
+                if let Some(world) = world.as_ref() {
+                    reg.remove(world);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let custom_removed = before - guard.custom_payload_hooks.len();
+        let chat_before = guard.chat_hooks.len();
+        let world = guard.play_world.clone();
+        guard.chat_hooks.retain(|reg| {
+            if &reg.plugin == plugin {
+                if let Some(world) = world.as_ref() {
+                    reg.remove(world);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        let chat_removed = chat_before - guard.chat_hooks.len();
+        let config_before = guard.configuration.len();
+        guard.configuration.retain(|(id, _, _)| id != plugin);
+        let config_removed = config_before - guard.configuration.len();
         remove_entries(&mut guard.status, plugin)
             + remove_entries(&mut guard.login, plugin)
-            + remove_entries(&mut guard.configuration, plugin)
+            + config_removed
             + remove_entries(&mut guard.play, plugin)
             + remove_entries(&mut guard.connection, plugin)
             + remove_entries(&mut guard.packet_hooks, plugin)
+            + custom_removed
+            + chat_removed
     }
 
     /// 清空全部钩子（服务退出清理使用）。
     pub fn clear(&self) {
         let mut guard = self.write();
+        if let Some(world) = guard.play_world.take() {
+            for reg in &guard.custom_payload_hooks {
+                reg.remove(&world);
+            }
+            for reg in &guard.chat_hooks {
+                reg.remove(&world);
+            }
+        }
+        guard.custom_payload_hooks.clear();
+        guard.chat_hooks.clear();
         guard.status.clear();
         guard.login.clear();
         guard.configuration.clear();
@@ -240,7 +503,7 @@ impl HookRegistry {
         for (id, _) in &guard.login {
             push(id);
         }
-        for (id, _) in &guard.configuration {
+        for (id, _, _) in &guard.configuration {
             push(id);
         }
         for (id, _) in &guard.play {
@@ -251,6 +514,12 @@ impl HookRegistry {
         }
         for (id, _) in &guard.packet_hooks {
             push(id);
+        }
+        for reg in &guard.custom_payload_hooks {
+            push(&reg.plugin);
+        }
+        for reg in &guard.chat_hooks {
+            push(&reg.plugin);
         }
         ids
     }
@@ -272,11 +541,10 @@ impl HookRegistry {
     }
 
     fn configuration_snapshot(&self) -> Vec<Arc<dyn ConfigurationHooks>> {
-        self.read()
-            .configuration
-            .iter()
-            .map(|(_, hook)| hook.clone())
-            .collect()
+        let mut list = self.read().configuration.to_vec();
+        // 稳定排序：同优先级保持注册顺序，数值越大越晚聚合（可覆盖品牌）。
+        list.sort_by_key(|(_, priority, _)| *priority);
+        list.into_iter().map(|(_, _, hook)| hook).collect()
     }
 
     fn play_snapshot(&self) -> Vec<Arc<dyn PlayHooks>> {
@@ -409,6 +677,12 @@ impl LoginHooks for HookRegistry {
         Ok(())
     }
 
+    fn on_forwarded_address(&self, protocol: i32, profile: &GameProfile, address: &str) {
+        for hook in self.login_snapshot() {
+            hook.on_forwarded_address(protocol, profile, address);
+        }
+    }
+
     fn on_login_success(&self, protocol: i32, outcome: &LoginOutcome) {
         for hook in self.login_snapshot() {
             hook.on_login_success(protocol, outcome);
@@ -434,7 +708,7 @@ impl ConfigurationHooks for HookRegistry {
         let mut brand: Option<String> = None;
         for hook in self.configuration_snapshot() {
             let candidate = hook.server_brand();
-            if candidate != DEFAULT_BRAND {
+            if !candidate.is_empty() {
                 brand = Some(candidate.into_owned());
             }
         }

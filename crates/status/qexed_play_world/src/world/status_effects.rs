@@ -7,8 +7,7 @@ use crate::player::MAX_FOOD;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// 26.4.1 状态效果注册表 ID（与 `effects::EFFECT_NAMES` 下标一致）。
-/// 部分 ID 预留给后续移动/伤害/挖掘路径接线。
+/// 26.4.1 状态效果注册表 ID（与 `effects::EFFECT_NAMES`、`BuiltInRegistries.MOB_EFFECT` 下标一致）。
 #[allow(dead_code)]
 mod mob_effect {
     pub(super) const SPEED: u32 = 0;
@@ -19,11 +18,13 @@ mod mob_effect {
     pub(super) const INSTANT_HEALTH: u32 = 5;
     pub(super) const INSTANT_DAMAGE: u32 = 6;
     pub(super) const JUMP_BOOST: u32 = 7;
+    pub(super) const NAUSEA: u32 = 8;
     pub(super) const REGENERATION: u32 = 9;
     pub(super) const RESISTANCE: u32 = 10;
     pub(super) const FIRE_RESISTANCE: u32 = 11;
     pub(super) const WATER_BREATHING: u32 = 12;
     pub(super) const INVISIBILITY: u32 = 13;
+    pub(super) const BLINDNESS: u32 = 14;
     pub(super) const NIGHT_VISION: u32 = 15;
     pub(super) const HUNGER: u32 = 16;
     pub(super) const WEAKNESS: u32 = 17;
@@ -34,7 +35,22 @@ mod mob_effect {
     pub(super) const SATURATION: u32 = 22;
     pub(super) const GLOWING: u32 = 23;
     pub(super) const LEVITATION: u32 = 24;
+    pub(super) const LUCK: u32 = 25;
+    pub(super) const UNLUCK: u32 = 26;
     pub(super) const SLOW_FALLING: u32 = 27;
+    pub(super) const CONDUIT_POWER: u32 = 28;
+    pub(super) const DOLPHINS_GRACE: u32 = 29;
+    pub(super) const BAD_OMEN: u32 = 30;
+    pub(super) const HERO_OF_THE_VILLAGE: u32 = 31;
+    pub(super) const DARKNESS: u32 = 32;
+    pub(super) const TRIAL_OMEN: u32 = 33;
+    pub(super) const RAID_OMEN: u32 = 34;
+    pub(super) const WIND_CHARGED: u32 = 35;
+    pub(super) const WEAVING: u32 = 36;
+    pub(super) const OOZING: u32 = 37;
+    pub(super) const INFESTED: u32 = 38;
+    pub(super) const BREATH_OF_THE_NAUTILUS: u32 = 39;
+    pub(super) const FREEZING: u32 = 40;
 }
 
 /// `ClientboundUpdateMobEffectPacket` 的 flags：显示粒子（0x02）+ 显示图标（0x04）。
@@ -115,6 +131,326 @@ fn vanilla_instant_amount(effect_id: u32, amplifier: i32) -> f32 {
     base * 2.0_f32.powi(amp)
 }
 
+// ─── 26.4.1 数据驱动酿造与药水效果权威表 ──────────────────────────────────
+//
+// 26.4.1 已移除硬编码 `PotionBrewing`：配方由 `data/minecraft/recipe/brewing/*.json`
+// （292 条）提供，由 `BrewingStandBlockEntity::isBrewable/doBrew` 经
+// `RecipeManager::getRecipeFor(BrewingInput)` 匹配；药水效果由 `net.minecraft.world.item.alchemy.Potions`
+// 的 `MobEffectInstance` 定义。下表严格对齐 `joined-26.4.1.jar`：
+// - `water + nether_wart -> awkward`（26.4.1 不再经 `mundane` 中转；
+//   `water + redstone/glowstone_dust -> mundane/thick` 为无后续配方的终态）；
+// - `RecipePropertySet.BREWING_REAGENTS` 共 22 种原料；
+// - `ItemTags.BREWING_POTION_INPUTS` 为 potion/splash_potion/lingering_potion/glass_bottle；
+// - `BrewingStandMenu$FuelSlot::mayPlaceItem` 检查 `DataComponents.BREWING_FUEL`（烈焰粉 20 次）。
+
+/// 26.4.1 `RecipePropertySet.BREWING_REAGENTS` 全集（22 种）。
+const BREWING_REAGENTS_26_4_1: [&str; 22] = [
+    "blaze_powder",
+    "breeze_rod",
+    "cobweb",
+    "dragon_breath",
+    "fermented_spider_eye",
+    "ghast_tear",
+    "glistering_melon_slice",
+    "glowstone_dust",
+    "golden_carrot",
+    "gunpowder",
+    "ice_ball",
+    "magma_cream",
+    "nether_wart",
+    "phantom_membrane",
+    "pufferfish",
+    "rabbit_foot",
+    "redstone",
+    "slime_block",
+    "spider_eye",
+    "stone",
+    "sugar",
+    "turtle_helmet",
+];
+
+/// 26.4.1 `ItemTags.BREWING_POTION_INPUTS`（药水槽 0..2 可放入的物品）。
+const BREWING_POTION_INPUTS_26_4_1: [&str; 4] = [
+    "potion",
+    "splash_potion",
+    "lingering_potion",
+    "glass_bottle",
+];
+
+/// 直接加入 `water` 产出 `mundane` 的原料（不含 nether_wart/glowstone_dust/fermented_spider_eye）。
+const BREWING_WATER_MUNDANE_REAGENTS_26_4_1: [&str; 13] = [
+    "blaze_powder",
+    "breeze_rod",
+    "cobweb",
+    "ghast_tear",
+    "glistering_melon_slice",
+    "ice_ball",
+    "magma_cream",
+    "rabbit_foot",
+    "redstone",
+    "slime_block",
+    "spider_eye",
+    "stone",
+    "sugar",
+];
+
+/// `awkward` + 效果原料 -> 效果药水（16 种，三容器种类通用）。
+const BREWING_EFFECT_INGREDIENTS_26_4_1: [(&str, &str); 16] = [
+    ("blaze_powder", "strength"),
+    ("breeze_rod", "wind_charged"),
+    ("cobweb", "weaving"),
+    ("ghast_tear", "regeneration"),
+    ("glistering_melon_slice", "healing"),
+    ("golden_carrot", "night_vision"),
+    ("ice_ball", "freezing"),
+    ("magma_cream", "fire_resistance"),
+    ("phantom_membrane", "slow_falling"),
+    ("pufferfish", "water_breathing"),
+    ("rabbit_foot", "leaping"),
+    ("slime_block", "oozing"),
+    ("spider_eye", "poison"),
+    ("stone", "infested"),
+    ("sugar", "swiftness"),
+    ("turtle_helmet", "turtle_master"),
+];
+
+/// 26.4.1 酿造原料判定（对照 `BREWING_REAGENTS`）。
+pub fn is_brewing_reagent_26_4_1(item_name: &str) -> bool {
+    let short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+    BREWING_REAGENTS_26_4_1.contains(&short)
+}
+
+/// 26.4.1 药水槽可放入物品判定（对照 `PotionIngredient::isPotionInput`）。
+pub fn is_brewing_potion_input_26_4_1(item_name: &str) -> bool {
+    let short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+    BREWING_POTION_INPUTS_26_4_1.contains(&short)
+}
+
+/// 26.4.1 燃料判定：`minecraft:blaze_powder` 携带 `BREWING_FUEL { uses: 20, speed_multiplier: 1 }`。
+pub fn is_brewing_fuel_26_4_1(item_name: &str) -> bool {
+    item_name.strip_prefix("minecraft:").unwrap_or(item_name) == "blaze_powder"
+}
+
+fn short_item_name_26_4_1(stack: &ItemStack, registry: &Registry) -> Option<&'static str> {
+    let name = registry.item(stack.item)?.name;
+    Some(name.strip_prefix("minecraft:").unwrap_or(name))
+}
+
+/// 26.4.1 `BrewingRecipe::matches` 的药水变换（不含容器转化）。
+fn transformed_potion_26_4_1(potion: &str, reagent: &str) -> Option<&'static str> {
+    if potion == "water" {
+        return match reagent {
+            "nether_wart" => Some("awkward"),
+            "glowstone_dust" => Some("thick"),
+            "fermented_spider_eye" => Some("weakness"),
+            _ if BREWING_WATER_MUNDANE_REAGENTS_26_4_1.contains(&reagent) => Some("mundane"),
+            _ => None,
+        };
+    }
+    if potion == "awkward" {
+        return BREWING_EFFECT_INGREDIENTS_26_4_1
+            .iter()
+            .find(|(item, _)| *item == reagent)
+            .map(|(_, potion)| *potion);
+    }
+    match reagent {
+        "redstone" => match potion {
+            "night_vision" => Some("long_night_vision"),
+            "invisibility" => Some("long_invisibility"),
+            "leaping" => Some("long_leaping"),
+            "fire_resistance" => Some("long_fire_resistance"),
+            "swiftness" => Some("long_swiftness"),
+            "slowness" => Some("long_slowness"),
+            "turtle_master" => Some("long_turtle_master"),
+            "water_breathing" => Some("long_water_breathing"),
+            "poison" => Some("long_poison"),
+            "regeneration" => Some("long_regeneration"),
+            "strength" => Some("long_strength"),
+            "weakness" => Some("long_weakness"),
+            "slow_falling" => Some("long_slow_falling"),
+            "freezing" => Some("long_freezing"),
+            _ => None,
+        },
+        "glowstone_dust" => match potion {
+            // 26.4.1 只接受基础效果药水（不接受 long_*，原版无 long_* + glowstone_dust 配方）。
+            "leaping" => Some("strong_leaping"),
+            "swiftness" => Some("strong_swiftness"),
+            "slowness" => Some("strong_slowness"),
+            "turtle_master" => Some("strong_turtle_master"),
+            "healing" => Some("strong_healing"),
+            "harming" => Some("strong_harming"),
+            "poison" => Some("strong_poison"),
+            "regeneration" => Some("strong_regeneration"),
+            "strength" => Some("strong_strength"),
+            _ => None,
+        },
+        "fermented_spider_eye" => match potion {
+            "night_vision" => Some("invisibility"),
+            "long_night_vision" => Some("long_invisibility"),
+            "healing" => Some("harming"),
+            "strong_healing" => Some("strong_harming"),
+            "poison" | "long_poison" => Some("harming"),
+            "strong_poison" => Some("strong_harming"),
+            "swiftness" => Some("slowness"),
+            "long_swiftness" => Some("long_slowness"),
+            "leaping" => Some("slowness"),
+            "long_leaping" => Some("long_slowness"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 26.4.1 单瓶 + 原料的酿造结果；供 `BrewingState::tick` 与菜单接线复用。
+/// 与原版 292 条 `data/minecraft/recipe/brewing/*.json` 等价。
+/// 注：`brewing.rs` 由另一 actor 持有，待其在 `BrewingState::tick` 中委托本函数后即可移除 `allow(dead_code)`。
+#[allow(dead_code)]
+pub fn brew_result_26_4_1(
+    bottle: &ItemStack,
+    ingredient: &ItemStack,
+    registry: &Registry,
+) -> Option<brewing::BrewedItem> {
+    if bottle.is_empty() || ingredient.is_empty() {
+        return None;
+    }
+    let kind = short_item_name_26_4_1(bottle, registry)?;
+    let reagent = short_item_name_26_4_1(ingredient, registry)?;
+    if !matches!(kind, "potion" | "splash_potion" | "lingering_potion")
+        || !is_brewing_reagent_26_4_1(reagent)
+    {
+        return None;
+    }
+    let potion = bottle.potion.as_deref().unwrap_or("water");
+    let potion = potion.strip_prefix("minecraft:").unwrap_or(potion);
+    brewing::potion_registry_id(potion)?;
+    // `luck` 是唯一无 gunpowder/dragon_breath 配方的药水。
+    if kind == "potion" && reagent == "gunpowder" && potion != "luck" {
+        return Some(brewing::BrewedItem {
+            item: registry.item_id("minecraft:splash_potion")?,
+            potion: brewing::potion_name(brewing::potion_registry_id(potion)?)?,
+        });
+    }
+    if kind == "splash_potion" && reagent == "dragon_breath" && potion != "luck" {
+        return Some(brewing::BrewedItem {
+            item: registry.item_id("minecraft:lingering_potion")?,
+            potion: brewing::potion_name(brewing::potion_registry_id(potion)?)?,
+        });
+    }
+    let next_potion = transformed_potion_26_4_1(potion, reagent)?;
+    Some(brewing::BrewedItem {
+        item: registry.item_id(&format!("minecraft:{kind}"))?,
+        potion: next_potion,
+    })
+}
+
+/// 26.4.1 `Potions` 注册表的药水效果定义（严格对齐 `Potions` 字节码）。
+/// 相对旧版 wiki 表的修正：`strong_poison` 432 tick、`strong_regeneration` 450 tick、
+/// `freezing` 900 tick、`long_freezing` 1800 tick。
+pub fn potion_effects_26_4_1(potion: &str) -> &'static [brewing::PotionEffect] {
+    use brewing::PotionEffect as E;
+    let short = potion.strip_prefix("minecraft:").unwrap_or(potion);
+    const NIGHT_VISION: &[E] = &[E { effect: "night_vision", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_NIGHT_VISION: &[E] = &[E { effect: "night_vision", amplifier: 0, duration_ticks: 9600 }];
+    const INVISIBILITY: &[E] = &[E { effect: "invisibility", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_INVISIBILITY: &[E] = &[E { effect: "invisibility", amplifier: 0, duration_ticks: 9600 }];
+    const LEAPING: &[E] = &[E { effect: "jump_boost", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_LEAPING: &[E] = &[E { effect: "jump_boost", amplifier: 0, duration_ticks: 9600 }];
+    const STRONG_LEAPING: &[E] = &[E { effect: "jump_boost", amplifier: 1, duration_ticks: 1800 }];
+    const FIRE_RESISTANCE: &[E] = &[E { effect: "fire_resistance", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_FIRE_RESISTANCE: &[E] = &[E { effect: "fire_resistance", amplifier: 0, duration_ticks: 9600 }];
+    const SWIFTNESS: &[E] = &[E { effect: "speed", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_SWIFTNESS: &[E] = &[E { effect: "speed", amplifier: 0, duration_ticks: 9600 }];
+    const STRONG_SWIFTNESS: &[E] = &[E { effect: "speed", amplifier: 1, duration_ticks: 1800 }];
+    const SLOWNESS: &[E] = &[E { effect: "slowness", amplifier: 0, duration_ticks: 1800 }];
+    const LONG_SLOWNESS: &[E] = &[E { effect: "slowness", amplifier: 0, duration_ticks: 4800 }];
+    const STRONG_SLOWNESS: &[E] = &[E { effect: "slowness", amplifier: 3, duration_ticks: 400 }];
+    const TURTLE_MASTER: &[E] = &[
+        E { effect: "slowness", amplifier: 3, duration_ticks: 400 },
+        E { effect: "resistance", amplifier: 2, duration_ticks: 400 },
+    ];
+    const LONG_TURTLE_MASTER: &[E] = &[
+        E { effect: "slowness", amplifier: 3, duration_ticks: 800 },
+        E { effect: "resistance", amplifier: 2, duration_ticks: 800 },
+    ];
+    const STRONG_TURTLE_MASTER: &[E] = &[
+        E { effect: "slowness", amplifier: 5, duration_ticks: 400 },
+        E { effect: "resistance", amplifier: 3, duration_ticks: 400 },
+    ];
+    const WATER_BREATHING: &[E] = &[E { effect: "water_breathing", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_WATER_BREATHING: &[E] = &[E { effect: "water_breathing", amplifier: 0, duration_ticks: 9600 }];
+    const HEALING: &[E] = &[E { effect: "instant_health", amplifier: 0, duration_ticks: 1 }];
+    const STRONG_HEALING: &[E] = &[E { effect: "instant_health", amplifier: 1, duration_ticks: 1 }];
+    const HARMING: &[E] = &[E { effect: "instant_damage", amplifier: 0, duration_ticks: 1 }];
+    const STRONG_HARMING: &[E] = &[E { effect: "instant_damage", amplifier: 1, duration_ticks: 1 }];
+    const POISON: &[E] = &[E { effect: "poison", amplifier: 0, duration_ticks: 900 }];
+    const LONG_POISON: &[E] = &[E { effect: "poison", amplifier: 0, duration_ticks: 1800 }];
+    const STRONG_POISON: &[E] = &[E { effect: "poison", amplifier: 1, duration_ticks: 432 }];
+    const REGENERATION: &[E] = &[E { effect: "regeneration", amplifier: 0, duration_ticks: 900 }];
+    const LONG_REGENERATION: &[E] = &[E { effect: "regeneration", amplifier: 0, duration_ticks: 1800 }];
+    const STRONG_REGENERATION: &[E] = &[E { effect: "regeneration", amplifier: 1, duration_ticks: 450 }];
+    const STRENGTH: &[E] = &[E { effect: "strength", amplifier: 0, duration_ticks: 3600 }];
+    const LONG_STRENGTH: &[E] = &[E { effect: "strength", amplifier: 0, duration_ticks: 9600 }];
+    const STRONG_STRENGTH: &[E] = &[E { effect: "strength", amplifier: 1, duration_ticks: 1800 }];
+    const WEAKNESS: &[E] = &[E { effect: "weakness", amplifier: 0, duration_ticks: 1800 }];
+    const LONG_WEAKNESS: &[E] = &[E { effect: "weakness", amplifier: 0, duration_ticks: 4800 }];
+    const LUCK: &[E] = &[E { effect: "luck", amplifier: 0, duration_ticks: 6000 }];
+    const SLOW_FALLING: &[E] = &[E { effect: "slow_falling", amplifier: 0, duration_ticks: 1800 }];
+    const LONG_SLOW_FALLING: &[E] = &[E { effect: "slow_falling", amplifier: 0, duration_ticks: 4800 }];
+    const WIND_CHARGED: &[E] = &[E { effect: "wind_charged", amplifier: 0, duration_ticks: 3600 }];
+    const WEAVING: &[E] = &[E { effect: "weaving", amplifier: 0, duration_ticks: 3600 }];
+    const OOZING: &[E] = &[E { effect: "oozing", amplifier: 0, duration_ticks: 3600 }];
+    const INFESTED: &[E] = &[E { effect: "infested", amplifier: 0, duration_ticks: 3600 }];
+    const FREEZING: &[E] = &[E { effect: "freezing", amplifier: 0, duration_ticks: 900 }];
+    const LONG_FREEZING: &[E] = &[E { effect: "freezing", amplifier: 0, duration_ticks: 1800 }];
+    match short {
+        "night_vision" => NIGHT_VISION,
+        "long_night_vision" => LONG_NIGHT_VISION,
+        "invisibility" => INVISIBILITY,
+        "long_invisibility" => LONG_INVISIBILITY,
+        "leaping" => LEAPING,
+        "long_leaping" => LONG_LEAPING,
+        "strong_leaping" => STRONG_LEAPING,
+        "fire_resistance" => FIRE_RESISTANCE,
+        "long_fire_resistance" => LONG_FIRE_RESISTANCE,
+        "swiftness" => SWIFTNESS,
+        "long_swiftness" => LONG_SWIFTNESS,
+        "strong_swiftness" => STRONG_SWIFTNESS,
+        "slowness" => SLOWNESS,
+        "long_slowness" => LONG_SLOWNESS,
+        "strong_slowness" => STRONG_SLOWNESS,
+        "turtle_master" => TURTLE_MASTER,
+        "long_turtle_master" => LONG_TURTLE_MASTER,
+        "strong_turtle_master" => STRONG_TURTLE_MASTER,
+        "water_breathing" => WATER_BREATHING,
+        "long_water_breathing" => LONG_WATER_BREATHING,
+        "healing" => HEALING,
+        "strong_healing" => STRONG_HEALING,
+        "harming" => HARMING,
+        "strong_harming" => STRONG_HARMING,
+        "poison" => POISON,
+        "long_poison" => LONG_POISON,
+        "strong_poison" => STRONG_POISON,
+        "regeneration" => REGENERATION,
+        "long_regeneration" => LONG_REGENERATION,
+        "strong_regeneration" => STRONG_REGENERATION,
+        "strength" => STRENGTH,
+        "long_strength" => LONG_STRENGTH,
+        "strong_strength" => STRONG_STRENGTH,
+        "weakness" => WEAKNESS,
+        "long_weakness" => LONG_WEAKNESS,
+        "luck" => LUCK,
+        "slow_falling" => SLOW_FALLING,
+        "long_slow_falling" => LONG_SLOW_FALLING,
+        "wind_charged" => WIND_CHARGED,
+        "weaving" => WEAVING,
+        "oozing" => OOZING,
+        "infested" => INFESTED,
+        "freezing" => FREEZING,
+        "long_freezing" => LONG_FREEZING,
+        _ => &[],
+    }
+}
+
 impl PlayWorld {
     /// 给玩家当前选中物品附加附魔；返回是否成功（物品不适用/附魔未知时返回 false）。
     pub fn enchant_selected(&self, uuid: &Uuid, raw: &str, level: i32) -> bool {
@@ -125,6 +461,39 @@ impl PlayWorld {
         let slot = session.inventory.selected_index();
         let mut stack = session.inventory.get(slot);
         if !enchantment::apply_enchantment(&mut stack, raw, level) {
+            return false;
+        }
+        session.inventory.set(slot, stack);
+        true
+    }
+
+    /// 给玩家背包指定槽发放物品；药水物品写入 `potion_contents` 组件（`potion` 注册表 ID）。
+    /// 供酿造台/插件/集成测试使用，返回是否发放成功。
+    pub fn give_item_for(
+        &self,
+        uuid: &Uuid,
+        slot: usize,
+        item_name: &str,
+        count: i32,
+        potion: Option<&str>,
+    ) -> bool {
+        let short_item = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+        let Some(item_id) = self.registry.item_id(&format!("minecraft:{short_item}")) else {
+            return false;
+        };
+        let potion = potion.map(|raw| raw.strip_prefix("minecraft:").unwrap_or(raw));
+        if let Some(potion) = potion
+            && brewing::potion_registry_id(potion).is_none()
+        {
+            return false;
+        }
+        let mut stack = ItemStack::new(item_id, count.clamp(1, crate::player::MAX_STACK));
+        stack.potion = potion.map(str::to_string);
+        let mut players = self.players.lock_shard(uuid);
+        let Some(session) = players.get_mut(uuid) else {
+            return false;
+        };
+        if slot >= session.inventory.pairs().len() {
             return false;
         }
         session.inventory.set(slot, stack);
@@ -1170,5 +1539,161 @@ mod tests {
             20.0
         );
         assert!(world.clear_effects(&alice).is_empty());
+    }
+
+    #[test]
+    fn vanilla_26_4_1_brewing_recipes_cover_exactly_292_jar_recipes() {
+        let registry = Registry::get();
+        let mut matched = 0;
+        for kind in ["potion", "splash_potion", "lingering_potion"] {
+            let item = registry.item_id(&format!("minecraft:{kind}")).unwrap();
+            for reagent in BREWING_REAGENTS_26_4_1 {
+                let ingredient = ItemStack::new(
+                    registry.item_id(&format!("minecraft:{reagent}")).unwrap(),
+                    1,
+                );
+                for potion in brewing::POTION_NAMES {
+                    let mut bottle = ItemStack::new(item, 1);
+                    bottle.potion = Some(potion.to_string());
+                    if brew_result_26_4_1(&bottle, &ingredient, registry).is_some() {
+                        matched += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            matched, 292,
+            "26.4.1 data/minecraft/recipe/brewing 共 292 条配方"
+        );
+
+        let stack = |item: &str, potion: Option<&str>| {
+            let mut s = ItemStack::new(registry.item_id(item).unwrap(), 1);
+            s.potion = potion.map(str::to_string);
+            s
+        };
+        let reagent = |name: &str| stack(&format!("minecraft:{name}"), None);
+        let water = stack("minecraft:potion", Some("water"));
+        let awkward = stack("minecraft:potion", Some("awkward"));
+        assert_eq!(
+            brew_result_26_4_1(&water, &reagent("nether_wart"), registry)
+                .unwrap()
+                .potion,
+            "awkward"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&water, &reagent("redstone"), registry)
+                .unwrap()
+                .potion,
+            "mundane"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&water, &reagent("glowstone_dust"), registry)
+                .unwrap()
+                .potion,
+            "thick"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&water, &reagent("fermented_spider_eye"), registry)
+                .unwrap()
+                .potion,
+            "weakness"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&awkward, &reagent("sugar"), registry)
+                .unwrap()
+                .potion,
+            "swiftness"
+        );
+        let swiftness = stack("minecraft:potion", Some("swiftness"));
+        assert_eq!(
+            brew_result_26_4_1(&swiftness, &reagent("redstone"), registry)
+                .unwrap()
+                .potion,
+            "long_swiftness"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&swiftness, &reagent("glowstone_dust"), registry)
+                .unwrap()
+                .potion,
+            "strong_swiftness"
+        );
+        assert!(
+            brew_result_26_4_1(
+                &stack("minecraft:potion", Some("long_swiftness")),
+                &reagent("glowstone_dust"),
+                registry
+            )
+            .is_none(),
+            "26.4.1 无 long_* + glowstone_dust 配方"
+        );
+        assert!(
+            brew_result_26_4_1(&water, &reagent("golden_carrot"), registry).is_none(),
+            "golden_carrot 只能加入 awkward"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&awkward, &reagent("breeze_rod"), registry)
+                .unwrap()
+                .potion,
+            "wind_charged"
+        );
+        assert_eq!(
+            brew_result_26_4_1(&swiftness, &reagent("gunpowder"), registry)
+                .unwrap()
+                .item,
+            registry.item_id("minecraft:splash_potion").unwrap()
+        );
+        assert_eq!(
+            brew_result_26_4_1(
+                &stack("minecraft:splash_potion", Some("swiftness")),
+                &reagent("dragon_breath"),
+                registry
+            )
+            .unwrap()
+            .item,
+            registry.item_id("minecraft:lingering_potion").unwrap()
+        );
+        assert!(
+            brew_result_26_4_1(
+                &stack("minecraft:potion", Some("luck")),
+                &reagent("gunpowder"),
+                registry
+            )
+            .is_none(),
+            "luck 无投掷配方"
+        );
+    }
+
+    #[test]
+    fn vanilla_26_4_1_potion_effects_match_potions_class() {
+        for potion in brewing::POTION_NAMES {
+            for effect in potion_effects_26_4_1(potion) {
+                assert!(effects::effect_id(effect.effect).is_some());
+                assert!(effect.duration_ticks > 0);
+            }
+        }
+        assert_eq!(
+            potion_effects_26_4_1("minecraft:swiftness")[0].duration_ticks,
+            3600
+        );
+        assert_eq!(
+            potion_effects_26_4_1("long_swiftness")[0].duration_ticks,
+            9600
+        );
+        assert_eq!(
+            potion_effects_26_4_1("strong_poison")[0].duration_ticks,
+            432
+        );
+        assert_eq!(
+            potion_effects_26_4_1("strong_regeneration")[0].duration_ticks,
+            450
+        );
+        assert_eq!(potion_effects_26_4_1("freezing")[0].duration_ticks, 900);
+        assert_eq!(
+            potion_effects_26_4_1("long_freezing")[0].duration_ticks,
+            1800
+        );
+        assert!(potion_effects_26_4_1("water").is_empty());
+        assert!(potion_effects_26_4_1("awkward").is_empty());
+        assert_eq!(potion_effects_26_4_1("turtle_master").len(), 2);
     }
 }

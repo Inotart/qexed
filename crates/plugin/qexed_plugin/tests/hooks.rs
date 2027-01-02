@@ -435,3 +435,51 @@ fn connection_observers_receive_lifecycle_callbacks() {
         vec!["open", "handshake:779:1", "close"]
     );
 }
+
+#[test]
+fn aggregates_forwarded_address_to_login_hooks() {
+    struct AddressHooks {
+        tag: &'static str,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+    impl LoginHooks for AddressHooks {
+        fn on_forwarded_address(&self, protocol: i32, profile: &GameProfile, address: &str) {
+            self.seen.lock().unwrap().push(format!(
+                "{}:{protocol}:{}:{address}",
+                self.tag, profile.username
+            ));
+        }
+    }
+
+    let registry = HookRegistry::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    registry.register_login(
+        "plugin.a",
+        Arc::new(AddressHooks {
+            tag: "a",
+            seen: seen.clone(),
+        }),
+    );
+    registry.register_login(
+        "plugin.b",
+        Arc::new(AddressHooks {
+            tag: "b",
+            seen: seen.clone(),
+        }),
+    );
+    let profile = GameProfile {
+        username: "ProxyPlayer".to_string(),
+        ..GameProfile::default()
+    };
+    registry
+        .login_hooks()
+        .expect("login hooks")
+        .on_forwarded_address(779, &profile, "203.0.113.7:54321");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            "a:779:ProxyPlayer:203.0.113.7:54321",
+            "b:779:ProxyPlayer:203.0.113.7:54321",
+        ]
+    );
+}

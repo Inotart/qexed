@@ -1,9 +1,10 @@
-//! 无头原版 Minecraft 客户端（26.4.1 / 协议 779）端到端集成测试。
+//! 无头原版 Minecraft 客户端集成测试：默认仅 779（26.4.1）进 Play，非 779 在 Login 被拒。
 //!
 //! 本测试通过 `org.spongepowered.gradle.vanilla` 构建的原版客户端 jar，驱动真正的
 //! `net.minecraft.network.Connection`、原版协议注册表/codec、原版 X25519/HKDF
 //! 会话密钥交换与 `RegistryDataCollector`，不启动窗口/渲染器。
-//! 与自研 Rust 客户端相比，这能验证服务端发出的每一个包都能被真正的原版客户端解码。
+//! 与自研 Rust 客户端相比，这能验证服务端发出的每一个包都能被真正的原版客户端解码；
+//! 非 779 协议保留客户端引导 / 握手 / 登录驱动能力验证，并断言永不进入 Play。
 
 use std::sync::Arc;
 
@@ -21,6 +22,44 @@ fn settings(online: bool, compression_threshold: i32) -> ServerSettings {
         online_mode: online,
         max_players: 42,
         ..ServerSettings::default()
+    }
+}
+
+/// 默认仅 779 时，非 779 无头原版客户端必须停在 Login 且永不进入 Play；
+/// 仍保留对其版本引导 / 握手 / 登录包驱动能力的独立验证。
+fn assert_headless_login_rejected(
+    login: &HeadlessClientReport,
+    version: &str,
+    protocol: i32,
+) {
+    assert!(!login.ok, "{}", login.summary());
+    assert_ne!(login.outcome, "Play", "{}", login.summary());
+    assert!(login.play_packets.is_empty(), "{}", login.summary());
+    assert_eq!(login.vanilla_version.as_deref(), Some(version));
+    assert_eq!(login.vanilla_protocol, protocol);
+    assert!(
+        matches!(login.outcome.as_str(), "disconnected" | "error"),
+        "{}",
+        login.summary()
+    );
+    assert!(
+        login
+            .steps
+            .iter()
+            .any(|s| s.contains("handshake sent") || s.contains("client_intention sent")),
+        "missing handshake step: {}",
+        login.summary()
+    );
+    if login.mapping == "mojang-official" {
+        assert!(
+            login
+                .disconnect_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("Unsupported protocol"),
+            "unexpected reason: {:?}",
+            login.disconnect_reason
+        );
     }
 }
 
@@ -143,10 +182,10 @@ async fn headless_vanilla_26_4_1_login_without_compression() {
     server.stop().await;
 }
 
-/// 1.18.2（协议 758）真实原版客户端端到端回归：原版
-/// `ClientboundLoginPacket` / `DimensionType.CODEC` 必须能解码服务端发出的维度 NBT。
+/// 1.18.2（协议 758）无头原版客户端驱动回归：服务端默认仅 779，
+/// 因此 1.18.2 在 Login 阶段因不支持协议被拒，永不进入 Play。
 #[tokio::test(flavor = "multi_thread")]
-async fn headless_vanilla_1_18_2_accepts_dimension_nbt_and_joins() {
+async fn headless_vanilla_1_18_2_is_rejected_by_default_779_server() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
         .expect("spawn hand");
@@ -163,26 +202,16 @@ async fn headless_vanilla_1_18_2_accepts_dimension_nbt_and_joins() {
         .expect("headless 1.18.2 thread")
         .expect("run headless vanilla 1.18.2 client");
 
-    assert!(login.ok, "{}", login.summary());
-    assert_eq!(login.outcome, "Play");
-    assert_eq!(login.vanilla_version.as_deref(), Some("1.18.2"));
-    assert_eq!(login.vanilla_protocol, 758);
-    // 离线模式不发送 ClientboundHelloPacket，因此无 RSA/AES 加密阶段。
-    assert_eq!(login.encryption, "None");
-    assert_eq!(login.compression, Some(256));
-    assert_eq!(login.dimension_min_y, Some(-64));
-    assert_eq!(login.dimension_height, Some(384));
-    assert_eq!(login.dimension_logical_height, Some(384));
-    assert!(login.play_packets.contains(&"handleLogin".to_string()));
+    assert_headless_login_rejected(&login, "1.18.2", 758);
+    assert_eq!(login.mapping, "mojang-official");
 
     server.stop().await;
 }
 
-/// 1.17.1（协议 756）真实原版客户端端到端回归：原版
-/// `ClientboundLoginPacket` / `DimensionType.CODEC` 必须能解码含 `min_y` / `height`
-/// 的 1.17 维度 NBT（且 `infiniburn` 仍为无 `#` 前缀的 ResourceLocation）。
+/// 1.17.1（协议 756）无头原版客户端驱动回归：服务端默认仅 779，
+/// 因此 1.17.1 在 Login 阶段因不支持协议被拒，永不进入 Play。
 #[tokio::test(flavor = "multi_thread")]
-async fn headless_vanilla_1_17_1_accepts_dimension_nbt_and_joins() {
+async fn headless_vanilla_1_17_1_is_rejected_by_default_779_server() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
         .expect("spawn hand");
@@ -199,24 +228,16 @@ async fn headless_vanilla_1_17_1_accepts_dimension_nbt_and_joins() {
         .expect("headless 1.17.1 thread")
         .expect("run headless vanilla 1.17.1 client");
 
-    assert!(login.ok, "{}", login.summary());
-    assert_eq!(login.outcome, "Play");
-    assert_eq!(login.vanilla_version.as_deref(), Some("1.17.1"));
-    assert_eq!(login.vanilla_protocol, 756);
-    assert_eq!(login.encryption, "None");
-    assert_eq!(login.compression, Some(256));
-    assert_eq!(login.dimension_min_y, Some(0));
-    assert_eq!(login.dimension_height, Some(256));
-    assert_eq!(login.dimension_logical_height, Some(256));
-    assert!(login.play_packets.contains(&"handleLogin".to_string()));
+    assert_headless_login_rejected(&login, "1.17.1", 756);
+    assert_eq!(login.mapping, "mojang-official");
 
     server.stop().await;
 }
 
-/// 社区 Yarn 映射无头原版客户端（1.9.1 / 协议 108）端到端回归：
-/// 1.9.1 的 Join Game `dimension` 字段由 i8 变为 i32，服务端不得沿用 1.9 的 G3 布局。
+/// 社区 Yarn 映射无头原版客户端驱动回归（1.9.1 / 协议 108）：
+/// 服务端默认仅 779，1.9.1 在 Login 阶段被拒，永不进入 Play。
 #[tokio::test(flavor = "multi_thread")]
-async fn headless_vanilla_community_1_9_1_accepts_int_dimension_and_joins() {
+async fn headless_vanilla_community_1_9_1_is_rejected_by_default_779_server() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
         .expect("spawn hand");
@@ -235,20 +256,21 @@ async fn headless_vanilla_community_1_9_1_accepts_int_dimension_and_joins() {
     .expect("headless 1.9.1 thread")
     .expect("run headless vanilla 1.9.1 client");
 
-    assert!(login.ok, "{}", login.summary());
-    assert_eq!(login.outcome, "Play");
-    assert_eq!(login.vanilla_version.as_deref(), Some("1.9.1"));
-    assert_eq!(login.vanilla_protocol, 108);
+    assert_headless_login_rejected(&login, "1.9.1", 108);
     assert_eq!(login.mapping, "community-yarn");
-    assert_eq!(login.compression, Some(256));
-    assert!(login.play_packets.contains(&"onGameJoin".to_string()));
+    assert!(
+        login.steps.iter().any(|s| s.contains("login_hello sent")),
+        "missing 1.9.1 login step: {}",
+        login.summary()
+    );
 
     server.stop().await;
 }
 
-/// 社区 Yarn 映射无头原版客户端代际覆盖（1.7.2 / 1.13.2）回归。
+/// 社区 Yarn 映射无头原版客户端驱动代际覆盖（1.7.2 / 1.13.2）：
+/// 两个版本均能引导并发起 Login，但在默认仅 779 的服务端上被拒，永不进入 Play。
 #[tokio::test(flavor = "multi_thread")]
-async fn headless_vanilla_community_covers_1_7_2_and_1_13_2() {
+async fn headless_vanilla_community_covers_1_7_2_and_1_13_2_rejection() {
     let server = spawn_local_server(settings(false, 256), mojang_auth())
         .await
         .expect("spawn hand");
@@ -268,18 +290,19 @@ async fn headless_vanilla_community_covers_1_7_2_and_1_13_2() {
         .expect("headless community thread")
         .expect("run headless community client");
 
-        assert!(login.ok, "{}", login.summary());
-        assert_eq!(login.outcome, "Play", "{}", login.summary());
-        assert_eq!(login.vanilla_version.as_deref(), Some(version));
-        assert_eq!(login.vanilla_protocol, protocol);
+        assert_headless_login_rejected(&login, version, protocol);
         assert_eq!(login.mapping, "community-yarn");
-        assert!(login.play_packets.contains(&"onGameJoin".to_string()));
+        assert!(
+            login.steps.iter().any(|s| s.contains("login_hello sent")),
+            "missing {version} login step: {}",
+            login.summary()
+        );
     }
 
     server.stop().await;
 }
 
-/// 一次性并行全版本矩阵回归（覆盖官方映射与社区 Yarn 映射无头客户端与对应原版 codec）。
+/// 一次性并行全版本矩阵回归（服务端默认仅 779：779 进 Play，非 779 Status 通过且 Login 被拒）。
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_matrix_verifies_all_representative_protocols() {
     let report = run_parallel_matrix(MatrixOptions {
@@ -298,14 +321,17 @@ async fn parallel_matrix_verifies_all_representative_protocols() {
         // oracle（ASM 反射帧回放）为诊断信息，不作为硬门槛；见 README 覆盖边界。
         qexed_log::stderr_line(&format!("diagnostic: {}", row.display()));
     }
-    for protocol in [756, 758, 779] {
+    let row_779 = report.rows.iter().find(|r| r.protocol == 779).unwrap();
+    assert_eq!(row_779.headless_ok, Some(true), "{}", row_779.display());
+    assert_eq!(row_779.headless_mapping.as_deref(), Some("mojang-official"));
+    for protocol in [4, 108, 404, 755, 756, 757, 758] {
         let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();
-        assert_eq!(row.headless_ok, Some(true), "{}", row.display());
-        assert_eq!(row.headless_mapping.as_deref(), Some("mojang-official"));
-    }
-    for protocol in [4, 108, 404] {
-        let row = report.rows.iter().find(|r| r.protocol == protocol).unwrap();
-        assert_eq!(row.headless_ok, Some(true), "{}", row.display());
-        assert_eq!(row.headless_mapping.as_deref(), Some("community-yarn"));
+        assert_eq!(row.headless_ok, None, "{}", row.display());
+        assert!(
+            row.client_detail
+                .contains("status=ok login=rejected(Unsupported protocol version) play=never"),
+            "{}",
+            row.display()
+        );
     }
 }

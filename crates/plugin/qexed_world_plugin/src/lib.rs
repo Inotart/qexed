@@ -5,11 +5,10 @@
 //!
 //! - 默认配置：`minecraft:normal` 世界预设、`minecraft:overworld` 维度、
 //!   seed `12345`、随 crate 内嵌的官方 26.4.1 数据包（`VanillaData::bundled`）；
-//! - 多维度：`ChunkSource::generate_chunk` 使用 `WorldConfig.dimension`（默认主世界），
-//!   `ChunkSource::generate_chunk_in` 对原版维度按请求惰性创建并缓存 `World`
-//!   （`minecraft:overworld` / `minecraft:the_nether` / `minecraft:the_end`，短名自动补
-//!   `minecraft:` 前缀），合法 `namespace:path` 自定义维度直接生成纯空气 void 区块 NBT
-//!   （插件自建场馆，不走 Overworld 地形生成）；`worlds()` 声明三维度描述；
+//! - 多维度：`ChunkSource::generate_chunk` 保留 terrain-only 语义（基准/CLI），
+//!   `ChunkSource::generate_chunk_in` 对原版维度走完整装饰管线（Play 流式加载路径），
+//!   按 `(dimension, x, z)` 缓存已装饰 NBT；合法 `namespace:path` 自定义维度直接生成
+//!   纯空气 void 区块 NBT（插件自建场馆，不走 Overworld 地形生成）；`worlds()` 声明三维度描述；
 //! - 可通过 `QEXED_WORLD_SEED` / `QEXED_WORLD_PRESET` / `QEXED_WORLD_DIMENSION` /
 //!   `QEXED_WORLD_DATA` 覆盖；
 //! - 生成的区块载荷为 26.4.1 命名 NBT（`DataVersion=5141`，`status=minecraft:full`），
@@ -120,6 +119,9 @@ struct VanillaState {
     worlds: Mutex<HashMap<String, World<'static>>>,
     /// 已请求过的合法自定义维度键（void 区块，不创建 `World` 实例）。
     void_dimensions: Mutex<HashSet<String>>,
+    /// 已装饰区块 NBT 缓存：键 `(dimension, x, z)`，避免单块流式请求重复跑完整装饰；
+    /// 每次调用 `World::generate_chunks(&[(x,z)])` 会应用 5×5 装饰中心并复用该批次 25 块地形。
+    decorated: Mutex<HashMap<(String, i32, i32), Arc<Vec<u8>>>>,
 }
 
 /// `qexed_world` 的 `ChunkSource` 适配器（`Clone` 共享同一份世界状态）。
@@ -168,14 +170,26 @@ impl VanillaChunkSource {
         Ok(self.state()?.data)
     }
 
-    /// 安装区块生成钩子（替换已有钩子）。
+    /// 安装区块生成钩子（替换已有钩子）；已缓存的装饰区块随之失效。
     pub fn set_hook(&self, hook: Arc<dyn ChunkGenerationHook>) {
         *self.hook.write().unwrap_or_else(|err| err.into_inner()) = Some(hook);
+        self.clear_decorated_cache();
     }
 
-    /// 移除区块生成钩子，恢复默认原版地形。
+    /// 移除区块生成钩子，恢复默认原版地形；已缓存的装饰区块随之失效。
     pub fn clear_hook(&self) {
         *self.hook.write().unwrap_or_else(|err| err.into_inner()) = None;
+        self.clear_decorated_cache();
+    }
+
+    fn clear_decorated_cache(&self) {
+        if let Some(Ok(state)) = self.state.get() {
+            state
+                .decorated
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clear();
+        }
     }
 
     /// 已惰性创建的维度生成器键（只读诊断；含原版维度与 void 自定义维度）。
@@ -228,6 +242,7 @@ impl VanillaChunkSource {
                     parsed,
                     worlds: Mutex::new(HashMap::new()),
                     void_dimensions: Mutex::new(HashSet::new()),
+                    decorated: Mutex::new(HashMap::new()),
                 })
             })
             .as_ref()
@@ -315,6 +330,52 @@ impl VanillaChunkSource {
             && is_valid_dimension_key(&normalized)
     }
 
+    /// 按 `(dimension, x, z)` 缓存已装饰 NBT：只对未命中目标调用 `World::generate_chunks`
+    /// 完整装饰管线，并按传入顺序返回（允许重复目标）。
+    fn generate_decorated_chunks_in(
+        &self,
+        dimension: &str,
+        targets: &[(i32, i32)],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let state = self.state()?;
+        let mut cache = state
+            .decorated
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut missing: Vec<(i32, i32)> = Vec::new();
+        let mut seen = HashSet::new();
+        for &(x, z) in targets {
+            let key = (dimension.to_string(), x, z);
+            if !cache.contains_key(&key) && seen.insert((x, z)) {
+                missing.push((x, z));
+            }
+        }
+        if !missing.is_empty() {
+            let generated: Vec<Vec<u8>> = self.with_world(dimension, |world, data| {
+                let chunks = world
+                    .generate_chunks(&missing)
+                    .map_err(|err| err.to_string())?;
+                chunks
+                    .iter()
+                    .map(|chunk| encode_chunk(data, chunk))
+                    .collect::<Result<Vec<Vec<u8>>, String>>()
+            })?;
+            for ((x, z), bytes) in missing.into_iter().zip(generated) {
+                cache.insert((dimension.to_string(), x, z), Arc::new(bytes));
+            }
+        }
+        Ok(targets
+            .iter()
+            .map(|&(x, z)| {
+                cache
+                    .get(&(dimension.to_string(), x, z))
+                    .expect("decorated chunk was inserted above")
+                    .as_ref()
+                    .clone()
+            })
+            .collect())
+    }
+
     fn apply_hook(&self, world: &mut World<'_>) {
         let hook = self.hook.read().unwrap_or_else(|err| err.into_inner()).clone();
         if let Some(hook) = hook {
@@ -331,20 +392,10 @@ fn encode_chunk(data: &VanillaData, chunk: &Chunk) -> Result<Vec<u8>, String> {
 }
 
 impl ChunkSource for VanillaChunkSource {
+    /// 旧单块接口保持 terrain-only 语义（基准/CLI）；Play 流式加载走 `generate_chunk_in`。
     fn generate_chunk(&self, x: i32, z: i32) -> Result<Vec<u8>, String> {
-        self.generate_chunk_in(&self.config.dimension, x, z)
-    }
-
-    /// 走完整原版流水线：目标及其 3×3 邻域地形 + 生物群系特征装饰。
-    fn generate_chunks(&self, targets: &[(i32, i32)]) -> Result<Vec<Vec<u8>>, String> {
-        self.generate_chunks_in(&self.config.dimension, targets)
-    }
-
-    /// 按请求维度生成单个区块；原版维度惰性初始化并缓存 `World`，
-    /// 合法自定义维度直接生成纯空气 void 区块 NBT。
-    fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
-        let normalized = Self::normalize_dimension(dimension);
-        if Self::is_valid_custom_dimension(dimension) {
+        let normalized = Self::normalize_dimension(&self.config.dimension);
+        if Self::is_valid_custom_dimension(&self.config.dimension) {
             return self.void_chunk(&normalized, x, z);
         }
         self.with_world(&normalized, |world, data| {
@@ -353,7 +404,25 @@ impl ChunkSource for VanillaChunkSource {
         })
     }
 
-    /// 按请求维度批量生成区块（原版维度走完整流水线；自定义维度逐块返回 void NBT）。
+    /// 走完整原版流水线：目标及其 3×3 邻域地形 + 生物群系特征装饰。
+    fn generate_chunks(&self, targets: &[(i32, i32)]) -> Result<Vec<Vec<u8>>, String> {
+        self.generate_chunks_in(&self.config.dimension, targets)
+    }
+
+    /// 维度感知单块生成（PlayWorld `CoreSdk::generate_chunk_in` 实际路径）：
+    /// 走完整 `World::generate_chunks` 装饰管线（5×5 装饰中心 + 邻域地形），
+    /// 并按 `(dimension, x, z)` 缓存已装饰 NBT。
+    /// 合法自定义维度直接生成纯空气 void 区块 NBT。
+    fn generate_chunk_in(&self, dimension: &str, x: i32, z: i32) -> Result<Vec<u8>, String> {
+        let normalized = Self::normalize_dimension(dimension);
+        if Self::is_valid_custom_dimension(dimension) {
+            return self.void_chunk(&normalized, x, z);
+        }
+        let mut chunks = self.generate_decorated_chunks_in(&normalized, &[(x, z)])?;
+        Ok(chunks.remove(0))
+    }
+
+    /// 按请求维度批量生成区块（原版维度走完整装饰管线；自定义维度逐块返回 void NBT）。
     fn generate_chunks_in(
         &self,
         dimension: &str,
@@ -366,15 +435,7 @@ impl ChunkSource for VanillaChunkSource {
                 .map(|&(x, z)| self.void_chunk(&normalized, x, z))
                 .collect();
         }
-        self.with_world(&normalized, |world, data| {
-            let chunks = world
-                .generate_chunks(targets)
-                .map_err(|err| err.to_string())?;
-            chunks
-                .iter()
-                .map(|chunk| encode_chunk(data, chunk))
-                .collect()
-        })
+        self.generate_decorated_chunks_in(&normalized, targets)
     }
 
     /// 声明原版世界预设可生成的三主维度（以及配置中额外的默认维度）。

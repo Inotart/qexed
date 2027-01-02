@@ -1,0 +1,14 @@
+# qexed 内置多语言插件清单（MIT）；内建插件通过 `include_str!` 内嵌本清单，与代码保持一致。
+# 本插件不访问网络；在线文档/翻译自动更新由可选插件 `qexed.language.update` 承担。
+id = "qexed.language"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_language::QexedLanguagePlugin"
+
+[provides]
+services = ["qexed.language", "qexed.language.service"]
+
+[capabilities]
+net = false
+tick_budget_ms = 0.5

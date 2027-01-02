@@ -1,0 +1,13 @@
+# qexed 默认聊天控制台扩展插件清单（MIT）；内建插件通过 `include_str!` 内嵌本清单。
+id = "qexed.chat.console"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_chat_console::QexedChatConsolePlugin"
+
+[dependencies]
+"qexed.chat" = "^0.1"
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0

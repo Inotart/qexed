@@ -1,0 +1,7 @@
+{
+  "url": "mysql://qexed:change-me@127.0.0.1:3306/qexed",
+  "max_connections": 8,
+  "acquire_timeout_secs": 5,
+  "kv_table": "qexed_kv",
+  "max_rows": 1000
+}

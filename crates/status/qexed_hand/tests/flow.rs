@@ -1,14 +1,14 @@
-//! qexed_hand 全协议端到端测试（真实 TCP 回环 + 客户端帧驱动）。
+//! qexed_hand 779 权威基准端到端测试（真实 TCP 回环 + 客户端帧驱动）。
 //!
-//! 覆盖协议全集 4..=779（数据表中的 54 个协议）：
-//! - Status：每协议 status_request → status_response(JSON) → ping/pong 回显 → 关闭；
-//! - 离线：764..=777 旧登录 → 转译链进 Play；778..=779 26.4 X25519/HKDF 新登录；
-//!   340 与 P0 短布局族 20 个协议经 `ProtocolStep340` / `ProtocolStepLegacyPlay` 进 Play；
-//!   其余 <764 在 Login 阶段原地 login_disconnect；压缩开/关/阈值 0 均覆盖；
-//! - 在线 MockVerifier：≤777 RSA 加密 key、778..=779 X25519 派生 + authentication_digest，
-//!   成功进入 Configuration 后：764..=777 经转译链进 Play，778/779 进 Play；
-//!   认证失败得到 login_disconnect 且关闭（26.4 明文）；
-//! - 协议范围拒绝、边界协议单列断言、26.4 签名非法、超时与 Hand 生命周期。
+//! 自维护转译层已移除，Login / Configuration / Play 仅放行 779（26.4.1）；
+//! 协议数据表中其余 53 个协议在握手阶段即以 `Unsupported protocol version` 断开，
+//! 多协议适配需由外部裸字节插件/代理承担。覆盖：
+//! - Status：协议全集 4..=779（数据表中的 54 个协议）status_request → status_response(JSON)
+//!   → ping/pong 回显 → 关闭；
+//! - 779：离线/在线/认证失败完整 X25519/HKDF 登录 → 779 基准 Configuration → Play，
+//!   压缩开/关/阈值 0 均覆盖；26.4 签名非法、配置失败、超时与 Hand 生命周期；
+//! - 非 779：Login（next_state=2）与 transfer（next_state=3）均断言
+//!   `Unsupported protocol version` 且不会进入 Configuration / Play，在线校验器不被调用。
 //!
 //! 所有客户端包 ID 均按协议查表，不硬编码；无内部函数直调模拟。
 
@@ -18,15 +18,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{
-    Client, MockVerifier, STEP_TIMEOUT, TEST_USERNAME, assert_config_disconnect,
-    assert_hyphenated_uuid_340, client_26_4_login, decode, expect_login_disconnect,
-    recv_key_request_26_4,
-    run_auth_failure_protocol, run_offline_protocol, run_online_protocol, send_handshake,
-    send_hello, start_hand, with_timeout,
+    Client, MockVerifier, STEP_TIMEOUT, SUPPORTED_PLAY_PROTOCOL, TEST_USERNAME,
+    assert_config_disconnect, client_26_4_login, decode, expect_login_disconnect,
+    expect_unsupported_protocol, recv_key_request_26_4, run_auth_failure_protocol,
+    run_offline_protocol, run_online_protocol, send_handshake, send_hello, start_hand, with_timeout,
 };
 use qexed_auth::{AuthConfig, Authenticator, SessionKeyPair, derive_client_session, offline_profile};
 use qexed_network::{Direction, Stage};
-use qexed_packet::net_types::{ByteArray, GameProfile};
+use qexed_packet::net_types::ByteArray;
 use qexed_protocol::packets::key::KeyLayout6;
 use qexed_protocol::packets::ping_request::PingRequestLayout1;
 use qexed_protocol::packets::pong_response::PongResponseLayout1;
@@ -80,6 +79,11 @@ fn all_protocols_constant_covers_entire_id_table() {
     assert_eq!(ALL_PROTOCOLS.first(), Some(&4));
     assert_eq!(ALL_PROTOCOLS.last(), Some(&779));
     assert_eq!(ALL_PROTOCOLS.len(), 54);
+    assert_eq!(
+        ALL_PROTOCOLS.iter().filter(|&&p| p == SUPPORTED_PLAY_PROTOCOL).count(),
+        1,
+        "only 779 is supported for Login/Configuration/Play"
+    );
     for &p in BOUNDARY_PROTOCOLS {
         assert!(ALL_PROTOCOLS.contains(&p), "boundary protocol {p} missing");
     }
@@ -158,10 +162,10 @@ async fn status_all_protocols() {
     server.stop().await;
 }
 
-// ─────────────────────────── 2. 离线全协议 ───────────────────────────
+// ─────────────────────────── 2. 离线 779 与全协议拒绝 ───────────────────────────
 
 #[tokio::test]
-async fn offline_all_protocols_with_compression() {
+async fn offline_779_enters_play_and_other_protocols_rejected() {
     let settings = test_settings();
     let server = start_hand(settings.clone(), mojang_auth()).await;
 
@@ -172,7 +176,7 @@ async fn offline_all_protocols_with_compression() {
         )
         .await;
     }
-    // next_state=3（transfer）与 2 走同一登录链路。
+    // next_state=3（transfer）与 2 走同一登录链路（非 779 同样拒绝）。
     for &protocol in &[4, 763, 764, 777, 778, 779] {
         with_timeout(
             &format!("offline protocol {protocol} next_state=3"),
@@ -237,7 +241,11 @@ async fn online_mock_verifier_all_protocols() {
         )
         .await;
     }
-    assert!(verifier.calls() >= ALL_PROTOCOLS.len());
+    assert_eq!(
+        verifier.calls(),
+        1,
+        "only 779 should reach session verification; others are rejected at handshake"
+    );
     server.stop().await;
 }
 
@@ -258,6 +266,7 @@ async fn online_mock_verifier_without_compression() {
         )
         .await;
     }
+    assert_eq!(verifier.calls(), 1, "only 779 reaches verification");
     server.stop().await;
 }
 
@@ -277,17 +286,18 @@ async fn online_auth_failure_all_protocols() {
         )
         .await;
     }
+    assert_eq!(verifier.calls(), 1, "only 779 reaches verification");
     server.stop().await;
 }
 
-// ─────────────────────────── 4. 26.4 签名非法（明文断开） ───────────────────────────
+// ─────────────────────────── 4. 779 签名非法（明文断开） ───────────────────────────
 
 #[tokio::test]
 async fn protocol_26_4_invalid_key_signature_sends_plaintext_disconnect() {
     let settings = test_settings();
     let server = start_hand(settings.clone(), mojang_auth()).await;
 
-    for &protocol in &[778, 779] {
+    for &protocol in &[779] {
         let mut client = Client::connect(server.addr, protocol).await;
         send_handshake(&mut client, 2).await;
         send_hello(&mut client, TEST_USERNAME).await;
@@ -371,141 +381,82 @@ async fn boundary_protocols_match_expected_branch() {
     let server = start_hand(settings.clone(), mojang_auth()).await;
 
     for &protocol in BOUNDARY_PROTOCOLS {
+        if protocol != SUPPORTED_PLAY_PROTOCOL {
+            // 非 779：Login(next_state=2) 与 transfer(next_state=3) 均被拒，
+            // 不会进入 Configuration / Play（多协议需外部裸字节插件/代理）。
+            expect_unsupported_protocol(server.addr, protocol, 2).await;
+            expect_unsupported_protocol(server.addr, protocol, 3).await;
+            continue;
+        }
+
+        // 779 新登录：完整 X25519 + apply_options + setup_compression + login_finished。
+        use qexed_protocol::packets::apply_options::ApplyOptionsLayout1;
+        use qexed_protocol::packets::login_finished::LoginFinishedLayout6;
+        use qexed_protocol::packets::options_applied::OptionsAppliedLayout1;
+        use qexed_protocol::packets::setup_compression::SetupCompressionLayout1;
+
         let mut client = Client::connect(server.addr, protocol).await;
         send_handshake(&mut client, 2).await;
         send_hello(&mut client, "Boundary").await;
 
-        if protocol == 340 || common::LEGACY_PLAY_PROTOCOLS.contains(&protocol) {
-            // 340 / G1..G13：无 Configuration、无 login_acknowledged；经对应转译链进 779 基准 Play。
-            if protocol >= 47 {
-                use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
-                let frame = client
-                    .recv("minecraft:login_compression", Stage::Login, Direction::Clientbound)
-                    .await;
-                let pkt: LoginCompressionLayout1 = decode(&frame);
-                assert_eq!(pkt.threshold.0, 256, "protocol {protocol}");
-                client.state.set_compression_threshold(256);
-            } else {
-                // 4/5：ID 表无 login_compression，压缩未激活。
-                assert!(!client.state.is_compression_enabled(), "protocol {protocol}");
-            }
-            let frame = client
-                .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                .await;
-            let profile = common::decode_login_finished_direct_play(protocol, &frame);
-            assert_eq!(profile, offline_profile("Boundary"), "protocol {protocol}");
-            if protocol == 340 {
-                common::complete_play_340(&mut client, settings.max_players).await;
-            } else {
-                common::complete_play_legacy(&mut client, settings.max_players).await;
-            }
-        } else if protocol <= 777 {
-            // 旧登录：login_compression → login_finished → ack → 764..=777 转译链进 Play。
-            use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
-            let frame = client
-                .recv("minecraft:login_compression", Stage::Login, Direction::Clientbound)
-                .await;
-            let pkt: LoginCompressionLayout1 = decode(&frame);
-            assert_eq!(pkt.threshold.0, 256, "protocol {protocol}");
-            client.state.set_compression_threshold(256);
-            let frame = client
-                .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                .await;
-            let profile: GameProfile = match protocol {
-                764..=765 | 768..=775 => {
-                    decode::<qexed_protocol::packets::login_finished::LoginFinishedLayout3>(&frame)
-                        .game_profile
-                }
-                766..=767 => {
-                    decode::<qexed_protocol::packets::login_finished::LoginFinishedLayout4>(&frame)
-                        .game_profile
-                }
-                776..=777 => {
-                    decode::<qexed_protocol::packets::login_finished::LoginFinishedLayout5>(&frame)
-                        .game_profile
-                }
-                other => panic!("unexpected legacy protocol {other}"),
-            };
-            assert_eq!(profile, offline_profile("Boundary"), "protocol {protocol}");
-            common::send_login_acknowledged(&mut client).await;
-            if (764..=777).contains(&protocol) {
-                common::complete_configuration_and_enter_play_legacy(&mut client, protocol).await;
-            } else {
-                let frame = client
-                    .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
-                    .await;
-                assert_config_disconnect(&frame, protocol, &settings.kick_message);
-            }
-        } else {
-            // 26.4 新登录：完整 X25519 + apply_options + setup_compression + login_finished。
-            use qexed_protocol::packets::apply_options::ApplyOptionsLayout1;
-            use qexed_protocol::packets::login_finished::LoginFinishedLayout6;
-            use qexed_protocol::packets::options_applied::OptionsAppliedLayout1;
-            use qexed_protocol::packets::setup_compression::SetupCompressionLayout1;
-
-            let (server_pub, salt) = recv_key_request_26_4(&mut client, false).await;
-            let key_pair = SessionKeyPair::generate().expect("client X25519 keypair");
-            let derived = derive_client_session(
-                &key_pair,
-                "server",
-                "Boundary",
-                &server_pub,
-                protocol,
-                salt,
-                false,
+        let (server_pub, salt) = recv_key_request_26_4(&mut client, false).await;
+        let key_pair = SessionKeyPair::generate().expect("client X25519 keypair");
+        let derived = derive_client_session(
+            &key_pair,
+            "server",
+            "Boundary",
+            &server_pub,
+            protocol,
+            salt,
+            false,
+        )
+        .expect("derive_client_session");
+        client
+            .send(
+                "minecraft:key",
+                Stage::Login,
+                Direction::Serverbound,
+                KeyLayout6 {
+                    client_key: ByteArray(key_pair.public_key_der().to_vec()),
+                    signature: derived.integrity_digest,
+                },
             )
-            .expect("derive_client_session");
-            client
-                .send(
-                    "minecraft:key",
-                    Stage::Login,
-                    Direction::Serverbound,
-                    KeyLayout6 {
-                        client_key: ByteArray(key_pair.public_key_der().to_vec()),
-                        signature: derived.integrity_digest,
-                    },
-                )
-                .await;
-            let frame = client
-                .recv("minecraft:apply_options", Stage::Login, Direction::Clientbound)
-                .await;
-            assert_eq!(decode::<ApplyOptionsLayout1>(&frame).options, 1);
-            client
-                .send(
-                    "minecraft:options_applied",
-                    Stage::Login,
-                    Direction::Serverbound,
-                    OptionsAppliedLayout1 {},
-                )
-                .await;
-            client
-                .state
-                .enable_encryption_directional(
-                    &derived.client_to_server_key,
-                    &derived.client_to_server_iv,
-                    &derived.server_to_client_key,
-                    &derived.server_to_client_iv,
-                )
-                .expect("client directional encryption");
-            let frame = client
-                .recv("minecraft:setup_compression", Stage::Login, Direction::Clientbound)
-                .await;
-            assert_eq!(decode::<SetupCompressionLayout1>(&frame).threshold.0, 256);
-            let frame = client
-                .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                .await;
-            let finished: LoginFinishedLayout6 = decode(&frame);
-            assert_eq!(finished.game_profile, offline_profile("Boundary"));
-            assert_eq!(finished.options, 2);
-            common::send_login_acknowledged(&mut client).await;
-            client.state.set_compression_threshold(256);
-            common::complete_configuration_and_enter_play(&mut client).await;
-        }
-        if protocol >= 778 {
-            drop(client);
-        } else {
-            client.expect_closed().await;
-        }
+            .await;
+        let frame = client
+            .recv("minecraft:apply_options", Stage::Login, Direction::Clientbound)
+            .await;
+        assert_eq!(decode::<ApplyOptionsLayout1>(&frame).options, 1);
+        client
+            .send(
+                "minecraft:options_applied",
+                Stage::Login,
+                Direction::Serverbound,
+                OptionsAppliedLayout1 {},
+            )
+            .await;
+        client
+            .state
+            .enable_encryption_directional(
+                &derived.client_to_server_key,
+                &derived.client_to_server_iv,
+                &derived.server_to_client_key,
+                &derived.server_to_client_iv,
+            )
+            .expect("client directional encryption");
+        let frame = client
+            .recv("minecraft:setup_compression", Stage::Login, Direction::Clientbound)
+            .await;
+        assert_eq!(decode::<SetupCompressionLayout1>(&frame).threshold.0, 256);
+        let frame = client
+            .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
+            .await;
+        let finished: LoginFinishedLayout6 = decode(&frame);
+        assert_eq!(finished.game_profile, offline_profile("Boundary"));
+        assert_eq!(finished.options, 2);
+        common::send_login_acknowledged(&mut client).await;
+        client.state.set_compression_threshold(256);
+        common::complete_configuration_and_enter_play(&mut client).await;
+        drop(client);
     }
     server.stop().await;
 }
@@ -521,42 +472,41 @@ async fn session_verify_timeout_sends_login_disconnect() {
         io_timeout: Duration::from_secs(2),
         ..test_settings()
     };
-    let server = start_hand(settings, mock_auth(verifier)).await;
+    let server = start_hand(settings, mock_auth(verifier.clone())).await;
 
-    for &protocol in &[775, 778, 779] {
+    for &protocol in &[775, 779] {
+        if protocol != SUPPORTED_PLAY_PROTOCOL {
+            expect_unsupported_protocol(server.addr, protocol, 2).await;
+            continue;
+        }
         let mut client = Client::connect(server.addr, protocol).await;
         send_handshake(&mut client, 2).await;
         send_hello(&mut client, TEST_USERNAME).await;
 
-        if protocol <= 777 {
-            let secret = [0x11_u8; 16];
-            let _ = common::client_old_online_auth(&mut client, &secret).await;
-        } else {
-            // 26.4：认证在加密前完成，超时也是明文 login_disconnect。
-            let (server_pub, salt) = recv_key_request_26_4(&mut client, true).await;
-            let key_pair = SessionKeyPair::generate().expect("client keypair");
-            let derived = derive_client_session(
-                &key_pair,
-                "server",
-                TEST_USERNAME,
-                &server_pub,
-                protocol,
-                salt,
-                true,
+        // 779：认证在加密前完成，超时也是明文 login_disconnect。
+        let (server_pub, salt) = recv_key_request_26_4(&mut client, true).await;
+        let key_pair = SessionKeyPair::generate().expect("client keypair");
+        let derived = derive_client_session(
+            &key_pair,
+            "server",
+            TEST_USERNAME,
+            &server_pub,
+            protocol,
+            salt,
+            true,
+        )
+        .expect("derive_client_session");
+        client
+            .send(
+                "minecraft:key",
+                Stage::Login,
+                Direction::Serverbound,
+                KeyLayout6 {
+                    client_key: ByteArray(key_pair.public_key_der().to_vec()),
+                    signature: derived.integrity_digest,
+                },
             )
-            .expect("derive_client_session");
-            client
-                .send(
-                    "minecraft:key",
-                    Stage::Login,
-                    Direction::Serverbound,
-                    KeyLayout6 {
-                        client_key: ByteArray(key_pair.public_key_der().to_vec()),
-                        signature: derived.integrity_digest,
-                    },
-                )
-                .await;
-        }
+            .await;
         let frame = client
             .recv("minecraft:login_disconnect", Stage::Login, Direction::Clientbound)
             .await;
@@ -567,6 +517,7 @@ async fn session_verify_timeout_sends_login_disconnect() {
         );
         client.expect_closed().await;
     }
+    assert_eq!(verifier.calls(), 1, "only 779 reaches verification");
     server.stop().await;
 }
 
@@ -579,23 +530,23 @@ async fn io_timeout_and_unexpected_packets_do_not_break_server() {
     let server = start_hand(settings, mojang_auth()).await;
 
     // (1) 握手超时 → 服务端关闭。
-    let mut idle = Client::connect(server.addr, 775).await;
+    let mut idle = Client::connect(server.addr, 779).await;
     let started = std::time::Instant::now();
     idle.expect_closed().await;
     assert!(started.elapsed() >= Duration::from_millis(100));
 
     // (2) 登录 hello 超时 → login_disconnect 后关闭。
-    let mut client = Client::connect(server.addr, 775).await;
+    let mut client = Client::connect(server.addr, 779).await;
     send_handshake(&mut client, 2).await;
     let frame = client
         .recv("minecraft:login_disconnect", Stage::Login, Direction::Clientbound)
         .await;
-    let text = common::decode_login_disconnect(&frame, 775);
+    let text = common::decode_login_disconnect(&frame, 779);
     assert!(text.contains("timed out waiting for login_start"), "{text}");
     client.expect_closed().await;
 
     // (3) status 阶段意外包 → 关闭，不影响后续连接。
-    let mut client = Client::connect(server.addr, 775).await;
+    let mut client = Client::connect(server.addr, 779).await;
     send_handshake(&mut client, 1).await;
     client
         .send(
@@ -639,7 +590,7 @@ async fn io_timeout_and_unexpected_packets_do_not_break_server() {
 async fn hand_shutdown_stops_accept_loop_and_aborts_connections() {
     let server = start_hand(test_settings(), mojang_auth()).await;
     let addr = server.addr;
-    let mut idle = Client::connect(addr, 775).await;
+    let mut idle = Client::connect(addr, 779).await;
     // 先完成一次正常 status 往返，再触发 shutdown。
     let mut client = Client::connect(addr, 779).await;
     send_handshake(&mut client, 1).await;
@@ -660,138 +611,27 @@ async fn hand_shutdown_stops_accept_loop_and_aborts_connections() {
     idle.expect_closed().await;
 }
 
-// ─────────────────────────── 7. B2 加固：离线流程不启用旧 RSA 加密 ───────────────────────────
+// ─────────────────────────── 7. B2 加固：779 离线流程不启用旧 RSA 加密 ───────────────────────────
 
-/// 离线模式 4..=777（全部 52 个旧流程协议）：客户端全程不启用任何加密，
-/// 断言第一个登录包不是 RSA 加密请求（hello CB），且所有后续登录/断开包都能正确解码。
+/// 非 779 协议全部在握手阶段被拒：不发送旧 RSA 加密请求，也不进入 Play；
+/// 779 离线流程的「无旧 RSA 请求 + 方向加密时序」由下方 26.4 专测逐帧验证。
 #[tokio::test]
-async fn offline_legacy_protocols_never_send_rsa_encryption_request() {
+async fn non_779_protocols_never_enter_legacy_rsa_or_play_flow() {
     let settings = test_settings();
     assert!(!settings.online_mode);
     let server = start_hand(settings.clone(), mojang_auth()).await;
-    let threshold = settings.compression_threshold;
 
-    for &protocol in ALL_PROTOCOLS.iter().filter(|&&p| p < 778) {
+    for &protocol in ALL_PROTOCOLS.iter().filter(|&&p| p != SUPPORTED_PLAY_PROTOCOL) {
         with_timeout(
-            &format!("offline no-RSA protocol {protocol}"),
-            async {
-                let mut client = Client::connect(server.addr, protocol).await;
-                send_handshake(&mut client, 2).await;
-                send_hello(&mut client, TEST_USERNAME).await;
-                assert!(
-                    !client.state.is_encryption_enabled(),
-                    "protocol {protocol}: client must start plaintext"
-                );
-
-                let first = with_timeout(
-                    &format!("first offline login packet at protocol {protocol}"),
-                    client.packets.read_packet(),
-                )
-                .await
-                .unwrap_or_else(|err| panic!("protocol {protocol}: read error: {err}"))
-                .unwrap_or_else(|| panic!("protocol {protocol}: eof before first login packet"));
-                let (id, _) = common::split_id(&first);
-                let rsa_request_id = qexed_packet_id_table::protocol_id_of_packet(
-                    protocol as u32,
-                    Stage::Login,
-                    Direction::Clientbound,
-                    "minecraft:hello",
-                )
-                .expect("RSA encryption request id for legacy protocol");
-                assert_ne!(
-                    id, rsa_request_id,
-                    "protocol {protocol}: offline mode must not send RSA encryption request (hello CB)"
-                );
-                assert!(!client.state.is_encryption_enabled());
-
-                if protocol == 340 || common::LEGACY_PLAY_PROTOCOLS.contains(&protocol) {
-                    if protocol >= 47 && threshold >= 0 {
-                        use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
-
-                        let compression_id = qexed_packet_id_table::protocol_id_of_packet(
-                            protocol as u32,
-                            Stage::Login,
-                            Direction::Clientbound,
-                            "minecraft:login_compression",
-                        )
-                        .unwrap();
-                        assert_eq!(id, compression_id, "protocol {protocol}");
-                        let pkt: LoginCompressionLayout1 = common::decode(&first);
-                        assert_eq!(pkt.threshold.0, threshold, "protocol {protocol}");
-                        client.state.set_compression_threshold(threshold);
-                    } else {
-                        // 4/5（或关闭压缩）：首帧即 login_finished，压缩未激活。
-                        let finished_id = qexed_packet_id_table::protocol_id_of_packet(
-                            protocol as u32,
-                            Stage::Login,
-                            Direction::Clientbound,
-                            "minecraft:login_finished",
-                        )
-                        .unwrap();
-                        assert_eq!(id, finished_id, "protocol {protocol}");
-                        assert!(!client.state.is_compression_enabled(), "protocol {protocol}");
-                        let profile = common::decode_login_finished_direct_play(protocol, &first);
-                        assert_eq!(profile, offline_profile(TEST_USERNAME), "protocol {protocol}");
-                        common::complete_play_legacy(&mut client, settings.max_players).await;
-                        return;
-                    }
-
-                    let frame = client
-                        .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                        .await;
-                    let profile = common::decode_login_finished_direct_play(protocol, &frame);
-                    assert_eq!(profile, offline_profile(TEST_USERNAME), "protocol {protocol}");
-                    if protocol == 340 {
-                        common::complete_play_340(&mut client, settings.max_players).await;
-                    } else {
-                        common::complete_play_legacy(&mut client, settings.max_players).await;
-                    }
-                } else {
-                    use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
-
-                    let compression_id = qexed_packet_id_table::protocol_id_of_packet(
-                        protocol as u32,
-                        Stage::Login,
-                        Direction::Clientbound,
-                        "minecraft:login_compression",
-                    )
-                    .unwrap();
-                    assert_eq!(id, compression_id, "protocol {protocol}");
-                    let pkt: LoginCompressionLayout1 = common::decode(&first);
-                    assert_eq!(pkt.threshold.0, threshold, "protocol {protocol}");
-                    client.state.set_compression_threshold(threshold);
-
-                    let frame = client
-                        .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                        .await;
-                    let profile = common::decode_login_finished_legacy(protocol, &frame);
-                    assert_eq!(profile, offline_profile(TEST_USERNAME), "protocol {protocol}");
-                    assert!(
-                        !client.state.is_encryption_enabled(),
-                        "protocol {protocol}: encryption must stay disabled in offline mode"
-                    );
-
-                    common::send_login_acknowledged(&mut client).await;
-                    if (764..=777).contains(&protocol) {
-                        common::complete_configuration_and_enter_play_legacy(&mut client, protocol).await;
-                        assert!(!client.state.is_encryption_enabled());
-                        return;
-                    }
-                    let frame = client
-                        .recv("minecraft:disconnect", Stage::Configuration, Direction::Clientbound)
-                        .await;
-                    assert_config_disconnect(&frame, protocol, &settings.kick_message);
-                    assert!(!client.state.is_encryption_enabled());
-                    client.expect_closed().await;
-                }
-            },
+            &format!("unsupported no-RSA protocol {protocol}"),
+            expect_unsupported_protocol(server.addr, protocol, 2),
         )
         .await;
     }
     server.stop().await;
 }
 
-/// 离线模式 778/779：无旧 hello CB 加密请求；key CB 的 `should_authenticate=false`，
+/// 离线模式 779：无旧 hello CB 加密请求；key CB 的 `should_authenticate=false`，
 /// 客户端在 `options_applied` 之前不启用加密，`setup_compression` 与 `login_finished`
 /// 期间压缩阈值仍为 None（ack 之后才激活）。
 #[tokio::test]
@@ -806,7 +646,7 @@ async fn offline_26_4_has_no_legacy_rsa_request_and_activates_encryption_only_af
     assert!(!settings.online_mode);
     let server = start_hand(settings.clone(), mojang_auth()).await;
 
-    for &protocol in &[778, 779] {
+    for &protocol in &[779] {
         with_timeout(
             &format!("offline 26.4 no legacy RSA protocol {protocol}"),
             async {
@@ -932,20 +772,19 @@ async fn offline_26_4_has_no_legacy_rsa_request_and_activates_encryption_only_af
     server.stop().await;
 }
 
-// ─────────────────────────── 9. 778/779 配置失败路径 ───────────────────────────
+// ─────────────────────────── 9. 779 配置失败路径 ───────────────────────────
 
 /// 注入非法的客户端 select_known_packs（count=99 > 64）触发配置阶段失败；
-/// 断言 778（注册 translator）与 779（直通）均收到按客户端协议正确 ID 的
-/// `minecraft:disconnect`，文案为可读的 "configuration failed"，且不会因双重翻译错乱。
+/// 断言 779 收到按 779 表正确 ID 的 `minecraft:disconnect`，文案为 "configuration failed"。
 #[tokio::test]
-async fn configuration_failure_sends_correct_disconnect_for_778_and_779() {
+async fn configuration_failure_sends_correct_disconnect_for_779() {
     use qexed_protocol::net_extra::KnownPack;
     use qexed_protocol::packets::select_known_packs::SelectKnownPacksConfigurationServerboundLayout1;
 
     let settings = test_settings();
     let server = start_hand(settings.clone(), mojang_auth()).await;
 
-    for protocol in [778, 779] {
+    for protocol in [779] {
         let mut client = Client::connect(server.addr, protocol).await;
         send_handshake(&mut client, 2).await;
         send_hello(&mut client, TEST_USERNAME).await;
@@ -991,202 +830,34 @@ async fn configuration_failure_sends_correct_disconnect_for_778_and_779() {
     server.stop().await;
 }
 
-// ─────────────────────────── 10. 764..=777 转译链端到端 ───────────────────────────
+// ─────────────────────────── 10. 无内建转译链：非 779 全量拒绝 ───────────────────────────
 
-/// 764..=777 代表性协议转译链端到端（覆盖 86B/68B/69B/70B 四档 login 与压缩 256 / -1）。
-///
-/// 全链路断言见 `complete_configuration_and_enter_play_legacy`。
+/// 原 764..=777 转译链端到端用例依赖已删除的 `qexed_translate` 快照资产与投影步骤；
+/// 现改为断言这些协议（以及 778）在 Login / transfer 握手阶段均收到
+/// `Unsupported protocol version`，不进入 Configuration / Play。
 #[tokio::test]
-async fn legacy_protocols_enter_play_via_translator() {
-    use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
+async fn legacy_protocols_are_rejected_without_translator() {
+    let settings = test_settings();
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
-    for &protocol in &[764, 765, 766, 767, 770, 773, 776, 777] {
-        for threshold in [256, -1] {
-            let settings = ServerSettings {
-                compression_threshold: threshold,
-                ..test_settings()
-            };
-            let server = start_hand(settings.clone(), mojang_auth()).await;
-            let mut client = Client::connect(server.addr, protocol).await;
-            send_handshake(&mut client, 2).await;
-            send_hello(&mut client, TEST_USERNAME).await;
-
-            if threshold >= 0 {
-                let frame = client
-                    .recv("minecraft:login_compression", Stage::Login, Direction::Clientbound)
-                    .await;
-                let pkt: LoginCompressionLayout1 = decode(&frame);
-                assert_eq!(pkt.threshold.0, threshold);
-                client.state.set_compression_threshold(threshold);
-            }
-            let frame = client
-                .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                .await;
-            let profile = common::decode_login_finished_legacy(protocol, &frame);
-            assert_eq!(profile, offline_profile(TEST_USERNAME), "protocol {protocol}");
-            common::send_login_acknowledged(&mut client).await;
-
-            common::complete_configuration_and_enter_play_legacy(&mut client, protocol).await;
-            drop(client);
-            server.stop().await;
-        }
+    for &protocol in &[764, 765, 766, 767, 770, 773, 776, 777, 778] {
+        expect_unsupported_protocol(server.addr, protocol, 2).await;
+        expect_unsupported_protocol(server.addr, protocol, 3).await;
     }
+    server.stop().await;
 }
 
-/// 340（1.12.2）离线/在线 × 压缩 256/-1/0 经 `ProtocolStep340` 进 779 基准 Play。
-///
-/// 断言 13 帧精确投影、无 `login_acknowledged`、连接保持且入站白名单包经转译层不报错。
+/// 原 340 专属投影（`ProtocolStep340`）与 37 个旧协议 `ProtocolStepLegacyPlay`
+/// golden 用例随转译层删除而移除；这里断言这些协议在 Login / transfer 均被拒，
+/// 并保留一条 779 全链路对照（离线 → Configuration → Play）。
 #[tokio::test]
-async fn protocol_340_enters_play_via_translator() {
-    use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
-    use qexed_protocol::packets::login_finished::LoginFinishedLayout1;
+async fn all_non_779_protocols_rejected_and_779_enters_play() {
+    let settings = test_settings();
+    let server = start_hand(settings.clone(), mojang_auth()).await;
 
-    for online_mode in [false, true] {
-        for threshold in [256, -1, 0] {
-            let verifier = Arc::new(MockVerifier::accept(offline_profile(TEST_USERNAME)));
-            let settings = ServerSettings {
-                online_mode,
-                compression_threshold: threshold,
-                ..test_settings()
-            };
-            let auth = if online_mode {
-                mock_auth(verifier.clone())
-            } else {
-                mojang_auth()
-            };
-            let server = start_hand(settings.clone(), auth).await;
-            let mut client = Client::connect(server.addr, 340).await;
-            send_handshake(&mut client, 2).await;
-            send_hello(&mut client, TEST_USERNAME).await;
-            let mut expected_hash_for_assert = None;
-
-            if online_mode {
-                let secret = [0x5A_u8; 16];
-                let public_key_der = common::client_old_online_auth(&mut client, &secret).await;
-                let expected_hash = qexed_auth::minecraft_server_hash("", &secret, &public_key_der);
-                expected_hash_for_assert = Some(expected_hash);
-            }
-            if threshold >= 0 {
-                let frame = client
-                    .recv("minecraft:login_compression", Stage::Login, Direction::Clientbound)
-                    .await;
-                let pkt: LoginCompressionLayout1 = decode(&frame);
-                assert_eq!(pkt.threshold.0, threshold, "340 threshold={threshold}");
-                client.state.set_compression_threshold(threshold);
-            }
-            let frame = client
-                .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                .await;
-            let finished: LoginFinishedLayout1 = decode(&frame);
-            assert_hyphenated_uuid_340(&finished.uuid_str);
-            assert_eq!(
-                finished.uuid_str,
-                offline_profile(TEST_USERNAME).uuid.hyphenated().to_string()
-            );
-            assert_eq!(finished.username, TEST_USERNAME);
-            if let Some(hash) = expected_hash_for_assert {
-                verifier.assert_called_with(340, TEST_USERNAME, &hash);
-            }
-
-            common::complete_play_340(&mut client, settings.max_players).await;
-
-            // 入站白名单包（accept_teleportation + keep_alive）经转译层升级为 779 语义；
-            // 服务端不回包，随后关闭客户端以结束本轮。
-            for (name, payload) in [
-                ("minecraft:accept_teleportation", vec![1_u8]),
-                ("minecraft:keep_alive", vec![0_u8; 8]),
-            ] {
-                let id = qexed_packet_id_table::protocol_id_of_packet(
-                    340,
-                    Stage::Play,
-                    Direction::Serverbound,
-                    name,
-                )
-                .unwrap();
-                let mut frame = bytes::BytesMut::new();
-                qexed_network::write_varint(id, &mut frame);
-                frame.extend_from_slice(&payload);
-                client.sink.send_raw(frame).await.unwrap();
-            }
-            client.sink.flush().await.unwrap();
-            drop(client);
-            server.stop().await;
-        }
+    for &protocol in ALL_PROTOCOLS.iter().filter(|&&p| p != SUPPORTED_PLAY_PROTOCOL) {
+        expect_unsupported_protocol(server.addr, protocol, 3).await;
     }
-}
-
-/// G1..G13 共 37 个协议：离线 × 压缩 256/-1/0 经 `ProtocolStepLegacyPlay` 真进 Play。
-///
-/// 断言 LoginFinishedLayout1/2/3、无 `login_acknowledged`、
-/// 各族 Join Game + 33B/34B/35B Player Position 精确 golden、连接保持与入站白名单包无错。
-#[tokio::test]
-async fn legacy_play_protocols_enter_play_via_translator() {
-    use qexed_protocol::packets::login_compression::LoginCompressionLayout1;
-
-    assert_eq!(qexed_login::DIRECT_PLAY_PROTOCOLS.len(), 38);
-    assert_eq!(common::LEGACY_PLAY_PROTOCOLS.len(), 37);
-    for &protocol in common::LEGACY_PLAY_PROTOCOLS {
-        assert!(qexed_login::DIRECT_PLAY_PROTOCOLS.contains(&protocol));
-    }
-    assert_eq!(
-        qexed_login::DIRECT_PLAY_PROTOCOLS
-            .iter()
-            .copied()
-            .filter(|p| !common::LEGACY_PLAY_PROTOCOLS.contains(p))
-            .collect::<Vec<_>>(),
-        vec![340]
-    );
-
-    for threshold in [256, -1, 0] {
-        let settings = ServerSettings {
-            compression_threshold: threshold,
-            ..test_settings()
-        };
-        let server = start_hand(settings.clone(), mojang_auth()).await;
-        for &protocol in common::LEGACY_PLAY_PROTOCOLS {
-            let mut client = Client::connect(server.addr, protocol).await;
-            send_handshake(&mut client, 2).await;
-            send_hello(&mut client, TEST_USERNAME).await;
-
-            if protocol >= 47 && threshold >= 0 {
-                let frame = client
-                    .recv("minecraft:login_compression", Stage::Login, Direction::Clientbound)
-                    .await;
-                let pkt: LoginCompressionLayout1 = decode(&frame);
-                assert_eq!(pkt.threshold.0, threshold, "protocol {protocol}");
-                client.state.set_compression_threshold(threshold);
-            } else {
-                assert!(!client.state.is_compression_enabled(), "protocol {protocol}");
-            }
-            let frame = client
-                .recv("minecraft:login_finished", Stage::Login, Direction::Clientbound)
-                .await;
-            let profile = common::decode_login_finished_direct_play(protocol, &frame);
-            assert_eq!(profile, offline_profile(TEST_USERNAME), "protocol {protocol}");
-
-            common::complete_play_legacy(&mut client, settings.max_players).await;
-
-            // 入站白名单包经转译层升级为 779 语义；服务端不回包。
-            // 4/5/47 无 accept_teleportation，改用 move_player_status_only。
-            let sb_name = if (4..=47).contains(&protocol) {
-                "minecraft:move_player_status_only"
-            } else {
-                "minecraft:accept_teleportation"
-            };
-            let id = qexed_packet_id_table::protocol_id_of_packet(
-                protocol as u32,
-                Stage::Play,
-                Direction::Serverbound,
-                sb_name,
-            )
-            .unwrap();
-            let mut frame = bytes::BytesMut::new();
-            qexed_network::write_varint(id, &mut frame);
-            frame.extend_from_slice(&[1_u8]);
-            client.sink.send_raw(frame).await.unwrap();
-            client.sink.flush().await.unwrap();
-            drop(client);
-        }
-        server.stop().await;
-    }
+    run_offline_protocol(server.addr, SUPPORTED_PLAY_PROTOCOL, &settings, 2).await;
+    server.stop().await;
 }

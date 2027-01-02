@@ -74,6 +74,18 @@ fn direct_vanilla_nbt_in(dimension: &str) -> Vec<u8> {
     to_vec_canonical("", &chunk_to_nbt(&data, &chunk)).expect("nbt bytes")
 }
 
+/// 完整装饰管线基准（`World::generate_chunks`，5×5 邻域特征装饰），
+/// 对应 `VanillaChunkSource::generate_chunk_in` / `generate_chunks_in`。
+fn direct_vanilla_decorated_nbt_in(dimension: &str) -> Vec<u8> {
+    let data = VanillaData::bundled().expect("bundled vanilla data");
+    let parsed = ParsedDensityFunctions::load(&data).expect("density functions");
+    let mut world = World::new(&data, &parsed, DEFAULT_SEED, DEFAULT_PRESET, dimension)
+        .expect("world");
+    let chunks = world.generate_chunks(&[(0, 0)]).expect("decorated chunks");
+    assert_eq!(chunks.len(), 1);
+    to_vec_canonical("", &chunk_to_nbt(&data, &chunks[0])).expect("nbt bytes")
+}
+
 #[test]
 fn default_vanilla_world_plugin_provides_chunk_source_and_vanilla_terrain() {
     let mut manager = default_manager();
@@ -211,7 +223,7 @@ fn vanilla_chunk_source_generates_all_three_vanilla_dimensions() {
         direct_vanilla_nbt_in("minecraft:overworld")
     );
 
-    // 下界 / 末地：按请求维度生成，短名规范化，且与直接 World 生成逐字节一致。
+    // 下界 / 末地：按请求维度生成，短名规范化，且与完整装饰管线的 World 生成逐字节一致。
     for (requested, canonical, min_y, height) in [
         ("the_nether", "minecraft:the_nether", 0i32, 256i32),
         ("minecraft:the_end", "minecraft:the_end", 0, 256),
@@ -219,7 +231,7 @@ fn vanilla_chunk_source_generates_all_three_vanilla_dimensions() {
         let bytes = source
             .generate_chunk_in(requested, 0, 0)
             .expect("dimension chunk");
-        assert_eq!(bytes, direct_vanilla_nbt_in(canonical));
+        assert_eq!(bytes, direct_vanilla_decorated_nbt_in(canonical));
         let nbt = VanillaChunkSource::decode_chunk_nbt(&bytes).expect("decode NBT");
         assert_eq!(tag_int(&nbt, "DataVersion"), 5141);
         assert_eq!(tag_int(&nbt, "xPos"), 0);
@@ -233,19 +245,25 @@ fn vanilla_chunk_source_generates_all_three_vanilla_dimensions() {
         );
     }
 
-    // 批量生成同样按维度路由。
+    // 批量生成同样按维度路由，且与完整装饰管线逐字节一致。
     let batch = source
         .generate_chunks_in("minecraft:the_nether", &[(0, 0)])
         .expect("batch nether chunks");
     assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0], direct_vanilla_decorated_nbt_in("minecraft:the_nether"));
     let batch_nbt = VanillaChunkSource::decode_chunk_nbt(&batch[0]).expect("decode batch NBT");
     assert_eq!(tag_int(&batch_nbt, "DataVersion"), 5141);
     assert_eq!(tag_string(&batch_nbt, "status"), "minecraft:full");
 
     // 自定义维度（未在原版数据包注册）生成纯空气 void 区块 NBT，而非 Overworld 地形；
     // 26.4.1 合法 NBT，且按请求维度键隔离缓存（不构造 `World` 实例）。
-    let overworld = source.generate_chunk_in("minecraft:overworld", 0, 0).expect("overworld chunk");
-    assert_eq!(overworld, direct_vanilla_nbt_in("minecraft:overworld"));
+    let overworld = source
+        .generate_chunk_in("minecraft:overworld", 0, 0)
+        .expect("overworld chunk");
+    assert_eq!(
+        overworld,
+        direct_vanilla_decorated_nbt_in("minecraft:overworld")
+    );
     let data = source.vanilla_data().expect("vanilla data");
     for (dimension, cx, cz) in [("acme:arena", 0, 0), ("qexed:xiangqi_lobby", 1, -2)] {
         let bytes = source
@@ -329,31 +347,100 @@ fn chunk_generation_hook_edits_vanilla_terrain_and_clear_restores() {
     assert_eq!(source.generate_chunk(0, 0).expect("restored chunk"), baseline);
 }
 
+/// 最小核心 WASM 模块：把当前维度 id 经宿主导入写回区块输出，
+/// 用于验证内核态 WASM 插件的引擎切换、维度传递与清理回退。
+fn dimension_echo_wasm_module() -> Vec<u8> {
+    fn uleb(mut value: usize, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+    fn section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        uleb(body.len(), out);
+        out.extend_from_slice(body);
+    }
+    fn name(text: &str, out: &mut Vec<u8>) {
+        uleb(text.len(), out);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    let mut types = Vec::new();
+    uleb(1, &mut types);
+    types.extend_from_slice(&[0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f]); // (i32, i32) -> i32
+    section(1, &types, &mut out);
+
+    let mut imports = Vec::new();
+    uleb(2, &mut imports);
+    name("qexed", &mut imports);
+    name("host_chunk_output_write", &mut imports);
+    imports.extend_from_slice(&[0x00, 0x00]);
+    name("qexed", &mut imports);
+    name("host_dimension_copy", &mut imports);
+    imports.extend_from_slice(&[0x00, 0x00]);
+    section(2, &imports, &mut out);
+
+    let mut funcs = Vec::new();
+    uleb(1, &mut funcs);
+    funcs.push(0x00);
+    section(3, &funcs, &mut out);
+
+    section(5, &[0x01, 0x00, 0x01], &mut out); // 1 页内存
+
+    let mut exports = Vec::new();
+    uleb(2, &mut exports);
+    name("memory", &mut exports);
+    exports.extend_from_slice(&[0x02, 0x00]);
+    name("qexed_generate_chunk", &mut exports);
+    exports.extend_from_slice(&[0x00, 0x02]); // 2 个导入函数之后的首个本地函数
+    section(7, &exports, &mut out);
+
+    let mut body = vec![0x01, 0x01, 0x7f]; // 1 个 i32 局部变量
+    body.extend_from_slice(&[0x41, 0x00, 0x41, 0xc0, 0x00, 0x10, 0x01, 0x21, 0x00]); // local0 = host_dimension_copy(0, 64)
+    body.extend_from_slice(&[0x41, 0x00, 0x20, 0x00, 0x10, 0x00, 0x1a]); // host_chunk_output_write(0, local0)
+    body.extend_from_slice(&[0x41, 0x00, 0x0b]); // return 0
+
+    let mut codes = Vec::new();
+    uleb(1, &mut codes);
+    uleb(body.len(), &mut codes);
+    codes.extend_from_slice(&body);
+    section(10, &codes, &mut out);
+
+    out
+}
+
 #[test]
-fn process_plugin_in_plugins_dir_switches_engine_and_falls_back_to_vanilla() {
-    let Ok(binary) = std::env::var("QEXED_TEST_PROCESS_CHUNK_BIN") else {
-        return;
-    };
-    let base = test_root("process_plugin");
+fn wasm_plugin_in_plugins_dir_switches_engine_and_falls_back_to_vanilla() {
+    let base = test_root("wasm_plugin");
     let plugins = base.join("plugins");
     let plugin_dir = plugins.join("qexed-pumpkin-worldgen");
     std::fs::create_dir_all(&plugin_dir).expect("create plugin dir");
-    let exe_name = format!("qexed-pumpkin-worldgen{}", std::env::consts::EXE_SUFFIX);
-    std::fs::copy(&binary, plugin_dir.join(&exe_name)).expect("copy process plugin binary");
+    std::fs::write(plugin_dir.join("plugin.wasm"), dimension_echo_wasm_module())
+        .expect("write wasm plugin module");
     std::fs::write(
         plugin_dir.join("plugin.toml"),
         r#"
 id = "test.external.worldgen"
 version = "0.1.0"
 api = "0.1"
-runtime = "process"
-entry = "qexed-pumpkin-worldgen"
+runtime = "wasm"
+entry = "plugin.wasm"
 
 [dependencies]
 "qexed.world.vanilla" = "^0.1"
 "#,
     )
-    .expect("write process plugin manifest");
+    .expect("write wasm plugin manifest");
 
     let loader = StaticLoader::new();
     loader
@@ -362,7 +449,6 @@ entry = "qexed-pumpkin-worldgen"
         })
         .expect("valid manifest");
     let mut manager = PluginManager::new(&base);
-    // 只注册静态插件加载器；ProcessLoader 由 PluginManager 默认提供，无需修改服务端。
     manager.add_loader(Box::new(loader));
     let report = manager.load_all(&plugins).clone();
     assert!(!report.has_errors(), "unexpected failures: {:?}", report.failures);
@@ -371,30 +457,17 @@ entry = "qexed-pumpkin-worldgen"
 
     let core = manager.core();
     assert_eq!(core.chunk_mode(), EngineMode::Optimized);
-    let bytes = core.generate_chunk(0, 0).expect("generate chunk through process plugin");
-    let nbt = VanillaChunkSource::decode_chunk_nbt(&bytes).expect("decode process chunk NBT");
-    assert_eq!(tag_int(&nbt, "DataVersion"), 5141);
-    assert_eq!(tag_int(&nbt, "xPos"), 0);
-    assert_eq!(tag_int(&nbt, "zPos"), 0);
+    let bytes = core.generate_chunk(0, 0).expect("generate chunk through wasm plugin");
+    assert_eq!(bytes, b"minecraft:overworld", "default dimension must reach the wasm plugin");
 
-    // 多世界：generate_chunk_in 把维度带给外部进程，返回对应维度区块。
+    // 多世界：generate_chunk_in 把维度带给内核态 WASM 插件，返回对应维度输出。
     let nether = core
         .generate_chunk_in("minecraft:the_nether", 0, 0)
-        .expect("generate nether chunk through process plugin");
-    assert_ne!(nether, bytes, "requested dimension must reach the process plugin");
-    let nether_nbt = VanillaChunkSource::decode_chunk_nbt(&nether).expect("decode nether NBT");
-    assert_eq!(tag_int(&nether_nbt, "DataVersion"), 5141);
-    assert_eq!(tag_int(&nether_nbt, "xPos"), 0);
-    assert_eq!(tag_int(&nether_nbt, "zPos"), 0);
-    let data = VanillaData::bundled().expect("bundled data");
-    let nether_blocks =
-        decode_chunk_blocks(&data, &nether_nbt, 0, 256).expect("decode nether blocks");
-    assert!(
-        nether_blocks.iter().any(|&state| state != 0),
-        "nether chunk must contain non-air blocks"
-    );
+        .expect("generate nether chunk through wasm plugin");
+    assert_eq!(nether, b"minecraft:the_nether", "requested dimension must reach the wasm plugin");
+    assert_ne!(nether, bytes);
 
-    // 进程插件未声明世界时，CoreSdk::worlds 回退到原版维度声明。
+    // 内核态 WASM 插件未声明世界时，CoreSdk::worlds 回退到原版维度声明。
     let worlds: Vec<String> = core.worlds().into_iter().map(|w| w.dimension).collect();
     assert!(worlds.contains(&"minecraft:the_nether".to_string()));
     assert!(worlds.contains(&"minecraft:the_end".to_string()));
@@ -402,12 +475,11 @@ entry = "qexed-pumpkin-worldgen"
     manager
         .host_mut()
         .disable(&PluginId::new("test.external.worldgen"))
-        .expect("disable process plugin");
+        .expect("disable wasm plugin");
     assert_eq!(core.chunk_mode(), EngineMode::Compatibility);
     assert_eq!(core.chunk_fallback_activations(), 1);
     let fallback = core.generate_chunk(0, 0).expect("fallback vanilla chunk");
-    let fallback_nbt = VanillaChunkSource::decode_chunk_nbt(&fallback).expect("decode fallback");
-    assert_eq!(tag_int(&fallback_nbt, "DataVersion"), 5141);
+    assert_eq!(fallback, direct_vanilla_nbt(), "disable must restore exact vanilla terrain");
 
     manager.shutdown();
     let _ = std::fs::remove_dir_all(&base);

@@ -52,18 +52,12 @@ impl HolderSet {
     }
 
     pub fn contains(&self, id: &str) -> bool {
-        match self {
-            HolderSet::Tag(t) => false.min({
-                let _ = t;
-                false
-            }),
-            HolderSet::Values(v) => v.iter().any(|x| x == id),
-        }
+        self.direct_contains(id)
     }
 
     pub fn matches(&self, id: &str, tags: &crate::data::Tags) -> bool {
         match self {
-            HolderSet::Tag(t) => tags.contains(t, id),
+            HolderSet::Tag(t) => tags.tags_of(id).is_some_and(|set| set.contains(t.as_str())),
             HolderSet::Values(v) => v.iter().any(|x| x == id),
         }
     }
@@ -105,6 +99,62 @@ pub const DIR_OFFSETS: [[i32; 3]; 6] = [
     [1, 0, 0],
 ];
 
+/// `StatePropertiesPredicate.ValueMatcher` on a `FluidState`: either an exact
+/// property value (`"true"`, `"1"`) or a ranged matcher (`{"min": ..., "max": ...}`).
+#[derive(Debug, Clone)]
+pub enum FluidStateMatcher {
+    Exact(String),
+    Range {
+        min: Option<String>,
+        max: Option<String>,
+    },
+}
+
+impl FluidStateMatcher {
+    fn from_json(v: &Value) -> Option<Self> {
+        match v {
+            Value::String(s) => Some(Self::Exact(s.clone())),
+            Value::Bool(b) => Some(Self::Exact(b.to_string())),
+            Value::Number(n) => Some(Self::Exact(n.to_string())),
+            Value::Object(o) => {
+                let str_val = |k: &str| {
+                    o.get(k).and_then(|v| match v {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Bool(b) => Some(b.to_string()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                };
+                let min = str_val("min");
+                let max = str_val("max");
+                (min.is_some() || max.is_some()).then_some(Self::Range { min, max })
+            }
+            _ => None,
+        }
+    }
+
+    fn matches(&self, actual: &str) -> bool {
+        match self {
+            Self::Exact(expected) => actual == expected,
+            Self::Range { min, max } => {
+                let min_ok = min.as_ref().is_none_or(|min| {
+                    match (actual.parse::<f64>(), min.parse::<f64>()) {
+                        (Ok(a), Ok(b)) => a >= b,
+                        _ => actual >= min.as_str(),
+                    }
+                });
+                let max_ok = max.as_ref().is_none_or(|max| {
+                    match (actual.parse::<f64>(), max.parse::<f64>()) {
+                        (Ok(a), Ok(b)) => a <= b,
+                        _ => actual <= max.as_str(),
+                    }
+                });
+                min_ok && max_ok
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BlockPredicate {
     MatchingBlocks {
@@ -119,7 +169,7 @@ pub enum BlockPredicate {
         offset: [i32; 3],
         fluids: HolderSet,
         /// `StatePropertiesPredicate` on the fluid state: `(key, value)` pairs.
-        state_props: Vec<(String, String)>,
+        state_props: Vec<(String, FluidStateMatcher)>,
     },
     MatchingBiomes {
         biomes: HolderSet,
@@ -222,23 +272,22 @@ impl BlockPredicate {
             }),
             "matching_block_tag" => Ok(BlockPredicate::MatchingBlockTag {
                 offset,
+                // `TagKey.codec` uses a plain identifier (`minecraft:air`),
+                // while `HolderSet` tag entries use `#minecraft:...`; accept both.
                 tag: v
                     .get("tag")
                     .and_then(Value::as_str)
                     .ok_or_else(|| WorldError::Data("matching_block_tag missing tag".into()))?
+                    .trim_start_matches('#')
                     .to_string(),
             }),
             "matching_fluids" => {
                 let mut state_props = Vec::new();
                 if let Some(sp) = v.get("state").and_then(Value::as_object) {
                     for (k, val) in sp {
-                        let s = match val {
-                            Value::String(s) => s.clone(),
-                            Value::Bool(b) => b.to_string(),
-                            Value::Number(n) => n.to_string(),
-                            _ => continue,
-                        };
-                        state_props.push((k.clone(), s));
+                        if let Some(matcher) = FluidStateMatcher::from_json(val) {
+                            state_props.push((k.clone(), matcher));
+                        }
                     }
                 }
                 Ok(BlockPredicate::MatchingFluids {
@@ -325,7 +374,9 @@ impl BlockPredicate {
             }
             BlockPredicate::MatchingBlockTag { offset, tag } => {
                 let s = level.get_block(x + offset[0], y + offset[1], z + offset[2]);
-                data.block_tags.contains(tag, data.blocks.name(s))
+                data.block_tags
+                    .tags_of(data.blocks.name(s))
+                    .is_some_and(|tags| tags.contains(tag.as_str()))
             }
             BlockPredicate::MatchingFluids {
                 offset,
@@ -334,15 +385,37 @@ impl BlockPredicate {
             } => {
                 let s = level.get_block(x + offset[0], y + offset[1], z + offset[2]);
                 let fluid_id = crate::decoration::level_view::fluid_id_of_state(data, s);
-                if !fluids.matches(fluid_id, &data.fluid_tags) {
+                // `fluid_id_of_state` returns the short registry id (`water`,
+                // `lava`, `empty`) while JSON `HolderSet::Values` entries are
+                // namespaced (`minecraft:water`). Accept either form without
+                // allocating a `format!("minecraft:{fluid_id}")` String on each test.
+                let qualified = match fluid_id {
+                    "water" => "minecraft:water",
+                    "lava" => "minecraft:lava",
+                    "empty" => "minecraft:empty",
+                    _ => "",
+                };
+                let matches_id = |id: &str| match fluids {
+                    HolderSet::Tag(t) => data
+                        .fluid_tags
+                        .tags_of(id)
+                        .is_some_and(|tags| tags.contains(t.as_str())),
+                    HolderSet::Values(v) => v.iter().any(|x| x == id),
+                };
+                if !matches_id(fluid_id) && !matches_id(qualified) {
                     return false;
                 }
-                for (k, v) in state_props {
+                for (k, matcher) in state_props {
                     let ok = match k.as_str() {
-                        "source" => fluid_is_source(data, s) == (v == "true"),
+                        "source" => fluid_is_source(data, s) == (matcher.matches("true")),
                         "level" => {
                             let lvl = crate::decoration::level_view::fluid_level_of_state(data, s);
-                            lvl.to_string() == *v
+                            const LEVELS: [&str; 9] = ["0", "1", "2", "3", "4", "5", "6", "7", "8"];
+                            if (0..=8).contains(&lvl) {
+                                matcher.matches(LEVELS[lvl as usize])
+                            } else {
+                                matcher.matches(&lvl.to_string())
+                            }
                         }
                         _ => true,
                     };
@@ -424,7 +497,7 @@ pub enum RuleTest {
     Not(Box<RuleTest>),
     RandomBlockMatch { block: String, probability: f32 },
     RandomBlockStateMatch { state: u32, probability: f32 },
-    TagMatch(String),
+    TagMatch(Vec<String>),
 }
 
 impl RuleTest {
@@ -497,10 +570,13 @@ impl RuleTest {
                 probability: v.get("probability").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             }),
             "tag_match" => Ok(RuleTest::TagMatch(
-                v.get("tag")
-                    .and_then(Value::as_str)
-                    .unwrap_or("minecraft:air")
-                    .to_string(),
+                data.block_tags
+                    .entries(
+                        v.get("tag")
+                            .and_then(Value::as_str)
+                            .unwrap_or("minecraft:air"),
+                    )
+                    .to_vec(),
             )),
             other => Err(WorldError::Unsupported(format!("RuleTest {other}"))),
         }
@@ -530,7 +606,10 @@ impl RuleTest {
                 state: s,
                 probability,
             } => state == *s && random.next_float() < *probability,
-            RuleTest::TagMatch(tag) => data.block_tags.contains(tag, data.blocks.name(state)),
+            RuleTest::TagMatch(entries) => {
+                let name = data.blocks.name(state);
+                entries.iter().any(|e| e == name)
+            }
         }
     }
 }
@@ -548,7 +627,11 @@ pub fn can_survive(
     let class = data.blocks.class_name(state);
     let below = level.get_block(x, y - 1, z);
     let below_name = data.blocks.name(below);
-    let tag = |tag: &str, s: u32| data.block_tags.contains(tag, data.blocks.name(s));
+    let tag = |tag: &str, s: u32| {
+        data.block_tags
+            .tags_of(data.blocks.name(s))
+            .is_some_and(|tags| tags.contains(tag))
+    };
     let class_of = |s: u32| data.blocks.class_name(s);
 
     match class {
@@ -786,13 +869,13 @@ pub fn can_survive(
             if (attached_class == "KelpBlock" || attached_class == "KelpPlantBlock")
                 && name.contains("kelp")
             {
-                    // canAttachTo: !state.is(CANNOT_SUPPORT_KELP)
-                    if tag("minecraft:cannot_support_kelp", attached) {
-                        return false;
-                    }
-                    return attached_class == "KelpBlock"
-                        || attached_class == "KelpPlantBlock"
-                        || data.blocks.is_face_sturdy(attached, dir_up);
+                // canAttachTo: !state.is(CANNOT_SUPPORT_KELP)
+                if tag("minecraft:cannot_support_kelp", attached) {
+                    return false;
+                }
+                return attached_class == "KelpBlock"
+                    || attached_class == "KelpPlantBlock"
+                    || data.blocks.is_face_sturdy(attached, dir_up);
             }
             head_or_body || data.blocks.is_face_sturdy(attached, dir_up)
         }
@@ -838,7 +921,8 @@ pub fn can_survive(
         "BaseCoralPlantTypeBlock" => {
             let n = level.get_block(x, y - 1, z);
             data.block_tags
-                .contains("minecraft:coral_blocks", data.blocks.name(n))
+                .tags_of(data.blocks.name(n))
+                .is_some_and(|tags| tags.contains("minecraft:coral_blocks"))
                 || data.blocks.is_solid(n)
         }
         "ChorusFlowerBlock" => {

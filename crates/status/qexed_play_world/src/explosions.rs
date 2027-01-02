@@ -40,6 +40,44 @@ pub const PARTICLE_EXPLOSION_EMITTER: i32 = 29;
 pub const SOUND_TNT_PRIMED: &str = "minecraft:entity.tnt.primed";
 pub const SOUND_GENERIC_EXPLODE: &str = "minecraft:entity.generic.explode";
 
+/// 26.4.1 `ServerExplosion#hurtEntities` 对非生物实体（含 `PrimedTnt`）的爆炸冲量。
+///
+/// 原版字节码要点（`ServerExplosion` / `ExplosionDamageCalculator` / `Entity`）：
+/// - `radius2 = radius * 2.0`（TNT power 4 → 半径 3.4 → `radius2 = 6.8`），
+///   仅处理 `distance = |entity.position() - center| <= radius2` 的实体；
+/// - 方向为 `PrimedTnt.position().subtract(center).normalize()`（非 PrimedTnt 取 eyePosition）；
+/// - `strength = (1 - distance / radius2) * seenPercent * knockbackMultiplier * (1 - knockbackResistance)`，
+///   默认 `knockbackMultiplier = 1.0`，PrimedTnt 非 LivingEntity，爆炸击退抗性为 0；
+/// - `Entity#pushFromExplosion` → `push` → `addDeltaMovement`（叠加到当前 delta）。
+pub fn explosion_entity_knockback(
+    center: (f64, f64, f64),
+    entity_position: (f64, f64, f64),
+    radius: f64,
+    seen_percent: f64,
+) -> Option<(f64, f64, f64)> {
+    let radius2 = radius * 2.0;
+    if radius2 <= 0.0 || seen_percent <= 0.0 {
+        return None;
+    }
+    let dx = entity_position.0 - center.0;
+    let dy = entity_position.1 - center.1;
+    let dz = entity_position.2 - center.2;
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    if distance > radius2 {
+        return None;
+    }
+    // 原版 Vec3.normalize 对零向量返回 ZERO，冲量为零。
+    if distance == 0.0 {
+        return Some((0.0, 0.0, 0.0));
+    }
+    let strength = ((1.0 - distance / radius2) * seen_percent.clamp(0.0, 1.0)).max(0.0);
+    Some((
+        dx / distance * strength,
+        dy / distance * strength,
+        dz / distance * strength,
+    ))
+}
+
 /// 爆炸破坏 resisted 方块：基岩/屏障/黑曜石/远古残骸/水与岩浆不可破坏。
 pub fn is_blast_resistant(registry: &Registry, state_id: u32) -> bool {
     let Some(name) = registry.block_state_name(state_id) else {
@@ -396,6 +434,33 @@ mod tests {
         assert_eq!(crate::codec::read_f64_be(&payload, &mut idx), Some(-4.5));
         assert_eq!(crate::codec::read_f32_be(&payload, &mut idx), Some(3.4));
         assert_eq!(i32::from_be_bytes(payload[idx..idx + 4].try_into().unwrap()), 42);
+    }
+
+    #[test]
+    fn stacked_primed_tnt_gets_upward_explosion_knockback() {
+        // 下方 TNT 在 (8,64,8)，原版 explode 中心 = position + 0.0625；
+        // 上方 TNT 在 (8,65,8)，entity.position() = (8.5, 65.5, 8.5)。
+        let center = (8.5, 64.5 + PRIMED_TNT_EXPLOSION_Y_OFFSET, 8.5);
+        let upper = (8.5, 65.5, 8.5);
+        let push = explosion_entity_knockback(center, upper, EXPLOSION_RADIUS, 1.0).unwrap();
+        let expected = 1.0 - 0.9375 / (EXPLOSION_RADIUS * 2.0);
+        assert_eq!(push.0, 0.0);
+        assert_eq!(push.2, 0.0);
+        assert!((push.1 - expected).abs() < 1e-12, "push={push:?}");
+        assert!(push.1 > 0.8);
+        // 超出 radius*2 = 6.8 不受推动；遮挡 seenPercent=0 无推动；零差向量无推动。
+        assert_eq!(
+            explosion_entity_knockback(center, (8.5, 72.0, 8.5), EXPLOSION_RADIUS, 1.0),
+            None
+        );
+        assert_eq!(
+            explosion_entity_knockback(center, upper, EXPLOSION_RADIUS, 0.0),
+            None
+        );
+        assert_eq!(
+            explosion_entity_knockback(center, center, EXPLOSION_RADIUS, 1.0),
+            Some((0.0, 0.0, 0.0))
+        );
     }
 
     #[test]

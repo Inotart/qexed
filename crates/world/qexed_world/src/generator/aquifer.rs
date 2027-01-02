@@ -183,9 +183,10 @@ impl Aquifer {
     fn surface_level(&mut self, block_x: i32, block_z: i32, ctx: &mut SamplerContext) -> i32 {
         let qx = quart_to_block(quart_from_block(block_x));
         let qz = quart_to_block(quart_from_block(block_z));
-        *self.surface_level_cache.entry((qx, qz)).or_insert_with(|| {
-            math::floor_f(self.surface_level.sample_value(ctx, qx, 0, qz))
-        })
+        *self
+            .surface_level_cache
+            .entry((qx, qz))
+            .or_insert_with(|| math::floor_f(self.surface_level.sample_value(ctx, qx, 0, qz)))
     }
 
     fn max_surface_level(
@@ -242,8 +243,7 @@ impl Aquifer {
         match &self.global_fluid_picker {
             FluidPicker::Global(p) => {
                 block_y >= p.max_fluid_level
-                    && (self.aquifer_cache.is_empty()
-                        || block_y > self.skip_sampling_above_y)
+                    && (self.aquifer_cache.is_empty() || block_y > self.skip_sampling_above_y)
             }
             FluidPicker::Custom(_) => false,
         }
@@ -507,8 +507,8 @@ impl Aquifer {
                     .fluid_level_floodedness
                     .sample_value(ctx, x, y, z)
                     .clamp(-1.0, 1.0) as f64;
-                let full_threshold = map(floodedness_factor, 1.0, 0.0, -0.3, 0.8);
-                let partial_threshold = map(floodedness_factor, 1.0, 0.0, -0.8, 0.4);
+                let full_threshold = floodedness_threshold(floodedness_factor, true);
+                let partial_threshold = floodedness_threshold(floodedness_factor, false);
                 (
                     floodedness_noise - partial_threshold,
                     floodedness_noise - full_threshold,
@@ -536,11 +536,10 @@ impl Aquifer {
         let cell_y = math::floor_div(y, 40);
         let cell_z = math::floor_div(z, 16);
         let middle_y = cell_y * 40 + 20;
-        let spread = self
-            .fluid_level_spread
-            .sample_value(ctx, cell_x, cell_y, cell_z) as f64
-            * 10.0;
-        let quantized = math::floor_i(spread / 3.0) * 3;
+        let quantized = quantize_fluid_spread(
+            self.fluid_level_spread
+                .sample_value(ctx, cell_x, cell_y, cell_z),
+        );
         lowest_surface_level.min(middle_y + quantized)
     }
 
@@ -662,8 +661,25 @@ fn quart_to_block(quart: i32) -> i32 {
     quart << 2
 }
 
+/// `Mth.map(floodednessFactor, 1.0, 0.0, -0.3, 0.8)` / `(-0.8, 0.4)` from
+/// `Aquifer.NoiseBasedAquifer.computeSurfaceLevel`.
+pub fn floodedness_threshold(floodedness_factor: f64, full: bool) -> f64 {
+    if full {
+        map(floodedness_factor, 1.0, 0.0, -0.3, 0.8)
+    } else {
+        map(floodedness_factor, 1.0, 0.0, -0.8, 0.4)
+    }
+}
+
+/// `Mth.quantize(fluidLevelSpreadNoise.sampleValue(...) * 10.0f, 3)` from
+/// `Aquifer.NoiseBasedAquifer.computeRandomizedFluidSurfaceLevel`.
+pub fn quantize_fluid_spread(noise: f32) -> i32 {
+    math::floor_i((noise * 10.0f32) as f64 / 3.0) * 3
+}
+
 fn map(value: f64, old_min: f64, old_max: f64, new_min: f64, new_max: f64) -> f64 {
-    new_min + (value - old_min) * (new_max - new_min) / (old_max - old_min)
+    let inv = (value - old_min) / (old_max - old_min);
+    new_min + inv * (new_max - new_min)
 }
 fn clamped_map(value: f64, old_min: f64, old_max: f64, new_min: f64, new_max: f64) -> f64 {
     let inv = (value - old_min) / (old_max - old_min);

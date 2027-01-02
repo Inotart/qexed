@@ -1,0 +1,27 @@
+[package]
+name = "qexed_chat"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT chat plugin: 26.4.1 chat hook fallback, signed-chat policy and replaceable chat pipeline"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+qexed_play_world.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+qexed_plugin_example.workspace = true
+qexed_sdk_core.workspace = true
+bytes.workspace = true
+
+[lints]
+workspace = true

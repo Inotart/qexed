@@ -8,12 +8,59 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use qexed_packet::net_types::GameProfile;
 use qexed_play::PlayHooks;
+use uuid::Uuid;
 
 use crate::codec::{
-    keep_alive_payload, player_info_update_payload, read_i64_be, split_inbound,
-    PACKET_KEEP_ALIVE, PACKET_PLAYER_INFO_UPDATE, SERVERBOUND_KEEP_ALIVE,
+    keep_alive_payload, player_info_update_payload, read_i64_be, read_string, split_inbound,
+    write_string, PACKET_KEEP_ALIVE, PACKET_PLAYER_INFO_UPDATE, SERVERBOUND_KEEP_ALIVE,
 };
 use crate::world::{PlayWorld, ReplyFrames};
+
+/// 客户端品牌通道（协议 779 `minecraft:brand`）。
+pub const MINECRAFT_BRAND_CHANNEL: &str = "minecraft:brand";
+
+/// 入站 `custom_payload` hook 的处理结论。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CustomPayloadOutcome {
+    /// 不接管，继续调用后续 hook / 既有白名单与内置处理。
+    #[default]
+    Continue,
+    /// 接管并短路后续 hook 与内置处理，不产生出站帧。
+    Handled,
+    /// 接管并短路，以同一通道回显给定载荷（调用方负责按通道线格式编码）。
+    Reply(Vec<u8>),
+    /// 接管并短路，直接返回一组出站帧（可跨通道）。
+    Frames(ReplyFrames),
+}
+
+/// 入站 `custom_payload` hook 的上下文（含虚拟/真实玩家 UUID 与世界句柄）。
+pub struct CustomPayloadContext<'a> {
+    pub uuid: &'a Uuid,
+    pub channel: &'a str,
+    pub data: &'a [u8],
+    pub world: &'a PlayWorld,
+}
+
+/// 入站 `custom_payload` hook 回调（`Send + Sync`，按确定性顺序调用）。
+pub type CustomPayloadHook =
+    Arc<dyn Fn(&CustomPayloadContext<'_>) -> CustomPayloadOutcome + Send + Sync>;
+
+/// 编码 `minecraft:brand` 载荷：VarInt 长度前缀 UTF-8 品牌串。
+pub fn encode_brand_payload(brand: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(brand.len() + 5);
+    write_string(&mut out, brand);
+    out
+}
+
+/// 解码 `minecraft:brand` 载荷；拒绝长度越界、非法 UTF-8、尾随字节与控制字符。
+pub fn decode_brand_payload(data: &[u8]) -> Option<String> {
+    let mut pos = 0;
+    let brand = read_string(data, &mut pos)?;
+    if pos != data.len() || brand.chars().any(char::is_control) || brand.chars().count() > 256 {
+        return None;
+    }
+    Some(brand)
+}
 
 /// 779 KeepAlive 往返状态：发出 id 时记录时刻，收到客户端回包后计算 RTT 并回写延迟。
 #[derive(Default)]

@@ -114,7 +114,8 @@ impl PlayHooks for PrimaryProtocolGate {
 }
 
 /// 登录准入闸门：原生世界协议家族激活时按 `PlayWorld` 的 OP/白名单/封禁规则
-/// 在档案确定后拒绝登录（`Err(reason)` 由 login 阶段发送 `login_disconnect`）。
+/// 在档案确定后拒绝登录（`Err(reason)` 由 login 阶段发送 `login_disconnect`），
+/// 并把 Velocity 登录期验签通过的转发地址注入 `PlayWorld` 供 `IP` 子通道使用。
 pub struct WorldLoginGate {
     core: CoreSdk,
     world: Arc<PlayWorld>,
@@ -138,6 +139,14 @@ impl LoginHooks for WorldLoginGate {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
+    }
+
+    fn on_forwarded_address(&self, _protocol: i32, profile: &GameProfile, address: &str) {
+        if !supports_native_world(self.core.primary_protocol()) {
+            return;
+        }
+        self.world
+            .set_player_forwarded_address(&profile.uuid, address);
     }
 }
 
@@ -211,10 +220,31 @@ impl PlayWorldPlugin {
 }
 
 /// 在所有进程插件注册完成后，按清单发现并启用中性外部事件桥接。
+///
+/// - `QEXED_PLAY_EVENT_SERVICE`：兼容的单 sink 模式（默认行为完全不变）。
+/// - `QEXED_PLAY_EVENT_SERVICES`：opt-in 逗号分隔服务名，按顺序启用多消费者扇出；
+///   与 `QEXED_PLAY_EVENT_SERVICE` 同时设置时先绑定单服务变量，再追加多服务列表（去重）。
+///
 /// 未安装对应进程插件时返回 `false`，服务端保持默认原版行为。
 pub fn install_external_bridge(core: &CoreSdk) -> bool {
-    let service = std::env::var("QEXED_PLAY_EVENT_SERVICE").ok();
-    qexed_play_world::external_bridge::install(core.clone(), service.as_deref())
+    let single = std::env::var("QEXED_PLAY_EVENT_SERVICE").ok();
+    let multi = std::env::var("QEXED_PLAY_EVENT_SERVICES").unwrap_or_default();
+    let services: Vec<&str> = multi
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if services.is_empty() {
+        return qexed_play_world::external_bridge::install(core.clone(), single.as_deref());
+    }
+    let mut ordered: Vec<&str> = Vec::with_capacity(services.len() + 1);
+    if let Some(single) = single.as_deref()
+        && !single.trim().is_empty()
+    {
+        ordered.push(single);
+    }
+    ordered.extend(services);
+    qexed_play_world::external_bridge::install_fanout_bridge(core, &ordered)
 }
 
 impl Plugin for PlayWorldPlugin {
@@ -222,8 +252,34 @@ impl Plugin for PlayWorldPlugin {
         let id = ctx.id().clone();
         let core: CoreSdk = (*ctx.require::<CoreSdk>()?).clone();
         let registry: HookRegistry = (*ctx.require::<HookRegistry>()?).clone();
+        // 绑定内核服务注册表：PlayWorld 读取 .mca 时通过 CoreSdk 动态获取单主接口
+        // `qexed.chunk_reader` 的 `Arc<dyn ChunkReader>`，第三方顶替/卸载自动生效。
+        core.bind_chunk_reader_services(ctx.services().clone());
 
         let world = PlayWorld::new(core.clone());
+        // 测试世界编辑器模式：空白区块注入（GameTest 风格干净场地），
+        // 与标准原版地形 Play 世界区分；调试棒由 PlayWorld 按模式自动发放。
+        // 仅在存档已重定向到独立 debug 根（或纯内存无存档）时允许注入 void 源，
+        // 防止调试空白区块落盘到正式主世界 `world/region/r.x.z.mca`。
+        if std::env::var_os("QEXED_TEST_WORLD_EDITOR")
+            .is_some_and(|v| v == "1" || v == "true")
+        {
+            let isolated = world
+                .save_dir()
+                .is_none_or(qexed_play_world::PlayWorld::is_debug_editor_save_root);
+            // 未隔离时保持原版区块引擎，绝不注入 void 源。
+            if isolated {
+                world.set_chunk_source(Some(std::sync::Arc::new(|dimension, cx, cz| {
+                    let _ = dimension;
+                    let registry = qexed_play_world::Registry::get();
+                    Ok(Some(
+                        qexed_play_world::ChunkData::void(cx, cz, registry)
+                            .to_nbt_bytes(registry)
+                            .unwrap_or_default(),
+                    ))
+                })));
+            }
+        }
         let login_gate: Arc<dyn LoginHooks> =
             Arc::new(WorldLoginGate::new(core.clone(), world.clone()));
         registry.register_login(id.clone(), login_gate);
@@ -244,6 +300,7 @@ impl Plugin for PlayWorldPlugin {
         ctx.on_cleanup(move || {
             cleanup_registry.remove_plugin(&cleanup_id);
             cleanup_core.reset_primary_protocol(&cleanup_id);
+            cleanup_core.unbind_chunk_reader_services();
             let mut active = active_world_slot()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());

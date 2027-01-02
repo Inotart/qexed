@@ -8,6 +8,9 @@ use std::sync::Mutex;
 use super::*;
 use super::breaking::{dig_complete, tick_aligned_dig_duration};
 
+#[path = "jukebox.rs"]
+mod jukebox;
+
 /// 原版按住右键进食计时：单玩家进度按 `(world 地址, UUID)` 隔离。
 #[derive(Debug, Clone)]
 struct EatingState {
@@ -374,6 +377,35 @@ impl PlayWorld {
             return Vec::new();
         };
         let (x, y, z) = unpack_block_pos(packed);
+        // 原版调试棒左键敲击：切换选中的方块状态键（仅创造模式）。
+        {
+            let mut players = self.players.lock_shard(uuid);
+            if let Some(session) = players.get_mut(uuid)
+                && action == 0
+                && session.game_mode == GameMode::Creative
+                && crate::debug_stick::is_debug_stick(
+                    self.registry,
+                    session.inventory.selected_stack().item,
+                )
+                && let Some(state) = self.get_block_in(&session.dimension, x, y, z)
+            {
+                let current = session.debug_stick_state.selected.clone();
+                if let Some((base, _key)) =
+                    crate::debug_stick::next_property_key(self.registry, state, None, false)
+                {
+                    let cur = current.get(&base).map(String::as_str);
+                    if let Some((_, key)) =
+                        crate::debug_stick::next_property_key(self.registry, state, cur, false)
+                    {
+                        session.debug_stick_state.select(base, key.clone());
+                        return vec![(
+                            PACKET_SYSTEM_CHAT,
+                            system_chat_payload(&format!("Debug Stick: {key}"), false),
+                        )];
+                    }
+                }
+            }
+        }
         let now = Instant::now();
         let effect_speed = self.mining_speed_multiplier(uuid);
         let mut out = ReplyFrames::new();
@@ -747,8 +779,8 @@ impl PlayWorld {
                 let Some(potion) = stack.potion.as_deref() else {
                     return Vec::new();
                 };
-                let effects = brewing::potion_effects(potion);
-                if effects.is_empty() {
+                let effects = super::status_effects::potion_effects_26_4_1(potion);
+                if brewing::potion_registry_id(potion).is_none() {
                     return Vec::new();
                 }
                 let mut updated = stack;
@@ -1629,6 +1661,90 @@ impl PlayWorld {
             return Vec::new();
         };
         let (x, y, z) = unpack_block_pos(packed);
+        // 26.4.1 画 / 物品展示框 / 发光展示框是非方块物品（items.tsv 中 block_state_id = -1），
+        // 且 KEEP(255) 在 direction_offset 下会返回 None，因此必须在方块放置与朝向转换前
+        // 独立走 HangingEntity 放置分支。
+        {
+            let selected_item = self
+                .players
+                .lock_shard(uuid)
+                .get(uuid)
+                .map(|session| session.inventory.selected_stack().item);
+            if let Some(kind) = selected_item.and_then(paintings::DecorationKind::from_item_id) {
+                let (dimension, yaw, survival, can_place) = {
+                    let players = self.players.lock_shard(uuid);
+                    let Some(session) = players.get(uuid) else {
+                        return Vec::new();
+                    };
+                    (
+                        session.dimension.clone(),
+                        session.yaw,
+                        session.game_mode == GameMode::Survival,
+                        !session.survival.dead
+                            && matches!(session.game_mode, GameMode::Creative | GameMode::Survival),
+                    )
+                };
+                let rolled_back = vec![
+                    (
+                        PACKET_BLOCK_CHANGED_ACK,
+                        block_changed_ack_payload(sequence),
+                    ),
+                    (
+                        PACKET_BLOCK_UPDATE,
+                        block_update_payload(
+                            (x, y, z),
+                            self.get_block_in(&dimension, x, y, z)
+                                .unwrap_or(u32::from(AIR_STATE_ID)),
+                        ),
+                    ),
+                ];
+                if !can_place || !self.player_can_place(&dimension, x, y, z) {
+                    return rolled_back;
+                }
+                let is_solid = |pos: &(i32, i32, i32)| {
+                    self.get_block_in(&dimension, pos.0, pos.1, pos.2)
+                        .and_then(|state| self.registry.block_state_name(state))
+                        .is_some_and(paintings::is_supporting_surface)
+                };
+                let request = paintings::PlaceRequest {
+                    kind,
+                    clicked_pos: (x, y, z),
+                    raw_facing: direction,
+                    yaw_degrees: yaw,
+                    painting_variant: None,
+                    framed_item: None,
+                    item_rotation: 0,
+                    invisible: false,
+                    dimension: &dimension,
+                };
+                match paintings::place_hanging(&request, is_solid, &self.hangings) {
+                    Ok(outcome) => {
+                        self.broadcast_except_in(uuid, Some(&dimension), &outcome.frames);
+                        let mut out = outcome.frames;
+                        out.push((
+                            PACKET_BLOCK_CHANGED_ACK,
+                            block_changed_ack_payload(sequence),
+                        ));
+                        if survival {
+                            let mut players = self.players.lock_shard(uuid);
+                            if let Some(session) = players.get_mut(uuid) {
+                                session.inventory.consume_selected(1);
+                                let current = session.inventory.selected_stack();
+                                out.push((
+                                    PACKET_CONTAINER_SET_SLOT,
+                                    container_set_slot_payload(
+                                        inventory_to_menu_slot(session.inventory.selected_index()),
+                                        &current,
+                                    ),
+                                ));
+                            }
+                        }
+                        return out;
+                    }
+                    Err(_) => return rolled_back,
+                }
+            }
+        }
         let Some((dx, dy, dz)) = direction_offset(direction) else {
             return Vec::new();
         };
@@ -1674,6 +1790,37 @@ impl PlayWorld {
             };
             session.dimension.clone()
         };
+        // 调试棒右键：循环选中属性键的有效值（仅创造模式）。
+        {
+            let mut players = self.players.lock_shard(uuid);
+            let mut result = None;
+            if let Some(session) = players.get_mut(uuid)
+                && session.game_mode == GameMode::Creative
+                && crate::debug_stick::is_debug_stick(
+                    self.registry,
+                    session.inventory.selected_stack().item,
+                )
+                && let Some(state) = self.get_block_in(&dimension, x, y, z)
+                && let Some((base, first_key)) =
+                    crate::debug_stick::next_property_key(self.registry, state, None, false)
+            {
+                let key = session
+                    .debug_stick_state
+                    .selected_key(&base)
+                    .map(str::to_string)
+                    .unwrap_or(first_key);
+                session.debug_stick_state.select(base, key.clone());
+                result = crate::debug_stick::next_property_value(self.registry, state, &key, false);
+            }
+            drop(players);
+            if let Some(next_state) = result {
+                let _ = self.set_block_in(&dimension, x, y, z, next_state);
+                return vec![
+                    (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next_state)),
+                    (PACKET_BLOCK_CHANGED_ACK, block_changed_ack_payload(sequence)),
+                ];
+            }
+        }
         let base_block = self
             .get_block_in(&dimension, x, y, z)
             .and_then(|state| self.registry.block_state_name(state))
@@ -1750,6 +1897,17 @@ impl PlayWorld {
                 block_changed_ack_payload(sequence),
             ));
             return redstone_frames;
+        }
+
+        // 26.4.1 JukeboxBlock.useItemOn / useWithoutItem：插入或弹出唱片。
+        if let Some(frames) = self.handle_jukebox_use_item_on(
+            uuid,
+            &dimension,
+            (x, y, z),
+            hand,
+            sequence,
+        ) {
+            return frames;
         }
 
         // 26.4.1 CakeBlock / CandleCakeBlock / CandleBlock 右键语义。

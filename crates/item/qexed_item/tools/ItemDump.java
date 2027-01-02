@@ -16,6 +16,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.HolderSet;
+import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.component.DataComponentInitializers;
 import net.minecraft.core.component.DataComponentMap;
@@ -128,6 +129,21 @@ public final class ItemDump {
 
     private static JsonElement nullable(String value) {
         return value == null ? JsonNull.INSTANCE : new com.google.gson.JsonPrimitive(value);
+    }
+
+    private static <T> JsonArray registryKeys(Registry<T> registry) {
+        JsonArray out = new JsonArray();
+        for (int id = 0; id < registry.size(); id++) {
+            T value = registry.byId(id);
+            if (value == null) {
+                out.add(JsonNull.INSTANCE);
+            } else {
+                out.add(registry.getResourceKey(value)
+                        .map(k -> (JsonElement) new com.google.gson.JsonPrimitive(k.identifier().toString()))
+                        .orElse(JsonNull.INSTANCE));
+            }
+        }
+        return out;
     }
 
     private static JsonObject foodJson(FoodProperties food) {
@@ -370,6 +386,16 @@ public final class ItemDump {
             items.add(o);
         }
         root.add("items", items);
+        // Registry orders formerly sourced from official/26.4.1.json are exported from
+        // the same authoritative 26.4.1 jar via BuiltInRegistries (same source, zero drift).
+        JsonObject official = new JsonObject();
+        official.add("items", registryKeys(BuiltInRegistries.ITEM));
+        official.add("entities", registryKeys(BuiltInRegistries.ENTITY_TYPE));
+        official.add("attributes", registryKeys(BuiltInRegistries.ATTRIBUTE));
+        official.add("creative_mode_tab", registryKeys(BuiltInRegistries.CREATIVE_MODE_TAB));
+        official.add("potions", registryKeys(BuiltInRegistries.POTION));
+        official.add("data_component_type", registryKeys(BuiltInRegistries.DATA_COMPONENT_TYPE));
+        root.add("official", official);
         // Keep CreativeModeTabs initialized for consistency with the client runtime;
         // tab membership is not extracted yet (see README "未覆盖项").
         CreativeModeTabs.tabs();

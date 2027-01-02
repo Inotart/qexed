@@ -2,6 +2,10 @@
 
 use super::*;
 
+// Velocity/BungeeCord 插件消息：779 `SERVERBOUND_PLUGIN_MESSAGE` 即 `SERVERBOUND_CUSTOM_PAYLOAD`（id 22）。
+#[path = "plugin_messages.rs"]
+pub mod plugin_messages;
+
 impl PlayWorld {
     /// 取出后台已生成（nil UUID 玩家）的区块并批量下发。
     pub fn poll_ready(&self) -> ReplyFrames {
@@ -216,6 +220,7 @@ impl PlayWorld {
             SERVERBOUND_SET_CREATIVE_MODE_SLOT => {
                 self.handle_set_creative_mode_slot_for(uuid, payload)
             }
+            // 聊天帧进入 chat hook 链（含签名上下文）；命令帧直接分流到命令执行，不走聊天广播。
             SERVERBOUND_CHAT => self.handle_chat_for(uuid, payload),
             SERVERBOUND_CHAT_COMMAND => {
                 let mut idx = 0;
@@ -270,8 +275,16 @@ impl PlayWorld {
         )]
     }
 
-    /// 入站 779 `custom_payload`：解析 `(channel, data)` 后在锁外派发 `PluginMessage` 事件。
+    /// 入站 779 `custom_payload`（`SERVERBOUND_PLUGIN_MESSAGE`）：
+    /// 先派发按通道注册的自定义载荷 hook，再交由 Velocity/BungeeCord 兼容层解析；
+    /// 未接管的通道仍派发 `PluginMessage` 外部事件。
     pub(super) fn handle_custom_payload_for(&self, uuid: &Uuid, payload: &[u8]) -> ReplyFrames {
+        if let Some(frames) = self.dispatch_custom_payload_hook(uuid, payload) {
+            return frames;
+        }
+        if let Some(frames) = self.handle_inbound_plugin_message(uuid, payload) {
+            return frames;
+        }
         let Some((channel, data)) = parse_custom_payload(payload) else {
             return Vec::new();
         };

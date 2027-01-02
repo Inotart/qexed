@@ -1,0 +1,19 @@
+# qexed_xp 默认配置（MIT）。
+#
+# 静态内建插件通过 `include_str!("../config/xp.toml")` 内嵌默认值，
+# 并在启用时优先读取 `<root>/plugins/qexed.xp/config/xp.toml`（若存在）。
+# 动态插件（native / WASM）对应 `host_api.config_read("xp.toml")`。
+
+# 经验公式：区分大小写，只有以下三个字面值启用内置经验公式：
+#   "Now"（14w02a+，26.4.1 原版）、"1.3.1"（12w23a–14w02a）、"Beta 1.8"（Beta 1.8–12w23a）
+# 其他任何值一律视为 Label 公式：仅作为标签交由第三方 XpHook 实现；
+# 未启用替代 hook 时回退到 "Now" 公式，并记录 log::warn! 如实说明回退。
+empirical_formula = "Now"
+
+# totalExperience 上限（对齐 Player.addExperience 的 [0, i32::MAX] clamp）。
+# Wiki 备注：JE 合法可获取的最大总经验为 238609312（再升级需超过 i32::MAX）。
+max_total_experience = 2147483647
+
+# 对应 Wiki 的 keep_inventory gamerule：为 true 时死亡不清除经验。
+# 仅作为接线标志暴露，本插件不直接接管死亡逻辑。
+keep_inventory_on_death = false

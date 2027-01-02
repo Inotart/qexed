@@ -674,6 +674,11 @@ data_component!(BlockStateComponentMarker, BlockStateComponent, BlockState, Bloc
 data_component!(InstrumentComponentMarker, InstrumentComponent, Instrument, Instrument);
 data_component!(JukeboxPlayableComponentMarker, JukeboxPlayableComponent, JukeboxPlayable, JukeboxPlayable);
 data_component!(CookingFuelComponentMarker, CookingFuelComponent, CookingFuel, CookingFuel);
+data_component!(PotionDurationScaleComponent, f32, PotionDurationScale, PotionDurationScale);
+data_component!(MapIdComponent, i32, MapId, MapId);
+data_component!(DyedColorComponent, i32, DyedColor, DyedColor);
+data_component!(LockComponent, String, Lock, Lock);
+data_component!(AdditionalTradeCostComponent, u32, AdditionalTradeCost, AdditionalTradeCost);
 
 /// Strongly typed component patch map for an [`ItemStack`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -913,5 +918,157 @@ impl ItemComponents {
 
     pub fn set_death_protection(&mut self, value: DeathProtectionComponent) -> Option<ComponentValue> {
         self.set::<DeathProtectionComponentMarker>(value)
+    }
+
+    pub fn custom_data(&self) -> Option<&CustomData> {
+        self.get_typed::<CustomDataComponent>()
+    }
+
+    pub fn set_custom_data(&mut self, value: CustomData) -> Option<ComponentValue> {
+        self.set::<CustomDataComponent>(value)
+    }
+
+    pub fn item_name(&self) -> Option<&TextComponent> {
+        self.get_typed::<ItemNameComponent>()
+    }
+
+    pub fn set_item_name(&mut self, value: TextComponent) -> Option<ComponentValue> {
+        self.set::<ItemNameComponent>(value)
+    }
+
+    pub fn item_model(&self) -> Option<&ResourceId> {
+        self.get_typed::<ItemModelComponent>()
+    }
+
+    pub fn set_item_model(&mut self, value: ResourceId) -> Option<ComponentValue> {
+        self.set::<ItemModelComponent>(value)
+    }
+
+    pub fn custom_model_data(&self) -> Option<&CustomModelDataComponent> {
+        self.get_typed::<CustomModelDataComponentMarker>()
+    }
+
+    pub fn set_custom_model_data(&mut self, value: CustomModelDataComponent) -> Option<ComponentValue> {
+        self.set::<CustomModelDataComponentMarker>(value)
+    }
+
+    pub fn tooltip_display(&self) -> Option<&TooltipDisplayComponent> {
+        self.get_typed::<TooltipDisplayComponentMarker>()
+    }
+
+    pub fn set_tooltip_display(&mut self, value: TooltipDisplayComponent) -> Option<ComponentValue> {
+        self.set::<TooltipDisplayComponentMarker>(value)
+    }
+
+    pub fn enchantment_glint_override(&self) -> Option<bool> {
+        self.get_typed::<EnchantmentGlintOverrideComponent>().copied()
+    }
+
+    pub fn set_enchantment_glint_override(&mut self, value: bool) -> Option<ComponentValue> {
+        self.set::<EnchantmentGlintOverrideComponent>(value)
+    }
+
+    pub fn enchantable(&self) -> Option<u32> {
+        self.get_typed::<EnchantableComponent>().copied()
+    }
+
+    pub fn set_enchantable(&mut self, value: u32) -> Option<ComponentValue> {
+        self.set::<EnchantableComponent>(value)
+    }
+
+    pub fn consumable(&self) -> Option<&ConsumableComponent> {
+        self.get_typed::<ConsumableComponentMarker>()
+    }
+
+    pub fn set_consumable(&mut self, value: ConsumableComponent) -> Option<ComponentValue> {
+        self.set::<ConsumableComponentMarker>(value)
+    }
+
+    pub fn use_remainder(&self) -> Option<&UseRemainderComponent> {
+        self.get_typed::<UseRemainderComponentMarker>()
+    }
+
+    pub fn set_use_remainder(&mut self, value: UseRemainderComponent) -> Option<ComponentValue> {
+        self.set::<UseRemainderComponentMarker>(value)
+    }
+
+    pub fn use_cooldown(&self) -> Option<&UseCooldownComponent> {
+        self.get_typed::<UseCooldownComponentMarker>()
+    }
+
+    pub fn set_use_cooldown(&mut self, value: UseCooldownComponent) -> Option<ComponentValue> {
+        self.set::<UseCooldownComponentMarker>(value)
+    }
+
+    pub fn damage_resistant(&self) -> Option<&DamageResistantComponent> {
+        self.get_typed::<DamageResistantComponentMarker>()
+    }
+
+    pub fn set_damage_resistant(&mut self, value: DamageResistantComponent) -> Option<ComponentValue> {
+        self.set::<DamageResistantComponentMarker>(value)
+    }
+
+    pub fn blocks_attacks(&self) -> Option<&BlocksAttacksComponent> {
+        self.get_typed::<BlocksAttacksComponentMarker>()
+    }
+
+    pub fn set_blocks_attacks(&mut self, value: BlocksAttacksComponent) -> Option<ComponentValue> {
+        self.set::<BlocksAttacksComponentMarker>(value)
+    }
+
+    pub fn repairable(&self) -> Option<&RepairableComponent> {
+        self.get_typed::<RepairableComponentMarker>()
+    }
+
+    pub fn set_repairable(&mut self, value: RepairableComponent) -> Option<ComponentValue> {
+        self.set::<RepairableComponentMarker>(value)
+    }
+
+    pub fn cooking_fuel(&self) -> Option<&CookingFuelComponent> {
+        self.get_typed::<CookingFuelComponentMarker>()
+    }
+
+    pub fn set_cooking_fuel(&mut self, value: CookingFuelComponent) -> Option<ComponentValue> {
+        self.set::<CookingFuelComponentMarker>(value)
+    }
+
+    pub fn potion_duration_scale(&self) -> Option<f32> {
+        self.get_typed::<PotionDurationScaleComponent>().copied()
+    }
+
+    pub fn set_potion_duration_scale(&mut self, value: f32) -> Option<ComponentValue> {
+        self.set::<PotionDurationScaleComponent>(value)
+    }
+
+    pub fn map_id(&self) -> Option<i32> {
+        self.get_typed::<MapIdComponent>().copied()
+    }
+
+    pub fn set_map_id(&mut self, value: i32) -> Option<ComponentValue> {
+        self.set::<MapIdComponent>(value)
+    }
+
+    pub fn dyed_color(&self) -> Option<i32> {
+        self.get_typed::<DyedColorComponent>().copied()
+    }
+
+    pub fn set_dyed_color(&mut self, value: i32) -> Option<ComponentValue> {
+        self.set::<DyedColorComponent>(value)
+    }
+
+    pub fn lock(&self) -> Option<&str> {
+        self.get_typed::<LockComponent>().map(String::as_str)
+    }
+
+    pub fn set_lock(&mut self, value: impl Into<String>) -> Option<ComponentValue> {
+        self.set::<LockComponent>(value.into())
+    }
+
+    pub fn additional_trade_cost(&self) -> Option<u32> {
+        self.get_typed::<AdditionalTradeCostComponent>().copied()
+    }
+
+    pub fn set_additional_trade_cost(&mut self, value: u32) -> Option<ComponentValue> {
+        self.set::<AdditionalTradeCostComponent>(value)
     }
 }

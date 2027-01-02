@@ -1,89 +1,66 @@
-//! RCON 命令分发：内置 `list` / `version` / `plugins` / `tps`，原生 Play 世界命令
-//! （经 `qexed_play_world::commands::parse` 识别）交由 `PlayWorld::execute_console_command`，
-//! 其余交给插件命令钩子（[`CoreSdk::invoke_server_command`]）。
+//! RCON 命令分发：所有内建服务器命令（`help` / `list` / `version` / `plugins` / `tps` /
+//! `op` / `deop` / `say` / `reload` / `stop`）均由 `qexed.cmd.*` 插件经
+//! [`CoreSdk::invoke_server_command`] 统一分发；未命中插件注册表时回退原生 Play
+//! 世界命令（`qexed_play_world::commands::parse`），其余返回 Unknown 提示。
 //!
 //! `console.rs` 与 RCON 共用同一个 [`RconHandler`] 实现，因此 stdin 控制台行为完全一致。
+//! 实时数据源 [`LiveCommandState`] 由主会话在加载插件前构造并注入 `ServerCommandContext`。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use qexed_cmd_api::{BUILTIN_COMMANDS, CommandState, DefaultCommandState, PluginInfo};
 use qexed_kernel::KernelShared;
 use qexed_play_world::{PlayWorld, commands};
 use qexed_plugin::HookRegistry;
 use qexed_rcon::RconHandler;
 use qexed_sdk_core::CoreSdk;
 
-/// 启动时快照的插件信息（id、版本、是否启用）。
-#[derive(Debug, Clone)]
-pub struct PluginEntry {
-    /// 插件 id。
-    pub id: String,
-    /// 插件版本。
-    pub version: String,
-    /// 是否启用。
-    pub enabled: bool,
+/// 由主会话真实对象构造 `DefaultCommandState` 的实时只读数据源。
+///
+/// 插件初始化时通过 `PluginContext::provide` 注入 `ServerCommandContext`；
+/// 每次命令调用时按当前在线玩家、调度 tick、插件快照刷新 `DefaultCommandState`，
+/// 保证 Paper 风格措辞与静态快照一致且数据始终实时。
+pub struct LiveCommandState {
+    core: CoreSdk,
+    hooks: HookRegistry,
+    shared: Arc<KernelShared>,
+    max_players: u32,
+    started: Instant,
+    plugins: Arc<Mutex<Vec<PluginInfo>>>,
 }
 
-/// RCON 命令执行上下文。
-pub struct RconContext {
-    /// Core SDK（主版本与插件命令钩子）。
-    pub core: CoreSdk,
-    /// 钩子聚合表（在线玩家）。
-    pub hooks: HookRegistry,
-    /// 内核共享组件（tick 计数）。
-    pub shared: Arc<KernelShared>,
-    /// 最大玩家数（`list` 输出）。
-    pub max_players: u32,
-    /// 插件快照（`plugins` 输出）。
-    pub plugins: Vec<PluginEntry>,
-    /// 服务启动时间（`tps` 计算）。
-    pub started: Instant,
-    /// 原生 Play 世界句柄（与游戏内 `/` 共用同一命令解析与执行）。
-    pub world: Option<Arc<PlayWorld>>,
-}
-
-impl RconContext {
-    /// 服务端版本文本（`version` 输出）。
-    pub fn version_text(&self) -> String {
-        let protocol = self.core.primary_protocol();
-        let game = self.core.primary_game_version().unwrap_or("unknown");
-        format!(
-            "This server is running qexed version {} (Minecraft {game} / protocol {protocol})",
-            env!("CARGO_PKG_VERSION")
-        )
-    }
-
-    /// 在线玩家列表文本（Paper 风格）。
-    pub fn list_text(&self) -> String {
-        let players = self.hooks.online_players();
-        let names: Vec<String> = players.iter().map(|p| p.name.clone()).collect();
-        let suffix = if names.is_empty() {
-            String::new()
-        } else {
-            format!(" {}", names.join(", "))
-        };
-        format!(
-            "There are {} of a max of {} players online:{}",
-            players.len(),
-            self.max_players,
-            suffix
-        )
-    }
-
-    /// 插件列表文本（Paper 风格）。
-    pub fn plugins_text(&self) -> String {
-        let enabled = self.plugins.iter().filter(|p| p.enabled).count();
-        let mut out = format!("Server Plugins ({}):", enabled);
-        for plugin in &self.plugins {
-            if plugin.enabled {
-                out.push_str(&format!("\n- {} ({})", plugin.id, plugin.version));
-            }
+impl LiveCommandState {
+    /// 绑定主会话的 Core SDK、钩子聚合表、内核共享调度器、玩家上限与启动时间。
+    pub fn new(
+        core: CoreSdk,
+        hooks: HookRegistry,
+        shared: Arc<KernelShared>,
+        max_players: u32,
+        started: Instant,
+    ) -> Self {
+        Self {
+            core,
+            hooks,
+            shared,
+            max_players,
+            started,
+            plugins: Arc::new(Mutex::new(Vec::new())),
         }
-        out
     }
 
-    /// TPS 文本：由调度器已完成 tick 数与启动后时长估算（封顶 20.0）。
-    pub fn tps_text(&self) -> String {
+    /// 插件加载完成后写入的真实插件快照句柄。
+    pub fn plugins_cell(&self) -> Arc<Mutex<Vec<PluginInfo>>> {
+        self.plugins.clone()
+    }
+
+    fn snapshot(&self) -> DefaultCommandState {
+        let game = self
+            .core
+            .primary_game_version()
+            .unwrap_or("unknown")
+            .to_string();
+        let protocol = self.core.primary_protocol() as u32;
         let elapsed = self.started.elapsed().as_secs_f64();
         let ticks = self.shared.scheduler_tick() as f64;
         let tps = if elapsed > 0.0 {
@@ -91,165 +68,378 @@ impl RconContext {
         } else {
             0.0
         };
-        format!("TPS from last 1m, 5m, 15m: {tps:.1}, {tps:.1}, {tps:.1}")
+        let players: Vec<String> = self
+            .hooks
+            .online_players()
+            .iter()
+            .map(|player| player.name.clone())
+            .collect();
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        DefaultCommandState::new(env!("CARGO_PKG_VERSION"), game, protocol)
+            .with_max_players(self.max_players)
+            .with_online_players(players)
+            .with_plugins(plugins)
+            .with_tps(tps)
+    }
+}
+
+impl CommandState for LiveCommandState {
+    fn version_text(&self) -> String {
+        self.snapshot().version_text()
     }
 
+    fn list_text(&self) -> String {
+        self.snapshot().list_text()
+    }
+
+    fn plugins_text(&self) -> String {
+        self.snapshot().plugins_text()
+    }
+
+    fn tps_text(&self) -> String {
+        self.snapshot().tps_text()
+    }
+
+    fn online_players(&self) -> Vec<String> {
+        self.snapshot().online_players()
+    }
+}
+
+/// RCON 命令执行上下文（保留插件分发与原生 Play 世界命令回退的最小状态）。
+pub struct RconContext {
+    /// Core SDK（插件命令注册表）。
+    pub core: CoreSdk,
+    /// 原生 Play 世界句柄（与游戏内 `/` 共用同一命令解析与执行）。
+    pub world: Option<Arc<PlayWorld>>,
+}
+
+impl RconContext {
     /// 分派一条命令（已由 RCON 层去掉首尾空白与前导 `/`）。
+    ///
+    /// 控制台与 RCON 共用本入口：不区分来源身份、不另造 `Available:` 列表，
+    /// `help` 与未知命令统一经插件注册表 / 原生世界命令分派后透传。
     pub fn dispatch(&self, command: &str) -> String {
         let mut parts = command.split_whitespace();
         let Some(name) = parts.next() else {
             return String::new();
         };
         let args: Vec<&str> = parts.collect();
-        let builtin = ["help", "list", "version", "plugins", "tps"];
-        match name.to_ascii_lowercase().as_str() {
-            "help" => {
-                let mut out = format!("Available commands: {}", builtin.join(", "));
-                let suffix = self.plugin_command_suffix();
-                if !suffix.is_empty() {
-                    out.push_str(&suffix);
-                }
-                out
-            }
-            "list" => self.list_text(),
-            "version" => self.version_text(),
-            "plugins" => self.plugins_text(),
-            "tps" => self.tps_text(),
-            other => {
-                if let Some(world) = &self.world
-                    && qexed_play_world::supports_native_world(self.core.primary_protocol())
-                    && !matches!(commands::parse(command), commands::Command::Unknown(_))
-                {
-                    return world.execute_console_command(command).join("\n");
-                }
-                if let Some(output) = self.core.invoke_server_command(other, &args) {
-                    return output;
-                }
-                format!(
-                    "Unknown command `{other}`. Available: list, version, plugins, tps{}",
-                    self.plugin_command_suffix()
-                )
-            }
+        let name = name.to_ascii_lowercase();
+        // 插件命令优先：内建 10 个 qexed.cmd.* 插件与第三方插件命令统一经 CoreSdk 分发。
+        let plugin_output = self.core.invoke_server_command(&name, &args);
+        if name == "help" {
+            // `qexed_cmd_help` 已产出 `System chat: /...` 时统一规范化行尾空格并去重；
+            // 尚未产出该文案时，按原版系统消息行兜底。
+            return match plugin_output {
+                Some(output) if output.contains("System chat: ") => normalize_system_chat_help(&output),
+                fallback => system_chat_help(fallback.as_deref().unwrap_or(""), args.first().copied(), &self.core),
+            };
         }
-    }
-
-    fn plugin_command_suffix(&self) -> String {
-        let commands = self.core.server_commands();
-        if commands.is_empty() {
-            String::new()
-        } else {
-            let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
-            format!(", {}", names.join(", "))
+        if let Some(output) = plugin_output {
+            return if output.starts_with("Unknown command") {
+                dedup_lines(&output)
+            } else {
+                output
+            };
         }
+        // 非插件命令回退原生 26.4.1 Play 世界命令（与游戏内 `/` 语义一致）。
+        if let Some(world) = &self.world
+            && qexed_play_world::supports_native_world(self.core.primary_protocol())
+            && !matches!(commands::parse(command), commands::Command::Unknown(_))
+        {
+            return world.execute_console_command(command).join("\n");
+        }
+        format!("Unknown command `{name}`. Type \"/help\" for help.")
     }
 }
 
-struct ContextHandler(RconContext);
+/// 规范化 `System chat: /...` 帮助行：命令名后保留一个空格（与原版 `/<cmd> ` 口径一致），
+/// 并按行去重，保证 RCON 与控制台输出完全相同。
+fn normalize_system_chat_help(output: &str) -> String {
+    let lines = output.lines().map(|line| {
+        if let Some(rest) = line.strip_prefix("System chat: /") {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() && !rest.starts_with(&format!("{name} ")) {
+                return format!("System chat: /{name} ");
+            }
+        }
+        line.to_string()
+    });
+    dedup_lines(&lines.collect::<Vec<_>>().join("\n"))
+}
 
-impl RconHandler for ContextHandler {
+/// 原版 `System chat: /...` 帮助文案兜底：内建命令与插件命令按名去重排序，每行一条。
+fn system_chat_help(output: &str, query: Option<&str>, core: &CoreSdk) -> String {
+    let mut entries: Vec<(String, String, String)> = BUILTIN_COMMANDS
+        .iter()
+        .map(|spec| {
+            (
+                spec.name.to_string(),
+                spec.usage.to_string(),
+                spec.description.to_string(),
+            )
+        })
+        .collect();
+    for cmd in core.server_commands() {
+        if !entries.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(&cmd.name)) {
+            entries.push((cmd.name, cmd.usage, cmd.description));
+        }
+    }
+    entries.sort_by_key(|entry| entry.0.to_ascii_lowercase());
+    if let Some(query) = query {
+        return match entries
+            .iter()
+            .find(|(name, _, _)| name.eq_ignore_ascii_case(query))
+        {
+            Some((_, usage, description)) => format!("System chat: {usage} - {description}"),
+            None => format!("Unknown command `{query}`. Type \"/help\" for help."),
+        };
+    }
+    if output.contains("System chat: ") {
+        return normalize_system_chat_help(output);
+    }
+    entries
+        .iter()
+        .map(|(_, usage, description)| {
+            let usage = usage.trim_end();
+            if usage.split_whitespace().count() == 1 {
+                format!("System chat: {usage} ")
+            } else {
+                format!("System chat: {usage} - {description}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 去重重响应行（按行保序），防止未知命令/帮助文本重复输出。
+fn dedup_lines(output: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    output
+        .lines()
+        .filter(|line| seen.insert(*line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 供控制台与 RCON 共用的具体命令处理器：暴露 `CoreSdk` 以驱动 Tab 补全。
+pub struct RconCommandHandler {
+    ctx: RconContext,
+}
+
+impl RconCommandHandler {
+    /// 插件命令注册表与参数补全候选的实时句柄。
+    pub fn core(&self) -> &CoreSdk {
+        &self.ctx.core
+    }
+}
+
+impl RconHandler for RconCommandHandler {
     fn handle(&self, command: &str) -> String {
-        self.0.dispatch(command)
+        self.ctx.dispatch(command)
     }
 }
 
-/// 构造可交给 `qexed_rcon::RconServer` 的命令处理器。
-pub fn handler(ctx: RconContext) -> Arc<dyn RconHandler> {
-    Arc::new(ContextHandler(ctx))
+/// 构造可交给 `qexed_rcon::RconServer` 与 `console::spawn` 的命令处理器。
+pub fn handler(ctx: RconContext) -> Arc<RconCommandHandler> {
+    Arc::new(RconCommandHandler { ctx })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qexed_kernel::PluginId;
-    use qexed_kernel::EventBus;
+    use qexed_cmd_api::{CallbackBroadcast, ServerCommandContext};
+    use qexed_cmd_help::HelpPlugin;
+    use qexed_cmd_list::ListPlugin;
+    use qexed_cmd_plugins::PluginsPlugin;
+    use qexed_cmd_tps::TpsPlugin;
+    use qexed_cmd_version::VersionPlugin;
+    use qexed_kernel::{EventBus, PluginId};
     use qexed_sdk_core::ServerCommand;
 
-    fn test_context() -> RconContext {
+    struct TestRig {
+        ctx: RconContext,
+        hooks: HookRegistry,
+    }
+
+    fn test_rig() -> TestRig {
+        let core = CoreSdk::new();
+        let hooks = HookRegistry::new(EventBus::new());
+        let shared = Arc::new(KernelShared::new("."));
+        let state = Arc::new(LiveCommandState::new(
+            core.clone(),
+            hooks.clone(),
+            shared,
+            200,
+            Instant::now(),
+        ));
+        *state
+            .plugins_cell()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = vec![
+            PluginInfo {
+                id: "qexed.world.vanilla".to_string(),
+                version: "0.1.0".to_string(),
+                enabled: true,
+            },
+            PluginInfo {
+                id: "qexed.example".to_string(),
+                version: "0.1.0".to_string(),
+                enabled: true,
+            },
+        ];
+        let api = Arc::new(
+            ServerCommandContext::default()
+                .with_state(state)
+                .with_broadcast(Arc::new(CallbackBroadcast::new(|text| {
+                    format!("[Server] {text}")
+                }))),
+        );
         let role = PluginId::new("test.plugin");
-        RconContext {
-            core: CoreSdk::new(),
-            hooks: HookRegistry::new(EventBus::new()),
-            shared: Arc::new(KernelShared::new(".")),
-            max_players: 200,
-            plugins: vec![
-                PluginEntry {
-                    id: "qexed.world.vanilla".to_string(),
-                    version: "0.1.0".to_string(),
-                    enabled: true,
-                },
-                PluginEntry {
-                    id: "qexed.example".to_string(),
-                    version: "0.1.0".to_string(),
-                    enabled: true,
-                },
-            ],
-            started: Instant::now(),
-            world: None,
-        }
-        .tap_register(role)
-    }
-
-    trait TapRegister {
-        fn tap_register(self, plugin: PluginId) -> Self;
-    }
-
-    impl TapRegister for RconContext {
-        fn tap_register(self, plugin: PluginId) -> Self {
-            self.core
-                .register_server_command(
-                    &plugin,
-                    ServerCommand::new("echo", "echo args", |args| args.join(" ")),
-                )
-                .unwrap();
-            self
+        core.register_server_command(&role, HelpPlugin::command(&core, api.clone()))
+            .unwrap();
+        core.register_server_command(&role, ListPlugin::command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, VersionPlugin::command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, PluginsPlugin::command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, TpsPlugin::command(api.clone()))
+            .unwrap();
+        core.register_server_command(
+            &role,
+            ServerCommand::new("echo", "echo args", |args| args.join(" ")),
+        )
+        .unwrap();
+        TestRig {
+            ctx: RconContext {
+                core,
+                world: None,
+            },
+            hooks,
         }
     }
 
     #[test]
     fn builtin_commands_match_paper_wording() {
-        let ctx = test_context();
-        assert!(ctx.dispatch("list").starts_with("There are 0 of a max of 200 players online:"));
-        assert!(ctx.dispatch("version").contains("This server is running qexed version"));
-        assert!(ctx.dispatch("version").contains("Minecraft 26.4.1 / protocol 779"));
-        let plugins = ctx.dispatch("plugins");
+        let rig = test_rig();
+        assert!(rig
+            .ctx
+            .dispatch("list")
+            .starts_with("There are 0 of a max of 200 players online:"));
+        assert!(rig
+            .ctx
+            .dispatch("version")
+            .contains("This server is running qexed version"));
+        assert!(rig
+            .ctx
+            .dispatch("version")
+            .contains("Minecraft 26.4.1 / protocol 779"));
+        let plugins = rig.ctx.dispatch("plugins");
         assert_eq!(
             plugins,
             "Server Plugins (2):\n- qexed.world.vanilla (0.1.0)\n- qexed.example (0.1.0)"
         );
-        let tps = ctx.dispatch("tps");
+        let tps = rig.ctx.dispatch("tps");
         assert!(tps.starts_with("TPS from last 1m, 5m, 15m: "), "{tps}");
         assert!(tps.ends_with(", 0.0"), "{tps}");
-        assert!(ctx.dispatch("").is_empty());
-        let help = ctx.dispatch("help");
-        assert!(help.contains("Available commands: help, list, version, plugins, tps"));
+        assert!(rig.ctx.dispatch("").is_empty());
+        let help = rig.ctx.dispatch("help");
+        let help_lines: Vec<&str> = help.lines().collect();
+        assert_eq!(help_lines.len(), std::collections::HashSet::<&str>::from_iter(help_lines.iter().copied()).len(), "{help}");
+        assert!(help_lines.iter().any(|line| line.starts_with("System chat: /help ")), "{help}");
+        assert!(help_lines.iter().any(|line| line.starts_with("System chat: /op ")), "{help}");
+        assert!(help_lines.iter().any(|line| line.starts_with("System chat: /echo")), "{help}");
+        assert!(!help.contains("Available commands:"), "{help}");
+        let say_help = rig.ctx.dispatch("help say");
+        assert!(say_help.starts_with("System chat: /say "), "{say_help}");
     }
 
     #[test]
-    fn plugin_command_hook_dispatches_and_unknown_reports_available() {
-        let ctx = test_context();
-        assert_eq!(ctx.dispatch("echo hello world"), "hello world");
-        let unknown = ctx.dispatch("missing");
-        assert!(unknown.starts_with("Unknown command `missing`."), "{unknown}");
-        assert!(unknown.contains("echo"), "{unknown}");
+    fn plugin_command_hook_dispatches_and_unknown_is_deduplicated() {
+        let rig = test_rig();
+        assert_eq!(rig.ctx.dispatch("echo hello world"), "hello world");
+        let unknown = rig.ctx.dispatch("missing");
+        assert_eq!(unknown, "Unknown command `missing`. Type \"/help\" for help.");
+        assert!(!unknown.contains("Available:"), "{unknown}");
+        let unknown_num = rig.ctx.dispatch("1");
+        assert_eq!(unknown_num, "Unknown command `1`. Type \"/help\" for help.");
+    }
+
+    #[test]
+    fn command_plugins_share_injected_context_and_dispatch_all_commands() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use qexed_cmd_api::DefaultCommandState;
+        use qexed_cmd_op::OpPlugin;
+        use qexed_cmd_reload::ReloadPlugin;
+        use qexed_cmd_say::SayPlugin;
+        use qexed_cmd_stop::StopPlugin;
+
+        let core = CoreSdk::new();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_hook = stopped.clone();
+        let api = Arc::new(
+            ServerCommandContext::default()
+                .with_state(Arc::new(
+                    DefaultCommandState::new("0.0.1", "26.4.1", 779)
+                        .with_max_players(20)
+                        .with_online_players(["Steve"]),
+                ))
+                .with_broadcast(Arc::new(CallbackBroadcast::new(|text| {
+                    format!("[Server] {text}")
+                })))
+                .with_reload(|| "Reload complete".to_string())
+                .with_shutdown(move || {
+                    stopped_hook.store(true, Ordering::SeqCst);
+                    "Stopping the server".to_string()
+                }),
+        );
+        let role = PluginId::new("test.plugin");
+        core.register_server_command(&role, OpPlugin::op_command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, OpPlugin::deop_command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, SayPlugin::command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, ReloadPlugin::command(api.clone()))
+            .unwrap();
+        core.register_server_command(&role, StopPlugin::command(api.clone()))
+            .unwrap();
+        let ctx = RconContext {
+            core,
+            world: None,
+        };
+        assert_eq!(ctx.dispatch("op Steve"), "Made Steve a server operator");
+        assert_eq!(ctx.dispatch("op Steve"), "Steve is already an operator");
+        assert_eq!(ctx.dispatch("deop Steve"), "Made Steve no longer a server operator");
+        assert_eq!(ctx.dispatch("say hi"), "[Server] hi");
+        assert_eq!(ctx.dispatch("reload"), "Reload complete");
+        assert_eq!(ctx.dispatch("stop"), "Stopping the server");
+        assert!(stopped.load(Ordering::SeqCst));
     }
 
     #[test]
     fn list_reports_online_players_from_hook_registry() {
-        let ctx = test_context();
+        let rig = test_rig();
         let profile = qexed_packet::net_types::GameProfile {
             uuid: uuid::Uuid::nil(),
             username: "Steve".to_string(),
             properties: Vec::new(),
         };
         use qexed_play::PlayHooks;
-        ctx.hooks.on_play_enter(777, &profile, &mut Vec::new());
+        rig.hooks.on_play_enter(777, &profile, &mut Vec::new());
         assert_eq!(
-            ctx.dispatch("list"),
+            rig.ctx.dispatch("list"),
             "There are 1 of a max of 200 players online: Steve"
         );
-        ctx.hooks.on_play_exit_profile(777, &profile);
+        rig.hooks.on_play_exit_profile(777, &profile);
         assert_eq!(
-            ctx.dispatch("list"),
+            rig.ctx.dispatch("list"),
             "There are 0 of a max of 200 players online:"
         );
     }
@@ -372,11 +562,6 @@ mod tests {
         let (ingame_world, ingame_alice) = setup_world_with_player();
         let ctx = RconContext {
             core: CoreSdk::new(),
-            hooks: HookRegistry::new(EventBus::new()),
-            shared: Arc::new(KernelShared::new(".")),
-            max_players: 200,
-            plugins: Vec::new(),
-            started: Instant::now(),
             world: Some(rcon_world.clone()),
         };
 

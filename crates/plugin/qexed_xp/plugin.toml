@@ -1,0 +1,13 @@
+# qexed 默认经验插件清单（MIT）；内建插件通过 `include_str!` 内嵌本清单，与代码保持一致。
+id = "qexed.xp"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_xp::QexedXpPlugin"
+
+[provides]
+services = ["qexed:xp_hook"]
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0

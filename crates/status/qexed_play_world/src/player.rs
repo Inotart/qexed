@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use qexed_entity::{AttributeKind, EntityKind, EntityTypeFacts};
+use qexed_item::{ComponentValue, DataComponentType, global_default_component};
 use qexed_nbt::{ListHeader, Tag};
 use qexed_plugin_api::ItemEnchantment;
 use uuid::Uuid;
@@ -16,13 +18,37 @@ use crate::registry::{AIR_STATE_ID, Registry};
 
 pub const INVENTORY_SIZE: usize = 36;
 pub const HOTBAR_SIZE: usize = 9;
+/// `DataComponents.COMMON_ITEM_COMPONENTS` 的 `max_stack_size` 全局默认（64）。
 pub const MAX_STACK: i32 = 64;
 
-pub const MAX_HEALTH: f32 = 20.0;
+/// 由 `qexed_item` 查询全局默认最大堆叠数；与 [`MAX_STACK`] 等价。
+fn max_stack() -> i32 {
+    match global_default_component(DataComponentType::MaxStackSize) {
+        Some(ComponentValue::MaxStackSize(n)) => n as i32,
+        _ => MAX_STACK,
+    }
+}
+
+/// 26.4.1 `Player` 默认 `max_health` 属性（20.0）。
+pub const MAX_HEALTH: f32 = EntityTypeFacts::new(EntityKind::Player).max_health() as f32;
+
+/// 从 `qexed_entity` 生成的 `Player` 精确属性表读取常量，缺失时回退属性全局默认。
+const fn player_exact_attribute(attribute: AttributeKind) -> f64 {
+    let entries = EntityTypeFacts::new(EntityKind::Player).exact_attribute_entries();
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].0 as u8 == attribute as u8 {
+            return entries[i].1;
+        }
+        i += 1;
+    }
+    attribute.default_value()
+}
+
+pub const SAFE_FALL_DISTANCE: f64 = player_exact_attribute(AttributeKind::SafeFallDistance);
 pub const MAX_FOOD: i32 = 20;
 pub const MAX_SATURATION: f32 = 20.0;
 pub const DEFAULT_SATURATION: f32 = 5.0;
-pub const SAFE_FALL_DISTANCE: f64 = 3.0;
 pub const EXHAUSTION_FOOD_COST: f32 = 4.0;
 pub const NATURAL_REGEN_FOOD_THRESHOLD: i32 = 18;
 pub const NATURAL_REGEN_TICKS: u32 = 80; // 4s @ 20 TPS
@@ -127,6 +153,8 @@ pub struct ItemStack {
     pub custom_model_data: Option<i32>,
     pub damage: Option<i32>,
     /// 药水类型（短名，如 `swiftness`；`None` 表示非药水或普通水瓶）。
+    /// 编码为 `potion_contents` 组件（ID 54）：`Some` 写入 `PotionContents(potion)`，
+    /// `None` 不带组件（客户端按 `PotionContents.EMPTY` 显示「不可合成的药水 / 无效果」）。
     pub potion: Option<String>,
     /// `minecraft:block_state` 组件属性（按状态字符串顺序）。
     pub block_state: Vec<(String, String)>,
@@ -207,7 +235,7 @@ impl ItemStack {
             Self::empty()
         } else {
             Self {
-                count: self.count.min(MAX_STACK),
+                count: self.count.min(max_stack()),
                 ..self
             }
         }
@@ -282,10 +310,10 @@ impl Inventory {
             }
             if slot.item == item
                 && slot.count > 0
-                && slot.count < MAX_STACK
+                && slot.count < max_stack()
                 && slot.same_item_and_components(&stack)
             {
-                let add = (MAX_STACK - slot.count).min(count);
+                let add = (max_stack() - slot.count).min(count);
                 slot.count += add;
                 count -= add;
             }
@@ -296,7 +324,7 @@ impl Inventory {
                 break;
             }
             if slot.is_empty() {
-                let add = MAX_STACK.min(count);
+                let add = max_stack().min(count);
                 *slot = stack.with_count(add);
                 count -= add;
             }
@@ -344,7 +372,7 @@ impl Inventory {
                 }
                 let slot = self.get(index);
                 if self.cursor.is_empty() && !slot.is_empty() {
-                    self.cursor = slot.with_count(MAX_STACK);
+                    self.cursor = slot.with_count(max_stack());
                     true
                 } else {
                     false
@@ -376,14 +404,14 @@ impl Inventory {
                         break;
                     }
                     if slot.is_empty() {
-                        let add = MAX_STACK.min(remaining);
+                        let add = max_stack().min(remaining);
                         *slot = cursor.with_count(add);
                         remaining -= add;
                     } else if slot.item == cursor.item
-                        && slot.count < MAX_STACK
+                        && slot.count < max_stack()
                         && slot.same_item_and_components(&cursor)
                     {
-                        let add = (MAX_STACK - slot.count).min(remaining);
+                        let add = (max_stack() - slot.count).min(remaining);
                         slot.count += add;
                         remaining -= add;
                     }
@@ -433,13 +461,13 @@ impl Inventory {
             return true;
         }
         if slot.item == cursor.item
-            && slot.count < MAX_STACK
+            && slot.count < max_stack()
             && slot.same_item_and_components(&cursor)
         {
             let add = if right {
-                1.min(MAX_STACK - slot.count).min(cursor.count)
+                1.min(max_stack() - slot.count).min(cursor.count)
             } else {
-                (MAX_STACK - slot.count).min(cursor.count)
+                (max_stack() - slot.count).min(cursor.count)
             };
             self.slots[index] = slot.with_count(slot.count + add);
             let left = cursor.count - add;
@@ -476,10 +504,10 @@ impl Inventory {
             }
             let target = self.get(i);
             if target.item == stack.item
-                && target.count < MAX_STACK
+                && target.count < max_stack()
                 && target.same_item_and_components(&stack)
             {
-                let add = (MAX_STACK - target.count).min(remaining);
+                let add = (max_stack() - target.count).min(remaining);
                 self.slots[i].count += add;
                 remaining -= add;
             }
@@ -489,7 +517,7 @@ impl Inventory {
                 break;
             }
             if self.get(i).is_empty() {
-                let add = MAX_STACK.min(remaining);
+                let add = max_stack().min(remaining);
                 self.slots[i] = stack.with_count(add);
                 remaining -= add;
             }
@@ -758,6 +786,8 @@ pub struct PlayerSession {
     pub death_notified: bool,
     pub last_health_sent: (f32, i32, f32),
     pub last_xp_sent: (f32, i32, i32),
+    /// 调试棒选中属性（`minecraft:debug_stick_state` 组件等价）。
+    pub debug_stick_state: crate::debug_stick::DebugStickState,
 }
 
 impl PlayerSession {
@@ -774,7 +804,9 @@ impl PlayerSession {
             inventory: Inventory::empty(),
             game_mode: GameMode::Creative,
             survival,
-            attack_damage: 1.0,
+            attack_damage: EntityTypeFacts::new(EntityKind::Player)
+                .attack_damage()
+                .unwrap_or(1.0) as f32,
             meta: BTreeMap::new(),
             xp_progress: 0.0,
             xp_level: 0,
@@ -787,6 +819,7 @@ impl PlayerSession {
             ender_chest: vec![ItemStack::empty(); 27],
             spawned: false,
             death_notified: false,
+            debug_stick_state: crate::debug_stick::DebugStickState::default(),
             last_health_sent: survival.snapshot(),
             last_xp_sent: (0.0, 0, 0),
         }

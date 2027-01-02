@@ -115,6 +115,11 @@ pub trait LevelView {
     /// `WorldGenRegion.getRandom()` (center chunk positional random).
     fn level_random(&mut self) -> &mut crate::noise::random::WorldgenRandom;
 
+    /// 世界种子（供依赖 `level.getSeed()` 的特征使用，如紫晶洞噪声与末地尖塔）。
+    fn seed(&self) -> i64 {
+        0
+    }
+
     /// `WorldGenRegion.ensureCanWrite(pos)` (inside write zone and build height).
     fn ensure_can_write(&self, _x: i32, y: i32, _z: i32) -> bool {
         self.is_inside_build_height(y)

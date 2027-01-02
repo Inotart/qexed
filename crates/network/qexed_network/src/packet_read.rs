@@ -153,7 +153,7 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
     }
 
     /// 解析缓冲中已完整的帧；返回 `Ok(None)` 表示需要更多字节，
-    /// 被入站转译丢弃的帧会在循环内自动跳过并继续解析下一帧。
+    /// 被原始字节 hook 或入站转译丢弃的帧会在循环内自动跳过并继续解析下一帧。
     fn try_parse_packet(&mut self) -> Result<Option<BytesMut>, TcpConnectError> {
         loop {
             let Some((packet_len, header_len)) = read_varint_prefix(&self.buffer)? else {
@@ -180,6 +180,18 @@ impl<R: AsyncRead + Unpin> PacketStream<R> {
 
             let mut frame = self.buffer.split_to(frame_len);
             frame.advance(header_len);
+
+            // 原始网络字节 hook：解密后、解压/转译前的帧体字节。
+            // `has_active_raw_packet_hooks` 为假时零分配、零拷贝直通；
+            // 有活跃 hook 时以宿主独占可写 Vec<u8> 承载帧体，整条 hook 链原地改写。
+            if self.state.has_active_raw_packet_hooks() {
+                let mut raw = frame.to_vec();
+                if !self.state.run_raw_packet_hooks(&mut raw)? {
+                    continue;
+                }
+                frame = BytesMut::from(raw.as_slice());
+            }
+
             if let Some(packet) = self.decode_frame(frame)? {
                 return Ok(Some(packet));
             }

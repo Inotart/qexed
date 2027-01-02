@@ -109,6 +109,11 @@ impl LoginError {
     pub fn disconnect_text(&self) -> String {
         match self {
             LoginError::UnsupportedProtocol(_) => "Unsupported protocol version".to_string(),
+            // 会话服务器传输失败：与 Paper `multiplayer.disconnect.authservers_down` 对齐，
+            // 同时避免把 HTTP 传输错误（含请求 URL 中的 serverId=authenticationDigest）回显给客户端。
+            LoginError::Auth(AuthError::SessionServerUnavailable | AuthError::Http(_)) => {
+                "Authentication servers are down".to_string()
+            }
             // 不向客户端泄露验签/解析细节，统一给出 Paper 风格的代理要求。
             LoginError::VelocityForwarding(_) => {
                 "This server requires you to connect with Velocity.".to_string()
@@ -119,6 +124,10 @@ impl LoginError {
 }
 
 /// Login 阶段正常结束时的结果。
+///
+/// 若启用了 Velocity modern forwarding，验签通过后的玩家真实远端地址通过
+/// [`LoginHooks::on_forwarded_address`] 在最终档案确定后传递给宿主/插件；
+/// 本枚举保持既有变体形状不变以兼容现有构造点与调用方。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginOutcome {
     /// [`DIRECT_PLAY_PROTOCOLS`] 中的协议：已发 `login_finished`，客户端收到后立即切 Play
@@ -359,13 +368,16 @@ async fn read_expected<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 /// 协议 < 393（无 `custom_query` 包）视为不支持；
 /// 代理未应答（`data = None`）、`message_id` 不符或验签失败均返回
 /// [`LoginError::VelocityForwarding`]。
+///
+/// 返回完整 [`velocity::ForwardedPlayer`]（含验签通过的 `address`），由调用方经
+/// [`LoginHooks::on_forwarded_address`] 传递给宿主。
 async fn query_velocity_forwarding<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     packets: &mut PacketStream<R>,
     sink: &mut PacketSink<W>,
     settings: &ServerSettings,
     protocol: i32,
     secret: &str,
-) -> Result<GameProfile, LoginError> {
+) -> Result<velocity::ForwardedPlayer, LoginError> {
     use qexed_packet::net_types::RestBuffer;
     use qexed_protocol::packets::custom_query::CustomQuery1_13_0LoginClientbound;
     use qexed_protocol::packets::custom_query_answer::CustomQueryAnswer1_13_0LoginServerbound;
@@ -413,7 +425,7 @@ async fn query_velocity_forwarding<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     };
     let forwarded = velocity::parse_velocity_forwarding(&data.0, secret)
         .map_err(|err| LoginError::VelocityForwarding(err.to_string()))?;
-    Ok(forwarded.profile)
+    Ok(forwarded)
 }
 
 /// 常量时间比较 32 字节摘要。
@@ -647,8 +659,13 @@ async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
     // 启用 Velocity modern forwarding 时由代理完成认证：跳过本地 RSA 加密/会话校验，
     // 直接用转发档案（UUID/用户名/属性）；未启用时保持原 online_mode/离线行为。
+    // 转发地址暂存，待 hooks.on_profile 确定最终档案后再经 on_forwarded_address 传递。
+    let mut forwarded_address: Option<String> = None;
     let mut profile = if let Some(velocity) = &settings.velocity_forwarding {
-        query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret).await?
+        let forwarded =
+            query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret).await?;
+        forwarded_address = Some(forwarded.address);
+        forwarded.profile
     } else if settings.online_mode {
         online_rsa_auth(
             packets,
@@ -668,6 +685,9 @@ async fn handle_login_direct_play<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     hooks
         .on_profile_ready(protocol, &profile)
         .map_err(LoginError::Rejected)?;
+    if let Some(address) = forwarded_address.as_deref() {
+        hooks.on_forwarded_address(protocol, &profile, address);
+    }
 
     let threshold = settings.compression_threshold;
     // 协议 4/5（1.7.2–1.7.10）的 login.clientbound ID 表不含 minecraft:login_compression，
@@ -795,8 +815,12 @@ async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + U
 ) -> Result<LoginOutcome, LoginError> {
     let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
+    let mut forwarded_address: Option<String> = None;
     let mut profile = if let Some(velocity) = &settings.velocity_forwarding {
-        query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret).await?
+        let forwarded =
+            query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret).await?;
+        forwarded_address = Some(forwarded.address);
+        forwarded.profile
     } else if settings.online_mode {
         online_rsa_auth(
             packets,
@@ -816,6 +840,9 @@ async fn handle_login_with_configuration<R: AsyncRead + Unpin, W: AsyncWrite + U
     hooks
         .on_profile_ready(protocol, &profile)
         .map_err(LoginError::Rejected)?;
+    if let Some(address) = forwarded_address.as_deref() {
+        hooks.on_forwarded_address(protocol, &profile, address);
+    }
 
     // 压缩：`login_compression` 本身不压缩，发送后共享状态才启用压缩。
     let threshold = settings.compression_threshold;
@@ -1057,12 +1084,16 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let username = read_hello_username(packets, sink, settings, protocol, hooks).await?;
 
     // 1.5) Velocity modern forwarding（如启用）：在 hello 之后立即查询并验签，
-    // 得到转发档案；此时不做本地正版认证，key 交换的 should_authenticate 置 false。
+    // 得到转发档案与真实地址；此时不做本地正版认证，key 交换的 should_authenticate 置 false。
+    let mut forwarded_address: Option<String> = None;
     let forwarded_profile = match &settings.velocity_forwarding {
-        Some(velocity) => Some(
-            query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret)
-                .await?,
-        ),
+        Some(velocity) => {
+            let forwarded =
+                query_velocity_forwarding(packets, sink, settings, protocol, &velocity.secret)
+                    .await?;
+            forwarded_address = Some(forwarded.address);
+            Some(forwarded.profile)
+        }
         None => None,
     };
 
@@ -1137,6 +1168,9 @@ async fn handle_login_26_4<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     hooks
         .on_profile_ready(protocol, &profile)
         .map_err(LoginError::Rejected)?;
+    if let Some(address) = forwarded_address.as_deref() {
+        hooks.on_forwarded_address(protocol, &profile, address);
+    }
 
     // 5) apply_options{ENCRYPTION}（明文）→ 读 options_applied（明文）→ 启用分方向加密。
     sink.send_by_name(
@@ -1271,5 +1305,14 @@ mod tests {
             "Unsupported protocol version"
         );
         assert_eq!(LoginError::InvalidKeySignature.disconnect_text(), "Invalid key signature");
+        assert_eq!(
+            LoginError::Auth(AuthError::SessionServerUnavailable).disconnect_text(),
+            "Authentication servers are down"
+        );
+        assert!(
+            LoginError::Timeout("session_verify")
+                .disconnect_text()
+                .contains("timed out")
+        );
     }
 }

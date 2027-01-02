@@ -149,20 +149,22 @@ impl SurfaceExtensions {
             return;
         }
 
-        let extension_bottom = system.sea_level as f64 - top - 7.0;
+        // Java `SurfaceExtensions.extendFrozenOcean` narrows these doubles to int
+        // before comparing with block Y (`y < (int)extensionTop`, `y > (int)extensionBottom`).
+        let extension_bottom = (system.sea_level as f64 - top - 7.0) as i32;
         top += system.sea_level as f64;
-        let extension_top = top;
+        let extension_top = top as i32;
         let mut random = system.noise_random.at(block_x, 0, block_z);
         let max_snow_depth = 2 + random.next_int_bound(4);
         let min_snow_height = system.sea_level + 18 + random.next_int_bound(10);
         let mut snow_depth = 0;
-        let start_y = initial_height.max(top as i32 + 1);
+        let start_y = initial_height.max(extension_top + 1);
         for y in (min_surface_level..=start_y).rev() {
             let block = chunk.get_block(local_x, y, local_z);
             let should_freeze_air =
-                block == air_id && (y as f64) < extension_top && random.next_double() > 0.01;
+                block == air_id && y < extension_top && random.next_double() > 0.01;
             let should_freeze_water = block == water_id
-                && (y as f64) > extension_bottom
+                && y > extension_bottom
                 && y < system.sea_level
                 && random.next_double() > 0.15;
             if !should_freeze_air && !should_freeze_water {
@@ -371,11 +373,16 @@ impl MaterialSystem {
         let offset =
             (self.clay_bands_offset.get(x as f64, 0.0, z as f64) as f64 * 4.0).round() as i32;
         let len = self.clay_bands.len() as i32;
-        self.clay_bands[(y + offset + len).rem_euclid(len) as usize]
+        // Java `MaterialSystem.getBand`: `clayBands[(y + offset + len) % len]` (truncating `%`).
+        // Since y >= -64, offset in [-4, 4], len = 192, the numerator is always positive.
+        let idx = (y + offset + len) % len;
+        self.clay_bands[idx as usize]
     }
 }
 
-fn load_biome_climates(data: &VanillaData) -> (HashMap<String, BiomeClimate>, HashMap<String, u32>) {
+fn load_biome_climates(
+    data: &VanillaData,
+) -> (HashMap<String, BiomeClimate>, HashMap<String, u32>) {
     let mut climates = HashMap::new();
     let mut ids = HashMap::new();
     for (idx, id) in data.ids("biome").into_iter().enumerate() {
@@ -410,12 +417,16 @@ fn generate_bands(data: &VanillaData, random: &mut RandomSource) -> Vec<u32> {
         .blocks
         .require_default("minecraft:light_gray_terracotta");
     let mut bands = vec![terracotta; 192];
+    // Java `MaterialSystem.generateBands`: `for (int i = 0; i < bands.length; ++i)`
+    // with `i += random.nextInt(5) + 1` inside the body — the for-loop's `++i`
+    // adds a further +1 per iteration (effective stride `nextInt(5) + 2`).
     let mut i = 0usize;
     while i < bands.len() {
         i += random.next_int_bound(5) as usize + 1;
         if i < bands.len() {
             bands[i] = orange;
         }
+        i += 1;
     }
     make_bands(random, &mut bands, 1, yellow);
     make_bands(random, &mut bands, 2, brown);
@@ -425,10 +436,12 @@ fn generate_bands(data: &VanillaData, random: &mut RandomSource) -> Vec<u32> {
     let mut start = 0usize;
     while ix < white_count && start < bands.len() {
         bands[start] = white;
-        if start > 1 && random.next_bool() {
+        // Java `XoroshiroRandomSource.nextBoolean()` is `(nextLong() & 1L) != 0`,
+        // i.e. the LSB of the next long (not its sign bit).
+        if start > 1 && (random.next_long() & 1) != 0 {
             bands[start - 1] = light_gray;
         }
-        if start + 1 < bands.len() && random.next_bool() {
+        if start + 1 < bands.len() && (random.next_long() & 1) != 0 {
             bands[start + 1] = light_gray;
         }
         start += random.next_int_bound(16) as usize + 4;
@@ -531,12 +544,10 @@ impl<'a> MaterialRuntime<'a> {
         self.surface_gradient_x = gx;
         self.surface_gradient_z = gz;
         self.surface_depth = self.system.get_surface_depth(block_x, block_z);
-        let preliminary = self.system.preliminary_surface.sample_value(
-            self.ctx,
-            block_x,
-            0,
-            block_z,
-        );
+        let preliminary = self
+            .system
+            .preliminary_surface
+            .sample_value(self.ctx, block_x, 0, block_z);
         self.min_surface_level_y =
             math::floor_f(preliminary) + self.surface_depth - SURFACE_DEPTH_OFFSET;
         self.noise2d_valid = 0;
@@ -641,16 +652,20 @@ pub enum MaterialRule {
 // Parser
 // ---------------------------------------------------------------------------
 
+fn full_id(id: &str) -> String {
+    if id.contains(':') {
+        id.to_string()
+    } else {
+        format!("minecraft:{id}")
+    }
+}
+
 pub fn load_rule(
     data: &VanillaData,
     parsed: &ParsedDensityFunctions,
     id: &str,
 ) -> WorldResult<MaterialRule> {
-    let full = if id.contains(':') {
-        id.to_string()
-    } else {
-        format!("minecraft:{id}")
-    };
+    let full = full_id(id);
     let raw = data
         .raw("material_rule", &full)
         .ok_or_else(|| WorldError::UnknownEntry {
@@ -813,11 +828,12 @@ fn parse_condition(
         return parse_condition(
             data,
             parsed,
-            data.raw("material_condition", s)
-                .ok_or_else(|| WorldError::UnknownEntry {
+            data.raw("material_condition", &full_id(s)).ok_or_else(|| {
+                WorldError::UnknownEntry {
                     kind: "material_condition".into(),
                     id: s.into(),
-                })?,
+                }
+            })?,
         );
     }
     let obj = v
@@ -837,17 +853,18 @@ fn parse_condition(
                 .ok_or_else(|| WorldError::Data("biome missing biome_is".into()))?;
             let mut list = Vec::new();
             match b {
-                Value::String(s) => list.push(s.clone()),
+                Value::String(s) => list.push(full_id(s)),
                 Value::Array(arr) => {
                     for x in arr {
                         if let Some(s) = x.as_str() {
                             if let Some(tag) = s.strip_prefix('#') {
-                                let tag = tag.strip_prefix("minecraft:").unwrap_or(tag);
-                                for e in data.biome_tags.entries(tag) {
-                                    list.push(e.to_string());
+                                // `Tags::entries` stores fully qualified `minecraft:<tag>` keys.
+                                let tag = full_id(tag);
+                                for e in data.biome_tags.entries(&tag) {
+                                    list.push(full_id(e));
                                 }
                             } else {
-                                list.push(s.to_string());
+                                list.push(full_id(s));
                             }
                         }
                     }
@@ -995,7 +1012,10 @@ pub struct CompiledCondition(CompiledConditionKind);
 enum CompiledBiomeSet {
     One(u32),
     /// Biome numeric ids below 128 (vanilla has 68 biomes).
-    Bitset { lo: u64, hi: u64 },
+    Bitset {
+        lo: u64,
+        hi: u64,
+    },
     Many(Vec<u32>),
     Names(Vec<String>),
 }
@@ -1083,9 +1103,10 @@ fn emit_rule(
             let cond_idx = builder.conditions.len() as u32;
             builder.conditions.push(c);
             let branch = builder.program.len();
-            builder
-                .program
-                .push(CompiledOp::Condition { cond: cond_idx, destination: 0 });
+            builder.program.push(CompiledOp::Condition {
+                cond: cond_idx,
+                destination: 0,
+            });
             emit_rule(then, compile, system, builder)?;
             let next = builder.program.len() as u32;
             if let CompiledOp::Condition { destination, .. } = &mut builder.program[branch] {
@@ -1101,8 +1122,7 @@ fn emit_rule(
             richness,
             filler_gap,
         } => {
-            let max_density =
-                density_positive_upper_bound(density).unwrap_or(f32::INFINITY);
+            let max_density = density_positive_upper_bound(density).unwrap_or(f32::INFINITY);
             let (density, y_min, y_max) = match compile.try_compile_ore_density(density)? {
                 Some((fast, y_min, y_max)) => (OreDensity::Fast(fast), y_min, y_max),
                 None => {
@@ -1264,7 +1284,9 @@ impl CompiledRule {
         // The positional random is local to this block position, so rolling
         // first is observationally identical while skipping the density
         // evaluation whenever the roll cannot pass.
-        let roll = ore.random_factory.next_float_at(rt.block_x, rt.block_y, rt.block_z);
+        let roll = ore
+            .random_factory
+            .next_float_at(rt.block_x, rt.block_y, rt.block_z);
         if roll > ore.max_density {
             return None;
         }
@@ -1469,4 +1491,92 @@ impl CompiledCondition {
 
 fn map(value: f64, old_min: f64, old_max: f64, new_min: f64, new_max: f64) -> f64 {
     new_min + (value - old_min) * (new_max - new_min) / (old_max - old_min)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn biome_condition_expands_tags_with_minecraft_namespace() {
+        let data = VanillaData::bundled().expect("bundled vanilla data");
+        let parsed = ParsedDensityFunctions::load(&data).expect("density functions");
+        let cond = parse_condition(
+            &data,
+            &parsed,
+            &json!({
+                "type": "minecraft:biome",
+                "biome_is": ["#is_mountain", "#minecraft:is_badlands", "minecraft:plains"]
+            }),
+        )
+        .expect("parse biome condition");
+        let Condition::Biome(list) = cond else {
+            panic!("expected biome condition");
+        };
+        assert!(list.contains(&"minecraft:stony_peaks".to_string()));
+        assert!(list.contains(&"minecraft:badlands".to_string()));
+        assert!(list.contains(&"minecraft:plains".to_string()));
+    }
+
+    #[test]
+    fn condition_string_reference_accepts_missing_namespace() {
+        let data = VanillaData::bundled().expect("bundled vanilla data");
+        let parsed = ParsedDensityFunctions::load(&data).expect("density functions");
+        let cond = parse_condition(&data, &parsed, &json!("on_floor")).expect("parse on_floor");
+        assert!(matches!(
+            cond,
+            Condition::StoneDepth {
+                offset: 0,
+                add_surface_depth: false,
+                secondary_depth_range: 0,
+                surface_type: CaveSurface::Floor
+            }
+        ));
+    }
+
+    /// 原版 `MaterialSystem.generateBands` 前 20 项（seed=12345，官方映射字节码探针）。
+    #[test]
+    fn clay_bands_match_java_26_4_1() {
+        let data = VanillaData::bundled().expect("bundled vanilla data");
+        let mut root = RandomSource::new(false, 12345);
+        let factory = root.fork_positional();
+        let mut rng = factory.from_hash_of("minecraft:clay_bands");
+        let bands = generate_bands(&data, &mut rng);
+        let prefix: Vec<&str> = bands[..20]
+            .iter()
+            .map(|&id| {
+                data.blocks
+                    .name(id)
+                    .strip_prefix("minecraft:")
+                    .unwrap_or("")
+            })
+            .collect();
+        assert_eq!(
+            prefix,
+            [
+                "white_terracotta",
+                "red_terracotta",
+                "red_terracotta",
+                "terracotta",
+                "terracotta",
+                "orange_terracotta",
+                "terracotta",
+                "terracotta",
+                "terracotta",
+                "light_gray_terracotta",
+                "white_terracotta",
+                "light_gray_terracotta",
+                "terracotta",
+                "terracotta",
+                "terracotta",
+                "terracotta",
+                "light_gray_terracotta",
+                "white_terracotta",
+                "light_gray_terracotta",
+                "brown_terracotta",
+            ]
+        );
+    }
 }

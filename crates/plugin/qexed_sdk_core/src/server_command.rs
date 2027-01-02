@@ -6,7 +6,7 @@
 //! 处理闭包；服务端内置命令（`list`/`version`/`plugins`/`tps`）优先，未命中时调用插件命令。
 //! 命令全部是冷路径（人工/脚本触发），不在 tick/实体热循环中。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use qexed_kernel::PluginId;
@@ -15,6 +15,10 @@ use crate::error::CoreError;
 
 /// 插件命令处理闭包：参数为去空白后的 argv（不含命令名），返回响应文本。
 pub type ServerCommandHandler = Arc<dyn Fn(&[&str]) -> String + Send + Sync>;
+
+/// 参数级 Tab 补全闭包：`(已确认 token（含命令名）, 当前 token 前缀, 在线玩家名) -> 候选`。
+pub type ServerCommandArgCandidates =
+    Arc<dyn Fn(&[&str], &str, &[String]) -> Vec<String> + Send + Sync>;
 
 /// 插件注册的命令。
 #[derive(Clone)]
@@ -27,6 +31,8 @@ pub struct ServerCommand {
     pub usage: String,
     /// 处理闭包。
     pub handler: ServerCommandHandler,
+    /// 参数级 Tab 补全候选（可选；`None` 表示该命令不提供参数补全）。
+    pub arg_candidates: Option<ServerCommandArgCandidates>,
 }
 
 impl ServerCommand {
@@ -41,12 +47,22 @@ impl ServerCommand {
             name,
             description: description.into(),
             handler: Arc::new(handler),
+            arg_candidates: None,
         }
     }
 
     /// 指定用法文本。
     pub fn with_usage(mut self, usage: impl Into<String>) -> Self {
         self.usage = usage.into();
+        self
+    }
+
+    /// 指定参数级 Tab 补全闭包；未调用时命令没有参数候选。
+    pub fn with_arg_candidates<F>(mut self, candidates: F) -> Self
+    where
+        F: Fn(&[&str], &str, &[String]) -> Vec<String> + Send + Sync + 'static,
+    {
+        self.arg_candidates = Some(Arc::new(candidates));
         self
     }
 }
@@ -165,6 +181,42 @@ impl ServerCommandRegistry {
         Some(handler(args))
     }
 
+    /// Tab 补全候选：命令名位置（`completed` 为空）返回全部已注册命令名，
+    /// 参数位置返回该命令声明的 `arg_candidates`；按 `token` 前缀（大小写不敏感）过滤并去重排序。
+    ///
+    /// `completed` 为已确认 token（含命令名），`players` 为当前在线玩家名。
+    pub fn suggestions(&self, completed: &[&str], token: &str, players: &[String]) -> Vec<String> {
+        let raw = if completed.is_empty() {
+            let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            guard.keys().cloned().collect()
+        } else {
+            let name = normalize_command_name(completed[0].trim_start_matches('/'));
+            let candidates = {
+                let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+                guard.get(&name).and_then(|entry| entry.command.arg_candidates.clone())
+            };
+            candidates
+                .map(|candidates| candidates(completed, token, players))
+                .unwrap_or_default()
+        };
+        let needle = token.to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut out: Vec<String> = raw
+            .into_iter()
+            .filter(|candidate| {
+                !candidate.is_empty()
+                    && candidate.to_ascii_lowercase().starts_with(&needle)
+                    && seen.insert(candidate.to_ascii_lowercase())
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.to_ascii_lowercase()
+                .cmp(&b.to_ascii_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        out
+    }
+
     /// 已注册命令数量。
     pub fn len(&self) -> usize {
         self.inner
@@ -231,5 +283,29 @@ mod tests {
             registry.register(&plugin, ServerCommand::new("bad name", "space", |_| "".into())),
             Err(CoreError::InvalidServerCommand(_))
         ));
+    }
+
+    #[test]
+    fn suggestions_cover_command_names_and_arg_candidates() {
+        let registry = ServerCommandRegistry::new();
+        let plugin = PluginId::new("test.plugin");
+        let players = vec!["Alice".to_string(), "Alex".to_string()];
+        registry
+            .register(
+                &plugin,
+                ServerCommand::new("op", "grant op", |_| "ok".into())
+                    .with_arg_candidates(move |completed, _token, players| {
+                        assert_eq!(completed, &["op"]);
+                        players.to_vec()
+                    }),
+            )
+            .unwrap();
+        registry
+            .register(&plugin, ServerCommand::new("list", "list", |_| "ok".into()))
+            .unwrap();
+        assert_eq!(registry.suggestions(&[], "", &players), vec!["list", "op"]);
+        assert_eq!(registry.suggestions(&[], "o", &players), vec!["op"]);
+        assert_eq!(registry.suggestions(&["op"], "Al", &players), vec!["Alex", "Alice"]);
+        assert_eq!(registry.suggestions(&["LIST"], "", &players), Vec::<String>::new());
     }
 }

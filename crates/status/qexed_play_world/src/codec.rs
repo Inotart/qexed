@@ -22,6 +22,7 @@ pub const CHUNK_VOLUME: usize = (CHUNK_HEIGHT * 16 * 16) as usize;
 
 pub const PACKET_BLOCK_CHANGED_ACK: &str = "minecraft:block_changed_ack";
 pub const PACKET_BLOCK_UPDATE: &str = "minecraft:block_update";
+pub const PACKET_BLOCK_ENTITY_DATA: &str = "minecraft:block_entity_data";
 pub const PACKET_CHUNK_BATCH_FINISHED: &str = "minecraft:chunk_batch_finished";
 pub const PACKET_CHUNK_BATCH_START: &str = "minecraft:chunk_batch_start";
 pub const PACKET_CONTAINER_SET_CONTENT: &str = "minecraft:container_set_content";
@@ -671,18 +672,295 @@ pub fn write_item_stack(out: &mut Vec<u8>, item_id: u32, count: i32) {
 
 /// 779 `DataComponentPatch` 组件 ID（对齐 `mapping-26.4.json` 的 `data_component_type`）。
 pub const COMPONENT_DAMAGE: i32 = 3;
+/// 26.4.1 `DataComponentType`：`custom_name` = 6（匿名 NBT 文本组件）。
+pub const COMPONENT_CUSTOM_NAME: i32 = 6;
+/// 26.4.1 `DataComponentType`：`item_name` = 9。
 pub const COMPONENT_ITEM_NAME: i32 = 9;
 pub const COMPONENT_LORE: i32 = 11;
 pub const COMPONENT_ENCHANTMENTS: i32 = 13;
 pub const COMPONENT_CUSTOM_MODEL_DATA: i32 = 17;
-/// 26.4.1 `DataComponentType`：`potion_contents` = 54。
+/// 26.4.1 `DataComponentType`：`potion_contents` = 54（对齐 `DataComponents.<clinit>`：
+/// `POTION_CONTENTS` 是第 55 个注册项，0 起注册表 ID = 54，与 `mapping-26.4.json` 一致）。
 pub const COMPONENT_POTION_CONTENTS: i32 = 54;
+/// 26.4.1 `PotionContents.EMPTY` 的 `PotionContents.STREAM_CODEC` 线字节：
+/// `Optional(potion)=0, Optional(customColor)=0, customEffects=0, Optional(customName)=0`。
+/// 客户端 `PotionItem#getName` 会将其本地化为 `item.minecraft.potion.effect.empty`
+/// （中文「不可合成的药水」）并显示 `effect.none`（「无效果」）。
+pub const POTION_CONTENTS_EMPTY: [u8; 4] = [0, 0, 0, 0];
 /// 26.4.1 `DataComponentType`：`entity_data` = 61（TypedEntityData<EntityType>）。
 pub const COMPONENT_ENTITY_DATA: i32 = 61;
 /// 26.4.1 `DataComponentType`：`block_entity_data` = 63（TypedEntityData<BlockEntityType>）。
 pub const COMPONENT_BLOCK_ENTITY_DATA: i32 = 63;
 /// 26.4.1 `DataComponentType`：`block_state` = 79（BlockItemStateProperties）。
 pub const COMPONENT_BLOCK_STATE: i32 = 79;
+
+/// 26.4.1 `PotionContents.STREAM_CODEC` 编码：
+/// `Optional<Holder<Potion>>`（`Potion.STREAM_CODEC = ByteBufCodecs.holderRegistry(Registries.POTION)`，
+/// 0 起 `minecraft:potion` ID）+ `Optional<Int>` customColor + `List<MobEffectInstance>` customEffects
+/// + `Optional<String>` customName。
+///
+/// 仅设置 `potion` 时客户端按 `item.minecraft.potion.effect.<potion>` 解析中文显示名称
+/// 并按 `Potion` 注册表条目施加药水效果；`None` 生成 `PotionContents.EMPTY`
+/// （即「不可合成的药水 / 无效果」，必须避免）。
+pub fn encode_potion_contents(potion: Option<&str>) -> Option<Vec<u8>> {
+    let Some(potion) = potion else {
+        return Some(POTION_CONTENTS_EMPTY.to_vec());
+    };
+    let id = crate::brewing::potion_registry_id(potion)?;
+    let mut buf = Vec::with_capacity(5);
+    buf.push(1);
+    write_varint(&mut buf, id);
+    buf.push(0); // customColor: empty
+    write_varint(&mut buf, 0); // customEffects: []
+    buf.push(0); // customName: empty
+    Some(buf)
+}
+
+/// 跳过 26.4.1 `MobEffectInstance.STREAM_CODEC`：
+/// `VarInt(effect id)` + `MobEffectInstance.Details.STREAM_CODEC`
+/// （`VarInt amplifier` + `VarInt duration` + 3×bool + `Optional<Details>` 递归）。
+fn skip_mob_effect_instance(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 8 {
+        return None;
+    }
+    let _effect_id = read_varint(bytes, pos)?;
+    skip_mob_effect_details(bytes, pos, depth)
+}
+
+fn skip_mob_effect_details(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 8 {
+        return None;
+    }
+    let _amplifier = read_varint(bytes, pos)?;
+    let _duration = read_varint(bytes, pos)?;
+    for _ in 0..3 {
+        let flag = *bytes.get(*pos)?;
+        if flag > 1 {
+            return None;
+        }
+        *pos += 1;
+    }
+    let hidden = *bytes.get(*pos)?;
+    *pos += 1;
+    match hidden {
+        0 => Some(()),
+        1 => skip_mob_effect_details(bytes, pos, depth + 1),
+        _ => None,
+    }
+}
+
+/// 解码 `PotionContents.STREAM_CODEC`，返回其中的 `potion` 短名。
+/// `Some(Some(name))`：有效药水；`Some(None)`：`PotionContents.EMPTY`；
+/// `None`：未知药水 ID 或非法字节。
+pub fn decode_potion_contents(bytes: &[u8], pos: &mut usize) -> Option<Option<&'static str>> {
+    let present = *bytes.get(*pos)?;
+    *pos += 1;
+    let potion = match present {
+        0 => None,
+        1 => {
+            let id = read_varint(bytes, pos)?;
+            Some(crate::brewing::potion_name(id)?)
+        }
+        _ => return None,
+    };
+    let has_color = *bytes.get(*pos)?;
+    *pos += 1;
+    if has_color == 1 {
+        let _ = bytes.get(*pos..*pos + 4)?;
+        *pos += 4;
+    } else if has_color != 0 {
+        return None;
+    }
+    let effects = read_varint(bytes, pos)?;
+    if !(0..=256).contains(&effects) {
+        return None;
+    }
+    for _ in 0..effects {
+        skip_mob_effect_instance(bytes, pos, 0)?;
+    }
+    let has_name = *bytes.get(*pos)?;
+    *pos += 1;
+    if has_name == 1 {
+        let _ = read_string(bytes, pos)?;
+    } else if has_name != 0 {
+        return None;
+    }
+    Some(potion)
+}
+
+/// 读取 26.4.1 匿名 NBT 组件（`Tag::serialize` 格式，单字节 `0x0A` 根 compound）。
+fn read_component_nbt(bytes: &[u8], pos: &mut usize) -> Option<Tag> {
+    let mut rest = bytes.get(*pos..)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let before = rest.len();
+    let mut reader = PacketReader::new(&mut rest);
+    let tag = reader.deserialize::<Tag>().ok()?;
+    *pos += before - rest.len();
+    Some(tag)
+}
+
+/// 从 26.4.1 网络文本组件 NBT（匿名 `Tag::String` 字面量或 `Tag::Compound{"text": ...}`）提取纯文本。
+fn component_nbt_text(tag: Tag) -> Option<String> {
+    match tag {
+        Tag::String(text) => Some(text.to_string()),
+        Tag::Compound(map) => match map.get("text") {
+            Some(Tag::String(text)) => Some(text.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 读取带 779 `DataComponentPatch` 的 `ItemStack.OPTIONAL_STREAM_CODEC`。
+/// 解码 qexed 关心的组件（尤其 `potion_contents` = 54）；遇到未知组件返回 `None`
+/// 以免错位消费后续字节。供 `ServerboundSetCreativeModeSlotPacket` 等入站帧保留药水组件。
+pub fn read_item_stack_with_components(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Option<crate::player::ItemStack> {
+    let count = read_varint(bytes, pos)?;
+    if count <= 0 {
+        return Some(crate::player::ItemStack::empty());
+    }
+    let item_id = read_varint(bytes, pos)?;
+    if item_id < 0 {
+        return None;
+    }
+    let mut stack = crate::player::ItemStack::new(item_id as u32, count);
+    let added = read_varint(bytes, pos)?;
+    let removed = read_varint(bytes, pos)?;
+    if !(0..=4096).contains(&added) || !(0..=4096).contains(&removed) {
+        return None;
+    }
+    for _ in 0..added {
+        let component_id = read_varint(bytes, pos)?;
+        match component_id {
+            COMPONENT_DAMAGE => stack.damage = Some(read_varint(bytes, pos)?),
+            COMPONENT_CUSTOM_NAME | COMPONENT_ITEM_NAME => {
+                let text = component_nbt_text(read_component_nbt(bytes, pos)?)?;
+                if component_id == COMPONENT_ITEM_NAME {
+                    stack.name = text;
+                }
+            }
+            COMPONENT_LORE => {
+                let lines = read_varint(bytes, pos)?;
+                if !(0..=256).contains(&lines) {
+                    return None;
+                }
+                for _ in 0..lines {
+                    stack
+                        .lore
+                        .push(component_nbt_text(read_component_nbt(bytes, pos)?)?);
+                }
+            }
+            COMPONENT_ENCHANTMENTS => {
+                let entries = read_varint(bytes, pos)?;
+                if !(0..=256).contains(&entries) {
+                    return None;
+                }
+                for _ in 0..entries {
+                    let id = read_varint(bytes, pos)?;
+                    let level = read_varint(bytes, pos)?;
+                    let name = crate::enchantment::REGISTRY_ORDER.get(id as usize).copied()?;
+                    stack.enchantments.push(qexed_plugin_api::ItemEnchantment {
+                        id: format!("minecraft:{name}"),
+                        level,
+                    });
+                }
+            }
+            COMPONENT_CUSTOM_MODEL_DATA => {
+                let flags = read_varint(bytes, pos)?;
+                if flags == 1 {
+                    let count = read_varint(bytes, pos)?;
+                    if !(0..=64).contains(&count) {
+                        return None;
+                    }
+                    for _ in 0..count {
+                        let raw = bytes.get(*pos..*pos + 4)?;
+                        *pos += 4;
+                        if stack.custom_model_data.is_none() {
+                            stack.custom_model_data = Some(f32::from_be_bytes(raw.try_into().ok()?) as i32);
+                        }
+                    }
+                } else if flags != 0 {
+                    return None;
+                }
+            }
+            COMPONENT_POTION_CONTENTS => {
+                stack.potion = decode_potion_contents(bytes, pos)?.map(str::to_string);
+            }
+            COMPONENT_ENTITY_DATA | COMPONENT_BLOCK_ENTITY_DATA => {
+                let type_id = read_varint(bytes, pos)?;
+                let nbt = read_component_nbt(bytes, pos)?;
+                if component_id == COMPONENT_ENTITY_DATA {
+                    let type_name = crate::registry::Registry::get()
+                        .entity_type_name(type_id)
+                        .unwrap_or_default()
+                        .to_string();
+                    stack.entity_data = Some(crate::player::EntityDataComponent {
+                        type_id,
+                        type_name,
+                        nbt,
+                    });
+                } else {
+                    stack.block_entity_data = Some(crate::player::BlockEntityDataComponent {
+                        type_id,
+                        type_name: String::new(),
+                        nbt,
+                    });
+                }
+            }
+            COMPONENT_BLOCK_STATE => {
+                let props = read_varint(bytes, pos)?;
+                if !(0..=256).contains(&props) {
+                    return None;
+                }
+                for _ in 0..props {
+                    let key = read_string(bytes, pos)?;
+                    let value = read_string(bytes, pos)?;
+                    stack.block_state.push((key, value));
+                }
+            }
+            _ => return None,
+        }
+    }
+    for _ in 0..removed {
+        let component_id = read_varint(bytes, pos)?;
+        match component_id {
+            COMPONENT_DAMAGE => stack.damage = None,
+            COMPONENT_ITEM_NAME => stack.name.clear(),
+            COMPONENT_LORE => stack.lore.clear(),
+            COMPONENT_ENCHANTMENTS => stack.enchantments.clear(),
+            COMPONENT_CUSTOM_MODEL_DATA => stack.custom_model_data = None,
+            COMPONENT_POTION_CONTENTS => stack.potion = None,
+            COMPONENT_ENTITY_DATA => stack.entity_data = None,
+            COMPONENT_BLOCK_ENTITY_DATA => stack.block_entity_data = None,
+            COMPONENT_BLOCK_STATE => stack.block_state.clear(),
+            _ => return None,
+        }
+    }
+    Some(stack)
+}
+
+/// 解析 779 `ServerboundSetCreativeModeSlotPacket`（`i16 BE slot` + 带 `DataComponentPatch`
+/// 的 `ItemStack.OPTIONAL_STREAM_CODEC`）。
+///
+/// `world/combat.rs::handle_set_creative_mode_slot_for` 应调用本函数保留创造模式药水组件；
+/// 旧实现只读取 `count`/`item_id` 并忽略组件补丁，随后回填无组件栈，导致客户端把
+/// 所有创造药水显示为 `PotionContents.EMPTY`（「不可合成的药水 / 无效果」）。
+pub fn read_set_creative_mode_slot_payload(
+    payload: &[u8],
+) -> Option<(i16, crate::player::ItemStack)> {
+    let mut pos = 0;
+    let slot = read_i16_be(payload, &mut pos)?;
+    let stack = read_item_stack_with_components(payload, &mut pos)?;
+    if pos != payload.len() {
+        return None;
+    }
+    Some((slot, stack))
+}
 
 /// 26.4.1 `minecraft:enchantment` 注册表 ID（43 项内置附魔按资源名排序加载）。
 pub fn enchantment_registry_id(id: &str) -> i32 {
@@ -727,15 +1005,8 @@ pub fn write_item_components(out: &mut Vec<u8>, stack: &crate::player::ItemStack
         entries.push((COMPONENT_CUSTOM_MODEL_DATA, buf));
     }
     if let Some(potion) = &stack.potion
-        && let Some(id) = crate::brewing::potion_registry_id(potion)
+        && let Some(buf) = encode_potion_contents(Some(potion))
     {
-        // PotionContents.STREAM_CODEC：optional potion、optional color、effects 列表、optional name。
-        let mut buf = Vec::new();
-        buf.push(1);
-        write_varint(&mut buf, id);
-        buf.push(0);
-        write_varint(&mut buf, 0);
-        buf.push(0);
         entries.push((COMPONENT_POTION_CONTENTS, buf));
     }
     if let Some(entity_data) = &stack.entity_data {
@@ -2013,6 +2284,44 @@ mod tests {
             None,
             "带组件补丁的栈不能被简单读取器解析"
         );
+        let mut cursor = 0;
+        assert_eq!(
+            read_item_stack_with_components(&bytes, &mut cursor),
+            Some(stack),
+            "完整 DataComponentPatch 解码必须与编码前一致"
+        );
+        assert_eq!(cursor, bytes.len());
+    }
+
+    #[test]
+    fn potion_contents_codec_matches_26_4_1_stream_codec() {
+        assert_eq!(COMPONENT_POTION_CONTENTS, 54);
+        // PotionContents.EMPTY = 无 potion、无颜色、无自定义效果、无自定义名称
+        assert_eq!(POTION_CONTENTS_EMPTY, [0, 0, 0, 0]);
+        assert_eq!(encode_potion_contents(None), Some(POTION_CONTENTS_EMPTY.to_vec()));
+        let mut cursor = 0;
+        assert_eq!(decode_potion_contents(&POTION_CONTENTS_EMPTY, &mut cursor), Some(None));
+        assert_eq!(cursor, 4);
+
+        for (name, id) in [
+            ("water", 0),
+            ("night_vision", 4),
+            ("swiftness", 13),
+            ("healing", 24),
+            ("long_freezing", 47),
+        ] {
+            let bytes = encode_potion_contents(Some(name)).unwrap();
+            assert_eq!(bytes, {
+                let mut expected = vec![1];
+                write_varint(&mut expected, id);
+                expected.extend_from_slice(&[0, 0, 0]);
+                expected
+            });
+            let mut cursor = 0;
+            assert_eq!(decode_potion_contents(&bytes, &mut cursor), Some(Some(name)));
+            assert_eq!(cursor, bytes.len());
+        }
+        assert_eq!(encode_potion_contents(Some("not_a_potion")), None);
     }
 
     #[test]

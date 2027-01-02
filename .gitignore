@@ -213,3 +213,7 @@ docs/_build/
 *~
 # fuzz 驱动崩溃样本（根目录）
 /crashes/
+# 测试世界编辑器导出的 .rs 结构
+/test_structures/
+# qexed-perf-report 生成的性能报告与火焰图
+/reports/perf/

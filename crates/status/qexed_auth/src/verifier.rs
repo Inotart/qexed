@@ -101,7 +101,8 @@ impl SessionVerifier for MojangSessionVerifier {
                 .get(&self.session_server_url)
                 .query(&query)
                 .send()
-                .await?;
+                .await
+                .map_err(|_| AuthError::SessionServerUnavailable)?;
             let status = response.status();
 
             if status == reqwest::StatusCode::NO_CONTENT {
@@ -111,7 +112,10 @@ impl SessionVerifier for MojangSessionVerifier {
                 return Err(AuthError::SessionServerStatus(status));
             }
 
-            let body = response.text().await?;
+            let body = response
+                .text()
+                .await
+                .map_err(|_| AuthError::SessionServerUnavailable)?;
             crate::model::parse_session_profile(&body)
         })
     }

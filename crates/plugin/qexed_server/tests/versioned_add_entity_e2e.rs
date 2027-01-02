@@ -1,9 +1,14 @@
-//! 旧版本客户端 `add_entity` 转译真实 E2E 抽测。
+//! 旧版本客户端 `add_entity` 转译真实 E2E 抽测（当前 `#[ignore]`）。
 //!
-//! 对每个指定原版版本（默认覆盖 764..=772 short 速度布局与 773+ LP movement 布局边界）：
-//! 1. 启动真实 `qexed_server`（779 原生 Play 世界，旧协议客户端走转译链）；
+//! 服务端默认仅放行 779（26.4.1）：下列旧协议客户端（764..=772 short 速度布局、
+//! 773+ LP movement 布局、767 旧基线）在握手阶段即收到
+//! `Unsupported protocol version`，不再进入 Play；同时 26.4.1 无头客户端探针
+//! 尚不支持 `play-entities` 模式（`IllegalArgumentException: unsupported mode:
+//! play-entities`），因此无法在不改动外部探针/协议开放策略的前提下恢复本 E2E。
+//! 保留原用例与 `QEXED_E2E_VERSIONS` 覆盖能力，待外部裸字节转译插件与探针就绪后启用。
+//! 1. 启动真实 `qexed_server`（779 原生 Play 世界）；
 //! 2. 后台经 RCON 反复 `/summon zombie ~ ~1 ~` 触发 `add_entity` 下发；
-//! 3. 用该版本官方映射无头原版客户端以 `play-entities` 模式登录进服，
+//! 3. 用官方映射无头原版客户端以 `play-entities` 模式登录进服，
 //!    要求其原版 codec 完整解码首个 `add_entity`（解码失败会以
 //!    `DecoderException: Failed to decode packet 'clientbound/minecraft:add_entity'`
 //!    断线，即 1.21.7 用户实测故障形态）。
@@ -218,6 +223,7 @@ fn e2e_for_version(version: &str) -> Result<(), String> {
 }
 
 #[test]
+#[ignore = "服务端默认仅放行 779，旧协议(767/772/773)握手即被拒；26.4.1 无头客户端探针尚不支持 play-entities 模式，需外部转译插件与探针扩展后恢复"]
 fn old_version_clients_decode_add_entity_from_qexed_server() {
     let versions: Vec<String> = std::env::var("QEXED_E2E_VERSIONS")
         .ok()

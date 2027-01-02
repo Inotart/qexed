@@ -275,6 +275,7 @@ fn parse_login_finished_profile(payload: &[u8]) -> GameProfile {
 }
 
 #[test]
+#[ignore = "stale 777 (26.3) login-frame test: server now defaults to protocol 779 only, so 777 handshakes are rejected before custom_query; see qexed_login/tests/velocity_forwarding.rs for 779 coverage"]
 fn paper_global_velocity_forwards_777_login_and_rejects_unforwarded_client() {
     let root = temp_root("login");
     let port = free_port();

@@ -5,9 +5,12 @@
 //! `cargo test --workspace` 失败）。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use qexed_kernel::{EngineMode, EntityState, KernelError, Plugin, PluginContext, PluginManifest, RawId};
+use qexed_kernel::{
+    EngineMode, EntityState, EventPriority, KernelError, Plugin, PluginConfigRead, PluginConfigSave,
+    PluginContext, PluginManifest, RawId,
+};
 use qexed_plugin::{
     NativeLoader, PluginCandidate, PluginManager, PluginSource, StaticLoader,
     from_native_entity, to_native_entity,
@@ -271,29 +274,131 @@ fn native_example_loads_command_remote_tick_config_chunk_and_reloads() {
         "before: {before}, after: {after}"
     );
 
-    // 配置能力校验与路径安全。
-    assert_eq!(
-        core.call_remote("qexed.native.example", "write_config", b"caller.txt\nhello").unwrap(),
-        b"ok"
-    );
+    // 核心独占配置 I/O：先登记保存/定向读取事件观测器，再验证新契约闭环。
     let config_dir = base.join("plugins/qexed.native.example/config");
-    assert_eq!(std::fs::read(config_dir.join("caller.txt")).unwrap(), b"hello");
+    let saves = Arc::new(Mutex::new(Vec::<PluginConfigSave>::new()));
+    let save_log = saves.clone();
+    manager.shared().events().subscribe::<PluginConfigSave, _>(
+        EventPriority::Monitor,
+        move |event| save_log.lock().unwrap().push(event.clone()),
+    );
+    let reads = Arc::new(Mutex::new(Vec::<PluginConfigRead>::new()));
+    let read_log = reads.clone();
+    manager.shared().events().subscribe_for_plugin::<PluginConfigRead, _>(
+        "qexed.native.example",
+        EventPriority::Monitor,
+        move |event| read_log.lock().unwrap().push(event.clone()),
+    );
+    // 注册期插件尝试写旧状态文件 `state.txt`：被核心路径/内容校验拒绝，无保存事件或文件。
+    assert!(!saves.lock().unwrap().iter().any(|e| e.name == "state"));
+    assert!(!config_dir.join("state.toml").exists());
+    assert!(!config_dir.join("state.txt").exists());
+
+    // 核心 save_config + publish_plugin_configs → 定向 PluginConfigRead → host_config_read 规范化 JSON。
+    manager
+        .config_host()
+        .save_config("qexed.native.example", "settings", r#"{"motd":"core-value"}"#)
+        .expect("core save settings");
+    manager
+        .config_host()
+        .publish_plugin_configs("qexed.native.example");
+    assert!(reads.lock().unwrap().iter().any(|event| {
+        event.plugin_id == "qexed.native.example"
+            && event.name == "settings"
+            && event.content.as_deref() == Some(r#"{"motd":"core-value"}"#)
+            && event.error.is_none()
+    }));
     assert_eq!(
-        core.call_remote("qexed.native.example", "read_config", b"caller.txt").unwrap(),
-        b"hello"
+        core.call_remote("qexed.native.example", "read_config", b"settings.toml")
+            .unwrap(),
+        br#"{"motd":"core-value"}"#
     );
     assert_eq!(
-        core.call_remote("qexed.native.example", "write_config", b"nested/deep.txt\nhello nested").unwrap(),
+        manager
+            .config_host()
+            .cached("qexed.native.example", "settings")
+            .unwrap()
+            .as_deref(),
+        Some(r#"{"motd":"core-value"}"#)
+    );
+
+    // host_config_write 只发 PluginConfigSave，核心落盘 TOML 并回执 PluginConfigRead。
+    assert_eq!(
+        core.call_remote(
+            "qexed.native.example",
+            "write_config",
+            b"settings\n{\"motd\":\"plugin-value\"}",
+        )
+        .unwrap(),
         b"ok"
     );
-    assert_eq!(std::fs::read(config_dir.join("nested/deep.txt")).unwrap(), b"hello nested");
+    assert!(saves.lock().unwrap().iter().any(|event| {
+        event.plugin_id == "qexed.native.example"
+            && event.name == "settings"
+            && event.content == r#"{"motd":"plugin-value"}"#
+    }));
+    let on_disk =
+        std::fs::read_to_string(config_dir.join("settings.toml")).expect("core wrote TOML");
+    assert!(on_disk.contains("motd = \"plugin-value\""), "on_disk: {on_disk}");
+    assert!(!on_disk.contains('{'), "core owns JSON→TOML: {on_disk}");
+    assert!(reads.lock().unwrap().iter().any(|event| {
+        event.plugin_id == "qexed.native.example"
+            && event.name == "settings"
+            && event.content.as_deref() == Some(r#"{"motd":"plugin-value"}"#)
+            && event.error.is_none()
+    }));
     assert_eq!(
-        core.call_remote("qexed.native.example", "read_config", b"nested/deep.txt").unwrap(),
-        b"hello nested"
+        core.call_remote("qexed.native.example", "read_config", b"settings")
+            .unwrap(),
+        br#"{"motd":"plugin-value"}"#
     );
-    assert!(core.call_remote("qexed.native.example", "write_config", b"../escape\nBAD").is_err());
+    // 未缓存/不存在配置由核心事件缓存确认缺席，返回空内容而非直读文件。
+    assert_eq!(
+        core.call_remote("qexed.native.example", "read_config", b"missing.toml")
+            .unwrap(),
+        b""
+    );
+
+    // 路径穿越/绝对路径/嵌套路径一律拒绝，且不会写出逃逸文件。
+    for bad in [
+        b"../escape".as_slice(),
+        b"/tmp/escape",
+        b"sub/nested.txt",
+        b"a\\b",
+    ] {
+        let mut write_req = bad.to_vec();
+        write_req.extend_from_slice(b"\n{\"bad\":true}");
+        assert!(
+            core.call_remote("qexed.native.example", "write_config", &write_req)
+                .is_err(),
+            "reject write path {:?}",
+            String::from_utf8_lossy(bad)
+        );
+        assert!(
+            core.call_remote("qexed.native.example", "read_config", bad)
+                .is_err(),
+            "reject read path {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
     assert!(!base.join("plugins/qexed.native.example/escape").exists());
-    assert!(core.call_remote("qexed.native.example", "write_config", b"/tmp/escape\nBAD").is_err());
+    assert!(!config_dir.join("sub").exists());
+
+    // 跨插件隔离：其他插件的配置事件不会流入本插件事件缓存。
+    manager
+        .config_host()
+        .save_config("other.plugin", "settings", r#"{"motd":"secret-of-b"}"#)
+        .expect("core save other plugin");
+    manager.config_host().publish_plugin_configs("other.plugin");
+    assert_eq!(
+        core.call_remote("qexed.native.example", "read_config", b"settings.toml")
+            .unwrap(),
+        br#"{"motd":"plugin-value"}"#
+    );
+    assert!(!reads.lock().unwrap().iter().any(|event| {
+        event.plugin_id == "qexed.native.example"
+            && event.content.as_deref() == Some(r#"{"motd":"secret-of-b"}"#)
+    }));
 
     // 卸载生命周期：禁用/卸载调用 unload/destroy，CoreSdk 与区块引擎回退。
     let errors = manager.shutdown();
@@ -302,7 +407,13 @@ fn native_example_loads_command_remote_tick_config_chunk_and_reloads() {
     assert!(core.generate_chunk(3, -4).is_err());
     assert_eq!(core.invoke_server_command("nativeping", &[]), None);
     assert!(core.call_remote("qexed.native.example", "ping", b"").is_err());
-    assert_eq!(std::fs::read(config_dir.join("unloaded.txt")).unwrap(), b"unloaded");
+    // 卸载阶段插件旧标记请求 `unloaded.txt` 被路径校验拒绝，无直写文件与保存事件。
+    assert!(saves.lock().unwrap().iter().all(|event| event.name != "unloaded"));
+    assert!(!config_dir.join("unloaded.txt").exists());
+    assert!(!config_dir.join("unloaded.toml").exists());
+    assert!(std::fs::read_to_string(config_dir.join("settings.toml"))
+        .unwrap()
+        .contains("motd = \"plugin-value\""));
 
     // 不 dlclose：同一路径新建 manager 可再次加载并创建新实例。
     let mut reloaded = PluginManager::new(&base);
@@ -338,10 +449,40 @@ tick_budget_ms = 50.0
     assert!(report.failures.is_empty(), "failures: {:?}", report.failures);
     let core = manager.core();
     let config_dir = base.join("plugins/qexed.native.example/config");
+    let saves = Arc::new(Mutex::new(Vec::<PluginConfigSave>::new()));
+    let save_log = saves.clone();
+    manager.shared().events().subscribe::<PluginConfigSave, _>(
+        EventPriority::Monitor,
+        move |event| save_log.lock().unwrap().push(event.clone()),
+    );
+    // 注册期旧状态写入与能力缺失下的核心配置写入均不产生保存事件或文件。
+    assert!(!config_dir.join("state.toml").exists());
     assert!(!config_dir.join("state.txt").exists());
-    assert!(core.call_remote("qexed.native.example", "write_config", b"caller.txt\nBAD").is_err());
-    assert!(!config_dir.join("caller.txt").exists());
-    assert!(core.call_remote("qexed.native.example", "read_config", b"state.txt").is_err());
+    assert!(saves.lock().unwrap().is_empty());
+    assert!(
+        core.call_remote(
+            "qexed.native.example",
+            "write_config",
+            b"settings\n{\"motd\":\"denied\"}",
+        )
+        .is_err()
+    );
+    assert!(!config_dir.join("settings.toml").exists());
+    assert!(saves.lock().unwrap().is_empty(), "no save event without fs.write");
+    // 即使核心保存并发布配置，缺少 fs.read 能力时 host_config_read 仍拒绝。
+    manager
+        .config_host()
+        .save_config("qexed.native.example", "settings", r#"{"motd":"core-value"}"#)
+        .expect("core save settings");
+    manager
+        .config_host()
+        .publish_plugin_configs("qexed.native.example");
+    assert!(core
+        .call_remote("qexed.native.example", "read_config", b"settings.toml")
+        .is_err());
+    assert!(core
+        .call_remote("qexed.native.example", "read_config", b"state.txt")
+        .is_err());
     assert!(manager.shutdown().is_empty());
     let _ = std::fs::remove_dir_all(&base);
 }

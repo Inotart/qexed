@@ -1,0 +1,10 @@
+id = "qexed.openai.api"
+version = "0.1.0"
+api = "0.1"
+runtime = "native"
+entry = "qexed_openai_api"
+provides = ["qexed.openai.api"]
+
+[capabilities]
+net = true
+tick_budget_ms = 0.0

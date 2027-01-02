@@ -1148,10 +1148,13 @@ impl<'a> TreeBuilder<'a> {
         match &cfg.trunk_placer.kind {
             TrunkKind::Straight { trunk_width } => {
                 let width = trunk_width.sample(random);
+                // Java `StraightTrunkPlacer#placeTrunk`:
+                // `int j = (width - 1) / 2; int k = width / 2;`
+                // `nw = origin.offset(-j, 0, -k); se = origin.offset(k, 0, j);`
                 let nw = (width - 1) / 2;
                 let se = width / 2;
-                let nw_pos = [origin[0] - nw, origin[1], origin[2] - nw];
-                let se_pos = [origin[0] + se, origin[1], origin[2] + se];
+                let nw_pos = [origin[0] - nw, origin[1], origin[2] - se];
+                let se_pos = [origin[0] + se, origin[1], origin[2] + nw];
                 for p in between_closed(nw_pos, se_pos) {
                     self.place_below_trunk(random, [p[0], p[1] - 1, p[2]]);
                 }
@@ -1294,7 +1297,9 @@ impl<'a> TreeBuilder<'a> {
                 attachments.push(FoliageAttachment::new([tx, ey, tz], 0, true));
                 for ox in -1..=2 {
                     for oz in -1..=2 {
-                        if (!(0..=1).contains(&ox) || !(0..=1).contains(&oz)) && random.next_int_bound(3) <= 0 {
+                        if (!(0..=1).contains(&ox) || !(0..=1).contains(&oz))
+                            && random.next_int_bound(3) <= 0
+                        {
                             let length = random.next_int_bound(3) + 2;
                             for branch_y in 0..length {
                                 self.place_log(random, [x + ox, ey - branch_y - 1, z + oz], None);
@@ -2952,7 +2957,11 @@ impl<'a> TreeBuilder<'a> {
             let data = self.level.data();
             let above_ok = data.blocks.is_air(above_state)
                 || data.blocks.name(above_state) == "minecraft:vine";
-            let solid = data.blocks.collision_full_block(self.block(pos));
+            // Java `PlaceOnGroundDecorator#attemptToPlaceBlockAbove` uses
+            // `Context.checkBlock(pos, BlockStateBase::isSolidRender)`
+            // (`canOcclude && isShapeFullBlock(occlusionShape)`), which differs
+            // from collision full block for glass/leaves/etc.
+            let solid = crate::data::qexed_bridge::opaque_full_cube(self.block(pos));
             let height_ok = self
                 .level
                 .get_height(HeightmapType::MotionBlockingNoLeaves, px, pz)

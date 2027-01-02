@@ -1,7 +1,6 @@
 //! `qexed-bench-playworld` 命令行参数（风格对齐 `qexed_bench`）。
 
 use std::env;
-use std::process;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -36,19 +35,18 @@ pub struct Options {
     pub argv: Vec<String>,
 }
 
-fn parse_list<T: std::str::FromStr>(raw: &str, arg: &str) -> Vec<T> {
+fn parse_list<T: std::str::FromStr>(raw: &str, arg: &str) -> Result<Vec<T>, String> {
     raw.split(',')
         .map(|item| {
-            item.trim().parse::<T>().unwrap_or_else(|_| {
-                qexed_log::stderr_line(&format!("invalid list value `{item}` for {arg}"));
-                process::exit(2);
-            })
+            item.trim()
+                .parse::<T>()
+                .map_err(|_| format!("invalid list value `{item}` for {arg}"))
         })
         .collect()
 }
 
 impl Options {
-    pub fn parse() -> Self {
+    pub fn parse() -> Result<Self, String> {
         let args: Vec<String> = env::args().collect();
         let mut options = Self {
             scenarios: vec!["all".to_string()],
@@ -88,66 +86,62 @@ impl Options {
                 "--strict" => options.strict = true,
                 "--json" => options.json = true,
                 "--players" => {
-                    options.players = value(&args, &mut i, arg, parse_list::<usize>);
+                    options.players = value(&args, &mut i, arg, parse_list::<usize>)?;
                     options.players_set = true;
                 }
                 "--entities" => {
-                    options.entities = value(&args, &mut i, arg, parse_list::<usize>);
+                    options.entities = value(&args, &mut i, arg, parse_list::<usize>)?;
                     options.entities_set = true;
                 }
                 "--chunks" => {
-                    options.chunks = value(&args, &mut i, arg, parse_list::<usize>);
+                    options.chunks = value(&args, &mut i, arg, parse_list::<usize>)?;
                     options.chunks_set = true;
                 }
                 "--ticks" => {
                     options.ticks = value(&args, &mut i, arg, |raw, _| {
-                        raw.parse::<u64>().unwrap_or_else(|_| {
-                            qexed_log::stderr_line("invalid value for --ticks");
-                            process::exit(2);
-                        })
-                    });
+                        raw.parse::<u64>()
+                            .map_err(|_| "invalid value for --ticks".to_string())
+                    })?;
                     options.ticks_set = true;
                 }
-                "--edits" => options.edits = value(&args, &mut i, arg, parse_usize),
-                "--count" => options.count = value(&args, &mut i, arg, parse_usize),
-                "--iterations" => options.iterations = value(&args, &mut i, arg, parse_usize),
-                "--warmup" => options.warmup = value(&args, &mut i, arg, parse_usize),
+                "--edits" => options.edits = value(&args, &mut i, arg, parse_usize)?,
+                "--count" => options.count = value(&args, &mut i, arg, parse_usize)?,
+                "--iterations" => options.iterations = value(&args, &mut i, arg, parse_usize)?,
+                "--warmup" => options.warmup = value(&args, &mut i, arg, parse_usize)?,
                 "--view-radius" => {
                     options.view_radius = value(&args, &mut i, arg, |raw, _| {
-                        raw.parse::<i32>().unwrap_or_else(|_| {
-                            qexed_log::stderr_line("invalid value for --view-radius");
-                            process::exit(2);
-                        })
-                    });
+                        raw.parse::<i32>()
+                            .map_err(|_| "invalid value for --view-radius".to_string())
+                    })?;
                     options.view_radius_set = true;
                 }
-                "--latency-ms" => options.latency_ms = value(&args, &mut i, arg, parse_u64),
-                "--error-every" => options.error_every = value(&args, &mut i, arg, parse_u64),
+                "--latency-ms" => options.latency_ms = value(&args, &mut i, arg, parse_u64)?,
+                "--error-every" => options.error_every = value(&args, &mut i, arg, parse_u64)?,
                 "--vanilla" => options.vanilla = true,
                 "--spread" => options.spread = true,
-                "--workers" => options.workers = value(&args, &mut i, arg, parse_usize).max(1),
+                "--workers" => {
+                    options.workers = value(&args, &mut i, arg, parse_usize)?.max(1);
+                }
                 "--cold-start" => options.cold_start = true,
                 "--out" => {
                     i += 1;
-                    options.out = Some(args.get(i).cloned().unwrap_or_else(|| {
-                        qexed_log::stderr_line("missing value for --out");
-                        process::exit(2);
-                    }));
+                    options.out = Some(
+                        args.get(i)
+                            .cloned()
+                            .ok_or_else(|| "missing value for --out".to_string())?,
+                    );
                 }
                 _ if !arg.starts_with('-') => {
-                    options.scenarios = parse_list::<String>(arg, arg);
+                    options.scenarios = parse_list::<String>(arg, arg)?;
                 }
-                _ => {
-                    qexed_log::stderr_line(&format!("unknown option: {arg}"));
-                    process::exit(2);
-                }
+                _ => return Err(format!("unknown option: {arg}")),
             }
             i += 1;
         }
         if options.scenarios.is_empty() {
             options.scenarios.push("all".to_string());
         }
-        options
+        Ok(options)
     }
 
     pub fn scenario_ticks(&self, default: u64) -> u64 {
@@ -167,25 +161,25 @@ impl Options {
     }
 }
 
-fn parse_usize(raw: &str, _arg: &str) -> usize {
-    raw.parse::<usize>().unwrap_or_else(|_| {
-        qexed_log::stderr_line(&format!("invalid unsigned integer `{raw}`"));
-        process::exit(2);
-    })
+fn parse_usize(raw: &str, _arg: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid unsigned integer `{raw}`"))
 }
 
-fn parse_u64(raw: &str, _arg: &str) -> u64 {
-    raw.parse::<u64>().unwrap_or_else(|_| {
-        qexed_log::stderr_line(&format!("invalid unsigned integer `{raw}`"));
-        process::exit(2);
-    })
+fn parse_u64(raw: &str, _arg: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| format!("invalid unsigned integer `{raw}`"))
 }
 
-fn value<T>(args: &[String], index: &mut usize, arg: &str, parse: impl Fn(&str, &str) -> T) -> T {
+fn value<T>(
+    args: &[String],
+    index: &mut usize,
+    arg: &str,
+    parse: impl Fn(&str, &str) -> Result<T, String>,
+) -> Result<T, String> {
     *index += 1;
-    let raw = args.get(*index).unwrap_or_else(|| {
-        qexed_log::stderr_line(&format!("missing value for {arg}"));
-        process::exit(2);
-    });
+    let raw = args
+        .get(*index)
+        .ok_or_else(|| format!("missing value for {arg}"))?;
     parse(raw, arg)
 }

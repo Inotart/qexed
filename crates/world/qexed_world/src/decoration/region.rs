@@ -20,6 +20,10 @@ pub struct Region<'a> {
     pub gen_height: i32,
     pub level_random: WorldgenRandom,
     pub read_radius: i32,
+    /// 多目标批次共享装饰窗口：`(min_cx, min_cz, max_cx, max_cz)`。
+    /// 设置后 `get_block`/`set_block`/`ensure_can_write` 的裁剪由该矩形决定，
+    /// 不再依赖单个 `center`；`center`/`write_radius` 仍保留给结构生成使用。
+    pub write_bounds: Option<(i32, i32, i32, i32)>,
 }
 
 impl<'a> Region<'a> {
@@ -49,8 +53,30 @@ impl<'a> Region<'a> {
             gen_height,
             level_random,
             read_radius: write_radius,
+            write_bounds: None,
         }
     }
+
+    /// 将共享 `Region` 的读写窗口扩展到多目标并集矩形，使其与 `center` 解耦。
+    pub fn set_write_bounds(&mut self, min_cx: i32, min_cz: i32, max_cx: i32, max_cz: i32) {
+        self.write_bounds = Some((min_cx, min_cz, max_cx, max_cz));
+    }
+
+    #[inline]
+    pub fn in_read_bounds(&self, cx: i32, cz: i32) -> bool {
+        self.in_bounds(cx, cz, self.read_radius)
+    }
+
+    #[inline]
+    fn in_bounds(&self, cx: i32, cz: i32, radius: i32) -> bool {
+        match self.write_bounds {
+            Some((min_cx, min_cz, max_cx, max_cz)) => {
+                cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz
+            }
+            None => (cx - self.center.0).abs() <= radius && (cz - self.center.1).abs() <= radius,
+        }
+    }
+
     pub fn chunk(&self, cx: i32, cz: i32) -> Option<&Chunk> {
         self.chunks.get(&(cx, cz))
     }
@@ -70,9 +96,7 @@ impl<'a> LevelView for Region<'a> {
         }
         let cx = x >> 4;
         let cz = z >> 4;
-        if (cx - self.center.0).abs() > self.read_radius
-            || (cz - self.center.1).abs() > self.read_radius
-        {
+        if !self.in_bounds(cx, cz, self.read_radius) {
             return 0;
         }
         match self.chunks.get(&(cx, cz)) {
@@ -87,9 +111,7 @@ impl<'a> LevelView for Region<'a> {
         }
         let cx = x >> 4;
         let cz = z >> 4;
-        if (cx - self.center.0).abs() > self.write_radius
-            || (cz - self.center.1).abs() > self.write_radius
-        {
+        if !self.in_bounds(cx, cz, self.write_radius) {
             return false;
         }
         match self.chunks.get_mut(&(cx, cz)) {
@@ -141,13 +163,16 @@ impl<'a> LevelView for Region<'a> {
     fn gen_height(&self) -> i32 {
         self.gen_height
     }
+    fn seed(&self) -> i64 {
+        self.seed
+    }
+
     fn level_random(&mut self) -> &mut WorldgenRandom {
         &mut self.level_random
     }
     fn ensure_can_write(&self, x: i32, _y: i32, z: i32) -> bool {
         let cx = x >> 4;
         let cz = z >> 4;
-        (cx - self.center.0).abs() <= self.write_radius
-            && (cz - self.center.1).abs() <= self.write_radius
+        self.in_bounds(cx, cz, self.write_radius)
     }
 }

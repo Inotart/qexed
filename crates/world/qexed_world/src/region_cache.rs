@@ -100,9 +100,8 @@ pub(crate) fn encode_sector_bytes(nbt: &[u8]) -> WorldResult<Vec<u8>> {
 
 fn location(data: &[u8], i: usize) -> (usize, usize) {
     let off = i * 4;
-    let sector = ((data[off] as usize) << 16)
-        | ((data[off + 1] as usize) << 8)
-        | (data[off + 2] as usize);
+    let sector =
+        ((data[off] as usize) << 16) | ((data[off + 1] as usize) << 8) | (data[off + 2] as usize);
     let count = data[off + 3] as usize;
     (sector, count)
 }
@@ -283,7 +282,11 @@ impl RegionFile {
         None
     }
 
-    pub(crate) fn read_chunk(&mut self, local_x: i32, local_z: i32) -> WorldResult<Option<Vec<u8>>> {
+    pub(crate) fn read_chunk(
+        &mut self,
+        local_x: i32,
+        local_z: i32,
+    ) -> WorldResult<Option<Vec<u8>>> {
         self.sync_identity()?;
         let i = index(local_x, local_z);
         if i * 4 + 4 > self.data.len() {
@@ -407,12 +410,7 @@ impl RegionFile {
         if self.allocated.len() < new_len / SECTOR {
             self.allocated.resize(new_len / SECTOR, false);
         }
-        for flag in self
-            .allocated
-            .iter_mut()
-            .skip(sector)
-            .take(sectors_needed)
-        {
+        for flag in self.allocated.iter_mut().skip(sector).take(sectors_needed) {
             *flag = true;
         }
         if !overwrite && old_valid && keep != (0, 0) {

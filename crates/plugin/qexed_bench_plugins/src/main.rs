@@ -17,6 +17,7 @@
 //! 中在 8 核基准机上的 20 TPS / P99 ≤ 10ms 硬件验收目标。
 
 use std::env;
+use std::io::{self, Write};
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
@@ -49,7 +50,7 @@ struct Options {
 }
 
 impl Options {
-    fn parse() -> Self {
+    fn parse() -> Result<Self, String> {
         let args: Vec<String> = env::args().skip(1).collect();
         let mut options = Self {
             scenario: "all".to_string(),
@@ -73,10 +74,7 @@ impl Options {
                     let value = args
                         .get(index)
                         .and_then(|raw| raw.parse::<usize>().ok())
-                        .unwrap_or_else(|| {
-                            qexed_log::stderr_line(&format!("invalid value for {arg}"));
-                            process::exit(2);
-                        });
+                        .ok_or_else(|| format!("invalid value for {arg}"))?;
                     match arg {
                         "--count" => options.count = value,
                         "--ticks" => options.ticks = value as u64,
@@ -88,14 +86,11 @@ impl Options {
                     }
                 }
                 _ if !arg.starts_with('-') => options.scenario = arg.to_string(),
-                _ => {
-                    qexed_log::stderr_line(&format!("unknown option: {arg}"));
-                    process::exit(2);
-                }
+                _ => return Err(format!("unknown option: {arg}")),
             }
             index += 1;
         }
-        options
+        Ok(options)
     }
 }
 
@@ -139,12 +134,12 @@ impl ScenarioResult {
         }
     }
 
-    fn print(&self, json: bool) -> bool {
+    fn format_line(&self, json: bool) -> String {
         let pass = self
             .strict_limit_ms
             .is_none_or(|limit| self.p99_ms <= limit);
         if json {
-            qexed_log::stdout_line(&format!("{{\"scenario\":\"{}\",\"elements\":{},\"ticks\":{},\"total_ms\":{:.3},\"avg_ms\":{:.4},\"p99_ms\":{:.4},\"strict_limit_ms\":{},\"pass\":{},\"detail\":\"{}\"}}",
+            format!("{{\"scenario\":\"{}\",\"elements\":{},\"ticks\":{},\"total_ms\":{:.3},\"avg_ms\":{:.4},\"p99_ms\":{:.4},\"strict_limit_ms\":{},\"pass\":{},\"detail\":\"{}\"}}",
                 self.name,
                 self.elements,
                 self.ticks,
@@ -155,9 +150,9 @@ impl ScenarioResult {
                     .map(|limit| format!("{limit:.3}"))
                     .unwrap_or_else(|| "null".to_string()),
                 pass,
-                self.detail));
+                self.detail)
         } else {
-            qexed_log::stdout_line(&format!("[{}] elements={} ticks={} total={:.2}ms avg={:.4}ms/tick p99={:.4}ms/tick {} {}",
+            format!("[{}] elements={} ticks={} total={:.2}ms avg={:.4}ms/tick p99={:.4}ms/tick {} {}",
                 self.name,
                 self.elements,
                 self.ticks,
@@ -169,10 +164,22 @@ impl ScenarioResult {
                     if pass { "STRICT_OK" } else { "STRICT_FAIL" }
                 } else {
                     ""
-                }));
+                })
         }
-        pass
     }
+}
+
+/// 独立 CLI 的结构化输出直通标准流（无日志前缀），保持 `--json` 机器可解析。
+fn emit_stdout(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn emit_stderr(msg: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{msg}");
+    let _ = err.flush();
 }
 
 fn setup_manager() -> PluginManager {
@@ -496,7 +503,13 @@ fn bench_plugin_call(core: &CoreSdk, options: &Options) -> Vec<ScenarioResult> {
 }
 
 fn main() {
-    let options = Options::parse();
+    let options = match Options::parse() {
+        Ok(options) => options,
+        Err(err) => {
+            emit_stderr(&err);
+            process::exit(2);
+        }
+    };
     let mut manager = setup_manager();
     let core = manager.core();
     let mut results = Vec::new();
@@ -530,17 +543,20 @@ fn main() {
         results.extend(bench_plugin_call(&core, &options));
     }
     if results.is_empty() {
-        qexed_log::stderr_line(&format!("unknown scenario: {}", options.scenario));
+        emit_stderr(&format!("unknown scenario: {}", options.scenario));
         process::exit(2);
     }
 
     let mut ok = true;
     for result in &results {
-        ok &= result.print(options.json);
+        emit_stdout(&result.format_line(options.json));
+        ok &= result
+            .strict_limit_ms
+            .is_none_or(|limit| result.p99_ms <= limit);
     }
     let shutdown_errors = manager.shutdown();
     if !shutdown_errors.is_empty() {
-        qexed_log::stderr_line(&format!("shutdown errors: {shutdown_errors:?}"));
+        emit_stderr(&format!("shutdown errors: {shutdown_errors:?}"));
         ok = false;
     }
     if !ok {

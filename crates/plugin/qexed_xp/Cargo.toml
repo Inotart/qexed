@@ -1,0 +1,24 @@
+[package]
+name = "qexed_xp"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT qexed experience plugin: Wiki-verified Now / 1.3.1 / Beta 1.8 formulas and replaceable XpHook"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+log.workspace = true
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+qexed_plugin_example.workspace = true
+qexed_sdk_core.workspace = true
+
+[lints]
+workspace = true

@@ -130,11 +130,7 @@ pub fn floor_d(v: f64) -> f64 {
     }
     let t = v as i64;
     let tf = t as f64;
-    if tf > v {
-        tf - 1.0
-    } else {
-        tf
-    }
+    if tf > v { tf - 1.0 } else { tf }
 }
 
 /// `Math.ceil(double)` returning `f64` (inlined; no libm call).
@@ -145,11 +141,7 @@ pub fn ceil_d(v: f64) -> f64 {
     }
     let t = v as i64;
     let tf = t as f64;
-    if tf < v {
-        tf + 1.0
-    } else {
-        tf
-    }
+    if tf < v { tf + 1.0 } else { tf }
 }
 
 /// `Math.floorDiv(a, b)` for positive/negative ints.

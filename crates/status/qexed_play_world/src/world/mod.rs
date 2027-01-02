@@ -403,6 +403,14 @@ thread_local! {
     pub(super) static DEFERRED_LIGHT_UPDATES: std::cell::RefCell<
         Vec<(String, Vec<((i32, i32), Vec<u8>)>)>,
     > = const { std::cell::RefCell::new(Vec::new()) };
+    /// 挂墙实体视距快照：仅当世界存在画/展示框时启用，按 `(world_addr, uuid)` 记录
+    /// 玩家最近一次观察到的挂墙实体，用于在区块卸载/重入时补发 remove/add 帧。
+    static HANGING_VIEWS: std::cell::RefCell<
+        HashMap<
+            (usize, uuid::Uuid),
+            (String, HashMap<i32, paintings::HangingEntityState>),
+        >,
+    > = std::cell::RefCell::new(HashMap::new());
 }
 
 /// 在 `handle_inbound_for` / `on_tick_for` 入口创建：把期间的广播延迟到出口统一发送，
@@ -414,6 +422,7 @@ pub(super) struct BroadcastFlushGuard<'a> {
 impl<'a> BroadcastFlushGuard<'a> {
     #[inline]
     pub(super) fn new(world: &'a PlayWorld) -> Self {
+        world.flush_hanging_views();
         DEFERRED_BROADCAST_DEPTH.with(|d| d.set(d.get() + 1));
         Self { world }
     }
@@ -439,6 +448,7 @@ impl Drop for BroadcastFlushGuard<'_> {
             self.world
                 .broadcast_light_updates_now(&dimension, &updates);
         }
+        self.world.flush_hanging_views();
     }
 }
 
@@ -1167,6 +1177,8 @@ pub struct PlayWorld {
     registry: &'static Registry,
     view_radius: i32,
     save_dir: Option<PathBuf>,
+    /// 测试世界编辑器模式（`QEXED_TEST_WORLD_EDITOR=1`）：新玩家默认获得可用调试棒。
+    test_world_editor: std::sync::atomic::AtomicBool,
     players: PlayerTable,
     /// 在线会话原子计数：避免热路径为判断 >32 在线而遍历 16 把玩家分片锁。
     online_players: AtomicUsize,
@@ -1211,6 +1223,9 @@ pub struct PlayWorld {
     xp_orbs: OrbStore,
     /// 经验球最近推进的世界 tick。
     last_orb_tick: AtomicU64,
+    /// 挂墙装饰实体（画 / 物品展示框 / 发光展示框）内存实体表。
+    /// 实体 ID 从 `0x2000_0000` 段分配，与玩家/NPC/掉落物/投射物/经验球隔离。
+    hangings: paintings::MemoryHangingEntityStore,
     /// 已点燃 TNT 引信：`(dimension, x, y, z) -> 剩余 tick`。
     tnt_fuses: Mutex<HashMap<(String, i32, i32, i32), u64>>,
     /// TNT 引信最近推进的世界 tick。
@@ -1401,6 +1416,10 @@ impl Drop for PlayWorld {
                 guard.retain(|&(world_addr, _), _| world_addr != chat_addr);
             }
         }
+        HANGING_VIEWS.with(|slot| {
+            slot.borrow_mut()
+                .retain(|&(view_addr, _), _| view_addr != addr);
+        });
         // 最后一个 Arc 释放时确保标脏区块全部落盘（兼容原同步持久化语义）。
         self.flush_dirty_chunks();
     }
@@ -1435,7 +1454,7 @@ mod tick_living;
 mod admin;
 mod chunks;
 mod blocks;
-mod status_effects;
+pub(crate) mod status_effects;
 mod tick_environment;
 mod crafting_flow;
 mod menus_open;
@@ -1453,6 +1472,8 @@ mod combat;
 mod external_actions;
 mod external_meta;
 mod external_commands;
+#[path = "paintings.rs"]
+pub mod paintings;
 
 #[cfg(test)]
 mod tests_common;
