@@ -4,11 +4,13 @@
 
 > 版本命名按重做次数规划：R1 是 V6 的下一次重做版本，V1 是第 7 个版本。旧版本归档于 [qexed/qexed-archive](https://github.com/qexed/qexed-archive)。
 
-Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT、作者 InotArt）。它以 **协议 779（Minecraft 26.4.1）为权威语义层**，把 1.7.2–26.4.1 共 54 个协议的客户端帧按代际投影到该层（旧协议保留最小 Play 基线）；在此之上是「万物皆插件」的内核与运行时、官方数据包驱动的原版世界生成，以及以真实原版客户端为基准的端到端测试体系。
+Qexed 是一个 低性能 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT、作者 InotArt）。它以 **协议 779（Minecraft 26.4.1）为权威语义层**，Login / Configuration / Play 当前**仅放行 779 最新版本**（默认 `QEXED_MIN_PROTOCOL=779`）；协议数据表仍覆盖 1.7.2–26.4.1 共 54 个协议供 Status 探测与协议工具使用，旧协议进服适配由外部裸字节插件/代理承担。在此之上是「万物皆插件」的内核与运行时、官方数据包驱动的原版世界生成，以及以真实原版客户端为基准的端到端测试体系。
+
+> 低性能:性能很差,实测不如 Paper,在全方面性能压测结果超过 Pumpkin 前此文案不会修改。
 
 - 文档：<https://doc.qexed.com>
 - 仓库：<https://github.com/qexed/qexed>
-- QQ 交流群：1139174607
+- QQ 交流群：1139174607（原QQ群: 722632621）
 - 贡献指南（终端输出规范、测试纪律、许可证要求等）：见根目录 [CONTRIBUTING.md](CONTRIBUTING.md)
 
 - **状态表述规范**：文档与提交说明中，凡未能确认彻底完成的工作，不得使用「已完成」「已修复」「已支持」等定性结论；应如实写明当前状态（如「已实现并通过 X 项测试」「部分实现，剩余项：…」「仅在 26.4.1/779 验证，未覆盖其他版本」），并给出验证证据与已知限制。
@@ -36,7 +38,7 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 | `crates/network/` | `qexed_network` | TCP 绑定、帧读写、协议版本协商与转译钩子 |
 | `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_native_abi`、`qexed_native_example`、`qexed_server` | 插件加载器/管理器与 Core SDK、T1 原生 `cdylib` C ABI v1 与示例插件、插件化服务端入口 |
 | `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包定义；协议测试库与 CLI（`headless_client/` 为 VanillaGradle Java 工程） |
-| `crates/status/` | `qexed_hand`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_translate` | TCP 入口与连接流程编排、认证、各阶段处理、相邻版本转译层 |
+| `crates/status/` | `qexed_hand`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play` | TCP 入口与连接流程编排、认证、各阶段处理（自维护转译层已移除，多协议由外部裸字节插件承担） |
 
 ### 插件运行时
 
@@ -53,13 +55,13 @@ Qexed 是一个 Rust Cargo workspace（`edition = 2024`、`version 0.0.1`、MIT�
 
 | 方向 | 现状 |
 | --- | --- |
-| 协议覆盖 | `4..=779`（1.7.2–26.4.1）共 **54 个协议**；`qexed_packet_id_table` 编译期生成 9312 个包条目，`qexed_protocol` 声明 305 个 `(name, stage, direction)` 组合、260 个模块 |
-| 权威层与转译 | 779 为权威语义层；`qexed_translate` 提供增量转译链、764..=777 通用投影跳、340 专属跳与 37 个旧协议的 Play 白名单投影；服务端主 MC 版本可由插件通过 `CoreSdk` 动态切换 |
+| 协议覆盖 | `4..=779`（1.7.2–26.4.1）共 **54 个协议**的数据表用于 Status 探测与协议工具；Login / Configuration / Play 仅放行 **779**（`QEXED_MIN_PROTOCOL` 默认 `779`）；`qexed_packet_id_table` 编译期生成 9312 个包条目，`qexed_protocol` 声明 305 个 `(name, stage, direction)` 组合、260 个模块 |
+| 权威层与转译 | 779 为权威语义层；自维护转译层 `qexed_translate` 已移除，多协议适配需由外部裸字节插件/代理承担，非 779 在握手阶段以 `Unsupported protocol version` 断开 |
 | 原生可玩世界 | `qexed_play_world` 为 `764..=779` 提供 779 线格式的真实区块、方块破坏/放置、聊天/命令、背包/挖掘/生存数值、多世界维度、动态流式加载/卸载、KeepAlive、配置驱动菜单与外部事件桥 |
 | 世界生成 | `qexed_world` 用内嵌的官方 26.4.1 JSON 数据包驱动噪声/密度函数/材质规则/生物群系/雕刻/特征，输出 `DataVersion=5141` 命名 NBT 与 Anvil `.mca`；默认插件 `qexed.world.vanilla` 惰性接入 |
 | 插件系统 | T0 静态 Rust 插件、T1 原生 `cdylib`（版本化 C ABI v1）、`runtime = "process"` 外部进程插件均已实现加载器；WASM 玩法由独立进程 `qexed_v4_compat` 承载；内核提供清单/生命周期、服务注册表、冷热事件、调度器、引擎槽、多世界与远程服务 |
 | 兼容底座 | Paper 语义 `server.properties`、Source RCON（`list`/`version`/`plugins`/`tps` + 插件命令）、Velocity modern forwarding（HMAC-SHA256 验签）、`bungeecord:main` 插件消息与 `/server <name>` |
-| 测试与验证 | 源码含 1296 个 `#[test]` / `#[tokio::test]` 标记、83 个集成测试文件；`--all-versions-parallel` 54/54 通过；34 个协议用 Mojang 官方映射无头原版客户端、20 个协议用社区 Yarn 映射无头原版客户端端到端进服；真实 `Main` 进程 + Java Agent 钩子复验 |
+| 测试与验证 | 源码含 1296 个 `#[test]` / `#[tokio::test]` 标记、83 个集成测试文件；`--all-versions-parallel` 54/54 通过（历史记录，依赖已删内建转译链；当前内建仅放行 779，多协议进服需外部插件）；34 个协议用 Mojang 官方映射无头原版客户端、20 个协议用社区 Yarn 映射无头原版客户端端到端进服（同属历史记录）；真实 `Main` 进程 + Java Agent 钩子复验 |
 | 日志规范 | `qexed_log`（tklog + `log` 门面 + i18n 模块名汉化），全仓库禁止 `println!`/`print!`，由测试守卫、CI 与 Clippy 三重强制 |
 | CI 门禁 | GitHub Actions 在 `push` / `pull_request` 到 `r1` 时检查：禁用 `println!`、Clippy `disallowed_macros`、以及 `RUSTFLAGS="-D warnings"` 下根 workspace 与 `plugins/v4-compat` 的 `cargo build --all-targets` 零警告（有 warning 即不允许合并 PR） |
 
@@ -137,7 +139,7 @@ proxies:
 | 正版验证 | `online-mode` | `QEXED_ONLINE_MODE` | `false` |
 | 压缩阈值 | `network-compression-threshold` | `QEXED_COMPRESSION_THRESHOLD` | `256`（负数关闭） |
 | 最大玩家数 | `max-players` | `QEXED_MAX_PLAYERS` | `20` |
-| 协议号范围 | — | `QEXED_MIN_PROTOCOL` / `QEXED_MAX_PROTOCOL` | `4` / `779` |
+| 协议号范围 | — | `QEXED_MIN_PROTOCOL` / `QEXED_MAX_PROTOCOL` | `779` / `779`（仅最新版本；多协议由外部裸字节插件/代理承担） |
 | 兜底断开文案 | — | `QEXED_KICK_MESSAGE` | `This server is not accepting players yet.` |
 | 根目录 | — | `QEXED_ROOT` | `.` |
 | 插件清单目录 | — | `QEXED_PLUGINS_DIR` | `<root>/plugins` |
@@ -185,7 +187,7 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 | `crates/log/` | `qexed_log` | 全局日志服务、`log.toml` 配置、CLI stdout 通道、禁用 `println!` 守卫 |
 | `crates/network/` | `qexed_network` | TCP 绑定、VarInt 帧读写、协议版本协商、连接状态、`PacketHook` 与 `PacketTranslator` 钩子 |
 | `crates/protocol/` | `qexed_protocol`、`qexed_protocol_test` | 全版本包类型/协议目录与 `ServerVersion`；真实 TCP 客户端、映射版无头原版客户端、Java Agent、并行矩阵 CLI |
-| `crates/status/` | `qexed_hand`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_play_world`、`qexed_rcon`、`qexed_translate` | 连接编排、认证（RSA / X25519-HKDF / Velocity 转发）、各阶段处理、779 原生可玩世界、Source RCON、779 权威层转译链 |
+| `crates/status/` | `qexed_hand`、`qexed_auth`、`qexed_status`、`qexed_login`、`qexed_configuration`、`qexed_play`、`qexed_play_world`、`qexed_rcon` | 连接编排、认证（RSA / X25519-HKDF / Velocity 转发）、各阶段处理、779 原生可玩世界、Source RCON |
 | `crates/world/` | `qexed_world` | 官方 26.4.1 JSON 数据包驱动地形：密度函数、噪声、材质规则、生物群系、雕刻、特征、区块 NBT 与 Anvil 区域文件；含 `qexed-world` CLI |
 | `crates/kernel/` | `qexed_kernel` | 「万物皆插件」最小内核契约：`plugin.toml` 清单、生命周期与宿主、服务注册表、冷热事件总线、调度器、注册表、引擎槽、多世界契约、预算与插件路径 |
 | `crates/plugin/` | `qexed_plugin`、`qexed_sdk_core`、`qexed_plugin_api`、`qexed_server`、`qexed_plugin_example`、`qexed_play_plugin`、`qexed_world_plugin`、`qexed_bench_plugins`、`qexed_native_abi`、`qexed_native_example` | 加载器/钩子聚合/生命周期、Core SDK、中性外部事件协议、插件化入口、内建与示例插件、基准与原生 ABI |
@@ -193,26 +195,20 @@ Workspace 成员按目录分组（`crates/*/*`）：根 workspace 含 37 个成�
 | `.opencode/docs/` | — | 插件系统设计草案（§0–§33）、RPG 插件能力矩阵、引擎参考分析等研发记录 |
 | `.github/workflows/`、`scripts/` | — | CI 门禁（`println!` 扫描、Clippy `disallowed_macros`、`cargo build` 零警告）、PR 合并 QQ 群通知与配套脚本 |
 
-分层关系：`qexed_network` 收发 `BytesMut` 帧 → `qexed_translate` 的 `NetworkTranslator` 把客户端帧升级到 779 权威语义、把 779 出站帧投影回客户端协议 → 各阶段 crate 处理状态机 → `qexed_hand` 编排连接 → `qexed_plugin`/`qexed_server` 把插件钩子聚合表与运行时接入 → `qexed_play_world`（经 `qexed_play_plugin`）与 `qexed_world`（经 `qexed_world_plugin`）提供可玩世界。
+分层关系：`qexed_network` 收发 `BytesMut` 帧并提供裸字节 hook（外部插件可在此实现多协议适配） → 各阶段 crate 按 779 权威基准处理状态机 → `qexed_hand` 编排连接（Login/Configuration/Play 仅放行 779） → `qexed_plugin`/`qexed_server` 把插件钩子聚合表与运行时接入 → `qexed_play_world`（经 `qexed_play_plugin`）与 `qexed_world`（经 `qexed_world_plugin`）提供可玩世界。
 
 ### 协议族与转译
 
-| 协议范围 | 登录加密 | 压缩 | Configuration | Play |
-| --- | --- | --- | --- | --- |
-| `4..=5` | 在线：RSA + AES-128-CFB8 | 表内无 `login_compression` | 无 | 直接进入 Play |
-| `47..=763` | 在线：RSA + AES-128-CFB8 | `login_compression` | 无 | 直接进入 Play（340 为 13 帧专属投影；其余 37 个旧协议走 3 个包名的 Play 白名单投影） |
-| `764..=777` | 在线：RSA + AES-128-CFB8 | `login_compression` | 764/765 单帧旧 NBT；766..=777 `select_known_packs` + 逐注册表帧 | `minecraft:login`，可使用 779 原生世界 |
-| `778..=779` | X25519/HKDF 分方向 AES | `setup_compression` | 779 基准配置 | `minecraft:login`，779 原生世界 |
+当前内建仅放行 779（26.4.1）；协议数据表中其余 53 个协议在 Login / transfer 握手阶段即收到 `Unsupported protocol version`，多协议由外部裸字节插件/代理承担：
 
-转译链以 `qexed_translate` 的 `TranslationChain` 组织（默认 779 权威 + 相邻增量跳）：
+| 协议范围 | 当前服务端行为 |
+| --- | --- |
+| `4..=778` | Status 探测可通行；Login / transfer 在握手阶段以 `Unsupported protocol version` 断开（历史内建转译链已移除） |
+| `779` | X25519/HKDF 分方向 AES、`setup_compression`、779 基准 Configuration → `minecraft:login`，779 原生可玩世界 |
 
-- `764..=777`：`ProtocolStepLegacy` + `legacy_mappings`（按 778→目标协议的 diff 链预建 blockstate / item / biome / block entity / entity 稠密 ID 表）+ `legacy_play` 按字段语义投影 `level_chunk_with_light`、容器/物品栈、时间、重生、实体包等；
-- `340`（1.12.2）：`ProtocolStep340` 专属 13 帧出站 / 6 帧入站白名单；
-- `4..=763` 的 37 个协议：`ProtocolStepLegacyPlay` 只投影 `minecraft:login`、`minecraft:player_position`、`minecraft:custom_payload`，其余 779 帧丢弃；
-- 服务端主版本 `ServerVersion`（默认 779）由 `qexed_protocol::version` 提供，`CoreSdk` 暴露 `set_primary_protocol` / `set_primary_game_version` / `reset_primary_protocol`，Status 响应与 `qexed_play_plugin` 的门控同步反映；
-- `764..=779` 每个协议均有可用的下行/上行步骤（`ProtocolStepLegacy` 泛化投影 + `legacy_mappings` 稠密 ID 表）。`add_entity` 曾存在 772（1.21.7）布局错误：772 及以下速度字段是尾部 3×`i16` short 布局，773+ 才是 LP movement 布局；已按该边界修正，并有 `crates/plugin/qexed_server/tests/versioned_add_entity_e2e.rs` 的官方映射无头原版客户端抽测通过记录（默认 `1.21.7,1.21.8,1.21.9,1.20.6`，可用 `QEXED_E2E_VERSIONS=1.21.7,26.3,...` 覆盖；其余协议未逐一实机验证）。
+历史记录（供参考，当前已移除）：原 `qexed_translate` 以 `TranslationChain` 组织相邻增量跳与 `764..=777` / 340 / 37 个旧协议投影；`qexed_protocol::version` 的 `ServerVersion`（默认 779）与 `CoreSdk` 主版本切换接口仍保留为协议工具能力，不再驱动内建转译。
 
-**原生可玩世界只覆盖 `764..=779`**（`supports_native_world`）；更老协议保持最小 Play 基线，以保证 54 协议矩阵零回归。`qexed_protocol` 中无法从 minecraft-data 可靠映射的复杂包仍以 OPAQUE `RestBuffer` 字节透传，分档见 `packets_manifest::PACKET_TIERS`。
+**原生可玩世界当前仅 779 实测通过**（`qexed_play_world` 保留 `764..=779` 线格式构造能力）；`qexed_protocol` 中无法从 minecraft-data 可靠映射的复杂包仍以 OPAQUE `RestBuffer` 字节透传，分档见 `packets_manifest::PACKET_TIERS`。
 
 ---
 
@@ -406,7 +402,7 @@ cargo test -p qexed_play_world --test weak_network --offline
 
 #### L3：真实客户端 E2E（`qexed_server` 集成测试）
 
-`crates/plugin/qexed_server/tests/` 启动真实 `qexed_server` 进程并以真实/无头客户端进服：`play_break_place.rs`（官方映射客户端破坏/放置）、`play_fence_update.rs`（栅栏邻域更新）、`play_26_3.rs`（26.3 客户端 Play 流程）；放置矩阵/朝向等更细的放置行为在 `crates/status/qexed_play_world/tests/placement_matrix.rs` 与 `placement_orientation.rs` 覆盖。旧协议转译链按版本抽测：
+`crates/plugin/qexed_server/tests/` 启动真实 `qexed_server` 进程并以真实/无头客户端进服：`play_break_place.rs`（官方映射客户端破坏/放置）、`play_fence_update.rs`（栅栏邻域更新）、`play_26_3.rs`（26.3 客户端 Play 流程，因依赖已删转译链而 `#[ignore]`，待外部裸字节协议插件恢复）；放置矩阵/朝向等更细的放置行为在 `crates/status/qexed_play_world/tests/placement_matrix.rs` 与 `placement_orientation.rs` 覆盖。旧协议转译链按版本抽测（`versioned_add_entity_e2e`，当前同需外部插件）：
 
 ```bash
 cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
@@ -425,7 +421,7 @@ cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
 
 ### Fuzzing
 
-`fuzz/` 已落地独立 workspace 骨架（不进入服务端本体构建图，cargo-fuzz 惯例），依赖 `qexed_nbt` / `qexed_packet` / `qexed_play_world` / `qexed_translate`，规划 6 个 fuzz 目标：
+`fuzz/` 已落地独立 workspace 骨架（不进入服务端本体构建图，cargo-fuzz 惯例），当前依赖 `qexed_nbt` / `qexed_packet` / `qexed_play_world`（原 `qexed_translate` 依赖已随转译层移除，对应 `fuzz_translate` 目标待改接外部插件接口），规划 6 个 fuzz 目标：
 
 | 目标 | 覆盖 |
 | --- | --- |
@@ -434,7 +430,7 @@ cargo test -p qexed_server --test versioned_add_entity_e2e -- --nocapture
 | `fuzz_nbt` | 任意字节流 NBT 解码（崩溃/越界/无界循环） |
 | `fuzz_outbound_roundtrip` | 出站帧编码往返不变量 |
 | `fuzz_handle_inbound` | `PlayWorld` 入站包处理容错 |
-| `fuzz_translate` | 跨协议帧双向转译（779 语义零漂移） |
+| `fuzz_translate` | 跨协议帧双向转译（原面向 `qexed_translate`，现已移除；待外部裸字节插件接口接入） |
 
 两种运行模式（见 `fuzz/Cargo.toml` 注释）：
 
@@ -458,9 +454,32 @@ editor.set(0, 0, 0, "minecraft:stone");
 editor.write_rs("tests/structures/clock.rs", "&'static str")?;
 ```
 
+### `qexed_test_world_editer`：GameTest 风格测试世界编辑器
+
+与标准原版 Play 世界区分的编辑模式：启动 `qexed_server` 时设置 `QEXED_TEST_WORLD_EDITOR=1`，
+世界改为空白区块，玩家以创造模式进服并在快捷栏 0 获得可用的 `minecraft:debug_stick`：
+
+```powershell
+$env:QEXED_TEST_WORLD_EDITOR=1
+cargo run --release -p qexed_server
+```
+
+用标准 Minecraft 26.4.1 客户端进服后，按 Minecraft Wiki 调试棒语义编辑方块状态：
+- 左键敲击方块：切换选中的方块状态键；
+- 右键使用方块：循环当前键的有效值（潜行反向；当前实现未读取潜行标志，固定正向循环）。
+
+摆好结构后用指令导出零依赖 `.rs` 文件（默认输出到 `test_structures/<名称>.rs`，
+可用 `QEXED_TEST_WORLD_EXPORT_DIR` 覆盖），`qexed_block_test` 等 crate 直接 `mod` 使用：
+
+```
+/testworld_export <名称> [x1 y1 z1 x2 y2 z2]
+```
+
+同时 `qexed_test_world_editer` 库提供 `BlockEditor` 与 `FrameRecorder`，可在测试中直接生成/录制 `.rs` 结构。
+
 ### `qexed_protocol_test`
 
-以真实客户端身份探测服务器，覆盖 `qexed_packet_id_table::all_protocols()` 的 54 个协议：
+以真实客户端身份探测服务器，协议工具自身覆盖 `qexed_packet_id_table::all_protocols()` 的 54 个协议；其中 `--self-test` 连接内建 `qexed_hand` 时仅 779 可进入 Play（其余协议在 Login 被拒，Status 仍全协议可探测）：
 
 ```bash
 # 内置 qexed_hand 全版本自测（Status + Login）与在线模式自测
@@ -487,7 +506,7 @@ cargo run -p qexed_protocol_test -- --all-versions-parallel --matrix-oracle
 
 验证体系分两层：**自研全版本真实 TCP 客户端**（逐帧按 `(protocol, stage, direction, name)` 查表反查）与**映射版无头原版客户端**（运行该版本原版 `Connection` / `ClientConnection`、Netty 管线与 `STREAM_CODEC`）。34 个具备 Mojang 官方映射的协议（`498..=779`）以官方映射客户端进服，逐版扫过 39 个官方映射版本名；其余 20 个协议（1.7.2–1.14.3）走 Legacy Fabric Yarn / Fabric Yarn 扁平化社区映射，报告明确标注 `mapping="community-yarn"`，与 `mojang-official` 严格区分。`headless_client/` 下还有 `client_agent/`（ASM 9.9 Java Agent，真实 `Main` 进程 + `--quickPlayMultiplayer`、窗口探针、包事件与崩溃捕获）和 `VerifyPlayPacket` / `VerifyChunkSection` / `DecodeChunk` 等官方 codec 逐字节校验工具。
 
-`--vanilla-oracle` / `--matrix-oracle` 的 ASM 反射帧解码仅作辅助诊断，不代表完整无头原版客户端连接证明。项目记录的矩阵实测：`54/54 passed (jobs=8, elapsed=74939ms)`、`no-headless=0`。
+`--vanilla-oracle` / `--matrix-oracle` 的 ASM 反射帧解码仅作辅助诊断，不代表完整无头原版客户端连接证明。历史矩阵实测（依赖已删内建转译链，当前不成立）：`54/54 passed (jobs=8, elapsed=74939ms)`、`no-headless=0`。
 
 ### `qexed_bench`
 
@@ -500,6 +519,27 @@ cargo run -p qexed_bench_plugins --bin qexed_bench -- all --strict --json
 ```
 
 `--strict` 使用保守的 smoke 门禁阈值做回归报警，不等同于设计文档的硬件验收目标；`plugin-call` 场景会输出 `plugin-call`、`plugin-call-sdk`、`plugin-call-require` 三条调用路径的开销。三个基准插件（`qexed.bench.zombies` / `qexed.bench.furnaces` / `qexed.bench.redstone`）同时也是 T0 清单与行为槽/引擎中间件的示例。
+
+### `qexed-perf-report`
+
+性能报告生成器（`crates/plugin/qexed_perf_report`），把真实硬件/运行态与 `playworld_bench` 场景结果汇总为机器可读与人类可读报告，并附跨平台轻量 CPU 采样火焰图：
+
+```bash
+# 默认进程内运行真实 chunk-encode 轻量场景（32 区块 × 8 轮）并采样，输出到 reports/perf/
+cargo run -p qexed_perf_report --bin qexed-perf-report -- --out-dir reports/perf
+
+# 用 qexed-bench-playworld --json --out 的 JSONL / JSON 数组 / 单对象作为场景输入
+cargo run -p qexed_perf_report --bin qexed-perf-report -- --input path/to/scenarios.jsonl --out-dir reports/perf
+# 进程内运行指定真实场景以采集该场景调用栈（--bench-scenario all|chunk-encode|chunk-stream|...）
+cargo run -p qexed_perf_report --bin qexed-perf-report -- --bench-scenario play-tick --bench-ticks 120 --profile-hz 100 --out-dir reports/perf
+```
+
+真实能力口径：
+
+- **硬件与运行态**：逻辑核心数（`available_parallelism`）、进程亲和核心数（Windows `GetProcessAffinityMask` / Linux `Cpus_allowed_list`；macOS 为 `null`）、CPU 型号/架构、总内存与进程 RSS/峰值内存（GB，Windows 工作集 / Linux `VmRSS`+`VmHWM` / macOS `task_info`+`getrusage`）、OS 版本、`rustc` 版本与 host、构建 profile、报告生成时间（ISO8601 UTC）。不可用字段保持 `null` 并在 `memory_source` 说明口径，不填伪造值。
+- **场景输入规模与延迟门禁**：逐场景记录玩家数、区块数、视距、方块编辑数、tick 数、实体数、元素/迭代/worker 数、生成/预热区块数、RPC 次数、字节数、帧数及 `counters` 中其余数值指标；汇总 avg/p50/p95/p99/p999/max/total 延迟（ms）、TPS 估算、写放大与 2.0× 门禁（cached 模式）、p99 门禁阈值 `strict_limit_ms`、`invariants_ok` 与门禁判定（无阈值时只统计、不判定通过）；门禁口径参考 `crates/plugin/qexed_bench_plugins/PLAYWORLD_BENCH.md`。
+- **火焰图**：跨平台轻量采样（Windows `StackWalk64` / Linux、macOS `ITIMER_PROF` + `SIGPROF`）聚合成 folded stack 与 SVG/HTML 火焰图；输出 `report.json`、`report.md`、`report.html`、`flamegraph.folded`、`flamegraph.svg`、`flamegraph.html`（进程内跑 bench 时另有 `bench_scenarios.jsonl`），默认目录 `reports/perf/` 已加入 `.gitignore`。
+- **限制（如实说明）**：仅用户态轻量采样，**不是** `perf`/eBPF/DTrace，不含内核栈、硬件性能计数器与精确指令级归因；符号名依赖 PDB/DWARF，无调试符号时退化为地址帧；极短负载（<50ms）样本量有限；无样本时不生成火焰图文件，不伪造结果。详细选项见 `crates/plugin/qexed_perf_report/README.md` 或 `--help`。
 
 ### 其它验证入口
 
@@ -535,7 +575,7 @@ cargo clippy --manifest-path plugins/v4-compat/Cargo.toml --all-targets -- -D cl
 ## 已知限制与边界
 
 - **项目仍处早期研发**：`version 0.0.1`，API 与线格式实现持续演进；两个入口的定位不同，`qexed_hand` 单独运行时不含插件、世界与玩法逻辑。
-- **原生可玩世界仅 `764..=779`**：763 及以下旧协议只保留最小 Play 基线（3 帧出站白名单），`ProtocolStepLegacyPlay` 不投影实体包；转译层对复杂包仍有 OPAQUE 字节透传与部分覆盖。
+- **原生可玩世界当前仅 779 放行**：自维护转译层 `qexed_translate` 已移除，非 779 在 Login/Configuration/Play 握手阶段以 `Unsupported protocol version` 断开；`qexed_play_world` 虽保留 `764..=779` 线格式构造能力，但 764..=778 进服需外部裸字节插件/代理承担转译。
 - **没有 Bukkit/Paper JVM 桥（T3）**：不能加载 `plugin.yml` / `org.bukkit.*` 的 Java jar；现有 Paper 插件生态需重写为 Rust T0 / 原生 / 进程插件。WASM 玩法由独立的 GPL 进程 `qexed_v4_compat` 承载，不是本体 WASM 加载器。
 - **玩法是轻量实现，不是完整原版**：合成/熔炉/红石/实体 AI 等尚未纳入 Play 循环；仅生存模式放置消耗物品，掉落、死亡消息、伤害来源、放置目标等有明确简化（见 `.opencode/docs/plugin-system-design.md` §26.6 与 `.opencode/docs/rpg-plugin-capabilities.md` 的 P0–P3 路线图）。
 - **持久化默认关闭**：只有显式存档目录（`QEXED_PLAY_SAVE_DIR` / `QEXED_SAVE_DIR` 或显式 `QEXED_ROOT`）才写 `playerdata` 与 `.mca`，否则纯内存。
