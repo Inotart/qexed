@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:polished_tuff",
+  "result": {
+    "id": "minecraft:tuff_bricks"
+  },
+  "type": "minecraft:stonecutting"
+}

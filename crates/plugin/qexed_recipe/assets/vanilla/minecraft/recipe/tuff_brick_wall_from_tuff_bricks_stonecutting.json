@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:tuff_bricks",
+  "result": {
+    "id": "minecraft:tuff_brick_wall"
+  },
+  "type": "minecraft:stonecutting"
+}

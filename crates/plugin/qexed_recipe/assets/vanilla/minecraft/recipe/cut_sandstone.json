@@ -1,0 +1,15 @@
+{
+  "category": "building",
+  "key": {
+    "#": "minecraft:sandstone"
+  },
+  "pattern": [
+    "##",
+    "##"
+  ],
+  "result": {
+    "count": 4,
+    "id": "minecraft:cut_sandstone"
+  },
+  "type": "minecraft:crafting_shaped"
+}

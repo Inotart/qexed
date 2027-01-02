@@ -1,0 +1,10 @@
+{
+  "category": "equipment",
+  "group": "bundle_dye",
+  "input": "#minecraft:bundles",
+  "material": "minecraft:lime_dye",
+  "result": {
+    "id": "minecraft:lime_bundle"
+  },
+  "type": "minecraft:crafting_transmute"
+}

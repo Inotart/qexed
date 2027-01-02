@@ -1,0 +1,15 @@
+{
+  "category": "equipment",
+  "key": {
+    "X": "minecraft:diamond"
+  },
+  "pattern": [
+    "XXX",
+    "X X",
+    "X X"
+  ],
+  "result": {
+    "id": "minecraft:diamond_leggings"
+  },
+  "type": "minecraft:crafting_shaped"
+}

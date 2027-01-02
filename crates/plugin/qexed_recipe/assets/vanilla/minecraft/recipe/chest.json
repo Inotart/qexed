@@ -1,0 +1,14 @@
+{
+  "key": {
+    "#": "#minecraft:planks"
+  },
+  "pattern": [
+    "###",
+    "# #",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:chest"
+  },
+  "type": "minecraft:crafting_shaped"
+}

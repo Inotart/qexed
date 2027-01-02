@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:cobblestone",
+  "result": {
+    "id": "minecraft:cobblestone_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

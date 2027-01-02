@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:waxed_exposed_cut_copper",
+  "result": {
+    "id": "minecraft:waxed_exposed_cut_copper_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

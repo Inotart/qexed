@@ -1,0 +1,15 @@
+{
+  "category": "redstone",
+  "key": {
+    "#": "minecraft:copper_ingot"
+  },
+  "pattern": [
+    "#",
+    "#",
+    "#"
+  ],
+  "result": {
+    "id": "minecraft:lightning_rod"
+  },
+  "type": "minecraft:crafting_shaped"
+}

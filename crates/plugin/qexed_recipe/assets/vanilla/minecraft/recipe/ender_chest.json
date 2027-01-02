@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:obsidian",
+    "E": "minecraft:ender_eye"
+  },
+  "pattern": [
+    "###",
+    "#E#",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:ender_chest"
+  },
+  "type": "minecraft:crafting_shaped"
+}

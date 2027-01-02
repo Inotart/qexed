@@ -1,0 +1,15 @@
+{
+  "group": "copper_ingot",
+  "key": {
+    "#": "minecraft:copper_nugget"
+  },
+  "pattern": [
+    "###",
+    "###",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:copper_ingot"
+  },
+  "type": "minecraft:crafting_shaped"
+}

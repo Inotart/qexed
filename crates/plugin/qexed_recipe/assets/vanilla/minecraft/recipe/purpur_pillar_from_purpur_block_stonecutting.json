@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:purpur_block",
+  "result": {
+    "id": "minecraft:purpur_pillar"
+  },
+  "type": "minecraft:stonecutting"
+}

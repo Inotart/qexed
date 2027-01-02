@@ -1,0 +1,14 @@
+{
+  "group": "sticks",
+  "key": {
+    "#": "minecraft:bamboo"
+  },
+  "pattern": [
+    "#",
+    "#"
+  ],
+  "result": {
+    "id": "minecraft:stick"
+  },
+  "type": "minecraft:crafting_shaped"
+}

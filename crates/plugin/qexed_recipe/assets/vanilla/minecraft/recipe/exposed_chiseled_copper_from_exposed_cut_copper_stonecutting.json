@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:exposed_cut_copper",
+  "result": {
+    "id": "minecraft:exposed_chiseled_copper"
+  },
+  "type": "minecraft:stonecutting"
+}

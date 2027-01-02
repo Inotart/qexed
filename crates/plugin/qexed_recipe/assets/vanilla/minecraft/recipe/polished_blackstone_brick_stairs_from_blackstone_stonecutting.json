@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:blackstone",
+  "result": {
+    "id": "minecraft:polished_blackstone_brick_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:deepslate_bricks",
+  "result": {
+    "id": "minecraft:deepslate_brick_wall"
+  },
+  "type": "minecraft:stonecutting"
+}

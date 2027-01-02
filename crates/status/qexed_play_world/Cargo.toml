@@ -24,7 +24,6 @@ qexed_world.workspace = true
 qexed_test_world_editer.workspace = true
 qexed_item = { path = "../../item/qexed_item" }
 qexed_entity = { path = "../../entity/qexed_entity" }
-qexed_entity_packet = { path = "../../entity/qexed_entity_packet" }
 qexed_pathfinding = { path = "../../entity/qexed_pathfinding" }
 log.workspace = true
 qexed_log.workspace = true
@@ -36,6 +35,7 @@ serde_json.workspace = true
 toml_edit = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+qexed_entity_packet = { path = "../../entity/qexed_entity_packet" }
 qexed_brand.workspace = true
 qexed_chat = { path = "../../plugin/qexed_chat" }
 qexed_block.workspace = true

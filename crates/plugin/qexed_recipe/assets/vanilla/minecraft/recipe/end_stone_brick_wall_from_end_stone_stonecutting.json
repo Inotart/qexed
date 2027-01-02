@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:end_stone",
+  "result": {
+    "id": "minecraft:end_stone_brick_wall"
+  },
+  "type": "minecraft:stonecutting"
+}

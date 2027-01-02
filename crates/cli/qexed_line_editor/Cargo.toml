@@ -8,7 +8,7 @@ repository.workspace = true
 license.workspace = true
 edition.workspace = true
 
-[dependencies]
+[target.'cfg(unix)'.dependencies]
 # Unix raw mode (`termios` / `poll`) only; dual-licensed MIT/Apache-2.0, already in Cargo.lock.
 libc = "0.2"
 

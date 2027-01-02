@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:andesite",
+  "result": {
+    "id": "minecraft:polished_andesite_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

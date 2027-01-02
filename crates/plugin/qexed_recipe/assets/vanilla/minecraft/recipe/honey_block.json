@@ -1,0 +1,14 @@
+{
+  "category": "redstone",
+  "key": {
+    "#": "minecraft:honey_bottle"
+  },
+  "pattern": [
+    "##",
+    "##"
+  ],
+  "result": {
+    "id": "minecraft:honey_block"
+  },
+  "type": "minecraft:crafting_shaped"
+}

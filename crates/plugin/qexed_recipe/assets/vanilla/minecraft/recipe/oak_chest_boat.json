@@ -1,0 +1,11 @@
+{
+  "group": "chest_boat",
+  "ingredients": [
+    "minecraft:chest",
+    "minecraft:oak_boat"
+  ],
+  "result": {
+    "id": "minecraft:oak_chest_boat"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

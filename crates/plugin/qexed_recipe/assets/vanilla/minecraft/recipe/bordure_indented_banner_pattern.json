@@ -1,0 +1,10 @@
+{
+  "ingredients": [
+    "minecraft:paper",
+    "minecraft:vine"
+  ],
+  "result": {
+    "id": "minecraft:bordure_indented_banner_pattern"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

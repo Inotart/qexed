@@ -1,0 +1,11 @@
+{
+  "category": "redstone",
+  "group": "wooden_button",
+  "ingredients": [
+    "minecraft:warped_planks"
+  ],
+  "result": {
+    "id": "minecraft:warped_button"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

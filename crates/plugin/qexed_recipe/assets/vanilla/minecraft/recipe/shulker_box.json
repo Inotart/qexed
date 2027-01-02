@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:chest",
+    "-": "minecraft:shulker_shell"
+  },
+  "pattern": [
+    "-",
+    "#",
+    "-"
+  ],
+  "result": {
+    "id": "minecraft:shulker_box"
+  },
+  "type": "minecraft:crafting_shaped"
+}

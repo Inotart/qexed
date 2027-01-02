@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:stick",
+    "X": "#minecraft:wool"
+  },
+  "pattern": [
+    "###",
+    "#X#",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:painting"
+  },
+  "type": "minecraft:crafting_shaped"
+}

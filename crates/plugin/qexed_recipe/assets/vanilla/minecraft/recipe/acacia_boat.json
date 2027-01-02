@@ -1,0 +1,14 @@
+{
+  "group": "boat",
+  "key": {
+    "#": "minecraft:acacia_planks"
+  },
+  "pattern": [
+    "# #",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:acacia_boat"
+  },
+  "type": "minecraft:crafting_shaped"
+}

@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:gold_ingot",
+    "X": "minecraft:apple"
+  },
+  "pattern": [
+    "###",
+    "#X#",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:golden_apple"
+  },
+  "type": "minecraft:crafting_shaped"
+}

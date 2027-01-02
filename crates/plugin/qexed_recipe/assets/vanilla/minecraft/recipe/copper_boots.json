@@ -1,0 +1,14 @@
+{
+  "category": "equipment",
+  "key": {
+    "X": "minecraft:copper_ingot"
+  },
+  "pattern": [
+    "X X",
+    "X X"
+  ],
+  "result": {
+    "id": "minecraft:copper_boots"
+  },
+  "type": "minecraft:crafting_shaped"
+}

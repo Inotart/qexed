@@ -1,0 +1,36 @@
+{
+  "criteria": {
+    "struck_villager": {
+      "conditions": {
+        "victims": [
+          {
+            "entity": "this",
+            "predicate": {
+              "minecraft:entity_type": "minecraft:villager"
+            },
+            "type": "minecraft:entity_properties"
+          }
+        ]
+      },
+      "trigger": "minecraft:channeled_lightning"
+    }
+  },
+  "display": {
+    "description": {
+      "translate": "advancements.adventure.very_very_frightening.description"
+    },
+    "icon": {
+      "id": "minecraft:trident"
+    },
+    "title": {
+      "translate": "advancements.adventure.very_very_frightening.title"
+    }
+  },
+  "parent": "minecraft:adventure/throw_trident",
+  "requirements": [
+    [
+      "struck_villager"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

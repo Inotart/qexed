@@ -1,0 +1,15 @@
+{
+  "category": "building",
+  "group": "wooden_slab",
+  "key": {
+    "#": "minecraft:birch_planks"
+  },
+  "pattern": [
+    "###"
+  ],
+  "result": {
+    "count": 6,
+    "id": "minecraft:birch_slab"
+  },
+  "type": "minecraft:crafting_shaped"
+}

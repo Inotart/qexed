@@ -1,0 +1,10 @@
+{
+  "group": "gray_dye",
+  "ingredients": [
+    "minecraft:closed_eyeblossom"
+  ],
+  "result": {
+    "id": "minecraft:gray_dye"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

@@ -1,0 +1,184 @@
+{
+  "criteria": {
+    "chiseled_bookshelf": {
+      "conditions": {
+        "location": {
+          "terms": [
+            {
+              "blocks": "minecraft:chiseled_bookshelf",
+              "type": "minecraft:match_block"
+            },
+            {
+              "terms": [
+                {
+                  "offsetZ": 1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:comparator",
+                      "state": {
+                        "facing": "north"
+                      }
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                },
+                {
+                  "offsetZ": -1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:comparator",
+                      "state": {
+                        "facing": "south"
+                      }
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                },
+                {
+                  "offsetX": 1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:comparator",
+                      "state": {
+                        "facing": "west"
+                      }
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                },
+                {
+                  "offsetX": -1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:comparator",
+                      "state": {
+                        "facing": "east"
+                      }
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                }
+              ],
+              "type": "minecraft:any_of"
+            }
+          ],
+          "type": "minecraft:all_of"
+        }
+      },
+      "trigger": "minecraft:placed_block"
+    },
+    "comparator": {
+      "conditions": {
+        "location": {
+          "terms": [
+            {
+              "terms": [
+                {
+                  "blocks": "minecraft:comparator",
+                  "state": {
+                    "facing": "north"
+                  },
+                  "type": "minecraft:match_block"
+                },
+                {
+                  "offsetZ": -1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:chiseled_bookshelf"
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                }
+              ],
+              "type": "minecraft:all_of"
+            },
+            {
+              "terms": [
+                {
+                  "blocks": "minecraft:comparator",
+                  "state": {
+                    "facing": "south"
+                  },
+                  "type": "minecraft:match_block"
+                },
+                {
+                  "offsetZ": 1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:chiseled_bookshelf"
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                }
+              ],
+              "type": "minecraft:all_of"
+            },
+            {
+              "terms": [
+                {
+                  "blocks": "minecraft:comparator",
+                  "state": {
+                    "facing": "west"
+                  },
+                  "type": "minecraft:match_block"
+                },
+                {
+                  "offsetX": -1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:chiseled_bookshelf"
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                }
+              ],
+              "type": "minecraft:all_of"
+            },
+            {
+              "terms": [
+                {
+                  "blocks": "minecraft:comparator",
+                  "state": {
+                    "facing": "east"
+                  },
+                  "type": "minecraft:match_block"
+                },
+                {
+                  "offsetX": 1,
+                  "predicate": {
+                    "block": {
+                      "blocks": "minecraft:chiseled_bookshelf"
+                    }
+                  },
+                  "type": "minecraft:location_check"
+                }
+              ],
+              "type": "minecraft:all_of"
+            }
+          ],
+          "type": "minecraft:any_of"
+        }
+      },
+      "trigger": "minecraft:placed_block"
+    }
+  },
+  "display": {
+    "description": {
+      "translate": "advancements.adventure.read_power_from_chiseled_bookshelf.description"
+    },
+    "icon": {
+      "id": "minecraft:chiseled_bookshelf"
+    },
+    "title": {
+      "translate": "advancements.adventure.read_power_from_chiseled_bookshelf.title"
+    }
+  },
+  "parent": "minecraft:adventure/root",
+  "requirements": [
+    [
+      "chiseled_bookshelf",
+      "comparator"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

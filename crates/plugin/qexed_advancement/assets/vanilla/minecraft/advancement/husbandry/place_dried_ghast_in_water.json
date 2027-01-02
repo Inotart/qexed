@@ -1,0 +1,34 @@
+{
+  "criteria": {
+    "place_dried_ghast_in_water": {
+      "conditions": {
+        "location": {
+          "blocks": "minecraft:dried_ghast",
+          "state": {
+            "waterlogged": "true"
+          },
+          "type": "minecraft:match_block"
+        }
+      },
+      "trigger": "minecraft:placed_block"
+    }
+  },
+  "display": {
+    "description": {
+      "translate": "advancements.husbandry.place_dried_ghast_in_water.description"
+    },
+    "icon": {
+      "id": "minecraft:dried_ghast"
+    },
+    "title": {
+      "translate": "advancements.husbandry.place_dried_ghast_in_water.title"
+    }
+  },
+  "parent": "minecraft:husbandry/root",
+  "requirements": [
+    [
+      "place_dried_ghast_in_water"
+    ]
+  ],
+  "sends_telemetry_event": true
+}

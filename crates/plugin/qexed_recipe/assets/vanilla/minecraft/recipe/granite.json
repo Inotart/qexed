@@ -1,0 +1,11 @@
+{
+  "category": "building",
+  "ingredients": [
+    "minecraft:diorite",
+    "minecraft:quartz"
+  ],
+  "result": {
+    "id": "minecraft:granite"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

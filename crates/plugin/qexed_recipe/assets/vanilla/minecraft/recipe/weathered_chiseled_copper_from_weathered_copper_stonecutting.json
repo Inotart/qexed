@@ -1,0 +1,8 @@
+{
+  "ingredient": "minecraft:weathered_copper",
+  "result": {
+    "count": 4,
+    "id": "minecraft:weathered_chiseled_copper"
+  },
+  "type": "minecraft:stonecutting"
+}

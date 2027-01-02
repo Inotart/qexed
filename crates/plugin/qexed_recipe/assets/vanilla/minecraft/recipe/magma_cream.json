@@ -1,0 +1,10 @@
+{
+  "ingredients": [
+    "minecraft:blaze_powder",
+    "minecraft:slime_ball"
+  ],
+  "result": {
+    "id": "minecraft:magma_cream"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

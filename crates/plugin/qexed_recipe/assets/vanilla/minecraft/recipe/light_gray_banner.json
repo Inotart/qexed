@@ -1,0 +1,16 @@
+{
+  "group": "banner",
+  "key": {
+    "#": "minecraft:light_gray_wool",
+    "|": "minecraft:stick"
+  },
+  "pattern": [
+    "###",
+    "###",
+    " | "
+  ],
+  "result": {
+    "id": "minecraft:light_gray_banner"
+  },
+  "type": "minecraft:crafting_shaped"
+}

@@ -1,0 +1,14 @@
+{
+  "key": {
+    "#": "#minecraft:stone_crafting_materials"
+  },
+  "pattern": [
+    "###",
+    "# #",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:furnace"
+  },
+  "type": "minecraft:crafting_shaped"
+}

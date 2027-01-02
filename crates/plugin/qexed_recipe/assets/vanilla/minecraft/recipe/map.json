@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:paper",
+    "X": "minecraft:compass"
+  },
+  "pattern": [
+    "###",
+    "#X#",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:map"
+  },
+  "type": "minecraft:crafting_shaped"
+}

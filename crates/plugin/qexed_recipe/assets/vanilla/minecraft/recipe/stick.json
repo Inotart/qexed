@@ -1,0 +1,15 @@
+{
+  "group": "sticks",
+  "key": {
+    "#": "#minecraft:planks"
+  },
+  "pattern": [
+    "#",
+    "#"
+  ],
+  "result": {
+    "count": 4,
+    "id": "minecraft:stick"
+  },
+  "type": "minecraft:crafting_shaped"
+}

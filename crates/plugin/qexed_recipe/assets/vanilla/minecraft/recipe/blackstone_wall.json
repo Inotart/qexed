@@ -1,0 +1,14 @@
+{
+  "key": {
+    "#": "minecraft:blackstone"
+  },
+  "pattern": [
+    "###",
+    "###"
+  ],
+  "result": {
+    "count": 6,
+    "id": "minecraft:blackstone_wall"
+  },
+  "type": "minecraft:crafting_shaped"
+}

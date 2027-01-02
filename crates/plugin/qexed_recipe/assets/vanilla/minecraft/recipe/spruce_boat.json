@@ -1,0 +1,14 @@
+{
+  "group": "boat",
+  "key": {
+    "#": "minecraft:spruce_planks"
+  },
+  "pattern": [
+    "# #",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:spruce_boat"
+  },
+  "type": "minecraft:crafting_shaped"
+}

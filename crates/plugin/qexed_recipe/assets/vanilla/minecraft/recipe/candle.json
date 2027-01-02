@@ -1,0 +1,14 @@
+{
+  "key": {
+    "H": "minecraft:honeycomb",
+    "S": "minecraft:string"
+  },
+  "pattern": [
+    "S",
+    "H"
+  ],
+  "result": {
+    "id": "minecraft:candle"
+  },
+  "type": "minecraft:crafting_shaped"
+}

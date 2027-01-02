@@ -1,0 +1,14 @@
+{
+  "category": "equipment",
+  "key": {
+    "X": "minecraft:leather"
+  },
+  "pattern": [
+    "X X",
+    "X X"
+  ],
+  "result": {
+    "id": "minecraft:leather_boots"
+  },
+  "type": "minecraft:crafting_shaped"
+}

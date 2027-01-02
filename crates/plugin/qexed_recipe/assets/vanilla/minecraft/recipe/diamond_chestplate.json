@@ -1,0 +1,15 @@
+{
+  "category": "equipment",
+  "key": {
+    "X": "minecraft:diamond"
+  },
+  "pattern": [
+    "X X",
+    "XXX",
+    "XXX"
+  ],
+  "result": {
+    "id": "minecraft:diamond_chestplate"
+  },
+  "type": "minecraft:crafting_shaped"
+}

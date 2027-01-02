@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:nether_bricks",
+  "result": {
+    "id": "minecraft:chiseled_nether_bricks"
+  },
+  "type": "minecraft:stonecutting"
+}

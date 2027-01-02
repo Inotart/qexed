@@ -1,0 +1,10 @@
+{
+  "group": "white_dye",
+  "ingredients": [
+    "minecraft:lily_of_the_valley"
+  ],
+  "result": {
+    "id": "minecraft:white_dye"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

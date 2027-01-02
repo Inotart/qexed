@@ -1,0 +1,9 @@
+{
+  "ingredients": [
+    "minecraft:melon_slice"
+  ],
+  "result": {
+    "id": "minecraft:melon_seeds"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

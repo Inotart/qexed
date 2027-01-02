@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:copper_ingot",
+    "X": "minecraft:chest"
+  },
+  "pattern": [
+    "###",
+    "#X#",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:copper_chest"
+  },
+  "type": "minecraft:crafting_shaped"
+}

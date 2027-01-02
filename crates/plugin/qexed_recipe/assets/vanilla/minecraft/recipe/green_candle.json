@@ -1,0 +1,11 @@
+{
+  "group": "dyed_candle",
+  "ingredients": [
+    "minecraft:candle",
+    "minecraft:green_dye"
+  ],
+  "result": {
+    "id": "minecraft:green_candle"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

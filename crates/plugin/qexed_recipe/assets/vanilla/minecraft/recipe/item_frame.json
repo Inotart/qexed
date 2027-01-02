@@ -1,0 +1,15 @@
+{
+  "key": {
+    "#": "minecraft:stick",
+    "X": "minecraft:leather"
+  },
+  "pattern": [
+    "###",
+    "#X#",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:item_frame"
+  },
+  "type": "minecraft:crafting_shaped"
+}

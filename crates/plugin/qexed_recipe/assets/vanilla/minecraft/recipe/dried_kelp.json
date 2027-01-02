@@ -1,0 +1,10 @@
+{
+  "ingredients": [
+    "minecraft:dried_kelp_block"
+  ],
+  "result": {
+    "count": 9,
+    "id": "minecraft:dried_kelp"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

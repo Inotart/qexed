@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:resin_bricks",
+  "result": {
+    "id": "minecraft:chiseled_resin_bricks"
+  },
+  "type": "minecraft:stonecutting"
+}

@@ -1,0 +1,12 @@
+{
+  "group": "mushroom_stew",
+  "ingredients": [
+    "#minecraft:mushrooms",
+    "#minecraft:mushrooms",
+    "minecraft:bowl"
+  ],
+  "result": {
+    "id": "minecraft:mushroom_stew"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

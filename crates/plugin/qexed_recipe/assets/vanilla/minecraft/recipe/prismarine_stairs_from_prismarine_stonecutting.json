@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:prismarine",
+  "result": {
+    "id": "minecraft:prismarine_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

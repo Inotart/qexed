@@ -1,0 +1,10 @@
+{
+  "ingredients": [
+    "minecraft:hopper",
+    "minecraft:minecart"
+  ],
+  "result": {
+    "id": "minecraft:hopper_minecart"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

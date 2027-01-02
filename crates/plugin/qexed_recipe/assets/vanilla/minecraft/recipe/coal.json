@@ -1,0 +1,10 @@
+{
+  "ingredients": [
+    "minecraft:coal_block"
+  ],
+  "result": {
+    "count": 9,
+    "id": "minecraft:coal"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

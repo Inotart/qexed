@@ -1,0 +1,10 @@
+{
+  "group": "brown_dye",
+  "ingredients": [
+    "minecraft:cocoa_beans"
+  ],
+  "result": {
+    "id": "minecraft:brown_dye"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

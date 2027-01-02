@@ -1,0 +1,10 @@
+{
+  "ingredients": [
+    "minecraft:paper",
+    "minecraft:bricks"
+  ],
+  "result": {
+    "id": "minecraft:field_masoned_banner_pattern"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

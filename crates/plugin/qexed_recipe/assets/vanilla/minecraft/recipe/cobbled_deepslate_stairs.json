@@ -1,0 +1,16 @@
+{
+  "category": "building",
+  "key": {
+    "#": "minecraft:cobbled_deepslate"
+  },
+  "pattern": [
+    "#  ",
+    "## ",
+    "###"
+  ],
+  "result": {
+    "count": 4,
+    "id": "minecraft:cobbled_deepslate_stairs"
+  },
+  "type": "minecraft:crafting_shaped"
+}

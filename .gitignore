@@ -217,3 +217,9 @@ docs/_build/
 /test_structures/
 # qexed-perf-report 生成的性能报告与火焰图
 /reports/perf/
+
+# 原版 26.4.1 编译期静态资产（build.rs 输入，必须入库以保证 CI 无本地 jar 可编译）
+!crates/plugin/qexed_recipe/assets/vanilla/minecraft/
+!crates/plugin/qexed_recipe/assets/vanilla/minecraft/**
+!crates/plugin/qexed_advancement/assets/vanilla/minecraft/
+!crates/plugin/qexed_advancement/assets/vanilla/minecraft/**

@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:blackstone",
+  "result": {
+    "id": "minecraft:blackstone_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

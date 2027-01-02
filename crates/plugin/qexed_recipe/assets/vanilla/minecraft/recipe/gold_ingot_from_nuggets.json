@@ -1,0 +1,15 @@
+{
+  "group": "gold_ingot",
+  "key": {
+    "#": "minecraft:gold_nugget"
+  },
+  "pattern": [
+    "###",
+    "###",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:gold_ingot"
+  },
+  "type": "minecraft:crafting_shaped"
+}

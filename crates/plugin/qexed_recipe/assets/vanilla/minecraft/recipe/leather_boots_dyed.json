@@ -1,0 +1,9 @@
+{
+  "dye": "#minecraft:dyes",
+  "group": "dyed_armor",
+  "result": {
+    "id": "minecraft:leather_boots"
+  },
+  "target": "minecraft:leather_boots",
+  "type": "minecraft:crafting_dye"
+}

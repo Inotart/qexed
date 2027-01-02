@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:polished_granite",
+  "result": {
+    "id": "minecraft:polished_granite_stairs"
+  },
+  "type": "minecraft:stonecutting"
+}

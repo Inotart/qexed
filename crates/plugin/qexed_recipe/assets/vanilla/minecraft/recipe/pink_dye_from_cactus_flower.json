@@ -1,0 +1,10 @@
+{
+  "group": "pink_dye",
+  "ingredients": [
+    "minecraft:cactus_flower"
+  ],
+  "result": {
+    "id": "minecraft:pink_dye"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

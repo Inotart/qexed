@@ -1,0 +1,16 @@
+{
+  "category": "building",
+  "key": {
+    "#": "minecraft:cobblestone"
+  },
+  "pattern": [
+    "#  ",
+    "## ",
+    "###"
+  ],
+  "result": {
+    "count": 4,
+    "id": "minecraft:cobblestone_stairs"
+  },
+  "type": "minecraft:crafting_shaped"
+}

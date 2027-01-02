@@ -1,0 +1,10 @@
+{
+  "group": "orange_dye",
+  "ingredients": [
+    "minecraft:orange_tulip"
+  ],
+  "result": {
+    "id": "minecraft:orange_dye"
+  },
+  "type": "minecraft:crafting_shapeless"
+}

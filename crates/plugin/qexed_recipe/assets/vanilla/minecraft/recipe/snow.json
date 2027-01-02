@@ -1,0 +1,13 @@
+{
+  "key": {
+    "#": "minecraft:snow_block"
+  },
+  "pattern": [
+    "###"
+  ],
+  "result": {
+    "count": 6,
+    "id": "minecraft:snow"
+  },
+  "type": "minecraft:crafting_shaped"
+}

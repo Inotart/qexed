@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:sandstone",
+  "result": {
+    "id": "minecraft:sandstone_wall"
+  },
+  "type": "minecraft:stonecutting"
+}

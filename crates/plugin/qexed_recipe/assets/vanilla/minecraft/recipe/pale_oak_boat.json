@@ -1,0 +1,14 @@
+{
+  "group": "boat",
+  "key": {
+    "#": "minecraft:pale_oak_planks"
+  },
+  "pattern": [
+    "# #",
+    "###"
+  ],
+  "result": {
+    "id": "minecraft:pale_oak_boat"
+  },
+  "type": "minecraft:crafting_shaped"
+}

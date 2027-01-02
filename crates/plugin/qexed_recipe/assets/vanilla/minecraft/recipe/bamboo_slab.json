@@ -1,0 +1,15 @@
+{
+  "category": "building",
+  "group": "wooden_slab",
+  "key": {
+    "#": "minecraft:bamboo_planks"
+  },
+  "pattern": [
+    "###"
+  ],
+  "result": {
+    "count": 6,
+    "id": "minecraft:bamboo_slab"
+  },
+  "type": "minecraft:crafting_shaped"
+}

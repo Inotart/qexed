@@ -1,0 +1,15 @@
+{
+  "group": "bed",
+  "key": {
+    "#": "minecraft:brown_wool",
+    "X": "#minecraft:planks"
+  },
+  "pattern": [
+    "###",
+    "XXX"
+  ],
+  "result": {
+    "id": "minecraft:brown_bed"
+  },
+  "type": "minecraft:crafting_shaped"
+}

@@ -1,0 +1,7 @@
+{
+  "ingredient": "minecraft:diorite",
+  "result": {
+    "id": "minecraft:polished_diorite"
+  },
+  "type": "minecraft:stonecutting"
+}

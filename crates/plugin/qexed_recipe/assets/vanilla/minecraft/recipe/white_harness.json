@@ -1,0 +1,17 @@
+{
+  "category": "equipment",
+  "group": "harness",
+  "key": {
+    "#": "minecraft:white_wool",
+    "G": "minecraft:glass",
+    "L": "minecraft:leather"
+  },
+  "pattern": [
+    "LLL",
+    "G#G"
+  ],
+  "result": {
+    "id": "minecraft:white_harness"
+  },
+  "type": "minecraft:crafting_shaped"
+}
