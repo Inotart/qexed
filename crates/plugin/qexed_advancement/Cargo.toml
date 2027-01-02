@@ -1,0 +1,34 @@
+[package]
+name = "qexed_advancement"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT qexed advancement plugin: compile-time vanilla 26.4.1 (1919) advancement table, 779 packet codec, triggers and priority-replaceable registry"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+flate2.workspace = true
+log.workspace = true
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+qexed_plugin_example.workspace = true
+qexed_sdk_core.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

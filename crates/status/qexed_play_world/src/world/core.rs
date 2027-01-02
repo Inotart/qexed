@@ -249,6 +249,10 @@ online_players: AtomicUsize::new(0),
                 .map(|_| AtomicU64::new(u64::MAX))
                 .collect(),
             last_entity_tick: AtomicU64::new(u64::MAX),
+            pathfinding_ai_enabled: AtomicBool::new(
+                std::env::var_os("QEXED_PATHFINDING_AI")
+                    .is_some_and(|v| v == "1" || v == "true"),
+            ),
             admin: Mutex::new(ServerAdmin::load(admin_dir.clone(), whitelist_enabled)),
             admin_dir,
             rules: Mutex::new(rules),

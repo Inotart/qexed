@@ -614,22 +614,32 @@ impl PlayWorld {
                             &mut session.inventory.slots[index],
                             ItemStack::empty(),
                         );
-                        let kind = furnace::FurnaceKind::from_entity_type(entity.entity_type);
-                        let smeltable = furnace::recipe_for_input(stack.item)
-                            .is_some_and(|recipe| kind.allows(recipe.input));
-                        let fuel = furnace::fuel_ticks(&stack) > 0;
-                        let input_fits = state.input.is_empty()
-                            || (state.input.item == stack.item
-                                && state.input.count < crate::player::MAX_STACK);
-                        let fuel_fits = state.fuel.is_empty()
-                            || (state.fuel.item == stack.item
-                                && state.fuel.count < crate::player::MAX_STACK);
-                        let leftover = if smeltable && input_fits {
-                            quick_move_into(std::slice::from_mut(&mut state.input), stack)
-                        } else if fuel && fuel_fits {
-                            quick_move_into(std::slice::from_mut(&mut state.fuel), stack)
+                        let leftover = if let Some(provider) = furnace::effective_smelting_provider() {
+                            let kind = furnace::FurnaceKind::from_entity_type(entity.entity_type);
+                            let input = provider.insert_input(kind, &mut state, stack.clone());
+                            if input.accepted > 0 {
+                                input.remainder
+                            } else {
+                                provider.insert_fuel(&mut state, stack.clone()).remainder
+                            }
                         } else {
-                            stack
+                            let kind = furnace::FurnaceKind::from_entity_type(entity.entity_type);
+                            let smeltable = furnace::recipe_for_input(stack.item)
+                                .is_some_and(|recipe| kind.allows(recipe.input));
+                            let fuel = furnace::fuel_ticks(&stack) > 0;
+                            let input_fits = state.input.is_empty()
+                                || (state.input.item == stack.item
+                                    && state.input.count < crate::player::MAX_STACK);
+                            let fuel_fits = state.fuel.is_empty()
+                                || (state.fuel.item == stack.item
+                                    && state.fuel.count < crate::player::MAX_STACK);
+                            if smeltable && input_fits {
+                                quick_move_into(std::slice::from_mut(&mut state.input), stack)
+                            } else if fuel && fuel_fits {
+                                quick_move_into(std::slice::from_mut(&mut state.fuel), stack)
+                            } else {
+                                stack
+                            }
                         };
                         session.inventory.slots[index] = leftover;
                     }
@@ -664,7 +674,7 @@ impl PlayWorld {
                         ItemStack::empty()
                     };
                     if session.game_mode.is_survival_like() {
-                        let xp = furnace::experience_for_output(output_item);
+                        let xp = furnace::active_experience_for_output(output_item);
                         if xp > 0.0 {
                             let gain = (xp * take as f32).round().max(1.0) as i32;
                             let total = session.xp_total.saturating_add(gain);

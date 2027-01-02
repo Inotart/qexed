@@ -14,6 +14,10 @@ use qexed_block_behavior::{
 use super::*;
 use super::breaking::{dig_complete, tick_aligned_dig_duration};
 
+/// 弓/弩/钓鱼竿 26.4.1 使用状态机（本文件子模块，避免改动 `world/mod.rs` 模块声明）。
+#[path = "ranged_items.rs"]
+pub mod ranged_items;
+
 /// 方块行为分发重入上限：行为动作写回方块会再次进入 `set_block_in` 邻块分发，
 /// 达上限时跳过嵌套分发，防止无限递归与注册表读锁重入。
 const MAX_BEHAVIOR_DISPATCH_DEPTH: usize = 8;
@@ -836,6 +840,12 @@ impl PlayWorld {
         // 桶使用（空桶收集/满桶放置）走原版 `BucketItem.use` 语义；
         // 非桶物品返回 `None` 继续原有食物/药水/投射物流程。
         if let Some(frames) = self.handle_bucket_use_item_for(uuid, sequence, yaw, pitch) {
+            return frames;
+        }
+        // 弓蓄力 / 弩装填与发射 / 钓鱼竿抛竿与收线（26.4.1 BowItem / CrossbowItem / FishingRodItem）。
+        if let Some(frames) =
+            self.handle_ranged_use_item_for(uuid, sequence, yaw, pitch)
+        {
             return frames;
         }
         let mut out = ReplyFrames::new();

@@ -1,0 +1,16 @@
+# qexed 默认配方之书插件清单（MIT）；内建插件通过 `include_str!` 内嵌本清单，与代码保持一致。
+id = "qexed.recipe.book"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_recipe_book::QexedRecipeBookPlugin"
+
+[provides]
+services = ["qexed:recipe_book_service"]
+
+[requires]
+services = ["qexed:recipe_provider"]
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0

@@ -721,13 +721,30 @@ fn vanilla_chunk_block_and_light_parity_gate() {
         Err(e) => unverified(&format!("cannot compile/locate oracle: {e}")),
     };
 
-    let seed = os_random_seed();
-    // 玩家创造模式位于 y=400、朝正北（yaw=180）飞行，取移动路径上随机区块。
-    let mut rng = RandomState::new().build_hasher();
-    rng.write_i64(seed);
-    let spread = (rng.finish() % 400_000) as i32 - 200_000;
-    let cx = spread;
-    let cz = -(PLAY_FLIGHT_Y / 16) - 1 - (rng.finish() % 64) as i32; // 正北方向（yaw=180 → -Z）
+    // 默认使用 OS 随机 seed 与飞行路径随机坐标；仅在显式设置全部三个诊断变量时
+    // 固定为指定 seed / 坐标以复现根因，判定口径不变。
+    let fixed = (
+        std::env::var("QEXED_VANILLA_CHUNK_SEED").ok(),
+        std::env::var("QEXED_VANILLA_CHUNK_CX").ok(),
+        std::env::var("QEXED_VANILLA_CHUNK_CZ").ok(),
+    );
+    let (seed, cx, cz) = match fixed {
+        (Some(s), Some(x), Some(z)) => (
+            s.parse::<i64>().expect("QEXED_VANILLA_CHUNK_SEED"),
+            x.parse::<i32>().expect("QEXED_VANILLA_CHUNK_CX"),
+            z.parse::<i32>().expect("QEXED_VANILLA_CHUNK_CZ"),
+        ),
+        _ => {
+            let seed = os_random_seed();
+            // 玩家创造模式位于 y=400、朝正北（yaw=180）飞行，取移动路径上随机区块。
+            let mut rng = RandomState::new().build_hasher();
+            rng.write_i64(seed);
+            let spread = (rng.finish() % 400_000) as i32 - 200_000;
+            let cx = spread;
+            let cz = -(PLAY_FLIGHT_Y / 16) - 1 - (rng.finish() % 64) as i32; // 正北方向（yaw=180 → -Z）
+            (seed, cx, cz)
+        }
+    };
     let vanilla_nbt = tmp.join(format!("vanilla_{seed}_{cx}_{cz}.nbt"));
     let locate_struct = std::env::var("QEXED_VANILLA_CHUNK_LOCATE").ok().filter(|s| !s.is_empty());
 

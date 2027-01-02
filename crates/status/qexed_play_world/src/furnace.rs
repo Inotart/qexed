@@ -4,7 +4,7 @@
 //! `BurnTimeTotal`/`CookTimeTotal` NBT 字段一一对应，保证 `.mca` 存档往返不丢进度。
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 use qexed_packet::net_types::VarInt;
 use qexed_packet::{PacketCodec as _, PacketWriter};
@@ -602,6 +602,354 @@ pub fn furnace_data_frames(state: &FurnaceState) -> Vec<(&'static str, Vec<u8>)>
 /// 熔炉内容帧（包裹为 `ReplyFrames` 形式）。
 pub fn furnace_content_frame(state: &FurnaceState, inventory: &Inventory) -> (&'static str, Vec<u8>) {
     (PACKET_CONTAINER_SET_CONTENT, furnace_content_payload(state, inventory))
+}
+
+// ── 可顶替熔炼服务契约（`qexed_furnace` 与未来「物品传输插件」共用） ─────────────
+
+/// 内置 `qexed.smelting` 的默认优先级；第三方常规覆盖应高于本值。
+pub const DEFAULT_SMELTING_PRIORITY: i32 = 0;
+/// 第三方 provider 的推荐覆盖优先级。
+pub const THIRD_PARTY_SMELTING_PRIORITY: i32 = 100;
+
+/// 按炉型与输入物品查询到的熔炼结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmeltingOutcome {
+    /// 产物栈（`ItemStack` 不透明句柄，不含线格式字节）。
+    pub result: ItemStack,
+    /// 本次配方所需刻数（普通熔炉 200）。
+    pub cook_time: i32,
+    /// 取走产物时奖励的经验。
+    pub experience: f32,
+}
+
+/// `insert_input`/`insert_fuel` 的槽位转移报告。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InsertResult {
+    /// 实际进入槽位的数量。
+    pub accepted: i32,
+    /// 未装入而退回调用方的剩余栈。
+    pub remainder: ItemStack,
+}
+
+/// `extract_output` 的槽位转移报告。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtractResult {
+    /// 实际从产物槽取出的栈。
+    pub taken: ItemStack,
+    /// 取出后产物槽的剩余栈。
+    pub remainder: ItemStack,
+}
+
+/// 面向烧制类方块与未来「物品传输插件」的稳定服务契约。
+///
+/// 物品交互统一以 [`ItemStack`] 为不透明句柄，按槽位/数量返回实际转移量与剩余栈；
+/// `tick_furnace` 直接推进指定炉型与 `Items`/`BurnTime`/`CookTime` 状态。
+/// 由 [`SmeltingRegistry`] 按 `plugin_id` 与 `priority` 仲裁生效实例。
+pub trait SmeltingProvider: Send + Sync {
+    /// 提供方插件 id（与 `plugin.toml` 的 `id` 一致）。
+    fn provider_id(&self) -> &str;
+    /// 顶替优先级（越大越优先；同优先级后注册者胜）。
+    fn priority(&self) -> i32 {
+        DEFAULT_SMELTING_PRIORITY
+    }
+    /// 按炉型查询输入物品对应的熔炼结果。
+    fn recipe_for_input(&self, kind: FurnaceKind, item_id: u32) -> Option<SmeltingOutcome>;
+    /// 燃料可提供的燃烧刻数；不可燃返回 0。
+    fn fuel_ticks(&self, stack: &ItemStack) -> i32;
+    /// 产出物品对应的熔炼经验。
+    fn experience_for_output(&self, output_id: u32) -> f32;
+    /// 推进指定炉型 1 tick，返回状态是否发生变化。
+    fn tick_furnace(&self, kind: FurnaceKind, state: &mut FurnaceState) -> bool;
+    /// 向输入槽插入物品（校验炉型配方与堆叠上限）。
+    fn insert_input(
+        &self,
+        kind: FurnaceKind,
+        state: &mut FurnaceState,
+        stack: ItemStack,
+    ) -> InsertResult;
+    /// 向燃料槽插入物品（校验燃料值与堆叠上限）。
+    fn insert_fuel(&self, state: &mut FurnaceState, stack: ItemStack) -> InsertResult;
+    /// 从产物槽取走至多 `max_count` 个物品。
+    fn extract_output(&self, state: &mut FurnaceState, max_count: i32) -> ExtractResult;
+    /// 打开熔炉菜单的初始帧。
+    fn open_frames(&self, kind: FurnaceKind) -> Vec<(&'static str, Vec<u8>)>;
+    /// 熔炉 39 槽容器内容帧。
+    fn content_frame(&self, state: &FurnaceState, inventory: &Inventory) -> (&'static str, Vec<u8>);
+    /// 熔炉 4 条进度条属性帧。
+    fn data_frames(&self, state: &FurnaceState) -> Vec<(&'static str, Vec<u8>)>;
+}
+
+#[derive(Clone)]
+struct SmeltingEntry {
+    plugin_id: String,
+    priority: i32,
+    order: u64,
+    provider: Arc<dyn SmeltingProvider>,
+}
+
+#[derive(Default)]
+struct SmeltingSlots {
+    entries: Vec<SmeltingEntry>,
+    next_order: u64,
+}
+
+/// 熔炼 provider 的优先级注册表：默认兜底 → 第三方按优先级顶替 → 卸载自动恢复。
+///
+/// 与 `qexed_kernel::ServiceRegistry` 一样以 `Arc<RwLock<...>>` 共享；
+/// 无注册条目时 [`Self::effective`] 返回 `None`，PlayWorld 直接回退本模块现有默认实现。
+#[derive(Clone, Default)]
+pub struct SmeltingRegistry {
+    inner: Arc<RwLock<SmeltingSlots>>,
+}
+
+impl SmeltingRegistry {
+    /// 进程内共享的全局注册表（供 `PlayWorld` 与插件按需解析，避免反向依赖）。
+    pub fn global() -> &'static Self {
+        static GLOBAL: OnceLock<SmeltingRegistry> = OnceLock::new();
+        GLOBAL.get_or_init(Self::default)
+    }
+
+    /// 创建独立注册表（单测/隔离宿主使用）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 按 `plugin_id` 注册或更新 provider；同 id 重复注册替换并返回旧实例。
+    pub fn register(
+        &self,
+        plugin_id: impl Into<String>,
+        priority: i32,
+        provider: Arc<dyn SmeltingProvider>,
+    ) -> Option<Arc<dyn SmeltingProvider>> {
+        let plugin_id = plugin_id.into();
+        let mut guard = self.inner.write().unwrap_or_else(|err| err.into_inner());
+        let order = guard.next_order;
+        guard.next_order = guard.next_order.wrapping_add(1);
+        if let Some(entry) = guard.entries.iter_mut().find(|e| e.plugin_id == plugin_id) {
+            let old = entry.provider.clone();
+            entry.priority = priority;
+            entry.order = order;
+            entry.provider = provider;
+            Some(old)
+        } else {
+            guard.entries.push(SmeltingEntry {
+                plugin_id,
+                priority,
+                order,
+                provider,
+            });
+            None
+        }
+    }
+
+    /// 卸载指定插件的 provider，返回被移除的实例。
+    pub fn unregister(&self, plugin_id: &str) -> Option<Arc<dyn SmeltingProvider>> {
+        let mut guard = self.inner.write().unwrap_or_else(|err| err.into_inner());
+        let pos = guard.entries.iter().position(|e| e.plugin_id == plugin_id)?;
+        Some(guard.entries.remove(pos).provider)
+    }
+
+    /// 当前生效 provider（按 `(priority, 注册序)` 取最大）；无注册时返回 `None`。
+    pub fn effective(&self) -> Option<Arc<dyn SmeltingProvider>> {
+        let guard = self.inner.read().unwrap_or_else(|err| err.into_inner());
+        guard
+            .entries
+            .iter()
+            .max_by_key(|entry| (entry.priority, entry.order))
+            .map(|entry| entry.provider.clone())
+    }
+
+    /// 当前生效 provider 的插件 id。
+    pub fn active_provider_id(&self) -> Option<String> {
+        let guard = self.inner.read().unwrap_or_else(|err| err.into_inner());
+        guard
+            .entries
+            .iter()
+            .max_by_key(|entry| (entry.priority, entry.order))
+            .map(|entry| entry.plugin_id.clone())
+    }
+
+    /// 已注册的 provider 数量。
+    pub fn provider_count(&self) -> usize {
+        self.inner.read().unwrap_or_else(|err| err.into_inner()).entries.len()
+    }
+}
+
+/// 全局熔炼 provider 注册表。
+pub fn smelting_registry() -> &'static SmeltingRegistry {
+    SmeltingRegistry::global()
+}
+
+/// 解析当前生效的熔炼 provider；无注册时返回 `None`（PlayWorld 回退默认行为）。
+pub fn effective_smelting_provider() -> Option<Arc<dyn SmeltingProvider>> {
+    SmeltingRegistry::global().effective()
+}
+
+fn default_insert_into(
+    slot: &mut ItemStack,
+    stack: ItemStack,
+    accepted: bool,
+) -> InsertResult {
+    if !accepted || stack.is_empty() {
+        return InsertResult {
+            accepted: 0,
+            remainder: stack,
+        };
+    }
+    let free = (MAX_STACK - slot.count).max(0);
+    if slot.is_empty() {
+        let count = stack.count.min(MAX_STACK);
+        *slot = stack.with_count(count);
+        let remainder = if stack.count > count {
+            stack.with_count(stack.count - count)
+        } else {
+            ItemStack::empty()
+        };
+        return InsertResult {
+            accepted: count,
+            remainder,
+        };
+    }
+    let count = stack.count.min(free);
+    slot.count += count;
+    let remainder = if stack.count > count {
+        stack.with_count(stack.count - count)
+    } else {
+        ItemStack::empty()
+    };
+    InsertResult {
+        accepted: count,
+        remainder,
+    }
+}
+
+/// 默认（26.4.1 原版）按炉型配方查询，供 provider 实现委托。
+pub fn default_recipe_for_input(kind: FurnaceKind, item_id: u32) -> Option<SmeltingOutcome> {
+    recipe_for_input(item_id)
+        .filter(|recipe| kind.allows(recipe.input))
+        .map(|recipe| SmeltingOutcome {
+            result: recipe.result(),
+            cook_time: recipe.cook_time,
+            experience: recipe.experience,
+        })
+}
+
+/// 默认输入槽插入：`kind.allows(recipe.input)` 且同物品未满 64 堆叠。
+pub fn default_insert_input(
+    kind: FurnaceKind,
+    state: &mut FurnaceState,
+    stack: ItemStack,
+) -> InsertResult {
+    let smeltable = recipe_for_input(stack.item).is_some_and(|recipe| kind.allows(recipe.input));
+    let compatible = state.input.is_empty() || (state.input.item == stack.item && state.input.count < MAX_STACK);
+    default_insert_into(&mut state.input, stack, smeltable && compatible)
+}
+
+/// 默认燃料槽插入：可燃且同物品未满 64 堆叠。
+pub fn default_insert_fuel(state: &mut FurnaceState, stack: ItemStack) -> InsertResult {
+    let compatible = state.fuel.is_empty() || (state.fuel.item == stack.item && state.fuel.count < MAX_STACK);
+    let accepted = fuel_ticks(&stack) > 0 && compatible;
+    default_insert_into(&mut state.fuel, stack, accepted)
+}
+
+/// 默认产物槽抽取：至多 `max_count` 个，返回取出栈与槽内剩余栈。
+pub fn default_extract_output(state: &mut FurnaceState, max_count: i32) -> ExtractResult {
+    if state.output.is_empty() || max_count <= 0 {
+        return ExtractResult::default();
+    }
+    let take = state.output.count.min(max_count);
+    let taken = state.output.with_count(take);
+    let remainder = if take >= state.output.count {
+        ItemStack::empty()
+    } else {
+        state.output.with_count(state.output.count - take)
+    };
+    state.output = remainder.clone();
+    ExtractResult { taken, remainder }
+}
+
+/// PlayWorld 烧制入口的统一委托：取生效 provider，无注册则回退 26.4.1 默认行为。
+pub fn active_recipe_for_input(kind: FurnaceKind, item_id: u32) -> Option<SmeltingOutcome> {
+    match effective_smelting_provider() {
+        Some(provider) => provider.recipe_for_input(kind, item_id),
+        None => default_recipe_for_input(kind, item_id),
+    }
+}
+
+/// 见 [`SmeltingProvider::fuel_ticks`]，无生效 provider 时回退默认燃料表。
+pub fn active_fuel_ticks(stack: &ItemStack) -> i32 {
+    match effective_smelting_provider() {
+        Some(provider) => provider.fuel_ticks(stack),
+        None => fuel_ticks(stack),
+    }
+}
+
+/// 见 [`SmeltingProvider::experience_for_output`]，无生效 provider 时回退默认经验表。
+pub fn active_experience_for_output(output_id: u32) -> f32 {
+    match effective_smelting_provider() {
+        Some(provider) => provider.experience_for_output(output_id),
+        None => experience_for_output(output_id),
+    }
+}
+
+/// 见 [`SmeltingProvider::tick_furnace`]，无生效 provider 时回退 `FurnaceState::tick_with_kind`。
+pub fn active_tick_furnace(kind: FurnaceKind, state: &mut FurnaceState) -> bool {
+    match effective_smelting_provider() {
+        Some(provider) => provider.tick_furnace(kind, state),
+        None => state.tick_with_kind(kind),
+    }
+}
+
+/// 见 [`SmeltingProvider::insert_input`]，无生效 provider 时回退默认实现。
+pub fn active_insert_input(
+    kind: FurnaceKind,
+    state: &mut FurnaceState,
+    stack: ItemStack,
+) -> InsertResult {
+    match effective_smelting_provider() {
+        Some(provider) => provider.insert_input(kind, state, stack),
+        None => default_insert_input(kind, state, stack),
+    }
+}
+
+/// 见 [`SmeltingProvider::insert_fuel`]，无生效 provider 时回退默认实现。
+pub fn active_insert_fuel(state: &mut FurnaceState, stack: ItemStack) -> InsertResult {
+    match effective_smelting_provider() {
+        Some(provider) => provider.insert_fuel(state, stack),
+        None => default_insert_fuel(state, stack),
+    }
+}
+
+/// 见 [`SmeltingProvider::extract_output`]，无生效 provider 时回退默认实现。
+pub fn active_extract_output(state: &mut FurnaceState, max_count: i32) -> ExtractResult {
+    match effective_smelting_provider() {
+        Some(provider) => provider.extract_output(state, max_count),
+        None => default_extract_output(state, max_count),
+    }
+}
+
+/// 见 [`SmeltingProvider::open_frames`]，无生效 provider 时回退 `furnace_open_frames`。
+pub fn active_open_frames(kind: FurnaceKind) -> Vec<(&'static str, Vec<u8>)> {
+    match effective_smelting_provider() {
+        Some(provider) => provider.open_frames(kind),
+        None => furnace_open_frames(),
+    }
+}
+
+/// 见 [`SmeltingProvider::content_frame`]，无生效 provider 时回退 `furnace_content_frame`。
+pub fn active_content_frame(state: &FurnaceState, inventory: &Inventory) -> (&'static str, Vec<u8>) {
+    match effective_smelting_provider() {
+        Some(provider) => provider.content_frame(state, inventory),
+        None => furnace_content_frame(state, inventory),
+    }
+}
+
+/// 见 [`SmeltingProvider::data_frames`]，无生效 provider 时回退 `furnace_data_frames`。
+pub fn active_data_frames(state: &FurnaceState) -> Vec<(&'static str, Vec<u8>)> {
+    match effective_smelting_provider() {
+        Some(provider) => provider.data_frames(state),
+        None => furnace_data_frames(state),
+    }
 }
 
 #[cfg(test)]

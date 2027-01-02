@@ -706,11 +706,21 @@ fn has_face(data: &crate::data::VanillaData, state: u32, dir: usize) -> bool {
         .unwrap_or(false)
 }
 
-/// `MultifaceBlock.canAttachTo(level, direction, pos.relative(direction))`。
+/// `MultifaceBlock.canAttachTo(level, direction, pos.relative(direction), state)`。
+///
+/// 26.4.1 原版字节码为两个析取：
+/// `Block.isFaceFull(state.getBlockSupportShape(level, pos), direction.getOpposite())
+///  || Block.isFaceFull(state.getCollisionShape(level, pos), direction.getOpposite())`。
+/// 物理标志 `faceSturdy` 对应第一项；`collisionFullBlock` 对应第二项在整方块
+/// 碰撞形状下的情形（树叶/ chorus_flower 等 supportShape 为空但碰撞形状为整方块，
+/// 此前仅用 `isFaceSturdy` 会漏判，导致 glow_lichen / sculk_vein 附着位置偏移并
+/// 进一步造成 BlockLight 差异）。
 fn multiface_can_attach(level: &dyn LevelView, x: i32, y: i32, z: i32, dir: usize) -> bool {
     let off = DIR_OFFSETS[dir];
     let neighbor = level.get_block(x + off[0], y + off[1], z + off[2]);
-    level.data().blocks.is_face_sturdy(neighbor, dir ^ 1)
+    let data = level.data();
+    data.blocks.is_face_sturdy(neighbor, dir ^ 1)
+        || data.blocks.collision_full_block(neighbor)
 }
 
 /// `MultifaceBlock#getStateForPlacement(BlockState, BlockGetter, BlockPos, Direction)`。
@@ -865,7 +875,9 @@ fn multiface_place_growth_if_possible(
         let Some(new_state) =
             multiface_state_for_placement(level, cfg, pos.0, pos.1, pos.2, current, dir)
         else {
-            continue;
+            // 原版 `MultifaceGrowthFeature#placeGrowthIfPossible` 在
+            // `getStateForPlacement(...) == null` 时立即返回 false（而非继续遍历方向）。
+            return false;
         };
         level.set_block(pos.0, pos.1, pos.2, new_state);
         // `ChunkAccess.markPosForPostProcessing` 仅用于水logged 流体计划刻，

@@ -307,7 +307,7 @@ impl PlayWorld {
         {
             let _ = state.tick_with_override(&result, cook_time);
         } else {
-            let _ = state.tick();
+            let _ = furnace::active_tick_furnace(furnace::FurnaceKind::Furnace, &mut state);
         }
         let dropped_remainder =
             apply_furnace_fuel_remainder(self.registry, &fuel_before, &mut state);
@@ -401,7 +401,7 @@ impl PlayWorld {
                 {
                     state.tick_with_override_speed(&result, cook_time, cook_speed)
                 } else {
-                    state.tick_with_kind(kind)
+                    furnace::active_tick_furnace(kind, &mut state)
                 };
                 if changed {
                     pending.push((index, state, fuel_before));
@@ -672,31 +672,53 @@ impl PlayWorld {
                 if let Some(mut below) = snapshot.below {
                     if is_furnace_entity(&below) {
                         if let Some(source_index) = items.iter().position(|s| !s.is_empty()) {
-                            let source_item = items[source_index].item;
                             let mut state = below.furnace_state(self.registry);
                             let kind = furnace::FurnaceKind::from_entity_type(below.entity_type);
-                            let smeltable = furnace::recipe_for_input(source_item)
-                                .is_some_and(|recipe| kind.allows(recipe.input));
-                            let to_input = smeltable
-                                && (state.input.is_empty()
-                                    || (state.input.item == source_item
-                                        && state.input.count < crate::player::MAX_STACK));
-                            let fuel = furnace::fuel_ticks(&items[source_index]) > 0;
-                            let to_fuel = !to_input
-                                && fuel
-                                && (state.fuel.is_empty()
-                                    || (state.fuel.item == source_item
-                                        && state.fuel.count < crate::player::MAX_STACK));
-                            if to_input || to_fuel {
-                                let moving = take_one(&mut items[source_index]);
-                                if to_input {
-                                    put_one(&mut state.input, moving);
+                            let moving = take_one(&mut items[source_index]);
+                            let report = if let Some(provider) = furnace::effective_smelting_provider() {
+                                let input = provider.insert_input(kind, &mut state, moving.clone());
+                                if input.accepted > 0 {
+                                    input
                                 } else {
-                                    put_one(&mut state.fuel, moving);
+                                    provider.insert_fuel(&mut state, moving.clone())
+                                }
+                            } else {
+                                let source_item = moving.item;
+                                let smeltable = furnace::recipe_for_input(source_item)
+                                    .is_some_and(|recipe| kind.allows(recipe.input));
+                                let to_input = smeltable
+                                    && (state.input.is_empty()
+                                        || (state.input.item == source_item
+                                            && state.input.count < crate::player::MAX_STACK));
+                                let fuel = furnace::fuel_ticks(&moving) > 0;
+                                let to_fuel = !to_input
+                                    && fuel
+                                    && (state.fuel.is_empty()
+                                        || (state.fuel.item == source_item
+                                            && state.fuel.count < crate::player::MAX_STACK));
+                                if to_input || to_fuel {
+                                    if to_input {
+                                        put_one(&mut state.input, moving.clone());
+                                    } else {
+                                        put_one(&mut state.fuel, moving.clone());
+                                    }
+                                    furnace::InsertResult {
+                                        accepted: 1,
+                                        remainder: ItemStack::empty(),
+                                    }
+                                } else {
+                                    furnace::InsertResult::default()
+                                }
+                            };
+                            if report.accepted > 0 {
+                                if !report.remainder.is_empty() {
+                                    put_one(&mut items[source_index], report.remainder);
                                 }
                                 below.set_furnace_state(&state, self.registry);
                                 changed.push((snapshot.dimension.clone(), below));
                                 moved = true;
+                            } else {
+                                put_one(&mut items[source_index], moving);
                             }
                         }
                     } else if is_brewing_stand_entity(&below) {
@@ -759,13 +781,23 @@ impl PlayWorld {
                     if is_furnace_entity(&above) {
                         let mut state = above.furnace_state(self.registry);
                         if !state.output.is_empty()
-                            && let Some(dest_index) = stackable_slot(&items, state.output.item)
+                            && stackable_slot(&items, state.output.item).is_some()
                         {
-                            let moving = take_one(&mut state.output);
-                            put_one(&mut items[dest_index], moving);
-                            above.set_furnace_state(&state, self.registry);
-                            changed.push((snapshot.dimension.clone(), above));
-                            moved = true;
+                            let taken = match furnace::effective_smelting_provider() {
+                                Some(provider) => provider.extract_output(&mut state, 1).taken,
+                                None => take_one(&mut state.output),
+                            };
+                            if !taken.is_empty() {
+                                if let Some(target) = stackable_slot(&items, taken.item) {
+                                    put_one(&mut items[target], taken);
+                                } else {
+                                    // 顶替 provider 改变了产物类型且漏斗无匹配槽：退回产物槽。
+                                    put_one(&mut state.output, taken);
+                                }
+                                above.set_furnace_state(&state, self.registry);
+                                changed.push((snapshot.dimension.clone(), above));
+                                moved = true;
+                            }
                         }
                     } else if is_brewing_stand_entity(&above) {
                         let mut state = above.brewing_state(self.registry);

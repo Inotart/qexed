@@ -1,0 +1,10 @@
+# qexed 默认配方之书插件配置（核心 PluginConfigHost 负责 TOML 读写，插件仅消费 PluginConfigRead 的规范化 JSON）。
+
+# 玩家进入 Play 阶段时自动下发 update_recipes / recipe_book_settings / recipe_book_add。
+send_on_join = true
+
+# 玩家首次进入或获得原料时自动解锁可合成配方。
+auto_unlock = true
+
+# 单次 recipe_book_add 可下发的显示条目上限（收敛到 0..=16384）。
+max_display_entries = 4096

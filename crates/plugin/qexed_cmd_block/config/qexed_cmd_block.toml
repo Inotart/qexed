@@ -1,0 +1,16 @@
+# 默认配置模板（仅作文档/默认值参考）。
+# 配置文件 I/O 与 TOML 解析由核心 PluginConfigHost 独占；
+# 核心解析后通过 PluginConfigRead 向 `qexed.cmd.block` 定向推送规范化 JSON，
+# 本插件只用 serde_json 反序列化，不直接读写本文件。
+
+# 是否启用命令方块行为（false 时全部钩子安全降级为空操作、红石输出 0）。
+enable_command_blocks = true
+
+# 每 tick 最多提交的 EmitCommand 条数（收敛到 1..=256，与注册表 256/tick 预算对齐）。
+max_commands_per_tick = 64
+
+# 连锁命令序列最大深度（对齐 26.4.1 GameRules.MAX_COMMAND_SEQUENCE_LENGTH 默认值 65536）。
+max_chain_length = 65536
+
+# 循环/连锁命令方块创建时的默认 auto 值（脉冲方块始终为 false，对齐 26.4.1 CommandBlock(boolean)）。
+auto_default = true

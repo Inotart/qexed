@@ -1,0 +1,25 @@
+[package]
+name = "qexed_enchanting"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT qexed enchanting plugin: 26.4.1 enchanting table and item enchantment provider with priority replacement"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+log.workspace = true
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_play_world.workspace = true
+qexed_plugin.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+qexed_sdk_core.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+# qexed 内置命令方块行为插件清单（MIT）；内建插件通过 `include_str!` 内嵌本清单，与代码保持一致。
+id = "qexed.cmd.block"
+version = "0.1.0"
+api = "0.1"
+runtime = "static"
+entry = "qexed_cmd_block::QexedCmdBlockPlugin"
+
+[capabilities]
+net = false
+tick_budget_ms = 1.0
+hot_event_budget = 256

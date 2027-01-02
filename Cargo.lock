@@ -1618,6 +1618,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_advancement"
+version = "0.0.1"
+dependencies = [
+ "flate2",
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_plugin",
+ "qexed_plugin_example",
+ "qexed_sdk_core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "uuid",
+]
+
+[[package]]
 name = "qexed_auth"
 version = "0.0.1"
 dependencies = [
@@ -1748,6 +1765,20 @@ dependencies = [
  "qexed_kernel",
  "qexed_language",
  "qexed_sdk_core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qexed_cmd_block"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_block",
+ "qexed_block_behavior",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_nbt",
  "serde",
  "serde_json",
 ]
@@ -1924,6 +1955,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_enchanting"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_play_world",
+ "qexed_plugin",
+ "qexed_sdk_core",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "qexed_entity"
 version = "0.0.1"
 
@@ -1937,6 +1983,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "qexed_furnace"
+version = "0.0.1"
+dependencies = [
+ "qexed_kernel",
+ "qexed_play_world",
+ "qexed_plugin",
+ "qexed_plugin_example",
 ]
 
 [[package]]
@@ -2218,6 +2274,7 @@ dependencies = [
  "qexed_network",
  "qexed_packet",
  "qexed_packet_id_table",
+ "qexed_pathfinding",
  "qexed_play",
  "qexed_play_admin",
  "qexed_play_env",
@@ -2362,6 +2419,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_recipe"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "qexed_recipe_book"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_packet_id_table",
+ "qexed_play_world",
+ "qexed_recipe",
+ "qexed_sdk_core",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "qexed_scoreboard"
 version = "0.0.1"
 dependencies = [
@@ -2451,6 +2535,18 @@ name = "qexed_test_world_editer"
 version = "0.0.1"
 
 [[package]]
+name = "qexed_time"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_sdk_core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "qexed_toml"
 version = "0.2.0"
 dependencies = [
@@ -2474,6 +2570,18 @@ dependencies = [
  "qexed_kernel",
  "qexed_sdk_core",
  "wasmtime",
+]
+
+[[package]]
+name = "qexed_weather"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "qexed_config",
+ "qexed_kernel",
+ "qexed_sdk_core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

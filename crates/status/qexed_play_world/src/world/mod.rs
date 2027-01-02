@@ -92,7 +92,11 @@ use crate::enchantment;
 use crate::food;
 use crate::fire;
 use crate::fluid;
-use crate::furnace::{self, FURNACE_WINDOW_ID, FurnaceState, furnace_content_frame, furnace_data_frames};
+use crate::furnace::{
+    self, FURNACE_WINDOW_ID, FurnaceState,
+    active_content_frame as furnace_content_frame,
+    active_data_frames as furnace_data_frames,
+};
 use crate::grindstone::{self, GRINDSTONE_WINDOW_ID, GrindstoneSession};
 use crate::smithing::{self, SMITHING_WINDOW_ID, SmithingSession};
 use crate::spawning;
@@ -1272,6 +1276,8 @@ pub struct PlayWorld {
     last_brewing_tick: Vec<AtomicU64>,
     /// 实体行为最近推进的世界 tick（避免多玩家同 tick 重复推进）。
     last_entity_tick: AtomicU64,
+    /// 寻路 AI 接线开关：默认关闭，未启用时自然生物 AI 完全走既有 `spawning::ai_step`。
+    pathfinding_ai_enabled: AtomicBool,
     /// 账号级管理数据（OP / 白名单 / 封禁）。
     admin: Mutex<ServerAdmin>,
     /// 管理/规则持久化目录（`QEXED_ROOT` 或存档目录；`None` 为纯内存）。
@@ -1472,6 +1478,7 @@ mod block_behavior_bridge;
 pub use block_behavior_bridge::{actor_handle_for, item_slot_handle_for};
 pub mod snapshot_support;
 mod tick_living;
+mod pathfinding_bridge;
 mod admin;
 mod chunks;
 mod blocks;

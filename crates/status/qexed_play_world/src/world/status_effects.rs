@@ -460,7 +460,13 @@ impl PlayWorld {
         };
         let slot = session.inventory.selected_index();
         let mut stack = session.inventory.get(slot);
-        if !enchantment::apply_enchantment(&mut stack, raw, level) {
+        let provider = enchanting::active_provider();
+        let applied = if enchanting::bound_enchanting_registry().is_some() {
+            provider.apply_enchantment(&mut stack, raw, level)
+        } else {
+            enchantment::apply_enchantment(&mut stack, raw, level)
+        };
+        if !applied {
             return false;
         }
         session.inventory.set(slot, stack);

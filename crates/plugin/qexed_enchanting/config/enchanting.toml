@@ -1,0 +1,4 @@
+# qexed 默认附魔插件配置（由核心解析 TOML 并经 PluginConfigRead 推送规范化 JSON）。
+# 默认与 26.4.1 原版附魔台逐字节等价：书架上限 15、附魔台启用。
+table_enabled = true
+max_bookshelves = 15

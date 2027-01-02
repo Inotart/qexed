@@ -188,6 +188,16 @@ impl PlayWorld {
                 if payload.first().copied() == Some(5) {
                     self.end_shield_use(uuid);
                 }
+                // 26.4.1 `ServerboundPlayerActionPacket.Action.RELEASE_USE_ITEM = 6`
+                // （兼容宿主既有约定 action=2）：仅当存在弓/弩蓄力状态时在此结算，
+                // 避免影响 ABORT_DESTROY_BLOCK 等既有动作。
+                let is_release = payload.first().copied() == Some(6)
+                    || (payload.first().copied() == Some(2) && self.has_active_ranged_use(uuid));
+                if is_release
+                    && let Some(frames) = self.handle_ranged_release_use_item_for(uuid)
+                {
+                    return frames;
+                }
                 self.handle_player_action_for(uuid, payload)
             }
             crate::codec::SERVERBOUND_PICK_ITEM_FROM_BLOCK => {

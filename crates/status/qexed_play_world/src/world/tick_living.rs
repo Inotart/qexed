@@ -1149,9 +1149,11 @@ impl PlayWorld {
         tick: u64,
         buckets: Option<Vec<usize>>,
     ) -> ReplyFrames {
+        // 弓蓄力/弩装填/浮标咬钩每 tick 计时（按 world_addr+tick 幂等去重）。
+        let mut ranged_frames = self.tick_ranged_items_for(tick);
         let claimed = claim_projectile_buckets(self, tick, buckets);
         if claimed.is_empty() {
-            return Vec::new();
+            return ranged_frames;
         }
         // 持锁原地按已认领桶筛选，只克隆本桶投射物，避免每个 on_tick_for 全量 snapshot。
         let mut snapshots = Vec::new();
@@ -1163,7 +1165,7 @@ impl PlayWorld {
             }
         });
         if snapshots.is_empty() {
-            return Vec::new();
+            return ranged_frames;
         }
         let tick_shared = tick_state(self, tick);
         let killed_mobs: HashSet<i32> = tick_shared
@@ -1209,15 +1211,35 @@ impl PlayWorld {
                     }
                 }
             }
-            let alive = p.step();
+            // 钓鱼浮标不会像雪球/箭那样在 200 tick 到期消失（由玩家收线/距离/切换物品清理）。
+            let alive = p.step() || p.kind == ProjectileKind::FishingBobber;
             let bx = p.x.floor() as i32;
             let by = p.y.floor() as i32;
             let bz = p.z.floor() as i32;
+            let in_water = p.kind == ProjectileKind::FishingBobber
+                && self
+                    .get_block_in(&p.dimension, bx, by, bz)
+                    .and_then(|id| self.registry.block_state_name(id))
+                    .is_some_and(|name| {
+                        crate::fluid::fluid_at(name)
+                            .is_some_and(|(kind, _)| kind == crate::fluid::FluidKind::Water)
+                    });
+            // 26.4.1 FishingHook：入水后浮于水面并随水漂移，不再按抛射重力下沉。
+            if in_water {
+                p.vx *= 0.5;
+                p.vz *= 0.5;
+                p.vy = 0.0;
+                p.y = by as f64 + 0.95;
+            }
             let solid = self
                 .collision_block(&p.dimension, bx, by, bz)
                 .and_then(|id| self.registry.block_state_name(id))
                 .is_some_and(|name| {
-                    !matches!(name.split('[').next().unwrap_or(name), "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                    let base = name.split('[').next().unwrap_or(name);
+                    !matches!(base, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                        && !(in_water
+                            && crate::fluid::fluid_at(name)
+                                .is_some_and(|(kind, _)| kind == crate::fluid::FluidKind::Water))
                 });
             let hit_mob = if solid || !alive {
                 None
@@ -1306,7 +1328,7 @@ impl PlayWorld {
                     }
                 }
                 if let Some((mob_idx, mut mob)) = hit_mob {
-                    let damage = p.kind.damage();
+                    let damage = p.damage;
                     if damage > 0.0 {
                         // 原版 ClientboundDamageEventPacket：投射物命中生物触发红闪与受伤音效。
                         let damage_type = if p.kind == ProjectileKind::Arrow {
@@ -1410,7 +1432,7 @@ impl PlayWorld {
                 if let Some(target_uuid) = hit_player {
                     player_hits.push(ProjectilePlayerHit {
                         uuid: target_uuid,
-                        damage: p.kind.damage(),
+                        damage: p.damage,
                         position: (p.x, p.y, p.z),
                         damage_type: if p.kind == ProjectileKind::Arrow {
                             DAMAGE_TYPE_ARROW
@@ -1453,7 +1475,8 @@ impl PlayWorld {
             self.apply_death_event(&hit.uuid, death, &mut frames);
         }
         near.flush(self, actor, tick);
-        frames
+        ranged_frames.extend(frames);
+        ranged_frames
     }
 
     /// 在击杀位置生成经验球实体（替代直接加经验），并广播给同维度玩家。
@@ -2291,7 +2314,7 @@ impl PlayWorld {
 
     /// 26.4.1 方块碰撞近似：空气/流体/花草/火把/红石/铁轨/地毯/门垫等无碰撞或可穿过；
     /// 其余（含完整方块与台阶/楼梯/栅栏/门/墙等部分碰撞方块）保守按整格阻挡，避免生物卡入方块。
-    fn mob_block_collides(state_name: &str) -> bool {
+    pub(super) fn mob_block_collides(state_name: &str) -> bool {
         let base = state_name.split('[').next().unwrap_or(state_name);
         let short = base.strip_prefix("minecraft:").unwrap_or(base);
         if crate::fluid::fluid_at(state_name).is_some() {
@@ -2570,6 +2593,7 @@ impl PlayWorld {
                 frames.push(stop.clone());
                 broadcast.push(stop);
             }
+            self.prune_pathfinding_ai_states(&alive_ids);
         }
         for bucket in bucket_list {
             if !self.natural_mobs.claim_ai_tick(bucket, tick) {
@@ -2736,7 +2760,11 @@ impl PlayWorld {
                 } else {
                     None
                 };
-                let (nx, nz, yaw, attack) = spawning::ai_step(&mob, tick, self.seed, target);
+                let pathfinding = self.pathfinding_ai_step(&mob, tick, target);
+                let (nx, nz, yaw, attack) = match pathfinding {
+                    Some(step) => step,
+                    None => spawning::ai_step(&mob, tick, self.seed, target),
+                };
                 if attack
                     && tick.is_multiple_of(20)
                     && let Some((uuid, ..)) = {

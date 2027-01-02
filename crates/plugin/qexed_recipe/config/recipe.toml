@@ -1,0 +1,11 @@
+# qexed_recipe 默认配置（由核心 PluginConfigHost 解析为规范化 JSON 后经 PluginConfigRead 推送）。
+# 本插件不直接读取/解析 TOML；仅通过 qexed_config 1.0.0 元数据与 serde_json 处理配置。
+
+# 是否加载编译期静态 26.4.1 原版配方底层。
+vanilla_enabled = true
+
+# 是否接受运行期 JSON 层的增补/覆盖配方。
+json_layer_enabled = true
+
+# 是否按 779 Registry（data/779/items.tsv）严格校验物品 ID。
+strict_item_validation = true

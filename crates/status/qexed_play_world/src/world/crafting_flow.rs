@@ -117,7 +117,11 @@ impl PlayWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(*uuid, (dimension.clone(), x, y, z));
-        let mut out = furnace::furnace_open_frames();
+        let kind = self
+            .block_entity(&dimension, x, y, z)
+            .map(|entity| furnace::FurnaceKind::from_entity_type(entity.entity_type))
+            .unwrap_or(furnace::FurnaceKind::Furnace);
+        let mut out = furnace::active_open_frames(kind);
         if let Some(state) = self.furnace_state_at(&dimension, x, y, z) {
             let players = self.players.lock_shard(uuid);
             if let Some(session) = players.get(uuid) {

@@ -1,0 +1,26 @@
+[package]
+name = "qexed_recipe_book"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT qexed recipe book plugin: 26.4.1 recipe book packets, categorization, unlocks and grid placement"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+log.workspace = true
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+qexed_play_world.workspace = true
+qexed_recipe = { path = "../qexed_recipe" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+qexed_packet_id_table.workspace = true
+qexed_sdk_core.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

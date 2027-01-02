@@ -1,0 +1,24 @@
+[package]
+name = "qexed_recipe"
+version.workspace = true
+authors.workspace = true
+description = "Default MIT qexed recipe plugin: compile-time vanilla 26.4.1 recipe table with runtime JSON/plugin registration and priority replacement"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+log.workspace = true
+qexed_config.workspace = true
+qexed_kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

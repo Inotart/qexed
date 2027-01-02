@@ -1,0 +1,29 @@
+[package]
+name = "qexed_cmd_block"
+version.workspace = true
+authors.workspace = true
+description = "Built-in MIT command block behavior plugin for 26.4.1 on qexed_block_behavior contract"
+documentation.workspace = true
+repository.workspace = true
+license = "MIT"
+edition.workspace = true
+
+[dependencies]
+# 核心方块行为契约与宿主门面（只读静态状态表由核心持有）。
+qexed_block_behavior = { path = "../../block/qexed_block_behavior" }
+# 插件生命周期与核心 PluginConfigRead 配置事件（不直接读写任何 TOML）。
+qexed_kernel.workspace = true
+# 冻结的 1.0.0 配置框架，仅用于声明配置 schema 元数据。
+qexed_config.workspace = true
+# 方块实体 NBT 编解码（不透明字节，与 PlayWorld 的 qexed_nbt 口径一致）。
+qexed_nbt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+# 仅测试：校验 36 个命令方块 state_id 与核心 26.4.1 静态状态表逐项一致。
+qexed_block.workspace = true
+
+[lints]
+workspace = true

@@ -26,6 +26,7 @@ impl PlayWorld {
         button: u8,
         input: i32,
     ) -> ReplyFrames {
+        let provider = enchanting::active_provider();
         let mut players = self.players.lock_shard(uuid);
         let Some(player) = players.get_mut(uuid) else {
             return Vec::new();
@@ -51,7 +52,7 @@ impl PlayWorld {
                 };
                 let stack = std::mem::replace(target, ItemStack::empty());
                 *target = quick_move_into(&mut player.inventory.slots, stack);
-                session.on_input_changed();
+                session.on_input_changed_with(provider.as_ref());
             } else if let Some(index) = inv_index {
                 let stack = std::mem::replace(
                     &mut player.inventory.slots[index],
@@ -70,7 +71,7 @@ impl PlayWorld {
                     stack
                 };
                 player.inventory.slots[index] = leftover;
-                session.on_input_changed();
+                session.on_input_changed_with(provider.as_ref());
             }
         } else {
         match slot {
@@ -80,7 +81,7 @@ impl PlayWorld {
                     &mut player.inventory.cursor,
                     button == 1,
                 );
-                session.on_input_changed();
+                session.on_input_changed_with(provider.as_ref());
             }
             1 => {
                 let cursor = &player.inventory.cursor;
@@ -90,7 +91,7 @@ impl PlayWorld {
                         &mut player.inventory.cursor,
                         button == 1,
                     );
-                    session.on_input_changed();
+                    session.on_input_changed_with(provider.as_ref());
                 }
             }
             _ => {
@@ -103,7 +104,7 @@ impl PlayWorld {
         }
         }
         let content_frame = enchanting::enchanting_content_frame(session, &player.inventory);
-        let data_frames = enchanting::enchanting_data_frames(session);
+        let data_frames = enchanting::enchanting_data_frames_with(session, provider.as_ref());
         let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
         drop(sessions);
         drop(players);
@@ -115,6 +116,7 @@ impl PlayWorld {
 
     /// 附魔台按钮 0..=2：校验青金石与等级、随机附魔并扣费刷新。
     pub(super) fn handle_enchanting_button_for(&self, uuid: &Uuid, button: i32) -> ReplyFrames {
+        let provider = enchanting::active_provider();
         let Ok(index) = usize::try_from(button) else {
             return Vec::new();
         };
@@ -136,7 +138,7 @@ impl PlayWorld {
         if session.used {
             return Vec::new();
         }
-        let Some(option) = session.options[index] else {
+        let Some(option) = provider.option_for_slot(session, index) else {
             return Vec::new();
         };
         let survival = player.game_mode.is_survival_like();
@@ -145,7 +147,7 @@ impl PlayWorld {
         {
             return Vec::new();
         }
-        let Some(new_stack) = session.roll_option(index) else {
+        let Some(new_stack) = session.roll_option_with(provider.as_ref(), index) else {
             return Vec::new();
         };
         session.item = new_stack;
@@ -169,7 +171,7 @@ impl PlayWorld {
         }
         session.consume_option();
         let content_frame = enchanting::enchanting_content_frame(session, &player.inventory);
-        let data_frames = enchanting::enchanting_data_frames(session);
+        let data_frames = enchanting::enchanting_data_frames_with(session, provider.as_ref());
         let cursor_frame = set_cursor_item_payload(&player.inventory.cursor);
         drop(sessions);
         drop(players);
