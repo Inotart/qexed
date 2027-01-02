@@ -1,0 +1,19 @@
+[package]
+name = "qexed_pathfinding"
+version.workspace = true
+authors.workspace = true
+description = "Vanilla 26.4.1 (protocol 779) pathfinding and Goal/GoalSelector foundation (pure, deterministic, sync)"
+documentation.workspace = true
+repository.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+qexed_block.workspace = true
+qexed_entity.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

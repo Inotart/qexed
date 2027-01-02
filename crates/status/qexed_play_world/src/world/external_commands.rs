@@ -1,6 +1,15 @@
 //! 系统消息/标题、命令执行与传送（`PlayWorld` 分片实现，零行为变更）。
 
+use std::any::Any;
+use std::sync::OnceLock;
+
 use super::*;
+
+/// 宿主注入的玩家命令执行者作用域守卫桥接函数类型。
+/// 守卫必须以 `Drop` 恢复线程局部先前值；由 `qexed_server` 桥接到
+/// `qexed_cmd_api::set_command_executor`（`qexed_play_world` 不依赖命令插件 crate）。
+type CommandExecutorBridge = fn(&str) -> Box<dyn Any>;
+static COMMAND_EXECUTOR_BRIDGE: OnceLock<CommandExecutorBridge> = OnceLock::new();
 
 /// 目标选择器方括号参数原版过滤语义（`distance`、`type`、`gamemode`、`name`）。
 fn selector_filters_match(
@@ -276,7 +285,21 @@ impl PlayWorld {
         killed
     }
 
+    /// 安装玩家命令执行者语言桥接（进程级一次，由 `qexed_server` 在启动时调用）。
+    ///
+    /// 玩家命令经 [`Self::execute_command_for`] 时以玩家 UUID 设置命令执行者，
+    /// 作用域守卫 `Drop` 自动恢复；控制台/RCON 走 `Uuid::nil()` 不包裹。
+    pub fn install_command_executor_bridge(bridge: CommandExecutorBridge) -> bool {
+        COMMAND_EXECUTOR_BRIDGE.set(bridge).is_ok()
+    }
+
     pub(super) fn execute_command_for(&self, uuid: &Uuid, command: &str) -> ReplyFrames {
+        // 玩家命令外层设置语言执行者；控制台/RCON（`Uuid::nil()`）不包裹，保持 `en_us`。
+        let _executor_guard = (!uuid.is_nil()).then(|| {
+            COMMAND_EXECUTOR_BRIDGE
+                .get()
+                .map(|bridge| bridge(&uuid.to_string()))
+        });
         // 测试世界编辑器：指令导出当前区域方块为 .rs 结构文件。
         if command.trim_start().starts_with("/testworld_export") {
             let mut out = ReplyFrames::new();
@@ -394,7 +417,7 @@ impl PlayWorld {
                 | Command::SetBlock { .. }
                 | Command::Kill { target: Some(_) }
         );
-        if requires_op && !self.is_operator_player(uuid) {
+        if requires_op && !self.check_command_permission(uuid, command) {
             Self::system_msg(&mut out, "你没有权限执行此命令（需要 OP）。");
             return out;
         }
@@ -1474,6 +1497,41 @@ mod tests {
                 amplifier: 2,
                 remaining_ticks: 600,
             }]
+        );
+    }
+
+    /// 验证玩家命令外层包裹执行者守卫并在返回时回收，控制台/RCON 不包裹。
+    #[test]
+    fn command_executor_bridge_wraps_only_player_commands() {
+        use std::sync::atomic::AtomicUsize;
+
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static LAST_CLIENT: Mutex<Option<String>> = Mutex::new(None);
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _ = PlayWorld::install_command_executor_bridge(|client| {
+            ACTIVE.fetch_add(1, Ordering::SeqCst);
+            *LAST_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(client.to_string());
+            Box::new(Restore)
+        });
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(931);
+        let before = ACTIVE.load(Ordering::SeqCst);
+        let _ = world.execute_command_for(&alice, "version");
+        assert_eq!(ACTIVE.load(Ordering::SeqCst), before);
+        assert_eq!(
+            LAST_CLIENT.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            Some(alice.to_string().as_str())
+        );
+        let _ = world.execute_console_command("version");
+        assert_eq!(ACTIVE.load(Ordering::SeqCst), before);
+        assert_eq!(
+            LAST_CLIENT.lock().unwrap_or_else(|e| e.into_inner()).as_deref(),
+            Some(alice.to_string().as_str())
         );
     }
 }

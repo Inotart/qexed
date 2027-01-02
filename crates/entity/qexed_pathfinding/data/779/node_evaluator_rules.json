@@ -1,0 +1,438 @@
+{
+  "protocol": 779,
+  "game_version": "26.4.1",
+  "source": "joined-26.4.1.jar (net.minecraft.world.level.pathfinder + ai.goal + ai.navigation)",
+  "path_types": [
+    {
+      "name": "BLOCKED",
+      "ordinal": 0,
+      "malus": -1.0,
+      "block_tag": null
+    },
+    {
+      "name": "OPEN",
+      "ordinal": 1,
+      "malus": 0.0,
+      "block_tag": "PATHFINDING_OPEN"
+    },
+    {
+      "name": "WALKABLE",
+      "ordinal": 2,
+      "malus": 0.0,
+      "block_tag": null
+    },
+    {
+      "name": "WALKABLE_DOOR",
+      "ordinal": 3,
+      "malus": 0.0,
+      "block_tag": null
+    },
+    {
+      "name": "DROP_DOWN",
+      "ordinal": 4,
+      "malus": 0.0,
+      "block_tag": "PATHFINDING_DROP_DOWN"
+    },
+    {
+      "name": "POWDER_SNOW",
+      "ordinal": 5,
+      "malus": -1.0,
+      "block_tag": "PATHFINDING_POWDER_SNOW"
+    },
+    {
+      "name": "ON_TOP_OF_POWDER_SNOW",
+      "ordinal": 6,
+      "malus": 0.0,
+      "block_tag": null
+    },
+    {
+      "name": "FENCE",
+      "ordinal": 7,
+      "malus": -1.0,
+      "block_tag": null
+    },
+    {
+      "name": "LAVA",
+      "ordinal": 8,
+      "malus": -1.0,
+      "block_tag": null
+    },
+    {
+      "name": "WATER",
+      "ordinal": 9,
+      "malus": 8.0,
+      "block_tag": null
+    },
+    {
+      "name": "WATER_BORDER",
+      "ordinal": 10,
+      "malus": 8.0,
+      "block_tag": null
+    },
+    {
+      "name": "RAIL",
+      "ordinal": 11,
+      "malus": 0.0,
+      "block_tag": "PATHFINDING_RAILS"
+    },
+    {
+      "name": "UNPASSABLE_RAIL",
+      "ordinal": 12,
+      "malus": -1.0,
+      "block_tag": null
+    },
+    {
+      "name": "FIRE_IN_NEIGHBOR",
+      "ordinal": 13,
+      "malus": 8.0,
+      "block_tag": null
+    },
+    {
+      "name": "FIRE",
+      "ordinal": 14,
+      "malus": 16.0,
+      "block_tag": null
+    },
+    {
+      "name": "DAMAGING_IN_NEIGHBOR",
+      "ordinal": 15,
+      "malus": 8.0,
+      "block_tag": null
+    },
+    {
+      "name": "DAMAGING",
+      "ordinal": 16,
+      "malus": -1.0,
+      "block_tag": "PATHFINDING_DAMAGING"
+    },
+    {
+      "name": "DOOR_OPEN",
+      "ordinal": 17,
+      "malus": 0.0,
+      "block_tag": null
+    },
+    {
+      "name": "DOOR_WOOD_CLOSED",
+      "ordinal": 18,
+      "malus": -1.0,
+      "block_tag": null
+    },
+    {
+      "name": "DOOR_IRON_CLOSED",
+      "ordinal": 19,
+      "malus": -1.0,
+      "block_tag": null
+    },
+    {
+      "name": "BREACH",
+      "ordinal": 20,
+      "malus": 4.0,
+      "block_tag": null
+    },
+    {
+      "name": "LEAVES",
+      "ordinal": 21,
+      "malus": -1.0,
+      "block_tag": "PATHFINDING_LEAVES"
+    },
+    {
+      "name": "STICKY",
+      "ordinal": 22,
+      "malus": 8.0,
+      "block_tag": "PATHFINDING_STICKY"
+    },
+    {
+      "name": "AVOID_IN_AIR",
+      "ordinal": 23,
+      "malus": 0.0,
+      "block_tag": "PATHFINDING_AVOID_IN_AIR"
+    },
+    {
+      "name": "DAMAGE_CAUTIOUS",
+      "ordinal": 24,
+      "malus": 0.0,
+      "block_tag": "PATHFINDING_DAMAGE_CAUTIOUS"
+    },
+    {
+      "name": "ON_TOP_OF_DROP_DOWN",
+      "ordinal": 25,
+      "malus": 0.0,
+      "block_tag": null
+    },
+    {
+      "name": "BIG_MOBS_CLOSE_TO_DANGER",
+      "ordinal": 26,
+      "malus": 4.0,
+      "block_tag": null
+    }
+  ],
+  "constants": {
+    "path_finder_fudging": 1.5,
+    "walk_default_mob_jump_height": 1.125,
+    "walk_space_between_wall_posts": 0.5,
+    "path_navigation_max_time_recompute": 20,
+    "path_navigation_stuck_check_interval": 100,
+    "path_navigation_stuck_threshold_distance_factor": 0.25
+  },
+  "goal_flags": [
+    "MOVE",
+    "LOOK",
+    "JUMP",
+    "TARGET"
+  ],
+  "block_tags": {
+    "pathfinding/avoid_in_air": [
+      "cocoa"
+    ],
+    "pathfinding/damage_cautious": [
+      "icicle",
+      "pointed_dripstone",
+      "sulfur_spike",
+      "wither_rose"
+    ],
+    "pathfinding/damaging": [
+      "cactus",
+      "sweet_berry_bush"
+    ],
+    "pathfinding/drop_down": [
+      "acacia_trapdoor",
+      "bamboo_trapdoor",
+      "big_dripleaf",
+      "birch_trapdoor",
+      "cherry_trapdoor",
+      "copper_trapdoor",
+      "crimson_trapdoor",
+      "dark_oak_trapdoor",
+      "exposed_copper_trapdoor",
+      "iron_trapdoor",
+      "jungle_trapdoor",
+      "lily_pad",
+      "mangrove_trapdoor",
+      "oak_trapdoor",
+      "oxidized_copper_trapdoor",
+      "pale_oak_trapdoor",
+      "poplar_trapdoor",
+      "spruce_trapdoor",
+      "warped_trapdoor",
+      "waxed_copper_trapdoor",
+      "waxed_exposed_copper_trapdoor",
+      "waxed_oxidized_copper_trapdoor",
+      "waxed_weathered_copper_trapdoor",
+      "weathered_copper_trapdoor"
+    ],
+    "pathfinding/leaves": [
+      "acacia_leaves",
+      "azalea_leaves",
+      "birch_leaves",
+      "cherry_leaves",
+      "dark_oak_leaves",
+      "flowering_azalea_leaves",
+      "jungle_leaves",
+      "mangrove_leaves",
+      "oak_leaves",
+      "orange_poplar_leaves",
+      "pale_oak_leaves",
+      "red_poplar_leaves",
+      "spruce_leaves",
+      "yellow_poplar_leaves"
+    ],
+    "pathfinding/open": [
+      "air",
+      "cave_air",
+      "void_air"
+    ],
+    "pathfinding/powder_snow": [
+      "powder_snow"
+    ],
+    "pathfinding/rails": [
+      "activator_rail",
+      "detector_rail",
+      "powered_rail",
+      "rail"
+    ],
+    "pathfinding/sticky": [
+      "honey_block"
+    ],
+    "campfires": [
+      "campfire",
+      "soul_campfire"
+    ],
+    "climbable": [
+      "cave_vines",
+      "cave_vines_plant",
+      "ladder",
+      "scaffolding",
+      "twisting_vines",
+      "twisting_vines_plant",
+      "vine",
+      "weeping_vines",
+      "weeping_vines_plant"
+    ],
+    "fences": [
+      "acacia_fence",
+      "bamboo_fence",
+      "birch_fence",
+      "cherry_fence",
+      "crimson_fence",
+      "dark_oak_fence",
+      "jungle_fence",
+      "mangrove_fence",
+      "nether_brick_fence",
+      "oak_fence",
+      "pale_oak_fence",
+      "poplar_fence",
+      "spruce_fence",
+      "warped_fence"
+    ],
+    "fire": [
+      "fire",
+      "soul_fire"
+    ],
+    "walls": [
+      "andesite_wall",
+      "blackstone_wall",
+      "brick_wall",
+      "calcite_wall",
+      "cinnabar_brick_wall",
+      "cinnabar_wall",
+      "cobbled_deepslate_wall",
+      "cobblestone_wall",
+      "deepslate_brick_wall",
+      "deepslate_tile_wall",
+      "diorite_wall",
+      "end_stone_brick_wall",
+      "granite_wall",
+      "mossy_cobblestone_wall",
+      "mossy_stone_brick_wall",
+      "mud_brick_wall",
+      "nether_brick_wall",
+      "packed_ice_brick_wall",
+      "polished_blackstone_brick_wall",
+      "polished_blackstone_wall",
+      "polished_calcite_brick_wall",
+      "polished_calcite_wall",
+      "polished_cinnabar_wall",
+      "polished_deepslate_wall",
+      "polished_sulfur_wall",
+      "polished_tuff_wall",
+      "prismarine_wall",
+      "red_nether_brick_wall",
+      "red_sandstone_wall",
+      "resin_brick_wall",
+      "sandstone_wall",
+      "snow_brick_wall",
+      "stone_brick_wall",
+      "sulfur_brick_wall",
+      "sulfur_wall",
+      "tuff_brick_wall",
+      "tuff_wall"
+    ],
+    "wooden_doors": [
+      "acacia_door",
+      "bamboo_door",
+      "birch_door",
+      "cherry_door",
+      "crimson_door",
+      "dark_oak_door",
+      "jungle_door",
+      "mangrove_door",
+      "oak_door",
+      "pale_oak_door",
+      "poplar_door",
+      "spruce_door",
+      "warped_door"
+    ],
+    "fence_gates": [
+      "acacia_fence_gate",
+      "bamboo_fence_gate",
+      "birch_fence_gate",
+      "cherry_fence_gate",
+      "crimson_fence_gate",
+      "dark_oak_fence_gate",
+      "jungle_fence_gate",
+      "mangrove_fence_gate",
+      "oak_fence_gate",
+      "pale_oak_fence_gate",
+      "poplar_fence_gate",
+      "spruce_fence_gate",
+      "warped_fence_gate"
+    ],
+    "trapdoors": [
+      "acacia_trapdoor",
+      "bamboo_trapdoor",
+      "birch_trapdoor",
+      "cherry_trapdoor",
+      "copper_trapdoor",
+      "crimson_trapdoor",
+      "dark_oak_trapdoor",
+      "exposed_copper_trapdoor",
+      "iron_trapdoor",
+      "jungle_trapdoor",
+      "mangrove_trapdoor",
+      "oak_trapdoor",
+      "oxidized_copper_trapdoor",
+      "pale_oak_trapdoor",
+      "poplar_trapdoor",
+      "spruce_trapdoor",
+      "warped_trapdoor",
+      "waxed_copper_trapdoor",
+      "waxed_exposed_copper_trapdoor",
+      "waxed_oxidized_copper_trapdoor",
+      "waxed_weathered_copper_trapdoor",
+      "weathered_copper_trapdoor"
+    ],
+    "pressure_plates": [
+      "acacia_pressure_plate",
+      "bamboo_pressure_plate",
+      "birch_pressure_plate",
+      "cherry_pressure_plate",
+      "crimson_pressure_plate",
+      "dark_oak_pressure_plate",
+      "heavy_weighted_pressure_plate",
+      "jungle_pressure_plate",
+      "light_weighted_pressure_plate",
+      "mangrove_pressure_plate",
+      "oak_pressure_plate",
+      "pale_oak_pressure_plate",
+      "polished_blackstone_pressure_plate",
+      "poplar_pressure_plate",
+      "spruce_pressure_plate",
+      "stone_pressure_plate",
+      "warped_pressure_plate"
+    ],
+    "impermeable": [
+      "barrier",
+      "black_stained_glass",
+      "blue_stained_glass",
+      "brown_stained_glass",
+      "cyan_stained_glass",
+      "glass",
+      "gray_stained_glass",
+      "green_stained_glass",
+      "light_blue_stained_glass",
+      "light_gray_stained_glass",
+      "lime_stained_glass",
+      "magenta_stained_glass",
+      "orange_stained_glass",
+      "pink_stained_glass",
+      "purple_stained_glass",
+      "red_stained_glass",
+      "tinted_glass",
+      "white_stained_glass",
+      "yellow_stained_glass"
+    ]
+  },
+  "node_rules": {
+    "start": "WalkNodeEvaluator.getStart: floor(getX()), floor(getY()+0.5) ... via getStartNode / canStartAt; AmphibiousNodeEvaluator uses AABB.minY+0.5 when in water; SwimNodeEvaluator uses AABB.min+0.5",
+    "neighbor_walk": "4 horizontal directions then 4 diagonals via Direction.Plane.HORIZONTAL; diagonal requires both orthogonal neighbors non-null, non-closed, same-or-lower y and no WALKABLE_DOOR corner",
+    "neighbor_swim": "6 axis directions then 4 horizontal diagonals when both orthogonal neighbors have costMalus >= 0",
+    "neighbor_amphibious": "WalkNodeEvaluator.getNeighbors plus vertical UP/DOWN nodes of type WATER; shallow-swimming penalty +1 for WATER nodes below seaLevel-10 when prefersShallowSwimming",
+    "accepted_node": "floorLevel(next) - floorLevel(current) <= max(1.125, maxUpStep); malus >= 0; WALKABLE or (amphibious && WATER) returned immediately",
+    "partial_collision": "FENCE / DOOR_WOOD_CLOSED / DOOR_IRON_CLOSED require canReachWithoutCollision swept AABB check",
+    "floor_level": "below.y + (below.collisionShape.isEmpty() ? 0 : below.collisionShape.max(Axis.Y)); canFloat/amphibious floatable fluid yields y + 0.5",
+    "path_type_state": "PathType tag order -> fluid LAVA -> isBurningBlock -> DoorBlock -> FENCES/WALLS/closed FenceGate -> !isPathfindable(LAND) -> WATER -> OPEN",
+    "path_type_at_pos": "y <= minY+1 && type==OPEN -> OPEN; else block below maps DAMAGING/FIRE/STICKY/ON_TOP_OF_POWDER_SNOW/DAMAGE_CAUTIOUS/ON_TOP_OF_DROP_DOWN; else checkNeighbourBlocks(3x3x3) for DAMAGING/FIRE|LAVA/WATER/DAMAGE_CAUTIOUS",
+    "astar": "openSet BinaryHeap by f; start.h=bestH(start), neighbor.h=bestH(neighbor)*FUDGING(1.5); g=parent.g+distance(parent,neighbor)+neighbor.costMalus; distance=Euclidean 3D; stop when all targets reached within manhattan<=reachRange or visited > maxVisitedNodes*maxDistance",
+    "target_selection": "reached targets: min path length (tie -> min distToTarget); unreached: min distToTarget then min path length"
+  }
+}

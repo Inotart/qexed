@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::player::BREAK_EARLY_TOLERANCE;
+use qexed_block_behavior::BrokenEvent;
 
 /// r1 世界 tick 间隔为 40ms（25 TPS）。挖掘时长按 tick 量化，不按墙钟提前完成。
 pub(super) const SERVER_TICK_DURATION: Duration = Duration::from_millis(40);
@@ -140,6 +141,50 @@ impl PlayWorld {
         }
     }
 
+    /// 在锁外派发方块行为 `on_broken`：不持 `players` 锁，空注册表时 AtomicBool 零开销早退。
+    pub(super) fn dispatch_block_broken_for(
+        &self,
+        uuid: &Uuid,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        state_id: u32,
+    ) {
+        if !self.has_block_behaviors()
+            || super::interact::BehaviorDispatchGuard::enter().is_none()
+        {
+            return;
+        }
+        let tick = self.world_tick.load(Ordering::Relaxed);
+        let Some(base) = super::interact::behavior_context(
+            self,
+            dimension,
+            x,
+            y,
+            z,
+            state_id,
+            tick,
+            tick ^ ((x as u64) << 32) ^ ((z as u64) << 16),
+        ) else {
+            return;
+        };
+        let holder = {
+            let players = self.players.lock_shard(uuid);
+            players
+                .get(uuid)
+                .map(|session| session.inventory.selected_index())
+        };
+        let actor = holder.map(|_| actor_handle_for(uuid));
+        let tool_slot = holder.map(|index| item_slot_handle_for(actor_handle_for(uuid), index));
+        let frames = self.dispatch_block_broken(&BrokenEvent {
+            base,
+            breaker: actor,
+            tool_slot,
+        });
+        super::interact::broadcast_behavior_frames(self, dimension, &frames);
+    }
+
     /// 不持 `players` 锁的破坏第一阶段：先改世界并广播方块更新，再短暂加锁结算工具磨损与掉落实体事件。
     /// 持锁调用 `set_block_in` 会经 `refresh_shape_neighbors` 重入 `players.fold_shards` 自死锁。
     pub(super) fn apply_break_unlocked(
@@ -157,6 +202,8 @@ impl PlayWorld {
             PACKET_BLOCK_UPDATE,
             block_update_payload((x, y, z), AIR_STATE_ID as u32),
         ));
+        // 生存破坏：方块行为 `on_broken` 分发入口（创造破坏在 interact.rs 同入口分发）。
+        self.dispatch_block_broken_for(uuid, dimension, x, y, z, state_id);
         let (block_break_event, default_drop_item, drops_event) = {
             let mut players = self.players.lock_shard(uuid);
             let Some(session) = players.get_mut(uuid) else {

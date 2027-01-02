@@ -9,11 +9,11 @@ use qexed_kernel::{
 use qexed_permission::{
     CONFIG_NAME, DatabasePermissionBridge, DatabasePermissionOp, DatabasePermissionRequest,
     DatabasePermissionResponse, DatabaseServiceDescriptor, DefaultPermissionHook,
-    HybridPermissionStore, MemoryPermissionStore, OpEntry, PermissionConfig, PermissionDecision,
-    PermissionHook, PermissionMode, PermissionReason, PermissionRegistry, PermissionRequest,
-    PermissionStore, QexedPermissionPlugin, UserPermissionRecord, database_service_detected,
-    default_command_levels, detect_database_bridge, node_matches, publish_config_save,
-    subscribe_config_read, validate_inheritance_cycles,
+    FilePermissionStore, HybridPermissionStore, MemoryPermissionStore, OpEntry, PermissionConfig,
+    PermissionDecision, PermissionHook, PermissionMode, PermissionReason, PermissionRegistry,
+    PermissionRequest, PermissionStore, QexedPermissionPlugin, UserPermissionRecord,
+    database_service_detected, default_command_levels, detect_database_bridge, node_matches,
+    publish_config_save, subscribe_config_read, validate_inheritance_cycles,
 };
 use qexed_plugin::{PluginManager, StaticLoader};
 
@@ -962,4 +962,55 @@ fn embedded_manifest_documents_default_config_path() {
     );
     assert_eq!(qexed_permission::PLUGIN_ID, "qexed.permission");
     assert_eq!(qexed_permission::SERVICE_NAME, "qexed:permission");
+}
+
+#[test]
+fn file_permission_store_roundtrips_paper_ops_json_with_levels_and_uuid() {
+    let dir = std::env::temp_dir().join(format!(
+        "qexed_permission_ops_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let path = dir.join("ops.json");
+    let store = FilePermissionStore::open(&path).unwrap();
+    assert_eq!(store.backend_name(), "ops.json");
+    assert!(store.op_entries().is_empty());
+
+    let uuid = "12345678-9abc-def0-1234-56789abcdef0";
+    assert!(store
+        .set_op_by_identity(Some(uuid), "Steve", Some(9))
+        .unwrap());
+    assert!(!store
+        .set_op_by_identity(Some(uuid), "Steve", Some(4))
+        .unwrap());
+    assert_eq!(
+        store.op_entry_by_identity(uuid, "steve").unwrap().level,
+        4
+    );
+    assert_eq!(
+        store.op_entry(uuid.to_ascii_uppercase().as_str()).unwrap().name,
+        "Steve"
+    );
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let entries: Vec<OpEntry> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].uuid, uuid);
+    assert_eq!(entries[0].name, "Steve");
+    assert_eq!(entries[0].level, 4);
+
+    // 默认 level 4、缺字段兼容与损坏 JSON 回退
+    std::fs::write(&path, r#"[{"name":"Alex"}]"#).unwrap();
+    let reloaded = FilePermissionStore::open(&path).unwrap();
+    assert_eq!(reloaded.op_entry("alex").unwrap().level, 4);
+    std::fs::write(&path, b"{not json").unwrap();
+    assert!(FilePermissionStore::open(&path).unwrap().op_entries().is_empty());
+
+    // 撤销 OP 后写回空数组（Paper 兼容）
+    assert!(store.set_op_by_identity(Some(uuid), "Steve", None).unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "[]");
+    assert!(store.op_entry_by_identity(uuid, "Steve").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -9,9 +9,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use qexed_cmd_api::{BUILTIN_COMMANDS, CommandState, DefaultCommandState, PluginInfo};
+use qexed_cmd_api::{BUILTIN_COMMANDS, CommandState, DefaultCommandState, PermissionBackend, PluginInfo};
 use qexed_kernel::KernelShared;
-use qexed_play_world::{PlayWorld, commands};
+use qexed_permission::{
+    DEFAULT_OPS_JSON_LEVEL, FilePermissionStore, PermissionRegistry, PermissionRequest,
+    PermissionStore,
+};
+use qexed_play_world::{PlayWorld, admin::{OperatorEntry, PermissionBridge}, commands};
 use qexed_plugin::HookRegistry;
 use qexed_rcon::RconHandler;
 use qexed_sdk_core::CoreSdk;
@@ -106,6 +110,147 @@ impl CommandState for LiveCommandState {
 
     fn online_players(&self) -> Vec<String> {
         self.snapshot().online_players()
+    }
+}
+
+/// 统一权限服务：`qexed_permission` 的 `PermissionRegistry` / `PermissionHook` +
+/// 唯一 `ops.json` 文件后端，同时实现 `qexed_cmd_api::PermissionBackend`
+/// 与 `qexed_play_world::admin::PermissionBridge`。
+///
+/// 第三方顶替 `PermissionHook` 时：
+/// - `check_command` / `check_command_player` 走顶替 hook 的命令判定；
+/// - `store()` 优先取顶替 hook 提供的 `PermissionStore`，缺省回落到同一 `ops.json`。
+#[derive(Clone)]
+pub struct UnifiedPermissionService {
+    registry: PermissionRegistry,
+    file_store: Arc<FilePermissionStore>,
+}
+
+impl std::fmt::Debug for UnifiedPermissionService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnifiedPermissionService")
+            .field("ops_json", &self.file_store.path())
+            .field("provider", &self.registry.active_provider())
+            .finish_non_exhaustive()
+    }
+}
+
+impl UnifiedPermissionService {
+    /// 绑定共享权限注册表与唯一 `ops.json` 存储。
+    pub fn new(registry: PermissionRegistry, file_store: Arc<FilePermissionStore>) -> Self {
+        Self {
+            registry,
+            file_store,
+        }
+    }
+
+    /// 共享 `PermissionRegistry` 句柄（供 `qexed_permission` 插件与控制台门控复用）。
+    pub fn registry(&self) -> &PermissionRegistry {
+        &self.registry
+    }
+
+    /// 当前生效 hook 的存储后端；第三方顶替未提供时回落到统一 `ops.json`。
+    fn store(&self) -> Arc<dyn PermissionStore> {
+        self.registry
+            .active()
+            .store()
+            .unwrap_or_else(|| self.file_store.clone())
+    }
+
+    fn player_key(uuid_text: &str, name: &str) -> String {
+        let name = name.trim();
+        if name.is_empty() {
+            uuid_text.trim().to_string()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn is_operator_player(&self, uuid_text: &str, name: &str) -> bool {
+        self.store().op_entry_by_identity(uuid_text, name).is_some()
+    }
+
+    fn set_operator_for(&self, uuid: Option<&str>, name: &str, op: bool) -> bool {
+        let level = op.then_some(DEFAULT_OPS_JSON_LEVEL);
+        match self.store().set_op_by_identity(uuid, name, level) {
+            Ok(changed) => changed,
+            Err(err) => {
+                log::warn!(target: "qexed_server", "failed to save ops: {err}");
+                false
+            }
+        }
+    }
+
+    fn check_command_player(&self, uuid_text: &str, name: &str, command: &str) -> bool {
+        let player = Self::player_key(uuid_text, name);
+        self.registry
+            .check(&PermissionRequest::command(player, command))
+            .allowed
+    }
+
+    fn operator_entries(&self) -> Vec<OperatorEntry> {
+        self.store()
+            .op_entries()
+            .into_iter()
+            .map(|entry| OperatorEntry {
+                uuid: entry.uuid,
+                name: entry.name,
+                level: u32::from(entry.level),
+                bypasses_player_limit: entry.bypasses_player_limit,
+            })
+            .collect()
+    }
+}
+
+impl PermissionBackend for UnifiedPermissionService {
+    fn check_command(&self, player: &str, command: &str) -> bool {
+        self.registry
+            .check(&PermissionRequest::command(player, command))
+            .allowed
+    }
+
+    fn op_entry(&self, player: &str) -> Option<qexed_cmd_api::OpEntry> {
+        self.store().op_entry(player).map(|entry| qexed_cmd_api::OpEntry {
+            uuid: entry.uuid,
+            name: entry.name,
+            level: u32::from(entry.level),
+            bypasses_player_limit: entry.bypasses_player_limit,
+        })
+    }
+
+    fn set_op(&self, player: &str, level: Option<u8>) -> Result<(), String> {
+        self.store().set_op(player, level)
+    }
+
+    fn op_entries(&self) -> Vec<qexed_cmd_api::OpEntry> {
+        self.store()
+            .op_entries()
+            .into_iter()
+            .map(|entry| qexed_cmd_api::OpEntry {
+                uuid: entry.uuid,
+                name: entry.name,
+                level: u32::from(entry.level),
+                bypasses_player_limit: entry.bypasses_player_limit,
+            })
+            .collect()
+    }
+}
+
+impl PermissionBridge for UnifiedPermissionService {
+    fn is_operator(&self, uuid_text: &str, name: &str) -> bool {
+        self.is_operator_player(uuid_text, name)
+    }
+
+    fn set_operator(&self, uuid: Option<&str>, name: &str, op: bool) -> bool {
+        self.set_operator_for(uuid, name, op)
+    }
+
+    fn check_command(&self, uuid_text: &str, name: &str, command: &str) -> bool {
+        self.check_command_player(uuid_text, name, command)
+    }
+
+    fn op_entries(&self) -> Vec<OperatorEntry> {
+        self.operator_entries()
     }
 }
 
@@ -229,6 +374,7 @@ fn dedup_lines(output: &str) -> String {
 /// 供控制台与 RCON 共用的具体命令处理器：暴露 `CoreSdk` 以驱动 Tab 补全。
 pub struct RconCommandHandler {
     ctx: RconContext,
+    permission: Mutex<Option<PermissionRegistry>>,
 }
 
 impl RconCommandHandler {
@@ -236,17 +382,49 @@ impl RconCommandHandler {
     pub fn core(&self) -> &CoreSdk {
         &self.ctx.core
     }
+
+    /// 注入共享 `PermissionRegistry`，使控制台/RCON 命令门控遵循当前生效 `PermissionHook`。
+    pub fn with_permission_registry(self: &Arc<Self>, registry: PermissionRegistry) -> &Arc<Self> {
+        *self
+            .permission
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(registry);
+        self
+    }
 }
 
 impl RconHandler for RconCommandHandler {
     fn handle(&self, command: &str) -> String {
+        if let Some(registry) = self
+            .permission
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            && !registry.check_console(command)
+        {
+            let name = command.split_whitespace().next().unwrap_or("");
+            return format!("Unknown command `{name}`. Type \"/help\" for help.");
+        }
         self.ctx.dispatch(command)
     }
 }
 
+/// 安装玩家命令执行者语言桥接：`PlayWorld::execute_command_for` 处理带玩家 UUID 的
+/// 游戏内命令时，以该 UUID 调用 `qexed_cmd_api::set_command_executor`，使 `qexed_cmd_*`
+/// 按客户端语言渲染；控制台/RCON 不经此入口，保持 `en_us`。
+pub fn install_player_command_executor() {
+    let _ = PlayWorld::install_command_executor_bridge(|client| {
+        Box::new(qexed_cmd_api::set_command_executor(client))
+    });
+}
+
 /// 构造可交给 `qexed_rcon::RconServer` 与 `console::spawn` 的命令处理器。
 pub fn handler(ctx: RconContext) -> Arc<RconCommandHandler> {
-    Arc::new(RconCommandHandler { ctx })
+    install_player_command_executor();
+    Arc::new(RconCommandHandler {
+        ctx,
+        permission: Mutex::new(None),
+    })
 }
 
 #[cfg(test)]
@@ -259,6 +437,7 @@ mod tests {
     use qexed_cmd_tps::TpsPlugin;
     use qexed_cmd_version::VersionPlugin;
     use qexed_kernel::{EventBus, PluginId};
+    use qexed_rcon::RconHandler;
     use qexed_sdk_core::ServerCommand;
 
     struct TestRig {
@@ -545,6 +724,95 @@ mod tests {
             ]
             .map(|(x, y, z)| world.get_block(x, y, z))
         )
+    }
+
+    #[test]
+    fn unified_permission_service_shares_ops_json_and_hook_overrides_across_gates() {
+        use qexed_cmd_api::{PermissionBackend, ServerCommandContext};
+        use qexed_permission::{
+            DefaultPermissionHook, PermissionConfig, PermissionConfigHandle, PermissionDecision,
+            PermissionHook, PermissionMode, PermissionReason,
+        };
+        use qexed_play_world::admin::PermissionBridge;
+
+        let dir = std::env::temp_dir().join(format!(
+            "qexed_unified_permission_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("ops.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            r#"[{"uuid":"12345678-9abc-def0-1234-56789abcdef0","name":"Steve","level":4,"bypassesPlayerLimit":false}]"#,
+        )
+        .unwrap();
+        let file_store = Arc::new(FilePermissionStore::open(&path).unwrap());
+        let config: PermissionConfigHandle = Arc::new(std::sync::RwLock::new(
+            PermissionConfig::default(),
+        ));
+        let registry = PermissionRegistry::default();
+        registry.register_default(
+            qexed_permission::PLUGIN_ID,
+            Arc::new(DefaultPermissionHook::new(config.clone(), file_store.clone())),
+        );
+        let service = UnifiedPermissionService::new(registry.clone(), file_store.clone());
+
+        // `/op` 后端、世界 OP 门控与聊天命令门控共用同一 ops.json + PermissionRegistry。
+        assert_eq!(PermissionBackend::op_entry(&service, "Steve").unwrap().level, 4);
+        assert!(PermissionBridge::is_operator(&service, "", "Steve"));
+        assert!(PermissionBridge::check_command(&service, "", "Steve", "gamemode survival"));
+        assert!(!PermissionBackend::check_command(&service, "Guest", "gamemode survival"));
+        assert!(PermissionBridge::check_command(&service, "", "Guest", "help"));
+
+        let api = ServerCommandContext::default()
+            .with_backend(Arc::new(service.clone()) as Arc<dyn PermissionBackend>);
+        assert_eq!(api.op_player("Guest"), "Unknown player `Guest`");
+        assert!(!PermissionBackend::check_command(&service, "Guest", "gamemode survival"));
+        assert_eq!(api.op_player("Steve"), "Steve is already an operator");
+        assert_eq!(api.deop_player("Steve"), "Made Steve no longer a server operator");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "[]");
+        assert!(!PermissionBridge::is_operator(&service, "", "Steve"));
+        assert!(!PermissionBridge::check_command(&service, "", "Steve", "gamemode survival"));
+
+        // 顶替 PermissionHook：聊天门控、控制台/RCON 门控同时遵循顶替实现，
+        // 且顶替 hook 未提供 store 时仍回落到同一 ops.json。
+        struct DenyHook;
+        impl PermissionHook for DenyHook {
+            fn check(&self, _request: &PermissionRequest) -> PermissionDecision {
+                PermissionDecision {
+                    allowed: false,
+                    mode: PermissionMode::FineGrained,
+                    required_level: 0,
+                    op_level: 0,
+                    node: "*".to_string(),
+                    reason: PermissionReason::ExplicitDeny,
+                    message: "denied by override".to_string(),
+                }
+            }
+            fn check_console(&self, _command: &str) -> bool {
+                false
+            }
+        }
+        registry.register("test.override", Arc::new(DenyHook));
+        assert!(!PermissionBridge::check_command(&service, "", "Steve", "help"));
+        assert!(!PermissionBackend::check_command(&service, "Steve", "help"));
+        let console_handler = handler(RconContext {
+            core: CoreSdk::new(),
+            world: None,
+        });
+        console_handler.with_permission_registry(registry.clone());
+        assert_eq!(
+            RconHandler::handle(&*console_handler, "stop"),
+            "Unknown command `stop`. Type \"/help\" for help."
+        );
+        registry.unregister(&qexed_kernel::PluginId::new("test.override"));
+        assert!(PermissionBridge::check_command(&service, "", "Steve", "help"));
+        assert!(RconHandler::handle(&*console_handler, "help").contains("System chat: /help"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

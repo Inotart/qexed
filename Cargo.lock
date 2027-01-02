@@ -1702,6 +1702,7 @@ dependencies = [
  "log",
  "qexed_config",
  "qexed_kernel",
+ "qexed_language",
  "qexed_play_world",
  "qexed_plugin",
  "qexed_plugin_example",
@@ -1745,6 +1746,7 @@ name = "qexed_cmd_api"
 version = "0.0.1"
 dependencies = [
  "qexed_kernel",
+ "qexed_language",
  "qexed_sdk_core",
  "serde",
  "serde_json",
@@ -1756,6 +1758,7 @@ version = "0.0.1"
 dependencies = [
  "qexed_cmd_api",
  "qexed_kernel",
+ "qexed_language",
  "qexed_sdk_core",
 ]
 
@@ -1774,6 +1777,7 @@ version = "0.0.1"
 dependencies = [
  "qexed_cmd_api",
  "qexed_kernel",
+ "qexed_language",
  "qexed_sdk_core",
 ]
 
@@ -1839,6 +1843,7 @@ dependencies = [
  "qexed_config",
  "qexed_configuration",
  "qexed_kernel",
+ "qexed_language",
  "qexed_packet_id_table",
  "qexed_plugin",
  "qexed_plugin_example",
@@ -2099,6 +2104,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qexed_pathfinding"
+version = "0.0.1"
+dependencies = [
+ "qexed_block",
+ "qexed_entity",
+ "serde_json",
+]
+
+[[package]]
 name = "qexed_perf_report"
 version = "0.0.1"
 dependencies = [
@@ -2191,6 +2205,7 @@ dependencies = [
  "flate2",
  "log",
  "qexed_block",
+ "qexed_block_behavior",
  "qexed_brand",
  "qexed_chat",
  "qexed_chunk_reader",

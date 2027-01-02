@@ -12,6 +12,7 @@ edition.workspace = true
 qexed_config.workspace = true
 qexed_configuration.workspace = true
 qexed_kernel.workspace = true
+qexed_language.workspace = true
 qexed_packet_id_table.workspace = true
 qexed_plugin.workspace = true
 log.workspace = true

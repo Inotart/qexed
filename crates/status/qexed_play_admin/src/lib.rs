@@ -9,10 +9,26 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// 统一权限桥接：由宿主用 `qexed_permission` 实现并注入，接管本模块的 OP 判定与写入。
+///
+/// 白名单 / 封禁仍由 [`ServerAdmin`] 自身持久化；bridge 存在时 OP 读写、OP level 0..4
+/// 与命令门控全部经宿主的 `PermissionRegistry` / `PermissionHook` 判定，避免两套 OP 状态。
+pub trait PermissionBridge: std::fmt::Debug + Send + Sync + 'static {
+    /// 按 UUID 文本或玩家名判定是否为 OP（含精细模式与顶替 hook）。
+    fn is_operator(&self, uuid_text: &str, name: &str) -> bool;
+    /// 设置/取消 OP；`uuid` 可为 `None`（离线按名字预授权），返回状态是否变化。
+    fn set_operator(&self, uuid: Option<&str>, name: &str, op: bool) -> bool;
+    /// 经当前生效 `PermissionHook` 判定玩家命令权限。
+    fn check_command(&self, uuid_text: &str, name: &str, command: &str) -> bool;
+    /// 当前 OP 条目快照（Paper 兼容字段）。
+    fn op_entries(&self) -> Vec<OperatorEntry>;
+}
 
 /// `ops.json` 条目（Paper/vanilla 字段兼容）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,7 +127,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) {
     }
 }
 
-/// OP / 白名单 / 封禁状态与持久化。
+/// OP / 白名单 / 封禁状态与持久化（OP 可由宿主注入 [`PermissionBridge`] 统一接管）。
 #[derive(Debug, Clone, Default)]
 pub struct ServerAdmin {
     dir: Option<PathBuf>,
@@ -119,6 +135,7 @@ pub struct ServerAdmin {
     operators: Vec<OperatorEntry>,
     whitelist: Vec<WhitelistEntry>,
     banned: Vec<BanEntry>,
+    bridge: Option<Arc<dyn PermissionBridge>>,
 }
 
 impl ServerAdmin {
@@ -153,6 +170,17 @@ impl ServerAdmin {
         &self.operators
     }
 
+    /// 注入宿主统一权限后端（来自 `qexed_permission`），同步 OP 快照。
+    pub fn set_permission_bridge(&mut self, bridge: Arc<dyn PermissionBridge>) {
+        self.operators = bridge.op_entries();
+        self.bridge = Some(bridge);
+    }
+
+    /// 当前注入的统一权限后端（无宿主时返回 `None`）。
+    pub fn permission_bridge(&self) -> Option<&Arc<dyn PermissionBridge>> {
+        self.bridge.as_ref()
+    }
+
     pub fn whitelist(&self) -> &[WhitelistEntry] {
         &self.whitelist
     }
@@ -163,14 +191,32 @@ impl ServerAdmin {
 
     pub fn is_operator(&self, uuid: &Uuid, name: &str) -> bool {
         let uuid_text = uuid_text(uuid);
+        if let Some(bridge) = &self.bridge {
+            return bridge.is_operator(&uuid_text, name);
+        }
         self.operators
             .iter()
             .any(|entry| matches(&uuid_text, &entry.uuid, &entry.name, name))
     }
 
+    /// 经当前生效 `PermissionHook` 判定玩家命令权限；无宿主时回退到 OP 身份判定。
+    pub fn check_command(&self, uuid: &Uuid, name: &str, command: &str) -> bool {
+        let uuid_text = uuid_text(uuid);
+        if let Some(bridge) = &self.bridge {
+            return bridge.check_command(&uuid_text, name, command);
+        }
+        self.is_operator(uuid, name)
+    }
+
     /// 设置/取消 OP；`uuid` 可为 `None`（离线按名字预授权，登录时按名字匹配）。
     /// 返回状态是否变化。
     pub fn set_operator(&mut self, uuid: Option<Uuid>, name: &str, op: bool) -> bool {
+        if let Some(bridge) = &self.bridge {
+            let uuid_text = uuid.as_ref().map(uuid_text);
+            let changed = bridge.set_operator(uuid_text.as_deref(), name, op);
+            self.operators = bridge.op_entries();
+            return changed;
+        }
         let name = name.trim();
         if name.is_empty() {
             return false;
@@ -349,6 +395,8 @@ impl ServerAdmin {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -435,5 +483,73 @@ mod tests {
         let admin = ServerAdmin::load(Some(dir.clone()), false);
         assert!(admin.operators().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permission_bridge_takes_over_ops_while_whitelist_and_ban_stay_local() {
+        #[derive(Debug)]
+        struct TestBridge(Mutex<Vec<OperatorEntry>>);
+
+        impl PermissionBridge for TestBridge {
+            fn is_operator(&self, uuid_text: &str, name: &str) -> bool {
+                let uuid_text = uuid_text.trim();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| matches(uuid_text, &entry.uuid, &entry.name, name))
+            }
+            fn set_operator(&self, uuid: Option<&str>, name: &str, op: bool) -> bool {
+                let mut guard = self.0.lock().unwrap();
+                let uuid_text = uuid.unwrap_or("");
+                let pos = guard
+                    .iter()
+                    .position(|entry| matches(uuid_text, &entry.uuid, &entry.name, name));
+                if op {
+                    if pos.is_some() {
+                        false
+                    } else {
+                        guard.push(OperatorEntry {
+                            uuid: uuid_text.to_string(),
+                            name: name.to_string(),
+                            level: 4,
+                            bypasses_player_limit: false,
+                        });
+                        true
+                    }
+                } else if let Some(index) = pos {
+                    guard.remove(index);
+                    true
+                } else {
+                    false
+                }
+            }
+            fn check_command(&self, uuid_text: &str, name: &str, command: &str) -> bool {
+                self.is_operator(uuid_text, name) && command == "gamemode survival"
+            }
+            fn op_entries(&self) -> Vec<OperatorEntry> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        let uuid = Uuid::from_u128(99);
+        let mut admin = ServerAdmin::load(None, true);
+        admin.set_permission_bridge(Arc::new(TestBridge(Mutex::new(Vec::new()))));
+        assert!(admin.set_operator(Some(uuid), "BridgeOp", true));
+        assert!(admin.is_operator(&uuid, "bridgeop"));
+        assert_eq!(admin.operators().len(), 1);
+        assert!(admin.check_command(&uuid, "BridgeOp", "gamemode survival"));
+        assert!(!admin.check_command(&uuid, "BridgeOp", "stop"));
+        assert_eq!(
+            admin.login_rejection(&uuid, "BridgeOp").as_deref(),
+            None,
+            "OP from unified bridge must bypass whitelist"
+        );
+        assert!(admin.add_whitelist(Some(uuid), "BridgeOp"));
+        assert!(admin.ban(Some(uuid), "BridgeOp", "test", "console"));
+        assert!(admin.is_banned(&uuid, "BridgeOp"));
+        assert!(admin.set_operator(Some(uuid), "BridgeOp", false));
+        assert!(!admin.is_operator(&uuid, "BridgeOp"));
+        assert!(admin.operators().is_empty());
     }
 }

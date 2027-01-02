@@ -7,8 +7,10 @@
 //! 所有能力均为**可注入/可 mock** 的 trait 或回调：
 //! - [`CommandState`]：版本 / 在线玩家 / 插件快照 / TPS 的只读数据源（默认
 //!   [`DefaultCommandState`] 对齐 `RconContext` 的 Paper 风格输出）；
-//! - [`OpStorage`]：OP 授权存储（默认内存 [`MemoryOpStorage`]，可选 Paper 兼容
-//!   `ops.json` 文件存储 [`FileOpStorage`]）；
+//! - [`OpStorage`]：OP 授权存储兼容 trait（保留供第三方注入）；
+//! - [`PermissionBackend`]：宿主统一权限后端（生产环境由 `qexed_server` 以
+//!   `qexed_permission` 的 `PermissionRegistry` / `PermissionHook` + `FilePermissionStore`
+//!   实现并注入；默认 [`MemoryOpStorage`] 仅作无宿主时的内存兜底）；
 //! - [`BroadcastSink`]：广播语义（默认 [`TextOnlyBroadcast`] 仅返回文本，不臆造
 //!   全服发包 API；真实服务端可注入 [`CallbackBroadcast`]）；
 //! - `reload` / `shutdown`：可注入回调，默认仅返回文本确认，不执行真实操作。
@@ -18,13 +20,13 @@
 //! （例如主会话绑定真实 RCON 上下文），则跳过注册，避免
 //! `KernelError::ServiceAlreadyProvided`。
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
+use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest, ServiceRegistry};
+use qexed_language::LanguageService;
 use qexed_sdk_core::{CoreSdk, ServerCommandInfo};
 use serde::{Deserialize, Serialize};
 
@@ -251,7 +253,7 @@ impl CommandState for DefaultCommandState {
 }
 
 /// OP 授权存储后端（默认内存；主会话可注入 Paper 兼容 `ops.json`）。
-pub trait OpStorage: Send + Sync + 'static {
+pub trait OpStorage: std::fmt::Debug + Send + Sync + 'static {
     /// 玩家当前是否拥有 OP 权限（大小写不敏感）。
     fn is_op(&self, name: &str) -> bool;
     /// 设置/撤销 OP 权限；持久化失败时返回错误文本。
@@ -268,7 +270,92 @@ pub fn validate_player_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 默认内存 OP 存储（按小写名归一，输出保留首次授权时的原始大小写）。
+/// `ops.json` 条目（兼容 Paper/vanilla 字段，仅作数据载体；OP level 判定统一由 `qexed_permission` 负责）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpEntry {
+    /// UUID 字符串（纯名称授权可为空）。
+    #[serde(default)]
+    pub uuid: String,
+    /// 玩家名。
+    pub name: String,
+    /// OP 等级（默认 4，与 `qexed_permission::DEFAULT_OPS_JSON_LEVEL` 一致）。
+    #[serde(default = "default_op_level")]
+    pub level: u32,
+    /// 是否绕过玩家上限。
+    #[serde(rename = "bypassesPlayerLimit", default)]
+    pub bypasses_player_limit: bool,
+}
+
+fn default_op_level() -> u32 {
+    4
+}
+
+/// 宿主统一权限后端：`qexed_server` 用 `qexed_permission` 的
+/// `PermissionRegistry` / `PermissionHook` + `FilePermissionStore` 实现并注入内核服务表。
+///
+/// `/op` / `/deop`、玩家聊天命令门控、控制台/RCON 命令门控共用同一后端；
+/// 第三方顶替 `PermissionHook` 时，命令判定与 OP 存储均由顶替实现决定。
+pub trait PermissionBackend: Send + Sync + 'static {
+    /// 经当前生效 `PermissionHook` 判定玩家命令权限。
+    fn check_command(&self, player: &str, command: &str) -> bool;
+    /// 查询玩家 OP 条目（大小写不敏感）；非 OP 返回 `None`。
+    fn op_entry(&self, player: &str) -> Option<OpEntry>;
+    /// 设置 OP level（`Some` 夹取到 0..=4）或撤销 OP（`None`）。
+    fn set_op(&self, player: &str, level: Option<u8>) -> Result<(), String>;
+    /// 当前全部 OP 条目（按小写玩家名排序）。
+    fn op_entries(&self) -> Vec<OpEntry>;
+}
+
+/// 兼容适配：把第三方注入的 [`OpStorage`] 包装为 [`PermissionBackend`]。
+#[derive(Debug)]
+pub struct OpStorageBackend {
+    ops: Arc<dyn OpStorage>,
+}
+
+impl OpStorageBackend {
+    /// 包装已有 OP 存储。
+    pub fn new(ops: Arc<dyn OpStorage>) -> Self {
+        Self { ops }
+    }
+}
+
+impl PermissionBackend for OpStorageBackend {
+    fn check_command(&self, player: &str, _command: &str) -> bool {
+        self.ops.is_op(player)
+    }
+
+    fn op_entry(&self, player: &str) -> Option<OpEntry> {
+        self.ops
+            .ops()
+            .into_iter()
+            .find(|name| name.eq_ignore_ascii_case(player))
+            .map(|name| OpEntry {
+                uuid: String::new(),
+                name,
+                level: default_op_level(),
+                bypasses_player_limit: false,
+            })
+    }
+
+    fn set_op(&self, player: &str, level: Option<u8>) -> Result<(), String> {
+        self.ops.set_op(player, level.is_some())
+    }
+
+    fn op_entries(&self) -> Vec<OpEntry> {
+        self.ops
+            .ops()
+            .into_iter()
+            .map(|name| OpEntry {
+                uuid: String::new(),
+                name,
+                level: default_op_level(),
+                bypasses_player_limit: false,
+            })
+            .collect()
+    }
+}
+
+/// 无宿主时的内存兜底权限后端（独立测试/嵌入场景；生产环境由 `qexed_permission` 注入）。
 #[derive(Debug, Default)]
 pub struct MemoryOpStorage {
     ops: Mutex<BTreeSet<String>>,
@@ -281,25 +368,62 @@ impl MemoryOpStorage {
     }
 }
 
-impl OpStorage for MemoryOpStorage {
-    fn is_op(&self, name: &str) -> bool {
-        let key = name.to_ascii_lowercase();
+impl PermissionBackend for MemoryOpStorage {
+    fn check_command(&self, player: &str, _command: &str) -> bool {
         self.ops
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .contains(&key)
+            .contains(&player.to_ascii_lowercase())
     }
 
-    fn set_op(&self, name: &str, enabled: bool) -> Result<(), String> {
-        validate_player_name(name)?;
-        let key = name.to_ascii_lowercase();
+    fn op_entry(&self, player: &str) -> Option<OpEntry> {
+        self.ops
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .find(|key| key.eq_ignore_ascii_case(player))
+            .map(|key| OpEntry {
+                uuid: String::new(),
+                name: key.clone(),
+                level: default_op_level(),
+                bypasses_player_limit: false,
+            })
+    }
+
+    fn set_op(&self, player: &str, level: Option<u8>) -> Result<(), String> {
+        validate_player_name(player)?;
+        let key = player.to_ascii_lowercase();
         let mut guard = self.ops.lock().unwrap_or_else(|err| err.into_inner());
-        if enabled {
+        if level.is_some() {
             guard.insert(key);
         } else {
             guard.remove(&key);
         }
         Ok(())
+    }
+
+    fn op_entries(&self) -> Vec<OpEntry> {
+        self.ops
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .map(|key| OpEntry {
+                uuid: String::new(),
+                name: key.clone(),
+                level: default_op_level(),
+                bypasses_player_limit: false,
+            })
+            .collect()
+    }
+}
+
+impl OpStorage for MemoryOpStorage {
+    fn is_op(&self, name: &str) -> bool {
+        self.check_command(name, "")
+    }
+
+    fn set_op(&self, name: &str, enabled: bool) -> Result<(), String> {
+        PermissionBackend::set_op(self, name, enabled.then_some(4))
     }
 
     fn ops(&self) -> Vec<String> {
@@ -309,108 +433,6 @@ impl OpStorage for MemoryOpStorage {
             .iter()
             .cloned()
             .collect()
-    }
-}
-
-/// `ops.json` 条目（兼容 Paper/vanilla 字段）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct OpEntry {
-    /// UUID 字符串（纯名称授权可为空）。
-    #[serde(default)]
-    pub uuid: String,
-    /// 玩家名。
-    pub name: String,
-    /// OP 等级（默认 4）。
-    #[serde(default = "default_op_level")]
-    pub level: u32,
-    /// 是否绕过玩家上限。
-    #[serde(rename = "bypassesPlayerLimit", default)]
-    pub bypasses_player_limit: bool,
-}
-
-fn default_op_level() -> u32 {
-    4
-}
-
-/// Paper 兼容 `ops.json` 文件存储。
-#[derive(Debug)]
-pub struct FileOpStorage {
-    path: PathBuf,
-    entries: Mutex<Vec<OpEntry>>,
-}
-
-impl FileOpStorage {
-    /// 打开（或创建空表）指定 `ops.json` 路径。
-    pub fn open(path: impl Into<PathBuf>) -> Result<Self, String> {
-        let path = path.into();
-        let entries = if path.exists() {
-            let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-            serde_json::from_str::<Vec<OpEntry>>(&text).map_err(|err| err.to_string())?
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            path,
-            entries: Mutex::new(entries),
-        })
-    }
-
-    /// 文件路径。
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn write_entries(&self, entries: &[OpEntry]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-        let json = serde_json::to_string_pretty(entries).map_err(|err| err.to_string())?;
-        fs::write(&self.path, json).map_err(|err| err.to_string())
-    }
-}
-
-impl OpStorage for FileOpStorage {
-    fn is_op(&self, name: &str) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .iter()
-            .any(|entry| entry.name.eq_ignore_ascii_case(name))
-    }
-
-    fn set_op(&self, name: &str, enabled: bool) -> Result<(), String> {
-        validate_player_name(name)?;
-        let mut guard = self.entries.lock().unwrap_or_else(|err| err.into_inner());
-        let mut next = guard.clone();
-        if enabled {
-            if !next.iter().any(|entry| entry.name.eq_ignore_ascii_case(name)) {
-                next.push(OpEntry {
-                    uuid: String::new(),
-                    name: name.to_string(),
-                    level: default_op_level(),
-                    bypasses_player_limit: false,
-                });
-            }
-        } else {
-            next.retain(|entry| !entry.name.eq_ignore_ascii_case(name));
-        }
-        self.write_entries(&next)?;
-        *guard = next;
-        Ok(())
-    }
-
-    fn ops(&self) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .entries
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect();
-        names.sort_by_key(|name| name.to_ascii_lowercase());
-        names
     }
 }
 
@@ -467,6 +489,107 @@ pub type ReloadHook = Arc<dyn Fn() -> String + Send + Sync>;
 /// `stop` 回调类型（返回给命令调用方的文本）。
 pub type ShutdownHook = Arc<dyn Fn() -> String + Send + Sync>;
 
+/// 替换模板中的 `%{name}` 占位符（对齐 `qexed_language` 的插值口径）。
+#[must_use]
+pub fn interpolate(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = template.to_string();
+    for (key, value) in vars {
+        out = out.replace(&format!("%{{{key}}}"), value);
+    }
+    out
+}
+
+thread_local! {
+    static COMMAND_EXECUTOR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// 当前命令执行者的客户端身份键（玩家 UUID 字符串；控制台/RCON 为 `None`）。
+///
+/// 宿主在调用 `CoreSdk::invoke_server_command` 前后通过 [`set_command_executor`]
+/// 设置执行者，命令处理闭包即可经 `LanguageService::t_for_client` 按玩家语言渲染。
+#[must_use]
+pub fn current_command_client() -> Option<String> {
+    COMMAND_EXECUTOR.with(|slot| slot.borrow().clone())
+}
+
+/// 设置当前线程的命令执行者，返回作用域守卫（`Drop` 自动恢复先前值）。
+#[must_use]
+pub fn set_command_executor(client: &str) -> CommandExecutorGuard {
+    let previous = COMMAND_EXECUTOR.with(|slot| slot.replace(Some(client.to_string())));
+    CommandExecutorGuard { previous }
+}
+
+/// [`set_command_executor`] 的作用域守卫。
+pub struct CommandExecutorGuard {
+    previous: Option<String>,
+}
+
+impl Drop for CommandExecutorGuard {
+    fn drop(&mut self) {
+        COMMAND_EXECUTOR.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+/// 可选语言服务句柄：持有内核服务注册表，`qexed.language` 晚于命令插件启用时也能自动生效。
+///
+/// 缺失 `dyn LanguageService` 或 key 未命中时，调用方传入的英文回退文案原样返回，
+/// 保证无 `qexed.language` 时行为完全不变。
+#[derive(Clone)]
+pub struct CommandLanguage {
+    services: ServiceRegistry,
+}
+
+impl CommandLanguage {
+    /// 由插件服务注册表构造。
+    #[must_use]
+    pub fn new(services: ServiceRegistry) -> Self {
+        Self { services }
+    }
+
+    /// 查询当前已注册的 `dyn LanguageService`（可选）。
+    #[must_use]
+    pub fn service(&self) -> Option<Arc<dyn LanguageService>> {
+        self.services.get::<dyn LanguageService>()
+    }
+
+    /// 按语言查翻译，未命中或未知 key 时回退 `fallback`。
+    #[must_use]
+    pub fn t(&self, key: &str, locale: &str, fallback: &str) -> String {
+        match self.service() {
+            Some(service) => {
+                let text = service.t(key, locale);
+                if text == key {
+                    fallback.to_string()
+                } else {
+                    text
+                }
+            }
+            None => fallback.to_string(),
+        }
+    }
+
+    /// 按客户端身份查翻译；未命中或未知 key 返回 `None`。
+    #[must_use]
+    pub fn lookup_for_client(&self, key: &str, client: &str) -> Option<String> {
+        let text = self.service()?.t_for_client(key, client);
+        (text != key).then_some(text)
+    }
+
+    /// 按客户端身份查翻译，未记录语言/未知 key 时回退 `fallback`（英文）。
+    #[must_use]
+    pub fn t_for_client(&self, key: &str, client: &str, fallback: &str) -> String {
+        self.lookup_for_client(key, client)
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    /// 按当前线程的执行者客户端语言查翻译（控制台/RCON 回退 `en_us`）。
+    #[must_use]
+    pub fn t_for_executor(&self, key: &str, fallback: &str) -> String {
+        let client = current_command_client().unwrap_or_default();
+        self.t_for_client(key, &client, fallback)
+    }
+}
+
 fn default_reload() -> String {
     "Reload complete".to_string()
 }
@@ -483,17 +606,18 @@ fn default_shutdown() -> String {
 /// `ctx.require::<ServerCommandContext>()` 取用。
 pub struct ServerCommandContext {
     state: Arc<dyn CommandState>,
-    ops: Arc<dyn OpStorage>,
+    backend: Arc<dyn PermissionBackend>,
     broadcast: Arc<dyn BroadcastSink>,
     reload: ReloadHook,
     shutdown: ShutdownHook,
+    language: OnceLock<CommandLanguage>,
 }
 
 impl fmt::Debug for ServerCommandContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerCommandContext")
             .field("state", &" dyn CommandState")
-            .field("ops", &" dyn OpStorage")
+            .field("backend", &" dyn PermissionBackend")
             .field("broadcast", &" dyn BroadcastSink")
             .finish_non_exhaustive()
     }
@@ -503,10 +627,11 @@ impl Default for ServerCommandContext {
     fn default() -> Self {
         Self {
             state: Arc::new(DefaultCommandState::default()),
-            ops: Arc::new(MemoryOpStorage::new()),
+            backend: Arc::new(MemoryOpStorage::new()),
             broadcast: Arc::new(TextOnlyBroadcast),
             reload: Arc::new(default_reload),
             shutdown: Arc::new(default_shutdown),
+            language: OnceLock::new(),
         }
     }
 }
@@ -522,10 +647,11 @@ impl ServerCommandContext {
     ) -> Self {
         Self {
             state,
-            ops,
+            backend: Arc::new(OpStorageBackend::new(ops)),
             broadcast,
             reload,
             shutdown,
+            language: OnceLock::new(),
         }
     }
 
@@ -535,9 +661,15 @@ impl ServerCommandContext {
         self
     }
 
-    /// 替换 OP 存储。
+    /// 替换统一权限后端（生产环境注入 `qexed_permission` 后端）。
+    pub fn with_backend(mut self, backend: Arc<dyn PermissionBackend>) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// 替换 OP 存储（兼容入口，内部包装为 [`PermissionBackend`]）。
     pub fn with_op_storage(mut self, ops: Arc<dyn OpStorage>) -> Self {
-        self.ops = ops;
+        self.backend = Arc::new(OpStorageBackend::new(ops));
         self
     }
 
@@ -563,6 +695,40 @@ impl ServerCommandContext {
     {
         self.shutdown = Arc::new(shutdown);
         self
+    }
+
+    /// 注入可选语言服务句柄（宿主/测试可用；`CommandApiPlugin` 启用期自动挂载）。
+    pub fn with_language(self, language: CommandLanguage) -> Self {
+        let _ = self.language.set(language);
+        self
+    }
+
+    /// 启用期挂载内核服务注册表，供后续按需解析 `dyn LanguageService`。
+    pub fn attach_language_services(&self, services: ServiceRegistry) {
+        let _ = self.language.set(CommandLanguage::new(services));
+    }
+
+    /// 当前可选语言服务句柄。
+    #[must_use]
+    pub fn language(&self) -> Option<&CommandLanguage> {
+        self.language.get()
+    }
+
+    /// 按指定客户端语言渲染一条提示文案；无语言服务或未知 key 时回退英文。
+    #[must_use]
+    pub fn text_for_client(&self, key: &str, client: &str, fallback: &str) -> String {
+        self.language
+            .get()
+            .map_or_else(|| fallback.to_string(), |lang| lang.t_for_client(key, client, fallback))
+    }
+
+    /// 按当前线程执行者客户端语言渲染一条提示文案。
+    #[must_use]
+    pub fn text_for_executor(&self, key: &str, fallback: &str) -> String {
+        self.language.get().map_or_else(
+            || fallback.to_string(),
+            |lang| lang.t_for_executor(key, fallback),
+        )
     }
 
     /// `version` 输出。
@@ -592,12 +758,16 @@ impl ServerCommandContext {
 
     /// 当前 OP 玩家名列表。
     pub fn ops(&self) -> Vec<String> {
-        self.ops.ops()
+        self.backend
+            .op_entries()
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect()
     }
 
     /// 玩家是否拥有 OP 权限。
     pub fn is_op(&self, name: &str) -> bool {
-        self.ops.is_op(name)
+        self.backend.op_entry(name).is_some()
     }
 
     /// 合并内建命令与 `CoreSdk` 插件命令的完整帮助文本（原版 `System chat: /...` 逐行格式）。
@@ -622,39 +792,111 @@ impl ServerCommandContext {
             .map(|cmd| format!("System chat: {} — {}", cmd.usage, cmd.description))
     }
 
-    /// 授予 OP 权限；未知玩家名或存储失败返回明确错误文本。
-    pub fn op_player(&self, name: &str) -> String {
+    /// 按客户端语言渲染帮助标题；无语言服务或未知 key 时返回 `None`（零回归）。
+    #[must_use]
+    pub fn help_title_for_client(&self, client: &str) -> Option<String> {
+        self.language.get()?.lookup_for_client("command.help.title", client)
+    }
+
+    /// 按客户端语言渲染未知命令提示；无语言服务时回退原版英文。
+    #[must_use]
+    pub fn unknown_command_for_client(&self, command: &str, client: &str) -> String {
+        let fallback = format!("Unknown command `{command}`. Use /help for a list of commands.");
+        interpolate(
+            &self.text_for_client("command.unknown", client, &fallback),
+            &[("command", command)],
+        )
+    }
+
+    /// 按指定客户端语言授予 OP 权限（level 4）；未知玩家名或存储失败返回明确错误文本。
+    pub fn op_player_for(&self, name: &str, client: &str) -> String {
         let Some(player) = self.resolve_player(name) else {
-            return format!("Unknown player `{name}`");
+            let fallback = format!("Unknown player `{name}`");
+            return interpolate(
+                &self.text_for_client("command.op.unknown", client, &fallback),
+                &[("player", name)],
+            );
         };
-        if self.ops.is_op(&player) {
-            return format!("{player} is already an operator");
+        if self.is_op(&player) {
+            let fallback = format!("{player} is already an operator");
+            return interpolate(
+                &self.text_for_client("command.op.already", client, &fallback),
+                &[("player", &player)],
+            );
         }
-        match self.ops.set_op(&player, true) {
-            Ok(()) => format!("Made {player} a server operator"),
-            Err(err) => format!("Failed to save ops: {err}"),
+        match self.backend.set_op(&player, Some(4)) {
+            Ok(()) => {
+                let fallback = format!("Made {player} a server operator");
+                interpolate(
+                    &self.text_for_client("command.op.success", client, &fallback),
+                    &[("player", &player)],
+                )
+            }
+            Err(err) => {
+                let fallback = format!("Failed to save ops: {err}");
+                interpolate(
+                    &self.text_for_client("command.op.failed", client, &fallback),
+                    &[("error", &err)],
+                )
+            }
         }
     }
 
-    /// 撤销 OP 权限；未知玩家名或存储失败返回明确错误文本。
-    pub fn deop_player(&self, name: &str) -> String {
+    /// 授予 OP 权限（level 4）；按当前执行者客户端语言渲染。
+    pub fn op_player(&self, name: &str) -> String {
+        let client = current_command_client().unwrap_or_default();
+        self.op_player_for(name, &client)
+    }
+
+    /// 按指定客户端语言撤销 OP 权限；未知玩家名或存储失败返回明确错误文本。
+    pub fn deop_player_for(&self, name: &str, client: &str) -> String {
         let Some(player) = self.resolve_player(name) else {
-            return format!("Unknown player `{name}`");
+            let fallback = format!("Unknown player `{name}`");
+            return interpolate(
+                &self.text_for_client("command.deop.unknown", client, &fallback),
+                &[("player", name)],
+            );
         };
-        if !self.ops.is_op(&player) {
-            return format!("{player} is not a server operator");
+        if !self.is_op(&player) {
+            let fallback = format!("{player} is not a server operator");
+            return interpolate(
+                &self.text_for_client("command.deop.not_op", client, &fallback),
+                &[("player", &player)],
+            );
         }
-        match self.ops.set_op(&player, false) {
-            Ok(()) => format!("Made {player} no longer a server operator"),
-            Err(err) => format!("Failed to save ops: {err}"),
+        match self.backend.set_op(&player, None) {
+            Ok(()) => {
+                let fallback = format!("Made {player} no longer a server operator");
+                interpolate(
+                    &self.text_for_client("command.deop.success", client, &fallback),
+                    &[("player", &player)],
+                )
+            }
+            Err(err) => {
+                let fallback = format!("Failed to save ops: {err}");
+                interpolate(
+                    &self.text_for_client("command.deop.failed", client, &fallback),
+                    &[("error", &err)],
+                )
+            }
         }
+    }
+
+    /// 撤销 OP 权限；按当前执行者客户端语言渲染。
+    pub fn deop_player(&self, name: &str) -> String {
+        let client = current_command_client().unwrap_or_default();
+        self.deop_player_for(name, &client)
     }
 
     /// 广播消息；空消息返回用法提示，实际交付策略由 [`BroadcastSink`] 决定。
     pub fn broadcast(&self, text: &str) -> String {
         let message = text.trim();
         if message.is_empty() {
-            return "Usage: /say <message>".to_string();
+            let fallback = "Usage: /say <message>";
+            return interpolate(
+                &self.text_for_executor("command.usage", fallback),
+                &[("usage", "/say <message>")],
+            );
         }
         self.broadcast.broadcast(message)
     }
@@ -682,10 +924,11 @@ impl ServerCommandContext {
         {
             return Some(online);
         }
-        self.ops
-            .ops()
+        self.backend
+            .op_entries()
             .into_iter()
-            .find(|candidate| candidate.eq_ignore_ascii_case(name))
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(name))
+            .map(|entry| entry.name)
     }
 }
 
@@ -772,10 +1015,14 @@ impl CommandApiPlugin {
 impl Plugin for CommandApiPlugin {
     fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
         if ctx.services().get::<ServerCommandContext>().is_none() {
-            let context = self
-                .context
-                .clone()
-                .unwrap_or_else(|| Arc::new(ServerCommandContext::default()));
+            let context = self.context.clone().unwrap_or_else(|| {
+                let mut context = ServerCommandContext::default();
+                if let Some(backend) = ctx.services().get::<dyn PermissionBackend>() {
+                    context = context.with_backend(backend);
+                }
+                Arc::new(context)
+            });
+            context.attach_language_services(ctx.services().clone());
             ctx.provide(context)?;
         }
         Ok(())
@@ -784,6 +1031,7 @@ impl Plugin for CommandApiPlugin {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use qexed_kernel::{PluginHost, PluginId};
@@ -855,7 +1103,53 @@ mod tests {
     }
 
     #[test]
-    fn file_op_storage_writes_paper_compatible_ops_json() {
+    fn permission_backend_delegates_paper_compatible_ops_json() {
+        // 生产环境由 qexed_permission::FilePermissionStore 提供 ops.json 持久化；
+        // 此处用等价的后端桩验证 ServerCommandContext 完全经 PermissionBackend 委派。
+        struct PaperOpsBackend {
+            path: std::path::PathBuf,
+            entries: Mutex<Vec<OpEntry>>,
+        }
+
+        impl PermissionBackend for PaperOpsBackend {
+            fn check_command(&self, player: &str, _command: &str) -> bool {
+                self.op_entry(player).is_some()
+            }
+
+            fn op_entry(&self, player: &str) -> Option<OpEntry> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry.name.eq_ignore_ascii_case(player))
+                    .cloned()
+            }
+
+            fn set_op(&self, player: &str, level: Option<u8>) -> Result<(), String> {
+                validate_player_name(player)?;
+                let mut guard = self.entries.lock().unwrap();
+                if let Some(level) = level {
+                    guard.push(OpEntry {
+                        uuid: String::new(),
+                        name: player.to_string(),
+                        level: u32::from(level),
+                        bypasses_player_limit: false,
+                    });
+                } else {
+                    guard.retain(|entry| !entry.name.eq_ignore_ascii_case(player));
+                }
+                let json = serde_json::to_string_pretty(&*guard).map_err(|err| err.to_string())?;
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+                }
+                fs::write(&self.path, json).map_err(|err| err.to_string())
+            }
+
+            fn op_entries(&self) -> Vec<OpEntry> {
+                self.entries.lock().unwrap().clone()
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!(
             "qexed_cmd_api_ops_{}_{}",
             std::process::id(),
@@ -865,10 +1159,13 @@ mod tests {
                 .as_nanos()
         ));
         let path = dir.join("ops.json");
-        let storage = Arc::new(FileOpStorage::open(&path).unwrap());
+        let storage = Arc::new(PaperOpsBackend {
+            path: path.clone(),
+            entries: Mutex::new(Vec::new()),
+        });
         let api = ServerCommandContext::default()
             .with_state(state_with_players())
-            .with_op_storage(storage);
+            .with_backend(storage);
         assert_eq!(api.op_player("Steve"), "Made Steve a server operator");
         let text = fs::read_to_string(&path).unwrap();
         let entries: Vec<OpEntry> = serde_json::from_str(&text).unwrap();
@@ -876,10 +1173,14 @@ mod tests {
         assert_eq!(entries[0].name, "Steve");
         assert_eq!(entries[0].level, 4);
         assert_eq!(api.ops(), vec!["Steve"]);
-        // 离线 OP 再次打开仍可撤销（由存储识别已知玩家）。
+        // 离线 OP 再次打开仍可撤销（由后端识别已知玩家）。
+        let entries: Vec<OpEntry> = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let reopened = ServerCommandContext::default()
             .with_state(Arc::new(DefaultCommandState::default()))
-            .with_op_storage(Arc::new(FileOpStorage::open(&path).unwrap()));
+            .with_backend(Arc::new(PaperOpsBackend {
+                path,
+                entries: Mutex::new(entries),
+            }));
         assert_eq!(reopened.deop_player("steve"), "Made Steve no longer a server operator");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -931,5 +1232,139 @@ mod tests {
             &host.shared().services().require::<ServerCommandContext>().unwrap(),
             &context
         ));
+    }
+
+    fn language_host_with_lookup(
+        zh_client: &str,
+    ) -> (qexed_kernel::PluginHost, Arc<qexed_language::LocalLanguageService>) {
+        use qexed_language::{ClientLocaleLookup, LocalLanguageService, QexedLanguagePlugin};
+
+        let mut host = qexed_kernel::PluginHost::new(std::env::temp_dir());
+        let service = Arc::new(LocalLanguageService::new());
+        let zh = zh_client.to_string();
+        service.attach_client_locales(Arc::new(move |client: &str| {
+            (client == zh).then(|| "zh_cn".to_string())
+        }) as Arc<dyn ClientLocaleLookup>);
+        let id = host
+            .add_plugin(
+                QexedLanguagePlugin::manifest(),
+                Box::new(QexedLanguagePlugin::with_service(service.clone())),
+            )
+            .unwrap();
+        host.enable(&id).unwrap();
+        (host, service)
+    }
+
+    #[test]
+    fn language_keys_cover_bilingual_command_chat_and_conduct_texts() {
+        use qexed_language::{Translations, EN_JSON, ZH_CN_JSON};
+
+        let en = Translations::from_json(EN_JSON).unwrap();
+        let zh = Translations::from_json(ZH_CN_JSON).unwrap();
+        assert_eq!(en.len(), zh.len());
+        for key in [
+            "command.op.success",
+            "command.op.already",
+            "command.op.unknown",
+            "command.op.failed",
+            "command.deop.success",
+            "command.deop.not_op",
+            "command.deop.unknown",
+            "command.deop.failed",
+            "command.unknown",
+            "command.usage",
+            "command.help.title",
+            "command.reload.success",
+            "command.stop.success",
+            "chat.format",
+            "chat.rejected.empty",
+            "chat.rejected.too_long",
+            "chat.rejected.rate_limited",
+            "chat.rejected.signature",
+            "conduct.title",
+            "conduct.denied",
+            "conduct.version_notice",
+        ] {
+            assert_ne!(en.get(key), None, "missing en key: {key}");
+            assert_ne!(zh.get(key), None, "missing zh-CN key: {key}");
+        }
+        assert_eq!(en.get("chat.format"), Some("<{name}> {message}"));
+        assert_eq!(zh.get("chat.format"), Some("<{name}> {message}"));
+        assert_eq!(
+            en.get("command.op.success"),
+            Some("Made %{player} a server operator")
+        );
+        assert_eq!(
+            zh.get("command.op.success"),
+            Some("已将 %{player} 设为服务器管理员")
+        );
+    }
+
+    #[test]
+    fn op_and_deop_follow_client_locale_lookup_and_unknown_key_fallback() {
+        let zh_client = "11111111-1111-1111-1111-111111111111";
+        let en_client = "22222222-2222-2222-2222-222222222222";
+        let (host, service) = language_host_with_lookup(zh_client);
+        let api = ServerCommandContext::default()
+            .with_state(state_with_players())
+            .with_language(CommandLanguage::new(host.shared().services().clone()));
+
+        let _guard = set_command_executor(zh_client);
+        assert_eq!(api.op_player("Ghost"), "未知玩家 `Ghost`");
+        assert_eq!(api.op_player("steve"), "已将 Steve 设为服务器管理员");
+        assert_eq!(api.op_player("Steve"), "Steve 已是服务器管理员");
+        assert_eq!(api.deop_player("steve"), "已撤销 Steve 的服务器管理员权限");
+        assert_eq!(api.deop_player("Steve"), "Steve 不是服务器管理员");
+        assert_eq!(
+            api.broadcast("   "),
+            "用法：/say <message>"
+        );
+        assert_eq!(
+            api.help_title_for_client(zh_client).as_deref(),
+            Some("命令帮助")
+        );
+        assert_eq!(
+            api.unknown_command_for_client("foo", zh_client),
+            "未知命令 `foo`。使用 /help 查看命令列表。"
+        );
+
+        let _en_guard = set_command_executor(en_client);
+        assert_eq!(api.op_player("Ghost"), "Unknown player `Ghost`");
+        assert_eq!(api.op_player("steve"), "Made Steve a server operator");
+        assert_eq!(api.deop_player("steve"), "Made Steve no longer a server operator");
+        assert_eq!(api.broadcast("   "), "Usage: /say <message>");
+        drop(_en_guard);
+
+        // 作用域守卫恢复前一个执行者。
+        assert_eq!(api.op_player("steve"), "已将 Steve 设为服务器管理员");
+        drop(_guard);
+        // 控制台/未记录客户端语言 → en_us。
+        assert_eq!(api.op_player("Ghost"), "Unknown player `Ghost`");
+
+        // 未知 key：回退既有英文文案，不泄露原始 key。
+        let lang = CommandLanguage::new(host.shared().services().clone());
+        assert_eq!(
+            lang.t_for_client("command.nonexistent.key", zh_client, "Fallback EN"),
+            "Fallback EN"
+        );
+        assert!(service.has("command.op.success", "zh-CN"));
+    }
+
+    #[test]
+    fn without_language_service_preserves_original_english_messages() {
+        let api = ServerCommandContext::default().with_state(state_with_players());
+        let _guard = set_command_executor("11111111-1111-1111-1111-111111111111");
+        assert_eq!(api.op_player("Ghost"), "Unknown player `Ghost`");
+        assert_eq!(api.op_player("steve"), "Made Steve a server operator");
+        assert_eq!(api.op_player("Steve"), "Steve is already an operator");
+        assert_eq!(api.deop_player("steve"), "Made Steve no longer a server operator");
+        assert_eq!(api.deop_player("Steve"), "Steve is not a server operator");
+        assert_eq!(api.broadcast("   "), "Usage: /say <message>");
+        assert_eq!(api.help_title_for_client(""), None);
+        assert_eq!(
+            api.unknown_command_for_client("foo", ""),
+            "Unknown command `foo`. Use /help for a list of commands."
+        );
+        assert!(api.help_text_from_core(&CoreSdk::new()).lines().all(|line| line.starts_with("System chat: /")));
     }
 }

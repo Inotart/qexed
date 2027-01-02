@@ -944,11 +944,9 @@ impl PlayWorld {
             }
             pressed
         } else if redstone::is_repeater(base) {
-            // 原版：右键未锁定的中继器循环切换延迟 1→2→3→4→1 tick。
-            let (_, props) = redstone::parse_state_name(name);
-            (props.get("locked").copied().unwrap_or("false") == "false")
-                .then(|| redstone::next_repeater_delay_state(self.registry, name))
-                .flatten()
+            // 26.4.1 `RepeaterBlock.useWithoutItem`（39–56）：无条件 `state.cycle(DELAY)`，
+            // 锁定状态不阻止右键换档（B14）。
+            redstone::next_repeater_delay_state(self.registry, name)
         } else if redstone::is_comparator(base) {
             // Wiki "Redstone comparator"：右键切换 compare ↔ subtract 模式。
             let (_, props) = redstone::parse_state_name(name);
@@ -962,12 +960,17 @@ impl PlayWorld {
             None
         }?;
         self.set_block_in(dimension, x, y, z, next)?;
+        // 26.4.1 `RepeaterBlock.updateShape`：侧向二极管状态变化时立即刷新相邻中继器的 LOCKED（B14）。
+        let mut extra_frames = ReplyFrames::new();
+        self.refresh_repeater_locks_around(dimension, x, y, z, &mut extra_frames);
         self.enqueue_redstone(dimension, x, y, z);
         // Wiki "Lever § Behavior"：其他同维度玩家也需收到权威 block_update（actor 由 interact.rs 返回）。
         let frame = (PACKET_BLOCK_UPDATE, block_update_payload((x, y, z), next));
-        self.broadcast_except_in(actor, Some(dimension), std::slice::from_ref(&frame));
+        let mut frames = vec![frame.clone()];
+        frames.extend(extra_frames.iter().cloned());
+        self.broadcast_except_in(actor, Some(dimension), &frames);
         self.propagate_redstone_now();
-        Some(vec![frame])
+        Some(frames)
     }
 
     pub(super) fn enqueue_redstone(&self, dimension: &str, x: i32, y: i32, z: i32) {

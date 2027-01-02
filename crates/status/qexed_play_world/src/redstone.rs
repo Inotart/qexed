@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use qexed_block_behavior::Direction as BehaviorDirection;
 use crate::registry::Registry;
 
 /// 单 tick 红石队列处理上限（工程上界，非原版 `CollectingNeighborUpdater` 语义）。
@@ -30,6 +31,31 @@ pub const TORCH_MAX_RECENT_TOGGLES: usize = 8;
 pub const TORCH_RESTART_DELAY_TICKS: u64 = 160;
 /// 26.4.1 `DispenserBlock.TRIGGER_DURATION` = 4 游戏刻。
 pub const DISPENSER_TRIGGER_TICKS: u64 = 4;
+/// 26.4.1 `PistonStructureResolver.MAX_PUSH_DEPTH` = 12（活塞最多推动 12 格方块）。
+pub const PISTON_MAX_PUSH_DEPTH: usize = 12;
+/// 26.4.1 `ObserverBlock.startSignal` / `tick` = 2 游戏刻边沿脉冲。
+pub const OBSERVER_PULSE_TICKS: u64 = 2;
+/// 26.4.1 `TargetBlock.ACTIVATION_TICKS_ARROWS` = 20，`ACTIVATION_TICKS_OTHER` = 8。
+pub const TARGET_ARROW_TICKS: u64 = 20;
+pub const TARGET_OTHER_TICKS: u64 = 8;
+/// 26.4.1 `LevelEventHandler.levelEvent`：1000=发射器发射，1001=发射器空槽失败。
+pub const EVENT_DISPENSER_DISPENSE: i32 = 1000;
+pub const EVENT_DISPENSER_FAIL: i32 = 1001;
+
+/// 6 邻域偏移索引（0=DOWN,1=UP,2=NORTH,3=SOUTH,4=WEST,5=EAST）→ 行为信号查询方向。
+/// 供宿主在红石取信号入口构造 `PowerQuery`，空注册表时不会被调用。
+#[inline]
+pub fn behavior_direction_for_offset(offset_dir: u8) -> BehaviorDirection {
+    match offset_dir {
+        0 => BehaviorDirection::Down,
+        1 => BehaviorDirection::Up,
+        2 => BehaviorDirection::North,
+        3 => BehaviorDirection::South,
+        4 => BehaviorDirection::West,
+        5 => BehaviorDirection::East,
+        _ => BehaviorDirection::North,
+    }
+}
 
 /// 6 邻域偏移。
 pub const NEIGHBORS: [(i32, i32, i32); 6] = [
@@ -185,27 +211,35 @@ pub fn opposite_horizontal_facing(facing: &str) -> &'static str {
     }
 }
 
-/// 按玩家朝向修正可旋转红石方块放置状态（中继器/比较器/观察器等取视线方向，
-/// 壁挂火把/拉杆取视线反方向）。不涉及旋转时返回 `None`。
+/// 按玩家朝向修正可旋转红石方块放置状态（与 `tools.rs::oriented_placement` 实装一致）。
+/// 26.4.1 `BlockPlaceContext` 的 `player_facing = Direction.fromYRot(yaw)`：
+/// - 中继器/比较器/活塞/粘性活塞/发射器/投掷器/木桶：`facing = player_facing.getOpposite()`
+///   （`DiodeBlock.getStateForPlacement` / `PistonBaseBlock.getStateForPlacement`）；
+/// - 观察者：`facing = player_facing`（26.4.1 观察者以侦测面朝向玩家放置）；
+/// - 壁挂拉杆/火把/墙告示牌：`facing = player_facing`（`FaceAttachedHorizontalDirectionalBlock`）。
+///
+/// 不涉及旋转时返回 `None`。
 pub fn placement_state_for_yaw(registry: &Registry, name: &str, yaw: f32) -> Option<u32> {
     let (base, props) = parse_state_name(name);
     if !props.contains_key("facing") {
         return None;
     }
     let look = horizontal_facing_from_yaw(yaw);
+    let opposite = opposite_horizontal_facing(look);
     let facing = match base {
-        "minecraft:lever"
-        | "minecraft:redstone_wall_torch"
-        | "minecraft:wall_torch"
-        | "minecraft:wall_sign"
-        | "minecraft:redstone_wall_sign" => opposite_horizontal_facing(look),
         "minecraft:repeater"
         | "minecraft:comparator"
-        | "minecraft:observer"
         | "minecraft:dispenser"
         | "minecraft:dropper"
         | "minecraft:piston"
-        | "minecraft:sticky_piston" => look,
+        | "minecraft:sticky_piston"
+        | "minecraft:barrel" => opposite,
+        "minecraft:observer"
+        | "minecraft:lever"
+        | "minecraft:redstone_wall_torch"
+        | "minecraft:wall_torch"
+        | "minecraft:wall_sign"
+        | "minecraft:redstone_wall_sign" => look,
         _ => return None,
     };
     state_id_with_props(registry, name, &[("facing", facing)])
@@ -1080,6 +1114,577 @@ impl RedstoneQueue {
     }
 }
 
+// ============================================================================
+// P1/P2 元件语义的纯函数核心（依据 26.4.1 `joined-26.4.1.jar` 字节码与 MC Wiki）
+// ============================================================================
+
+/// 26.4.1 `Direction` 3D 数据值：`down=0, up=1, north=2, south=3, west=4, east=5`。
+pub fn dir_index_from_name(name: &str) -> u8 {
+    match name {
+        "down" => 0,
+        "up" => 1,
+        "north" => 2,
+        "south" => 3,
+        "west" => 4,
+        "east" => 5,
+        _ => 0,
+    }
+}
+
+pub fn dir_name_from_index(index: u8) -> &'static str {
+    match index {
+        0 => "down",
+        1 => "up",
+        2 => "north",
+        3 => "south",
+        4 => "west",
+        5 => "east",
+        _ => "down",
+    }
+}
+
+pub fn dir_delta_from_index(index: u8) -> (i32, i32, i32) {
+    match index {
+        0 => (0, -1, 0),
+        1 => (0, 1, 0),
+        2 => (0, 0, -1),
+        3 => (0, 0, 1),
+        4 => (-1, 0, 0),
+        5 => (1, 0, 0),
+        _ => (0, 0, 0),
+    }
+}
+
+/// 26.4.1 `Direction.getOpposite()` = `index ^ 1`。
+pub fn opposite_dir_index(index: u8) -> u8 {
+    index ^ 1
+}
+
+/// 26.4.1 `PushReaction` 近似映射（依据 `Blocks.<init>` 与 `BlockBehaviour$Properties.pushReaction`）。
+pub fn piston_push_reaction(base: &str) -> &'static str {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    match short {
+        // `PushReaction.IMMOVEABLE`（如黑曜石、哭泣的黑曜石、信标、末地传送门框架等）
+        "obsidian"
+        | "crying_obsidian"
+        | "beacon"
+        | "end_portal"
+        | "end_portal_frame"
+        | "end_gateway"
+        | "reinforced_deepslate"
+        | "bedrock"
+        | "barrier"
+        | "command_block"
+        | "chain_command_block"
+        | "repeating_command_block"
+        | "structure_block"
+        | "jigsaw"
+        | "light" => "immoveable",
+        // `PushReaction.POPPED`（被推时破坏：花、火把、地毯、button 等）
+        "torch"
+        | "soul_torch"
+        | "wall_torch"
+        | "soul_wall_torch"
+        | "redstone_torch"
+        | "redstone_wall_torch"
+        | "cactus"
+        | "sapling"
+        | "snow"
+        | "fire"
+        | "soul_fire"
+        | "vine"
+        | "cobweb"
+        | "dead_bush"
+        | "bamboo"
+        | "bamboo_sapling"
+        | "sweet_berry_bush"
+        | "tripwire"
+        | "tripwire_hook" => "popped",
+        // `PushReaction.PUSH`：仅沿活塞伸出方向可推（如粘液块/蜂蜜块以外的部分特殊方块、铁轨）
+        "rail" | "powered_rail" | "detector_rail" | "activator_rail" => "push",
+        _ if short.ends_with("_carpet")
+            || short.ends_with("_flower")
+            || short.ends_with("_button")
+            || short.ends_with("_pressure_plate")
+            || short.ends_with("_sign")
+            || short.ends_with("_hanging_sign")
+            || short.ends_with("_banner") =>
+        {
+            "popped"
+        }
+        _ => "push_pull",
+    }
+}
+
+/// 26.4.1 `BlockState.hasBlockEntity`：带方块实体的方块不可被活塞推动
+/// （`PistonBaseBlock.isPushable` 末尾 `hasBlockEntity() ? false : true`）。
+pub fn piston_has_block_entity(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    matches!(
+        short,
+        "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "barrel"
+            | "hopper"
+            | "dispenser"
+            | "dropper"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "brewing_stand"
+            | "crafter"
+            | "jukebox"
+            | "beehive"
+            | "bee_nest"
+            | "decorated_pot"
+            | "suspicious_sand"
+            | "suspicious_gravel"
+            | "chiseled_bookshelf"
+            | "calibrated_sculk_sensor"
+            | "command_block"
+            | "chain_command_block"
+            | "repeating_command_block"
+            | "structure_block"
+            | "jigsaw"
+            | "light"
+            | "beacon"
+            | "end_gateway"
+            | "tnt"
+            | "campfire"
+            | "soul_campfire"
+    ) || short.ends_with("_shulker_box")
+        || short.starts_with("shulker_box_")
+        || short.starts_with("colored_shulker_box_")
+        || short.ends_with("_sign")
+        || short.ends_with("_hanging_sign")
+        || short.ends_with("_banner")
+        || short.ends_with("_bed")
+        || short.ends_with("_skull")
+        || short.ends_with("_head")
+        || short.contains("copper_chest")
+}
+
+/// 26.4.1 `getDestroySpeed == -1.0f` 的绝对不可破坏方块（`Blocks` 字节码 strength(-1.0f, ...)）。
+pub fn piston_unbreakable(base: &str) -> bool {
+    let short = base.strip_prefix("minecraft:").unwrap_or(base);
+    matches!(
+        short,
+        "bedrock"
+            | "barrier"
+            | "command_block"
+            | "chain_command_block"
+            | "repeating_command_block"
+            | "structure_block"
+            | "jigsaw"
+            | "end_portal"
+            | "end_portal_frame"
+            | "end_gateway"
+            | "light"
+    )
+}
+
+/// 26.4.1 `PistonBaseBlock.isPushable`（字节码 577–677）：
+/// 世界边界、破坏硬度、6 种 `PushReaction` 与 `hasBlockEntity` 的完整判定。
+pub fn piston_is_pushable(
+    state_name: &str,
+    pos_y: i32,
+    min_y: i32,
+    max_y: i32,
+    push_dir: &str,
+    allow_destroy: bool,
+    piston_dir: &str,
+) -> bool {
+    if pos_y < min_y || pos_y > max_y {
+        return false;
+    }
+    let (base, props) = parse_state_name(state_name);
+    if matches!(base, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+        return true;
+    }
+    if (push_dir == "down" && pos_y == min_y) || (push_dir == "up" && pos_y == max_y) {
+        return false;
+    }
+    if base == "minecraft:piston" || base == "minecraft:sticky_piston" {
+        return props.get("extended") != Some(&"true");
+    }
+    if piston_unbreakable(base) {
+        return false;
+    }
+    match piston_push_reaction(base) {
+        "immoveable" => false,
+        "popped" => allow_destroy,
+        "push" => push_dir == piston_dir,
+        _ => !piston_has_block_entity(base),
+    }
+}
+
+/// 26.4.1 `PistonBaseBlock.getNeighborSignal`（字节码 229–298）：
+/// 除 `facing` 外的 5 个方向、下方邻居以及上方一格的 5 个侧向邻居中有信号即通电。
+pub fn piston_neighbor_powered<F>(piston_pos: (i32, i32, i32), piston_dir: &str, get: F) -> bool
+where
+    F: Fn(i32, i32, i32) -> Option<String>,
+{
+    let facing = dir_index_from_name(piston_dir);
+    for dir in 0..6_u8 {
+        if dir == facing {
+            continue;
+        }
+        let (dx, dy, dz) = dir_delta_from_index(dir);
+        if let Some(name) = get(
+            piston_pos.0 + dx,
+            piston_pos.1 + dy,
+            piston_pos.2 + dz,
+        ) && signal_toward(&name, dir) > 0
+        {
+            return true;
+        }
+    }
+    // `level.hasSignal(pos, DOWN)`：正下方方块的 DOWN 向信号。
+    if let Some(name) = get(piston_pos.0, piston_pos.1 - 1, piston_pos.2)
+        && signal_toward(&name, 0)
+            > 0
+    {
+        return true;
+    }
+    let above = (piston_pos.0, piston_pos.1 + 1, piston_pos.2);
+    for dir in 0..6_u8 {
+        if dir == 0 {
+            continue;
+        }
+        let (dx, dy, dz) = dir_delta_from_index(dir);
+        if let Some(name) = get(above.0 + dx, above.1 + dy, above.2 + dz)
+            && signal_toward(&name, dir) > 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 26.4.1 `PistonStructureResolver` 的推动计划：按推动方向从后到前排列，
+/// 另附沿路需破坏的 `POPPED` 方块。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PistonMovePlan {
+    pub to_push: Vec<(i32, i32, i32)>,
+    pub to_destroy: Vec<(i32, i32, i32)>,
+}
+
+fn piston_sticky(base: &str) -> bool {
+    base == "minecraft:slime_block" || base == "minecraft:honey_block"
+}
+
+fn piston_can_stick(a: &str, b: &str) -> bool {
+    // 26.4.1 `PistonStructureResolver.canStickToEachOther`：蜂蜜/粘液互不粘连。
+    !((a == "minecraft:slime_block" && b == "minecraft:honey_block")
+        || (a == "minecraft:honey_block" && b == "minecraft:slime_block"))
+        && (piston_sticky(a) || piston_sticky(b))
+}
+
+pub fn offset_pos(pos: (i32, i32, i32), dir_index: u8, amount: i32) -> (i32, i32, i32) {
+    let (dx, dy, dz) = dir_delta_from_index(dir_index);
+    (pos.0 + dx * amount, pos.1 + dy * amount, pos.2 + dz * amount)
+}
+
+/// 26.4.1 `PistonStructureResolver.resolve()`（字节码 70–547）：
+/// 实现 12 格推动上限、粘液块/蜂蜜块粘性链、POPPED 破坏、不可推动方块阻断。
+pub fn resolve_piston_plan<F>(
+    piston_pos: (i32, i32, i32),
+    piston_dir: &str,
+    extending: bool,
+    min_y: i32,
+    max_y: i32,
+    get: F,
+) -> Option<PistonMovePlan>
+where
+    F: Fn(i32, i32, i32) -> Option<String>,
+{
+    let piston_index = dir_index_from_name(piston_dir);
+    let push_index = if extending {
+        piston_index
+    } else {
+        opposite_dir_index(piston_index)
+    };
+    let push_name = dir_name_from_index(push_index);
+    let start_pos = if extending {
+        offset_pos(piston_pos, piston_index, 1)
+    } else {
+        offset_pos(piston_pos, piston_index, 2)
+    };
+    let start_state = get(start_pos.0, start_pos.1, start_pos.2)
+        .unwrap_or_else(|| "minecraft:air".to_string());
+    let (start_base, _) = parse_state_name(&start_state);
+    if !piston_is_pushable(
+        &start_state,
+        start_pos.1,
+        min_y,
+        max_y,
+        push_name,
+        false,
+        piston_dir,
+    ) {
+        if extending && piston_push_reaction(start_base) == "popped" {
+            return Some(PistonMovePlan {
+                to_push: Vec::new(),
+                to_destroy: vec![start_pos],
+            });
+        }
+        return None;
+    }
+    let mut plan = PistonMovePlan::default();
+    if !add_piston_block_line(
+        &get,
+        &mut plan,
+        piston_pos,
+        piston_dir,
+        push_index,
+        push_name,
+        min_y,
+        max_y,
+        start_pos,
+    ) {
+        return None;
+    }
+    let snapshot = plan.to_push.clone();
+    for pos in snapshot {
+        let state = get(pos.0, pos.1, pos.2).unwrap_or_default();
+        if piston_sticky(parse_state_name(&state).0)
+            && !add_piston_branching_blocks(&get, &mut plan, piston_pos, piston_dir, push_name, min_y, max_y, pos)
+        {
+            return None;
+        }
+    }
+    // 去重并保持后→前顺序，对应 26.4.1 `reorderListAtCollision` 的碰撞重排结果。
+    let mut seen = std::collections::HashSet::new();
+    plan.to_push.retain(|pos| seen.insert(*pos));
+    (plan.to_push.len() <= PISTON_MAX_PUSH_DEPTH).then_some(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_piston_block_line<F>(
+    get: &F,
+    plan: &mut PistonMovePlan,
+    piston_pos: (i32, i32, i32),
+    piston_dir: &str,
+    push_index: u8,
+    push_name: &str,
+    min_y: i32,
+    max_y: i32,
+    first_pos: (i32, i32, i32),
+) -> bool
+where
+    F: Fn(i32, i32, i32) -> Option<String>,
+{
+    let mut pos = first_pos;
+    let back_index = opposite_dir_index(push_index);
+    loop {
+        let state = get(pos.0, pos.1, pos.2).unwrap_or_else(|| "minecraft:air".to_string());
+        let (base, _) = parse_state_name(&state);
+        if matches!(base, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+            return true;
+        }
+        if !piston_is_pushable(&state, pos.1, min_y, max_y, push_name, false, piston_dir)
+            || pos == piston_pos
+            || plan.to_push.contains(&pos)
+        {
+            return true;
+        }
+        // 26.4.1 粘液块/蜂蜜块向推动反方向连带拖出最多 12 格。
+        let mut extra = 1_i32;
+        if piston_sticky(base) {
+            let mut last_state = state.clone();
+            loop {
+                let back = offset_pos(pos, back_index, extra);
+                let back_state =
+                    get(back.0, back.1, back.2).unwrap_or_else(|| "minecraft:air".to_string());
+                let (back_base, _) = parse_state_name(&back_state);
+                if matches!(
+                    back_base,
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ) || !piston_can_stick(&last_state, &back_state)
+                    || !piston_is_pushable(
+                        &back_state,
+                        back.1,
+                        min_y,
+                        max_y,
+                        push_name,
+                        false,
+                        dir_name_from_index(back_index),
+                    )
+                    || back == piston_pos
+                {
+                    break;
+                }
+                extra += 1;
+                if extra as usize + plan.to_push.len() > PISTON_MAX_PUSH_DEPTH {
+                    return false;
+                }
+                last_state = back_state;
+            }
+        }
+        if 1 + extra as usize - 1 + plan.to_push.len() > PISTON_MAX_PUSH_DEPTH {
+            return false;
+        }
+        for i in (0..extra).rev() {
+            plan.to_push.push(offset_pos(pos, back_index, i));
+        }
+        let next = offset_pos(pos, push_index, 1);
+        let front_state = get(next.0, next.1, next.2).unwrap_or_else(|| "minecraft:air".to_string());
+        let (front_base, _) = parse_state_name(&front_state);
+        if matches!(
+            front_base,
+            "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+        ) {
+            return true;
+        }
+        if !piston_is_pushable(&front_state, next.1, min_y, max_y, push_name, true, piston_dir) {
+            return false;
+        }
+        if piston_push_reaction(front_base) == "popped" {
+            plan.to_destroy.push(next);
+        }
+        pos = next;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_piston_branching_blocks<F>(
+    get: &F,
+    plan: &mut PistonMovePlan,
+    piston_pos: (i32, i32, i32),
+    piston_dir: &str,
+    push_name: &str,
+    min_y: i32,
+    max_y: i32,
+    source: (i32, i32, i32),
+) -> bool
+where
+    F: Fn(i32, i32, i32) -> Option<String>,
+{
+    for dir in 0..6_u8 {
+        let (dx, dy, dz) = dir_delta_from_index(dir);
+        let neighbor = (source.0 + dx, source.1 + dy, source.2 + dz);
+        if neighbor == piston_pos || plan.to_push.contains(&neighbor) {
+            continue;
+        }
+        let state = get(neighbor.0, neighbor.1, neighbor.2).unwrap_or_default();
+        let (base, _) = parse_state_name(&state);
+        if matches!(base, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") {
+            continue;
+        }
+        let dir_name = dir_name_from_index(dir);
+        if !piston_is_pushable(&state, neighbor.1, min_y, max_y, dir_name, false, dir_name)
+            || !piston_can_stick(&get(source.0, source.1, source.2).unwrap_or_default(), &state)
+        {
+            continue;
+        }
+        if plan.to_push.len() + 1 > PISTON_MAX_PUSH_DEPTH {
+            return false;
+        }
+        plan.to_push.push(neighbor);
+        if piston_sticky(base)
+            && !add_piston_branching_blocks(
+                get,
+                plan,
+                piston_pos,
+                piston_dir,
+                push_name,
+                min_y,
+                max_y,
+                neighbor,
+            )
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// 26.4.1 `TargetBlock.getRedstoneStrength`（字节码 88–150）：
+/// 命中点离方块中心越近信号越强；正中命中为 15，边缘命中为 1。
+pub fn target_signal_for_hit(hit: (f64, f64, f64), face: &str) -> u8 {
+    let frac = |v: f64| v - v.floor();
+    let dx = (frac(hit.0) - 0.5).abs();
+    let dy = (frac(hit.1) - 0.5).abs();
+    let dz = (frac(hit.2) - 0.5).abs();
+    let distance = match face {
+        "up" | "down" => dx.max(dz),
+        "north" | "south" => dx.max(dy),
+        _ => dy.max(dz),
+    };
+    let strength = (15.0 * (0.5 - distance) / 0.5).ceil();
+    strength.clamp(1.0, 15.0) as u8
+}
+
+/// 26.4.1 `NoteBlock.playNote` 乐器音效名（`SoundEvents.NOTE_BLOCK_*`）：
+/// `minecraft:block.note_block.<instrument>`。
+pub fn note_block_sound_name(instrument: &str) -> String {
+    let short = instrument.strip_prefix("minecraft:").unwrap_or(instrument);
+    format!("minecraft:block.note_block.{short}")
+}
+
+/// 26.4.1 `NoteBlockInstrument.isTunable`（仅 BASE_BLOCK 型，即 harp..pling 调音）与
+/// `NoteBlock.getPitchFromNote` = `2^((note-12)/12)`；不可调音乐器固定 1.0。
+pub fn note_block_pitch(instrument: &str, note: u8) -> f32 {
+    const TUNABLE: [&str; 16] = [
+        "harp", "basedrum", "snare", "hat", "bass", "flute", "bell", "guitar", "chime",
+        "xylophone", "iron_xylophone", "cow_bell", "didgeridoo", "bit", "banjo", "pling",
+    ];
+    let short = instrument.strip_prefix("minecraft:").unwrap_or(instrument);
+    if TUNABLE.contains(&short) {
+        2.0_f32.powf((i32::from(note) - 12) as f32 / 12.0)
+    } else {
+        1.0
+    }
+}
+
+/// 26.4.1 `data/minecraft/dispense_behavior/*.json` 与 `Items.<init>` 中
+/// `Item.Properties.dispensed(DispenseBehaviorIds.*)` 的核心条目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispenseBehavior {
+    /// `default.json` / `dropper.json`：投掷物先尝试，否则掉落物品实体。
+    DropItem,
+    /// `default_projectile.json`：power=1.1、scale=0.7、uncertainty=6.0。
+    ShootProjectile,
+    /// `firework_rocket.json`：power=0.5、scale=0.50001、uncertainty=1.0、
+    /// sound=`minecraft:entity.firework_rocket.shoot`。
+    FireworkRocket,
+    /// `filled_bucket.json` → `EmptyBucketDispenseBehavior`：放置水/熔岩源并返还空桶。
+    EmptyBucket,
+    /// `empty_bucket.json` → `FillBucketDispenseBehavior`：从前方液体源装桶。
+    FillBucket,
+    /// `flint_and_steel.json` → `IgniteDispenseBehavior`：前方点火并损耗耐久。
+    Ignite,
+    /// `tnt.json` → `SpawnTNTDispenseBehavior`：前方生成点燃 TNT。
+    SpawnTnt,
+    /// `spawn_egg.json` → `SpawnMobDispenseBehavior`：前方生成生物。
+    SpawnEgg,
+    /// `shears.json` → `ShearDispenseBehavior`：剪羊毛等。
+    Shears,
+}
+
+/// 按 26.4.1 物品组件 `DISPENSE_BEHAVIOR` 白名单解析核心发射行为；
+/// 未列入的条目按原版 `default.json`（`drop_item`）处理并如实标注。
+pub fn dispense_behavior_for_item(item_name: &str, is_dropper: bool) -> DispenseBehavior {
+    let short = item_name.strip_prefix("minecraft:").unwrap_or(item_name);
+    if is_dropper {
+        return DispenseBehavior::DropItem;
+    }
+    match short {
+        "arrow" | "spectral_arrow" | "tipped_arrow" | "snowball" | "egg" | "blue_egg"
+        | "brown_egg" | "ice_ball" => DispenseBehavior::ShootProjectile,
+        "firework_rocket" => DispenseBehavior::FireworkRocket,
+        "water_bucket" | "lava_bucket" => DispenseBehavior::EmptyBucket,
+        "bucket" => DispenseBehavior::FillBucket,
+        "flint_and_steel" => DispenseBehavior::Ignite,
+        "tnt" => DispenseBehavior::SpawnTnt,
+        "shears" => DispenseBehavior::Shears,
+        _ if short.ends_with("_spawn_egg") => DispenseBehavior::SpawnEgg,
+        // 26.4.1 弓/弩不是投射物物品（Items.BOW 无 dispensed 组件），按 default.json 掉落。
+        _ => DispenseBehavior::DropItem,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,6 +1899,7 @@ mod tests {
         assert_eq!(horizontal_facing_from_yaw(90.0), "west");
         assert_eq!(horizontal_facing_from_yaw(180.0), "north");
         assert_eq!(horizontal_facing_from_yaw(270.0), "east");
+        // B13：与 `tools.rs` 实装对齐，yaw=270（朝东）时中继器 facing=west（输出朝东）。
         let placed = placement_state_for_yaw(
             r,
             "minecraft:repeater[delay=1,facing=north,locked=false,powered=false]",
@@ -1302,7 +1908,27 @@ mod tests {
         .unwrap();
         assert_eq!(
             r.block_state_name(placed),
-            Some("minecraft:repeater[delay=1,facing=east,locked=false,powered=false]")
+            Some("minecraft:repeater[delay=1,facing=west,locked=false,powered=false]")
+        );
+        let placed_lever = placement_state_for_yaw(
+            r,
+            "minecraft:lever[face=wall,facing=north,powered=false]",
+            270.0,
+        )
+        .unwrap();
+        assert_eq!(
+            r.block_state_name(placed_lever),
+            Some("minecraft:lever[face=wall,facing=east,powered=false]")
+        );
+        let placed_observer = placement_state_for_yaw(
+            r,
+            "minecraft:observer[facing=north,powered=false]",
+            270.0,
+        )
+        .unwrap();
+        assert_eq!(
+            r.block_state_name(placed_observer),
+            Some("minecraft:observer[facing=east,powered=false]")
         );
     }
 
@@ -1378,6 +2004,138 @@ mod tests {
         assert_eq!(queue.len(), MAX_REDSTONE_QUEUE_LEN);
         queue.clear();
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn piston_pushability_and_twelve_block_limit_match_26_4_1() {
+        // 26.4.1 `PistonBaseBlock.isPushable`：基岩/黑曜石/箱子不可推，石头可推。
+        assert!(!piston_is_pushable("minecraft:bedrock", 64, -64, 319, "east", false, "east"));
+        assert!(!piston_is_pushable("minecraft:obsidian", 64, -64, 319, "east", false, "east"));
+        assert!(!piston_is_pushable("minecraft:chest", 64, -64, 319, "east", false, "east"));
+        assert!(!piston_is_pushable("minecraft:hopper[enabled=true,facing=down]", 64, -64, 319, "east", false, "east"));
+        assert!(!piston_is_pushable("minecraft:piston[extended=true,facing=north]", 64, -64, 319, "east", false, "east"));
+        assert!(piston_is_pushable("minecraft:piston[extended=false,facing=north]", 64, -64, 319, "east", false, "east"));
+        assert!(piston_is_pushable("minecraft:stone", 64, -64, 319, "east", false, "east"));
+        assert!(!piston_is_pushable("minecraft:torch", 64, -64, 319, "east", false, "east"));
+        assert!(piston_is_pushable("minecraft:torch", 64, -64, 319, "east", true, "east"));
+
+        // 12 格推动上限（26.4.1 `PistonStructureResolver` bipush 12）。
+        let mut line: HashMap<(i32, i32, i32), String> = HashMap::new();
+        for x in 1..=12 {
+            line.insert((x, 64, 0), "minecraft:stone".to_string());
+        }
+        let get = |line: &HashMap<(i32, i32, i32), String>, x, y, z| {
+            line.get(&(x, y, z)).cloned()
+        };
+        let plan = resolve_piston_plan((0, 64, 0), "east", true, -64, 319, |x, y, z| {
+            get(&line, x, y, z)
+        })
+        .expect("12 blocks");
+        assert_eq!(plan.to_push.len(), 12);
+        assert_eq!(plan.to_push.first(), Some(&(1, 64, 0)));
+        assert_eq!(plan.to_push.last(), Some(&(12, 64, 0)));
+        line.insert((13, 64, 0), "minecraft:stone".to_string());
+        assert!(
+            resolve_piston_plan((0, 64, 0), "east", true, -64, 319, |x, y, z| {
+                get(&line, x, y, z)
+            })
+            .is_none()
+        );
+
+        // 黑曜石阻断整条推动链。
+        line.insert((5, 64, 0), "minecraft:obsidian".to_string());
+        line.remove(&(13, 64, 0));
+        assert!(
+            resolve_piston_plan((0, 64, 0), "east", true, -64, 319, |x, y, z| {
+                get(&line, x, y, z)
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn piston_sticky_chain_and_poppable_blocks_match_bytecode() {
+        let mut world: HashMap<(i32, i32, i32), String> = HashMap::new();
+        world.insert((1, 64, 0), "minecraft:slime_block".to_string());
+        world.insert((2, 64, 0), "minecraft:stone".to_string());
+        world.insert((1, 64, 1), "minecraft:stone".to_string()); // 粘在粘液块侧面的分支
+        let get = |x, y, z| world.get(&(x, y, z)).cloned();
+        let plan = resolve_piston_plan((0, 64, 0), "east", true, -64, 319, get).expect("sticky");
+        assert!(plan.to_push.contains(&(1, 64, 0)));
+        assert!(plan.to_push.contains(&(2, 64, 0)));
+        assert!(plan.to_push.contains(&(1, 64, 1)));
+
+        // POPPED 方块（火把）在伸出时被破坏而不阻断活塞。
+        let mut popped: HashMap<(i32, i32, i32), String> = HashMap::new();
+        popped.insert((1, 64, 0), "minecraft:torch".to_string());
+        let get_popped = |x, y, z| popped.get(&(x, y, z)).cloned();
+        let plan = resolve_piston_plan((0, 64, 0), "east", true, -64, 319, get_popped)
+            .expect("popped destroyed");
+        assert!(plan.to_push.is_empty());
+        assert_eq!(plan.to_destroy, vec![(1, 64, 0)]);
+    }
+
+    #[test]
+    fn target_note_and_dispense_behaviors_match_26_4_1() {
+        // 26.4.1 `TargetBlock.getRedstoneStrength`
+        assert_eq!(target_signal_for_hit((0.5, 0.5, 0.5), "north"), 15);
+        assert_eq!(target_signal_for_hit((0.0, 0.5, 0.5), "north"), 1);
+        // 26.4.1 `NoteBlock.getPitchFromNote`
+        assert_eq!(note_block_sound_name("harp"), "minecraft:block.note_block.harp");
+        assert!((note_block_pitch("harp", 12) - 1.0).abs() < 1e-6);
+        assert!((note_block_pitch("harp", 24) - 2.0).abs() < 1e-6);
+        assert_eq!(note_block_pitch("zombie", 24), 1.0);
+        // 26.4.1 `DispenseBehaviorIds` / `data/minecraft/dispense_behavior/*.json`
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:arrow", false),
+            DispenseBehavior::ShootProjectile
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:egg", false),
+            DispenseBehavior::ShootProjectile
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:snowball", false),
+            DispenseBehavior::ShootProjectile
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:water_bucket", false),
+            DispenseBehavior::EmptyBucket
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:lava_bucket", false),
+            DispenseBehavior::EmptyBucket
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:flint_and_steel", false),
+            DispenseBehavior::Ignite
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:firework_rocket", false),
+            DispenseBehavior::FireworkRocket
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:bow", false),
+            DispenseBehavior::DropItem
+        );
+        assert_eq!(
+            dispense_behavior_for_item("minecraft:arrow", true),
+            DispenseBehavior::DropItem
+        );
+    }
+
+    #[test]
+    fn piston_neighbor_signal_uses_six_sides_and_below() {
+        let mut world: HashMap<(i32, i32, i32), String> = HashMap::new();
+        world.insert((4, 64, 5), "minecraft:lever[face=floor,facing=east,powered=true]".into());
+        let get = |world: &HashMap<(i32, i32, i32), String>, x, y, z| {
+            world.get(&(x, y, z)).cloned()
+        };
+        assert!(piston_neighbor_powered((5, 64, 5), "east", |x, y, z| get(&world, x, y, z)));
+        world.remove(&(4, 64, 5));
+        assert!(!piston_neighbor_powered((5, 64, 5), "east", |x, y, z| get(&world, x, y, z)));
+        world.insert((5, 63, 5), "minecraft:redstone_block".into());
+        assert!(piston_neighbor_powered((5, 64, 5), "east", |x, y, z| get(&world, x, y, z)));
     }
 }
 

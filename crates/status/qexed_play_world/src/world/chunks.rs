@@ -1,6 +1,20 @@
 //! 区块分片缓存、加载/淘汰/持久化与方块读写（`PlayWorld` 分片实现，零行为变更）。
 
 use super::*;
+use qexed_block_behavior::{Direction as BehaviorDirection, NeighborChangedEvent};
+
+/// 6 邻域偏移 → 行为分发方向（`from` 表示变更邻块相对被通知方块的方向）。
+#[inline]
+fn behavior_neighbor_direction(dx: i32, dy: i32, dz: i32) -> BehaviorDirection {
+    match (dx, dy, dz) {
+        (0, 0, -1) => BehaviorDirection::North,
+        (0, 0, 1) => BehaviorDirection::South,
+        (-1, 0, 0) => BehaviorDirection::West,
+        (1, 0, 0) => BehaviorDirection::East,
+        (0, 1, 0) => BehaviorDirection::Up,
+        _ => BehaviorDirection::Down,
+    }
+}
 
 /// 26.4.1 `Block.isExceptionForConnection`：树叶、屏障、南瓜、雕刻南瓜、南瓜灯、西瓜、潜影盒。
 fn is_connection_exception(base: &str) -> bool {
@@ -847,6 +861,51 @@ impl PlayWorld {
                         block_update_payload((x, companion_y, z), AIR_STATE_ID as u32),
                     );
                     self.broadcast_except_in(&Uuid::nil(), Some(dimension), &[frame]);
+                }
+            }
+            // 方块行为 `on_neighbor_changed` 分发入口：6 邻域按确定性顺序通知，
+            // 注册表为空时仅一次 AtomicBool 读早退，零行为变化。
+            if prev != Some(state_id)
+                && self.has_block_behaviors()
+                && let Some(_guard) = super::interact::BehaviorDispatchGuard::enter()
+            {
+                let tick = self.world_tick.load(Ordering::Relaxed);
+                for (dx, dy, dz) in [
+                    (0, 0, -1),
+                    (0, 0, 1),
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                    (0, 1, 0),
+                    (0, -1, 0),
+                ] {
+                    let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+                    let Some(neighbor_state) = self.get_block_in(dimension, nx, ny, nz) else {
+                        continue;
+                    };
+                    let Some(base) = super::interact::behavior_context(
+                        self,
+                        dimension,
+                        nx,
+                        ny,
+                        nz,
+                        neighbor_state,
+                        tick,
+                        tick ^ ((x as u64) << 32) ^ ((z as u64) << 16),
+                    ) else {
+                        continue;
+                    };
+                    let Some(neighbor) =
+                        self.core_block_address(dimension, x, y, z)
+                    else {
+                        continue;
+                    };
+                    let frames = self.dispatch_neighbor_changed(&NeighborChangedEvent {
+                        base,
+                        neighbor,
+                        neighbor_state_id: state_id,
+                        from: behavior_neighbor_direction(dx, dy, dz),
+                    });
+                    super::interact::broadcast_behavior_frames(self, dimension, &frames);
                 }
             }
         }

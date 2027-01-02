@@ -12,7 +12,7 @@ pub mod hook;
 pub mod plugin;
 
 pub use config::{ChatConfig, CONFIG_NAME, CONFIG_PATH};
-pub use hook::{default_chat_hook, ChatRateLimiter, SharedChatConfig};
+pub use hook::{default_chat_hook, default_chat_hook_with_language, ChatLanguage, ChatRateLimiter, SharedChatConfig};
 pub use plugin::QexedChatPlugin;
 
 /// 插件 id（与内嵌清单一致）。

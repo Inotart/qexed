@@ -44,8 +44,8 @@ pub use levels::{
 };
 pub use plugin::QexedPermissionPlugin;
 pub use store::{
-    MemoryPermissionStore, PermissionStore, UserPermissionRecord, normalize_nodes, op_level_of,
-    op_level_satisfies, validate_player_name,
+    FilePermissionStore, MemoryPermissionStore, PermissionStore, UserPermissionRecord,
+    normalize_nodes, op_level_of, op_level_satisfies, validate_player_name,
 };
 
 /// 插件 id（与 `plugin.toml` 一致）。

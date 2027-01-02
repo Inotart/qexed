@@ -30,6 +30,8 @@ pub const TYPE_FURNACE: i32 = 0;
 pub const TYPE_CHEST: i32 = 1;
 pub const TYPE_TRAPPED_CHEST: i32 = 2;
 pub const TYPE_ENDER_CHEST: i32 = 3;
+pub const TYPE_DISPENSER: i32 = 5;
+pub const TYPE_DROPPER: i32 = 6;
 pub const TYPE_SIGN: i32 = 7;
 pub const TYPE_HANGING_SIGN: i32 = 8;
 pub const TYPE_BREWING_STAND: i32 = 12;
@@ -577,6 +579,8 @@ pub fn block_entity_type_for_id(id: &str) -> Option<(&'static str, i32)> {
         "chest" => Some(("minecraft:chest", TYPE_CHEST)),
         "trapped_chest" => Some(("minecraft:trapped_chest", TYPE_TRAPPED_CHEST)),
         "ender_chest" => Some(("minecraft:ender_chest", TYPE_ENDER_CHEST)),
+        "dispenser" => Some(("minecraft:dispenser", TYPE_DISPENSER)),
+        "dropper" => Some(("minecraft:dropper", TYPE_DROPPER)),
         "sign" => Some(("minecraft:sign", TYPE_SIGN)),
         "hanging_sign" => Some(("minecraft:hanging_sign", TYPE_HANGING_SIGN)),
         "shulker_box" => Some(("minecraft:shulker_box", TYPE_SHULKER_BOX)),
@@ -787,8 +791,25 @@ mod tests {
     fn block_entity_type_ids_match_779_registry() {
         assert_eq!(block_entity_type_for_id("minecraft:furnace"), Some(("minecraft:furnace", 0)));
         assert_eq!(block_entity_type_for_id("minecraft:chest"), Some(("minecraft:chest", 1)));
+        assert_eq!(block_entity_type_for_id("minecraft:ender_chest"), Some(("minecraft:ender_chest", 3)));
+        assert_eq!(block_entity_type_for_id("minecraft:dispenser"), Some(("minecraft:dispenser", 5)));
+        assert_eq!(block_entity_type_for_id("minecraft:dropper"), Some(("minecraft:dropper", 6)));
         assert_eq!(block_entity_type_for_id("minecraft:sign"), Some(("minecraft:sign", 7)));
         assert_eq!(block_entity_type_for_id("minecraft:barrel"), Some(("minecraft:barrel", 26)));
         assert!(block_entity_type_for_id("minecraft:unknown").is_none());
+        // 真实 `block_entity_data` 类型与存档 NBT 解析一致（26.4.1 ID 5/6）。
+        for (id, entity_type) in [("minecraft:dispenser", 5), ("minecraft:dropper", 6)] {
+            let nbt = compound(vec![
+                ("id", Tag::String(Arc::from(id))),
+                ("x", Tag::Int(8)),
+                ("y", Tag::Int(64)),
+                ("z", Tag::Int(8)),
+                ("Items", item_list(Vec::new())),
+            ]);
+            let entity = BlockEntity::from_nbt(&nbt).expect("dispenser/dropper block entity");
+            assert_eq!(entity.id, id);
+            assert_eq!(entity.entity_type, entity_type);
+            assert_eq!(entity.packet_payload()[8], entity_type as u8);
+        }
     }
 }

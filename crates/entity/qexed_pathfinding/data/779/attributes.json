@@ -1,0 +1,1172 @@
+{
+  "protocol": 779,
+  "game_version": "26.4.1",
+  "source": "joined-26.4.1.jar (Attributes.<clinit>, DefaultAttributes.<clinit>)",
+  "attributes": [
+    {
+      "name": "air_drag_modifier",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 2048.0,
+      "syncable": true,
+      "description_id": "attribute.name.air_drag_modifier"
+    },
+    {
+      "name": "armor",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 30.0,
+      "syncable": true,
+      "description_id": "attribute.name.armor"
+    },
+    {
+      "name": "armor_toughness",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 20.0,
+      "syncable": true,
+      "description_id": "attribute.name.armor_toughness"
+    },
+    {
+      "name": "attack_damage",
+      "default": 2.0,
+      "min": 0.0,
+      "max": 2048.0,
+      "syncable": true,
+      "description_id": "attribute.name.attack_damage"
+    },
+    {
+      "name": "attack_knockback",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 5.0,
+      "syncable": true,
+      "description_id": "attribute.name.attack_knockback"
+    },
+    {
+      "name": "attack_speed",
+      "default": 4.0,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.attack_speed"
+    },
+    {
+      "name": "below_name_distance",
+      "default": 10.0,
+      "min": 0.0,
+      "max": 512.0,
+      "syncable": true,
+      "description_id": "attribute.name.below_name_distance"
+    },
+    {
+      "name": "block_break_speed",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.block_break_speed"
+    },
+    {
+      "name": "block_interaction_range",
+      "default": 4.5,
+      "min": 0.0,
+      "max": 64.0,
+      "syncable": true,
+      "description_id": "attribute.name.block_interaction_range"
+    },
+    {
+      "name": "bounciness",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.bounciness"
+    },
+    {
+      "name": "burning_time",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.burning_time"
+    },
+    {
+      "name": "camera_distance",
+      "default": 4.0,
+      "min": 0.0,
+      "max": 32.0,
+      "syncable": true,
+      "description_id": "attribute.name.camera_distance"
+    },
+    {
+      "name": "explosion_knockback_resistance",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.explosion_knockback_resistance"
+    },
+    {
+      "name": "entity_interaction_range",
+      "default": 3.0,
+      "min": 0.0,
+      "max": 64.0,
+      "syncable": true,
+      "description_id": "attribute.name.entity_interaction_range"
+    },
+    {
+      "name": "fall_damage_multiplier",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 100.0,
+      "syncable": true,
+      "description_id": "attribute.name.fall_damage_multiplier"
+    },
+    {
+      "name": "flying_speed",
+      "default": 0.4,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.flying_speed"
+    },
+    {
+      "name": "follow_range",
+      "default": 32.0,
+      "min": 0.0,
+      "max": 2048.0,
+      "syncable": true,
+      "description_id": "attribute.name.follow_range"
+    },
+    {
+      "name": "friction_modifier",
+      "default": 1.0,
+      "min": 0.0,
+      "max": 2048.0,
+      "syncable": true,
+      "description_id": "attribute.name.friction_modifier"
+    },
+    {
+      "name": "gravity",
+      "default": 0.08,
+      "min": -1.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.gravity"
+    },
+    {
+      "name": "jump_strength",
+      "default": 0.41999998688697815,
+      "min": 0.0,
+      "max": 32.0,
+      "syncable": true,
+      "description_id": "attribute.name.jump_strength"
+    },
+    {
+      "name": "knockback_resistance",
+      "default": 0.0,
+      "min": -2.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.knockback_resistance"
+    },
+    {
+      "name": "luck",
+      "default": 0.0,
+      "min": -1024.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.luck"
+    },
+    {
+      "name": "max_absorption",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 2048.0,
+      "syncable": true,
+      "description_id": "attribute.name.max_absorption"
+    },
+    {
+      "name": "max_health",
+      "default": 20.0,
+      "min": 1.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.max_health"
+    },
+    {
+      "name": "mining_efficiency",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.mining_efficiency"
+    },
+    {
+      "name": "movement_efficiency",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.movement_efficiency"
+    },
+    {
+      "name": "movement_speed",
+      "default": 0.7,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.movement_speed"
+    },
+    {
+      "name": "name_tag_distance",
+      "default": 64.0,
+      "min": 0.0,
+      "max": 512.0,
+      "syncable": true,
+      "description_id": "attribute.name.name_tag_distance"
+    },
+    {
+      "name": "oxygen_bonus",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.oxygen_bonus"
+    },
+    {
+      "name": "safe_fall_distance",
+      "default": 3.0,
+      "min": -1024.0,
+      "max": 1024.0,
+      "syncable": true,
+      "description_id": "attribute.name.safe_fall_distance"
+    },
+    {
+      "name": "scale",
+      "default": 1.0,
+      "min": 0.0625,
+      "max": 16.0,
+      "syncable": true,
+      "description_id": "attribute.name.scale"
+    },
+    {
+      "name": "sneaking_speed",
+      "default": 0.3,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.sneaking_speed"
+    },
+    {
+      "name": "spawn_reinforcements",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.spawn_reinforcements"
+    },
+    {
+      "name": "step_height",
+      "default": 0.6,
+      "min": 0.0,
+      "max": 10.0,
+      "syncable": true,
+      "description_id": "attribute.name.step_height"
+    },
+    {
+      "name": "submerged_mining_speed",
+      "default": 0.2,
+      "min": 0.0,
+      "max": 20.0,
+      "syncable": true,
+      "description_id": "attribute.name.submerged_mining_speed"
+    },
+    {
+      "name": "sweeping_damage_ratio",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.sweeping_damage_ratio"
+    },
+    {
+      "name": "tempt_range",
+      "default": 10.0,
+      "min": 0.0,
+      "max": 2048.0,
+      "syncable": true,
+      "description_id": "attribute.name.tempt_range"
+    },
+    {
+      "name": "water_movement_efficiency",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 1.0,
+      "syncable": true,
+      "description_id": "attribute.name.water_movement_efficiency"
+    },
+    {
+      "name": "waypoint_transmit_range",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 60000000.0,
+      "syncable": true,
+      "description_id": "attribute.name.waypoint_transmit_range"
+    },
+    {
+      "name": "waypoint_receive_range",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 60000000.0,
+      "syncable": true,
+      "description_id": "attribute.name.waypoint_receive_range"
+    }
+  ],
+  "navigation_attribute_overrides": [
+    {
+      "entity": "allay",
+      "attributes": {
+        "movement_speed": 0.10000000149011612,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "armadillo",
+      "attributes": {
+        "movement_speed": 0.14,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "armor_stand",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.0
+      }
+    },
+    {
+      "entity": "axolotl",
+      "attributes": {
+        "movement_speed": 1.0,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "bat",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "bee",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "blaze",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 48.0
+      }
+    },
+    {
+      "entity": "bogged",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "breeze",
+      "attributes": {
+        "movement_speed": 0.6299999952316284,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 24.0
+      }
+    },
+    {
+      "entity": "camel",
+      "attributes": {
+        "movement_speed": 0.09000000357627869,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.5,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "camel_husk",
+      "attributes": {
+        "movement_speed": 0.09000000357627869,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.5,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "cat",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "cave_spider",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "chicken",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "cod",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "copper_golem",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "cow",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "creaking",
+      "attributes": {
+        "movement_speed": 0.4000000059604645,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0625,
+        "follow_range": 32.0
+      }
+    },
+    {
+      "entity": "creeper",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "dolphin",
+      "attributes": {
+        "movement_speed": 1.2000000476837158,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "donkey",
+      "attributes": {
+        "movement_speed": 0.17499999701976776,
+        "jump_strength": 0.5,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "drowned",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 35.0
+      }
+    },
+    {
+      "entity": "elder_guardian",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "ender_dragon",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "enderman",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 64.0
+      }
+    },
+    {
+      "entity": "endermite",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "evoker",
+      "attributes": {
+        "movement_speed": 0.5,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 12.0
+      }
+    },
+    {
+      "entity": "fox",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 32.0
+      }
+    },
+    {
+      "entity": "frog",
+      "attributes": {
+        "movement_speed": 1.0,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "frostbite",
+      "attributes": {
+        "movement_speed": 0.20999999344348907,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 35.0
+      }
+    },
+    {
+      "entity": "ghast",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 100.0
+      }
+    },
+    {
+      "entity": "giant",
+      "attributes": {
+        "movement_speed": 0.5,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "glow_squid",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "goat",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "guardian",
+      "attributes": {
+        "movement_speed": 0.5,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "happy_ghast",
+      "attributes": {
+        "movement_speed": 0.05,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "hoglin",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "horse",
+      "attributes": {
+        "movement_speed": 0.22499999403953552,
+        "jump_strength": 0.7,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "husk",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 35.0
+      }
+    },
+    {
+      "entity": "illusioner",
+      "attributes": {
+        "movement_speed": 0.5,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 18.0
+      }
+    },
+    {
+      "entity": "iron_golem",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "llama",
+      "attributes": {
+        "movement_speed": 0.17499999701976776,
+        "jump_strength": 0.5,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "magma_cube",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "mannequin",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6
+      }
+    },
+    {
+      "entity": "mooshroom",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "mule",
+      "attributes": {
+        "movement_speed": 0.17499999701976776,
+        "jump_strength": 0.5,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "nautilus",
+      "attributes": {
+        "movement_speed": 1.0,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "ocelot",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "panda",
+      "attributes": {
+        "movement_speed": 0.15000000596046448,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "parched",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "parrot",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "phantom",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "pig",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "piglin",
+      "attributes": {
+        "movement_speed": 0.3499999940395355,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "piglin_brute",
+      "attributes": {
+        "movement_speed": 0.3499999940395355,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 12.0
+      }
+    },
+    {
+      "entity": "pillager",
+      "attributes": {
+        "movement_speed": 0.3499999940395355,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 32.0
+      }
+    },
+    {
+      "entity": "player",
+      "attributes": {
+        "movement_speed": 0.10000000149011612,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6
+      }
+    },
+    {
+      "entity": "polar_bear",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 20.0
+      }
+    },
+    {
+      "entity": "pufferfish",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "rabbit",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "ravager",
+      "attributes": {
+        "movement_speed": 0.3,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 32.0
+      }
+    },
+    {
+      "entity": "salmon",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "sheep",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "shulker",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "silverfish",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "skeleton",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "skeleton_horse",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.7,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "slime",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "sniffer",
+      "attributes": {
+        "movement_speed": 0.10000000149011612,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "snow_golem",
+      "attributes": {
+        "movement_speed": 0.20000000298023224,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "spider",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "squid",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "stray",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "strider",
+      "attributes": {
+        "movement_speed": 0.17499999701976776,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "sulfur_cube",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "tadpole",
+      "attributes": {
+        "movement_speed": 1.0,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "trader_llama",
+      "attributes": {
+        "movement_speed": 0.17499999701976776,
+        "jump_strength": 0.5,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "tropical_fish",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "turtle",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "vex",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "villager",
+      "attributes": {
+        "movement_speed": 0.5,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "vindicator",
+      "attributes": {
+        "movement_speed": 0.3499999940395355,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 12.0
+      }
+    },
+    {
+      "entity": "wandering_trader",
+      "attributes": {
+        "movement_speed": 0.7,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "warden",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 24.0
+      }
+    },
+    {
+      "entity": "witch",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "wither",
+      "attributes": {
+        "movement_speed": 0.6000000238418579,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 40.0
+      }
+    },
+    {
+      "entity": "wither_skeleton",
+      "attributes": {
+        "movement_speed": 0.25,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "wolf",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "zoglin",
+      "attributes": {
+        "movement_speed": 0.30000001192092896,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "zombie",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 35.0
+      }
+    },
+    {
+      "entity": "zombie_horse",
+      "attributes": {
+        "movement_speed": 0.22499999403953552,
+        "jump_strength": 0.7,
+        "step_height": 1.0,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "zombie_nautilus",
+      "attributes": {
+        "movement_speed": 1.100000023841858,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 16.0
+      }
+    },
+    {
+      "entity": "zombie_villager",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 35.0
+      }
+    },
+    {
+      "entity": "zombified_piglin",
+      "attributes": {
+        "movement_speed": 0.23000000417232513,
+        "jump_strength": 0.41999998688697815,
+        "step_height": 0.6,
+        "follow_range": 35.0
+      }
+    }
+  ]
+}

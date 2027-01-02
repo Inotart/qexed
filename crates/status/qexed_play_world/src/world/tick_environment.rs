@@ -3,6 +3,8 @@
 use std::cell::Cell;
 use std::sync::{OnceLock, RwLock};
 
+use qexed_block_behavior::{PowerQuery, RandomTickEvent, ScheduledTickEvent};
+
 use super::*;
 use crate::codec::{ENTITY_DATA_INT, set_entity_data_payload, write_varint};
 
@@ -67,12 +69,16 @@ fn strong_power_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(
 }
 
 /// 26.4.1 计划刻（`Level.scheduleTick`）在独占文件内的最小落地：
-/// 红石火把 2 tick 翻转 / 160 tick 复燃，发射器/投掷器 4 tick 触发刻。
+/// 红石火把 2 tick 翻转 / 160 tick 复燃，发射器/投掷器 4 tick 触发刻，
+/// 观察者 2 tick 脉冲，比较器 2 tick 模拟强度输出，靶子 20/8 tick 衰减。
 /// 按世界实例+坐标键控，不改动共享 `PlayWorld` 结构。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScheduledRedstoneEvent {
     TorchTick,
     DispenserDispense,
+    ObserverTick,
+    ComparatorTick,
+    TargetDecay,
 }
 
 static SCHEDULED_REDSTONE_EVENTS: OnceLock<
@@ -92,6 +98,28 @@ static TORCH_TOGGLES: OnceLock<
 fn torch_toggles(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), Vec<u64>>> {
     TORCH_TOGGLES.get_or_init(std::sync::Mutex::default)
+}
+
+/// 26.4.1 `ComparatorBlockEntity.outputSignal`：比较器当前已发射的模拟输出缓存，
+/// 所有模拟强度变化（8→5、15→10 等）均经 `ComparatorBlock.getDelay()` = 2 游戏刻后才写入。
+static COMPARATOR_OUTPUT_CACHE: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), u8>>,
+> = OnceLock::new();
+
+fn comparator_output_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), u8>> {
+    COMPARATOR_OUTPUT_CACHE.get_or_init(std::sync::Mutex::default)
+}
+
+/// 26.4.1 `ObserverBlock.updateShape` 的输入面状态快照：仅当侦测面邻格状态确实变化
+/// 且观察者未通电时添加 2 tick 计划刻（边沿检测）。
+static OBSERVER_INPUT_CACHE: OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), String>>,
+> = OnceLock::new();
+
+fn observer_input_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(usize, String, i32, i32, i32), String>> {
+    OBSERVER_INPUT_CACHE.get_or_init(std::sync::Mutex::default)
 }
 
 fn schedule_redstone_event(
@@ -1118,6 +1146,23 @@ impl PlayWorld {
                 let Some(name) = self.registry.block_state_name(state) else {
                     continue;
                 };
+                // 方块行为 `on_random_tick` 分发入口：空注册表时 AtomicBool 早退。
+                if self.has_block_behaviors()
+                    && let Some(_guard) = super::interact::BehaviorDispatchGuard::enter()
+                    && let Some(base) = super::interact::behavior_context(
+                        self,
+                        &dimension,
+                        x,
+                        y,
+                        z,
+                        state,
+                        tick,
+                        tick ^ ((x as u64) << 32) ^ ((z as u64) << 16) ^ (index as u64),
+                    )
+                {
+                    let frames = self.dispatch_random_tick(&RandomTickEvent { base });
+                    super::interact::broadcast_behavior_frames(self, &dimension, &frames);
+                }
                 if random_ticks::crop_max_age(redstone::parse_state_name(name).0).is_none() {
                     continue;
                 }
@@ -1314,6 +1359,40 @@ impl PlayWorld {
         redstone::comparator_output_signal(rear, side, mode)
     }
 
+    /// 26.4.1 `ComparatorBlock.getOutputSignal` → `ComparatorBlockEntity.outputSignal`：
+    /// 读取已延迟 2 游戏刻落地并缓存的模拟输出强度（而非实时输入计算结果）。
+    fn comparator_emitted_output(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        powered: bool,
+        props: &std::collections::HashMap<&str, &str>,
+    ) -> u8 {
+        let key = (
+            self as *const PlayWorld as usize,
+            dimension.to_string(),
+            x,
+            y,
+            z,
+        );
+        if let Some(value) = comparator_output_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied()
+        {
+            return value;
+        }
+        // 尚未建立输出缓存（例如加载已有通电比较器）：按当前状态初始化。
+        if powered {
+            self.comparator_target_output(dimension, x, y, z, props)
+        } else {
+            0
+        }
+    }
+
     /// 26.4.1 `SignalGetter.getSignal(neighborPos, offsetDir)`：方向化信号强度
     /// （能读取比较器模拟输出、陷阱箱访问数与红石导体弱充能）。
     fn neighbor_signal(
@@ -1332,14 +1411,15 @@ impl PlayWorld {
             return self.trapped_chest_open_signal(dimension, x, y, z);
         }
         if redstone::is_comparator(base) {
-            // 原版比较器 `powered` 为 false 时输出信号为 0，延迟到期后按 OutputSignal 发射；
-            // 26.4.1 `ComparatorBlock.getSignal` 仅沿 FACING 方向输出模拟强度。
-            if props.get("powered") != Some(&"true")
+            // 原版 `ComparatorBlock.getSignal` 仅沿 FACING 方向输出 `outputSignal`
+            // （由 ComparatorBlockEntity 缓存，2 游戏刻延迟）。
+            let powered = props.get("powered") == Some(&"true");
+            if !powered
                 || offset_dir != Self::facing_offset_dir(props.get("facing").copied().unwrap_or("north"))
             {
                 return 0;
             }
-            return self.comparator_target_output(dimension, x, y, z, &props);
+            return self.comparator_emitted_output(dimension, x, y, z, powered, &props);
         }
         self.signal_toward_at(dimension, x, y, z, offset_dir, true)
     }
@@ -1372,7 +1452,7 @@ impl PlayWorld {
             let (base, props) = redstone::parse_state_name(&name);
             // 26.4.1 `RedstoneWireBlock.getDirectSignal` = shouldSignal ? getSignal : 0；
             // `getSignal(dir=UP)` 无条件返回 ownSignal，水平方向按朝向目标侧连接属性门控。
-            let direct = if redstone::is_redstone_wire(base) {
+            let mut direct = if redstone::is_redstone_wire(base) {
                 if should_signal {
                     redstone::signal_toward(&name, dir)
                 } else {
@@ -1413,13 +1493,48 @@ impl PlayWorld {
                     _ => "",
                 };
                 if facing == dir_name && props.get("powered") == Some(&"true") {
-                    15
+                    if redstone::is_comparator(base) {
+                        self.comparator_emitted_output(
+                            dimension,
+                            x + dx,
+                            y + dy,
+                            z + dz,
+                            true,
+                            &props,
+                        )
+                    } else {
+                        15
+                    }
                 } else {
                     0
                 }
             } else {
                 0
             };
+            // 方块行为弱信号查询：空注册表时 AtomicBool 早退并返回核心默认 0。
+            if self.has_block_behaviors()
+                && let Some(_guard) = super::interact::BehaviorDispatchGuard::enter()
+                && let Some(state_id) =
+                    self.get_block_in(dimension, x + dx, y + dy, z + dz)
+                && let Some(base) = super::interact::behavior_context(
+                    self,
+                    dimension,
+                    x + dx,
+                    y + dy,
+                    z + dz,
+                    state_id,
+                    self.world_tick.load(Ordering::Relaxed),
+                    0,
+                )
+            {
+                direct = direct.max(
+                    self.dispatch_weak_power(&PowerQuery {
+                        base,
+                        from: redstone::behavior_direction_for_offset(dir),
+                    })
+                    .unwrap_or(0),
+                );
+            }
             strong = strong.max(direct);
             if strong >= 15 {
                 return 15;
@@ -1448,14 +1563,40 @@ impl PlayWorld {
             return self.trapped_chest_open_signal(dimension, sx, sy, sz);
         }
         if redstone::is_comparator(base) {
-            if props.get("powered") != Some(&"true")
+            let powered = props.get("powered") == Some(&"true");
+            if !powered
                 || offset_dir != Self::facing_offset_dir(props.get("facing").copied().unwrap_or("north"))
             {
                 return 0;
             }
-            return self.comparator_target_output(dimension, sx, sy, sz, &props);
+            return self.comparator_emitted_output(dimension, sx, sy, sz, powered, &props);
         }
         let own = redstone::signal_toward(&name, offset_dir);
+        // 方块行为强信号查询：空注册表时 AtomicBool 早退并返回核心默认 0。
+        let own = if self.has_block_behaviors()
+            && let Some(_guard) = super::interact::BehaviorDispatchGuard::enter()
+            && let Some(state_id) = self.get_block_in(dimension, sx, sy, sz)
+            && let Some(base) = super::interact::behavior_context(
+                self,
+                dimension,
+                sx,
+                sy,
+                sz,
+                state_id,
+                self.world_tick.load(Ordering::Relaxed),
+                0,
+            )
+        {
+            own.max(
+                self.dispatch_strong_power(&PowerQuery {
+                    base,
+                    from: redstone::behavior_direction_for_offset(offset_dir),
+                })
+                .unwrap_or(0),
+            )
+        } else {
+            own
+        };
         if own >= 15 || !redstone::is_redstone_conductor(base) {
             return own;
         }
@@ -1673,17 +1814,724 @@ impl PlayWorld {
         }
     }
 
-    /// 26.4.1 `DispenserBlock.neighborChanged` / `tick` 的 `triggered` 状态：
-    /// 上升沿时置 `triggered=true` 并调度 4 tick 后触发刻；触发刻复位 `triggered=false`。
-    /// 实际物品弹射行为仍属待办（需接入 dispenser 方块实体）。
-    fn dispenser_tick(&self, dimension: &str, x: i32, y: i32, z: i32) {
-        if let Some(state) = self.get_block_in(dimension, x, y, z)
-            && let Some(name) = self.registry.block_state_name(state)
-            && let Some(next) = redstone::set_bool_prop(self.registry, name, "triggered", false)
+    /// 26.4.1 `ObserverBlock.tick`：2 tick 计划刻到期后翻转 `POWERED`，
+    /// 亮起时再调度 2 tick 关闭刻；每次变化都向输出面邻域发送方块更新。
+    fn observer_tick(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        tick: u64,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return;
+        };
+        let (base, props) = redstone::parse_state_name(name);
+        if base != "minecraft:observer" {
+            return;
+        }
+        let powered = props.get("powered") == Some(&"true");
+        if powered {
+            if let Some(next) = redstone::set_bool_prop(self.registry, name, "powered", false)
+                && next != state
+                && self.set_block_with_update(dimension, x, y, z, next, out)
+            {
+                self.enqueue_redstone(dimension, x, y, z);
+            }
+        } else {
+            if let Some(next) = redstone::set_bool_prop(self.registry, name, "powered", true)
+                && next != state
+                && self.set_block_with_update(dimension, x, y, z, next, out)
+            {
+                schedule_redstone_event(
+                    dimension,
+                    x,
+                    y,
+                    z,
+                    tick + redstone::OBSERVER_PULSE_TICKS,
+                    ScheduledRedstoneEvent::ObserverTick,
+                );
+                self.enqueue_redstone(dimension, x, y, z);
+            }
+        }
+    }
+
+    /// 26.4.1 `ComparatorBlock.tick` → `refreshOutputState`：
+    /// 计划刻到期后才把 `calculateOutputSignal()` 写入 `ComparatorBlockEntity.outputSignal`
+    /// 并同步 `POWERED`，因此**所有模拟强度变化均延迟 2 游戏刻**（B8）。
+    fn comparator_tick(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return;
+        };
+        let (base, props) = redstone::parse_state_name(name);
+        if !redstone::is_comparator(base) {
+            return;
+        }
+        let want = self.comparator_target_output(dimension, x, y, z, &props);
+        let key = (
+            self as *const PlayWorld as usize,
+            dimension.to_string(),
+            x,
+            y,
+            z,
+        );
+        comparator_output_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, want);
+        let powered = props.get("powered") == Some(&"true");
+        if powered != (want > 0)
+            && let Some(next) = redstone::set_bool_prop(self.registry, name, "powered", want > 0)
             && next != state
-            && self.set_block_in(dimension, x, y, z, next).is_some()
+            && self.set_block_with_update(dimension, x, y, z, next, out)
         {
             self.enqueue_redstone(dimension, x, y, z);
+        }
+        // 26.4.1 `refreshOutputState` 无条件 `updateNeighborsInFront`，
+        // 让下游红石粉/元件读取新的模拟强度。
+        self.enqueue_redstone_neighbors(dimension, x, y, z);
+    }
+
+    /// 26.4.1 `TargetBlock.tick`：衰减刻到期把 `OUTPUT_POWER` 归零并更新前方邻域。
+    fn target_decay_tick(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return;
+        };
+        if redstone::parse_state_name(name).0 != "minecraft:target" {
+            return;
+        }
+        if let Some(next) = redstone::state_id_with_props(self.registry, name, &[("power", "0")])
+            && next != state
+            && self.set_block_with_update(dimension, x, y, z, next, out)
+        {
+            self.enqueue_redstone(dimension, x, y, z);
+        }
+    }
+
+    /// 26.4.1 `TargetBlock.onProjectileHit` → `updateRedstoneOutput`：
+    /// 命中写 `power=1..15` 并调度衰减刻（箭 20 tick，其它弹丸 8 tick），
+    /// 已有衰减刻时保持既有计时不变（`hasScheduledTick` 去重）。
+    pub fn hit_target_at(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        hit: (f64, f64, f64),
+        face: &str,
+        is_arrow: bool,
+    ) -> ReplyFrames {
+        let Some(dim) = dimension::normalize(dimension) else {
+            return Vec::new();
+        };
+        let Some(state) = self.get_block_in(&dim, x, y, z) else {
+            return Vec::new();
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return Vec::new();
+        };
+        if redstone::parse_state_name(name).0 != "minecraft:target" {
+            return Vec::new();
+        }
+        let strength = redstone::target_signal_for_hit(hit, face);
+        let tick = self.world_tick.load(Ordering::Relaxed).max(1);
+        let mut out: HashMap<String, ReplyFrames> = HashMap::new();
+        let already = scheduled_redstone_events()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| {
+                e.1 == dim && e.2 == x && e.3 == y && e.4 == z && e.5 == ScheduledRedstoneEvent::TargetDecay
+            });
+        if !already {
+            let duration = if is_arrow {
+                redstone::TARGET_ARROW_TICKS
+            } else {
+                redstone::TARGET_OTHER_TICKS
+            };
+            schedule_redstone_event(
+                &dim,
+                x,
+                y,
+                z,
+                tick + duration,
+                ScheduledRedstoneEvent::TargetDecay,
+            );
+            if let Some(next) =
+                redstone::state_id_with_props(self.registry, name, &[("power", &strength.to_string())])
+                && next != state
+                && self.set_block_with_update(&dim, x, y, z, next, &mut out)
+            {
+                self.enqueue_redstone(&dim, x, y, z);
+            }
+        }
+        let frames = out.remove(&dim).unwrap_or_default();
+        if !frames.is_empty() {
+            self.broadcast_except_in(&Uuid::nil(), Some(&dim), &frames);
+        }
+        frames
+    }
+
+    /// 26.4.1 `PistonBaseBlock.triggerEvent` / `moveBlocks`：
+    /// 依据 `PistonStructureResolver` 计划推动/拉回方块，维护 `extended` 与 `piston_head`。
+    fn piston_step(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        name: &str,
+        props: &std::collections::HashMap<&str, &str>,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) -> Option<u32> {
+        let (base, _) = redstone::parse_state_name(name);
+        let sticky = base == "minecraft:sticky_piston";
+        if base != "minecraft:piston" && !sticky {
+            return None;
+        }
+        let facing = props.get("facing").copied()?;
+        let extended = props.get("extended") == Some(&"true");
+        let piston_index = redstone::dir_index_from_name(facing);
+        let powered = redstone::piston_neighbor_powered((x, y, z), facing, |nx, ny, nz| {
+            self.state_name_at(dimension, nx, ny, nz)
+        });
+        if powered && !extended {
+            let plan = redstone::resolve_piston_plan(
+                (x, y, z),
+                facing,
+                true,
+                -64,
+                319,
+                |nx, ny, nz| self.state_name_at(dimension, nx, ny, nz),
+            )?;
+            self.apply_piston_plan(
+                dimension,
+                (x, y, z),
+                piston_index,
+                true,
+                &plan,
+                out,
+            );
+            out.entry(dimension.to_string()).or_default().push(crate::sound::sound_frame(
+                "minecraft:block.piston.extend",
+                crate::sound::SOURCE_BLOCK,
+                (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                0.5,
+                0.75,
+                i64::from(x) * 31 + i64::from(y) * 17 + i64::from(z),
+            ));
+            let head_pos = redstone::offset_pos((x, y, z), piston_index, 1);
+            let head_name = format!(
+                "minecraft:piston_head[facing={facing},short=false,type={}]",
+                if sticky { "sticky" } else { "normal" }
+            );
+            if let Some(head_id) = self.registry.block_state_id(&head_name) {
+                self.set_block_with_update(dimension, head_pos.0, head_pos.1, head_pos.2, head_id, out);
+            }
+            redstone::set_bool_prop(self.registry, name, "extended", true)
+        } else if !powered && extended {
+            let head_pos = redstone::offset_pos((x, y, z), piston_index, 1);
+            // 26.4.1 `PistonBaseBlock.triggerEvent`（209–317）缩回时先移除/替换活塞头，
+            // 再从 `pos.relative(facing, 2)` 沿反方向解析粘性拉回，避免活塞头阻断拉回链。
+            self.set_block_with_update(
+                dimension,
+                head_pos.0,
+                head_pos.1,
+                head_pos.2,
+                u32::from(AIR_STATE_ID),
+                out,
+            );
+            if sticky {
+                // 26.4.1 `PistonBaseBlock.triggerEvent` bytecode 427–532：
+                // 仅 PUSH_PULL 或另一活塞会被粘性活塞拉回；其余不再拉回。
+                let front_pos = redstone::offset_pos((x, y, z), piston_index, 2);
+                let back_facing = redstone::dir_name_from_index(redstone::opposite_dir_index(piston_index));
+                let should_pull = self
+                    .state_name_at(dimension, front_pos.0, front_pos.1, front_pos.2)
+                    .is_some_and(|front| {
+                        let (fb, _) = redstone::parse_state_name(&front);
+                        !matches!(fb, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+                            && redstone::piston_is_pushable(
+                                &front,
+                                front_pos.1,
+                                -64,
+                                319,
+                                back_facing,
+                                false,
+                                facing,
+                            )
+                            && (redstone::piston_push_reaction(fb) == "push_pull"
+                                || fb == "minecraft:piston"
+                                || fb == "minecraft:sticky_piston")
+                    });
+                if should_pull
+                    && let Some(plan) = redstone::resolve_piston_plan(
+                        (x, y, z),
+                        facing,
+                        false,
+                        -64,
+                        319,
+                        |nx, ny, nz| self.state_name_at(dimension, nx, ny, nz),
+                    )
+                {
+                    self.apply_piston_plan(
+                        dimension,
+                        (x, y, z),
+                        piston_index,
+                        false,
+                        &plan,
+                        out,
+                    );
+                }
+            }
+            out.entry(dimension.to_string()).or_default().push(crate::sound::sound_frame(
+                "minecraft:block.piston.contract",
+                crate::sound::SOURCE_BLOCK,
+                (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                0.5,
+                0.75,
+                i64::from(x) * 31 + i64::from(y) * 17 + i64::from(z),
+            ));
+            redstone::set_bool_prop(self.registry, name, "extended", false)
+        } else {
+            None
+        }
+    }
+
+    fn apply_piston_plan(
+        &self,
+        dimension: &str,
+        piston_pos: (i32, i32, i32),
+        piston_index: u8,
+        extending: bool,
+        plan: &redstone::PistonMovePlan,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let move_index = if extending {
+            piston_index
+        } else {
+            redstone::opposite_dir_index(piston_index)
+        };
+        let air = u32::from(AIR_STATE_ID);
+        for &(dx, dy, dz) in &plan.to_destroy {
+            self.set_block_with_update(dimension, dx, dy, dz, air, out);
+        }
+        // 从最前端向后端依次读出旧状态，避免同一列连锁搬运互相覆盖。
+        let mut moved: Vec<((i32, i32, i32), u32)> = Vec::new();
+        for &pos in plan.to_push.iter().rev() {
+            if let Some(state) = self.get_block_in(dimension, pos.0, pos.1, pos.2)
+                && state != air
+            {
+                moved.push((redstone::offset_pos(pos, move_index, 1), state));
+            }
+        }
+        for &pos in &plan.to_push {
+            let dst = redstone::offset_pos(pos, move_index, 1);
+            if !moved.iter().any(|(d, _)| *d == pos) && pos != piston_pos {
+                self.set_block_with_update(dimension, pos.0, pos.1, pos.2, air, out);
+            }
+            let _ = dst;
+        }
+        for (dst, state) in moved {
+            self.set_block_with_update(dimension, dst.0, dst.1, dst.2, state, out);
+        }
+    }
+
+    /// 26.4.1 `NoteBlock.neighborChanged` / `playNote` / `triggerEvent`：
+    /// 上升沿发声（`block.note_block.<instrument>`，RECORDS 音源，音量 3.0，
+    /// 可调音乐器音高 `2^((note-12)/12)`）并同步 `powered` 属性；
+    /// 同时下发 `levelEvent 1005` 音符事件帧（兼容审计口径）。
+    fn note_block_step(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        name: &str,
+        props: &std::collections::HashMap<&str, &str>,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) -> Option<u32> {
+        let active = self.has_neighbor_signal(dimension, x, y, z);
+        let powered = props.get("powered") == Some(&"true");
+        if active && !powered {
+            let instrument = props.get("instrument").copied().unwrap_or("harp");
+            let note = props
+                .get("note")
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+            let sound = redstone::note_block_sound_name(instrument);
+            let pitch = redstone::note_block_pitch(instrument, note);
+            let seed = i64::from(x) * 31 + i64::from(y) * 17 + i64::from(z);
+            let frames = out.entry(dimension.to_string()).or_default();
+            frames.push(crate::sound::sound_frame(
+                &sound,
+                2,
+                (f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5),
+                3.0,
+                pitch,
+                seed,
+            ));
+            frames.push((
+                crate::codec::PACKET_LEVEL_EVENT,
+                crate::codec::level_event_payload(1005, (x, y, z), i32::from(note), false),
+            ));
+        }
+        if active == powered {
+            None
+        } else {
+            redstone::set_bool_prop(self.registry, name, "powered", active)
+        }
+    }
+
+    /// 26.4.1 `DispenserBlock.tick` → `dispenseFrom` / `DispenseBehavior.dispense`：
+    /// 4 tick 触发刻复位 `triggered`，按 `DispenseBehaviorIds` 核心条目执行弹射/灌桶/点火/掉落。
+    fn dispenser_tick(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut HashMap<String, ReplyFrames>,
+    ) {
+        let Some(state) = self.get_block_in(dimension, x, y, z) else {
+            return;
+        };
+        let Some(name) = self.registry.block_state_name(state) else {
+            return;
+        };
+        let (base, props) = redstone::parse_state_name(name);
+        let is_dropper = base == "minecraft:dropper";
+        if base != "minecraft:dispenser" && !is_dropper {
+            return;
+        }
+        if let Some(next) = redstone::set_bool_prop(self.registry, name, "triggered", false)
+            && next != state
+            && self.set_block_with_update(dimension, x, y, z, next, out)
+        {
+            self.enqueue_redstone(dimension, x, y, z);
+        }
+        let Some(mut entity) = self.block_entity(dimension, x, y, z) else {
+            out.entry(dimension.to_string()).or_default().push((
+                crate::codec::PACKET_LEVEL_EVENT,
+                crate::codec::level_event_payload(
+                    redstone::EVENT_DISPENSER_FAIL,
+                    (x, y, z),
+                    0,
+                    false,
+                ),
+            ));
+            return;
+        };
+        let mut items = entity.items(self.registry);
+        let Some(slot) = items.iter().position(|stack| !stack.is_empty()) else {
+            out.entry(dimension.to_string()).or_default().push((
+                crate::codec::PACKET_LEVEL_EVENT,
+                crate::codec::level_event_payload(
+                    redstone::EVENT_DISPENSER_FAIL,
+                    (x, y, z),
+                    0,
+                    false,
+                ),
+            ));
+            return;
+        };
+        let item_name = self
+            .registry
+            .item(items[slot].item)
+            .map(|info| info.name)
+            .unwrap_or("")
+            .to_string();
+        let behavior = redstone::dispense_behavior_for_item(&item_name, is_dropper);
+        let facing = props.get("facing").copied().unwrap_or("north");
+        let (dx, dy, dz) = redstone::facing_offset(facing);
+        let front = (x + dx, y + dy, z + dz);
+        let spawn_pos = (
+            f64::from(x) + 0.5 + f64::from(dx) * 0.7,
+            f64::from(y) + 0.5 + f64::from(dy) * 0.7,
+            f64::from(z) + 0.5 + f64::from(dz) * 0.7,
+        );
+        let yaw = match facing {
+            "north" => 180.0_f32,
+            "south" => 0.0,
+            "west" => 90.0,
+            "east" => 270.0,
+            _ => 0.0,
+        };
+        let pitch = match facing {
+            "up" => -90.0_f32,
+            "down" => 90.0,
+            _ => 0.0,
+        };
+        let air = u32::from(AIR_STATE_ID);
+        let mut success = false;
+        match behavior {
+            redstone::DispenseBehavior::ShootProjectile | redstone::DispenseBehavior::FireworkRocket => {
+                let firework = behavior == redstone::DispenseBehavior::FireworkRocket;
+                let power = if firework { 0.5_f64 } else { 1.1_f64 };
+                if firework {
+                    // `firework_rocket.json`：power=0.5、sound=entity.firework_rocket.shoot
+                    let id = self.projectiles.allocate_id();
+                    let mut bytes = [0_u8; 16];
+                    bytes[..4].copy_from_slice(&id.to_be_bytes());
+                    bytes[4..8].copy_from_slice(&0x5A1B_3C4D_u32.to_be_bytes());
+                    bytes[15] = 0x03;
+                    let frames = out.entry(dimension.to_string()).or_default();
+                    frames.push((
+                        crate::codec::PACKET_ADD_ENTITY,
+                        crate::codec::add_entity_payload(
+                            id,
+                            &bytes,
+                            54,
+                            spawn_pos.0,
+                            spawn_pos.1,
+                            spawn_pos.2,
+                            (f64::from(dx) * power) as f32,
+                            yaw,
+                            pitch,
+                        ),
+                    ));
+                    frames.push(crate::sound::sound_frame(
+                        "minecraft:entity.firework_rocket.shoot",
+                        crate::sound::SOURCE_BLOCK,
+                        spawn_pos,
+                        1.0,
+                        1.2,
+                        i64::from(x) * 31 + i64::from(z),
+                    ));
+                    success = true;
+                } else {
+                    let frames = self.launch_projectile(
+                        &Uuid::nil(),
+                        dimension,
+                        &item_name,
+                        spawn_pos.0,
+                        spawn_pos.1,
+                        spawn_pos.2,
+                        yaw,
+                        pitch,
+                    );
+                    if !frames.is_empty() {
+                        out.entry(dimension.to_string()).or_default().extend(frames);
+                        success = true;
+                    }
+                }
+            }
+            redstone::DispenseBehavior::EmptyBucket => {
+                let fluid = if item_name == "minecraft:lava_bucket" {
+                    "minecraft:lava[level=0]"
+                } else if item_name == "minecraft:water_bucket" {
+                    "minecraft:water[level=0]"
+                } else {
+                    ""
+                };
+                if !fluid.is_empty()
+                    && self.state_name_at(dimension, front.0, front.1, front.2).is_some_and(
+                        |front_name| {
+                            matches!(
+                                redstone::parse_state_name(&front_name).0,
+                                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                            )
+                        },
+                    )
+                    && let Some(fluid_id) = self.registry.block_state_id(fluid)
+                {
+                    self.set_block_with_update(dimension, front.0, front.1, front.2, fluid_id, out);
+                    if let Some(bucket_id) = self.registry.item_id("minecraft:bucket") {
+                        items[slot].item = bucket_id;
+                        items[slot].count = 1;
+                        items[slot].name = "minecraft:bucket".to_string();
+                    }
+                    success = true;
+                }
+            }
+            redstone::DispenseBehavior::FillBucket => {
+                let front_name =
+                    self.state_name_at(dimension, front.0, front.1, front.2).unwrap_or_default();
+                let bucket_item = match redstone::parse_state_name(&front_name).0 {
+                    "minecraft:water" => Some("minecraft:water_bucket"),
+                    "minecraft:lava" => Some("minecraft:lava_bucket"),
+                    _ => None,
+                };
+                if let Some(bucket_item) = bucket_item
+                    && let Some(bucket_id) = self.registry.item_id(bucket_item)
+                {
+                    self.set_block_with_update(dimension, front.0, front.1, front.2, air, out);
+                    items[slot].item = bucket_id;
+                    items[slot].count = 1;
+                    items[slot].name = bucket_item.to_string();
+                    success = true;
+                }
+            }
+            redstone::DispenseBehavior::Ignite => {
+                let front_name =
+                    self.state_name_at(dimension, front.0, front.1, front.2).unwrap_or_default();
+                if matches!(
+                    redstone::parse_state_name(&front_name).0,
+                    "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+                ) && let Some(fire_id) = self.registry.block_state_id(
+                    "minecraft:fire[age=0,east=true,north=true,south=true,up=true,west=true]",
+                )
+                {
+                    self.set_block_with_update(dimension, front.0, front.1, front.2, fire_id, out);
+                    items[slot].count -= 1;
+                    if items[slot].count <= 0 {
+                        items[slot] = ItemStack::empty();
+                    }
+                    success = true;
+                }
+            }
+            redstone::DispenseBehavior::DropItem
+            | redstone::DispenseBehavior::SpawnTnt
+            | redstone::DispenseBehavior::SpawnEgg
+            | redstone::DispenseBehavior::Shears => {
+                // 26.4.1 `DropItemDispenseBehavior`；TNT/刷怪蛋/剪刀的完整行为仍需
+                // 对应实体/世界钩子（此处如实降级为物品掉落）。
+                let mut stack = items[slot].clone();
+                stack.count = 1;
+                items[slot].count -= 1;
+                if items[slot].count <= 0 {
+                    items[slot] = ItemStack::empty();
+                }
+                let entity_id = self.dropped_items.allocate_id();
+                let drop = drops::DroppedItem {
+                    entity_id,
+                    uuid: DropStore::stable_uuid(entity_id),
+                    dimension: dimension.to_string(),
+                    stack,
+                    x: spawn_pos.0,
+                    y: spawn_pos.1,
+                    z: spawn_pos.2,
+                    age_ticks: 0,
+                    on_ground: false,
+                    motion: (f64::from(dx) * 0.12, f64::from(dy) * 0.12 + 0.05, f64::from(dz) * 0.12),
+                };
+                let frames = drop.spawn_frames();
+                self.dropped_items.insert(drop);
+                out.entry(dimension.to_string()).or_default().extend(frames);
+                success = true;
+            }
+        }
+        if success {
+            entity.set_items(&items, self.registry);
+            let entity_frames = self.set_block_entity(dimension, entity);
+            let frames = out.entry(dimension.to_string()).or_default();
+            frames.extend(entity_frames);
+            frames.push((
+                crate::codec::PACKET_LEVEL_EVENT,
+                crate::codec::level_event_payload(
+                    redstone::EVENT_DISPENSER_DISPENSE,
+                    (x, y, z),
+                    0,
+                    false,
+                ),
+            ));
+        } else {
+            out.entry(dimension.to_string()).or_default().push((
+                crate::codec::PACKET_LEVEL_EVENT,
+                crate::codec::level_event_payload(
+                    redstone::EVENT_DISPENSER_FAIL,
+                    (x, y, z),
+                    0,
+                    false,
+                ),
+            ));
+        }
+    }
+
+    /// 26.4.1 `RepeaterBlock.isLocked` → `DiodeBlock.getAlternateSignal` →
+    /// `SignalGetter.getControlInputSignal(pos, sideDir, true)`：
+    /// 仅左右侧的输出指向本中继器的二极管（`DiodeBlock`，直接强供）可锁定。
+    /// `updateShape` 在侧向邻格状态变化时立即刷新 LOCKED（B14）。
+    fn repeater_side_locked(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        facing: &str,
+    ) -> bool {
+        let (dx, _, dz) = redstone::facing_offset(facing);
+        let side_dir = |sx: i32, sz: i32| -> &'static str {
+            match (sx - x, sz - z) {
+                (1, 0) => "east",
+                (-1, 0) => "west",
+                (0, 1) => "south",
+                _ => "north",
+            }
+        };
+        [(x - dz, y, z + dx), (x + dz, y, z - dx)]
+            .into_iter()
+            .any(|(sx, sy, sz)| {
+                let expected_dir = side_dir(sx, sz);
+                self.state_name_at(dimension, sx, sy, sz)
+                    .is_some_and(|side_name| {
+                        let (side_base, side_props) = redstone::parse_state_name(&side_name);
+                        (redstone::is_repeater(side_base) || redstone::is_comparator(side_base))
+                            && side_props.get("facing") == Some(&expected_dir)
+                            && side_props.get("powered") == Some(&"true")
+                    })
+            })
+    }
+
+    /// 26.4.1 `RepeaterBlock.updateShape`（89–135）：侧向邻格变化后即时重算相邻中继器
+    /// 的 `locked` 属性并广播 `block_update`，不等到下一次红石队列轮到（B14）。
+    pub(super) fn refresh_repeater_locks_around(
+        &self,
+        dimension: &str,
+        x: i32,
+        y: i32,
+        z: i32,
+        out: &mut ReplyFrames,
+    ) {
+        for (dx, dy, dz) in redstone::NEIGHBORS {
+            let (nx, ny, nz) = (x + dx, y + dy, z + dz);
+            let Some(state) = self.get_block_in(dimension, nx, ny, nz) else {
+                continue;
+            };
+            let Some(name) = self.registry.block_state_name(state) else {
+                continue;
+            };
+            let (base, props) = redstone::parse_state_name(name);
+            if !redstone::is_repeater(base) {
+                continue;
+            }
+            let facing = props.get("facing").copied().unwrap_or("north");
+            let locked = self.repeater_side_locked(dimension, nx, ny, nz, facing);
+            if (props.get("locked") == Some(&"true")) == locked {
+                continue;
+            }
+            if let Some(next) = redstone::set_bool_prop(self.registry, name, "locked", locked)
+                && next != state
+                && self.set_block_in(dimension, nx, ny, nz, next).is_some()
+            {
+                out.push((PACKET_BLOCK_UPDATE, block_update_payload((nx, ny, nz), next)));
+                self.enqueue_redstone(dimension, nx, ny, nz);
+            }
         }
     }
 
@@ -1748,38 +2596,7 @@ impl PlayWorld {
                 None
             } else if redstone::is_repeater(base) {
                 let facing = props.get("facing").copied().unwrap_or("north");
-                let (dx, _, dz) = redstone::facing_offset(facing);
-                // 26.4.1 `RepeaterBlock.isLocked` → `DiodeBlock.getAlternateSignal` →
-                // `SignalGetter.getControlInputSignal(pos, sideDir, true)`：
-                // 仅左右侧的输出中中继器/比较器（`DiodeBlock`，直接强供）可锁定。
-                // 26.4.1 `RepeaterBlock.isLocked` → `DiodeBlock.getAlternateSignal` →
-                // `SignalGetter.getControlInputSignal(pos, sideDir, true)`：
-                // 仅左右侧的输出中中继器/比较器（`DiodeBlock`，直接强供）可锁定。
-                // 原版二极管 `facing` 为输入侧、输出在反方向（见 `diode_rear_input`），
-                // 故侧向二极管的输出指向本中继器 ⟺ `side.facing == side_dir`（本中继器在
-                // 侧向二极管的 `facing.getOpposite()`，即输出方向）。
-                let side_dir = |sx: i32, sz: i32| -> &'static str {
-                    match (sx - x, sz - z) {
-                        (1, 0) => "east",
-                        (-1, 0) => "west",
-                        (0, 1) => "south",
-                        _ => "north",
-                    }
-                };
-                let side_locked = [(x - dz, y, z + dx), (x + dz, y, z - dx)]
-                    .into_iter()
-                    .any(|(sx, sy, sz)| {
-                        let side = side_dir(sx, sz);
-                        let expected_dir = side;
-                        self.state_name_at(&dimension, sx, sy, sz)
-                            .is_some_and(|side_name| {
-                                let (side_base, side_props) = redstone::parse_state_name(&side_name);
-                                (redstone::is_repeater(side_base)
-                                    || redstone::is_comparator(side_base))
-                                    && side_props.get("facing") == Some(&expected_dir)
-                                    && side_props.get("powered") == Some(&"true")
-                            })
-                    });
+                let side_locked = self.repeater_side_locked(&dimension, x, y, z, facing);
                 let current_locked = props.get("locked") == Some(&"true");
                 if current_locked != side_locked {
                     redstone::set_bool_prop(self.registry, name, "locked", side_locked)
@@ -1802,21 +2619,60 @@ impl PlayWorld {
                     }
                     None
                 }
-            } else if redstone::is_comparator(base) {
-                let want = self.comparator_target_output(&dimension, x, y, z, &props) > 0;
-                let current = props.get("powered") == Some(&"true");
-                if current != want {
-                    self.schedule_repeater(
+            } else if base == "minecraft:observer" {
+                // 26.4.1 `ObserverBlock.updateShape`（113–159）/ `startSignal`（143–159）：
+                // 仅当侦测面（FACING 侧）邻格状态确实变化、且观察者未通电时调度 2 tick 计划刻。
+                let facing = props.get("facing").copied().unwrap_or("north");
+                let (dx, dy, dz) = redstone::facing_offset(facing);
+                let input = self
+                    .state_name_at(&dimension, x + dx, y + dy, z + dz)
+                    .unwrap_or_else(|| "minecraft:air".to_string());
+                let key = (
+                    self as *const PlayWorld as usize,
+                    dimension.to_string(),
+                    x,
+                    y,
+                    z,
+                );
+                let changed = observer_input_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, input.clone())
+                    .is_some_and(|prev| prev != input);
+                if changed && props.get("powered") != Some(&"true") {
+                    let due = self.world_tick.load(Ordering::Relaxed).max(1)
+                        + redstone::OBSERVER_PULSE_TICKS;
+                    schedule_redstone_event(
                         &dimension,
                         x,
                         y,
                         z,
-                        self.world_tick.load(Ordering::Relaxed).max(1)
-                            + redstone::COMPARATOR_DELAY_TICKS,
-                        want,
+                        due,
+                        ScheduledRedstoneEvent::ObserverTick,
                     );
                 }
-                // 容器物品量变化时 `powered` 可能不变，但模拟输出强度会变，需驱动下游重新求值。
+                None
+            } else if base == "minecraft:piston" || base == "minecraft:sticky_piston" {
+                self.piston_step(&dimension, x, y, z, name, &props, out)
+            } else if redstone::is_comparator(base) {
+                // 26.4.1 `ComparatorBlock.checkTickOnNeighbor`（329–389）与
+                // `ComparatorBlockEntity.outputSignal`（B8）：
+                // 任意模拟输出强度变化（含 8→5、15→10）均延迟 2 游戏刻写入输出缓存。
+                let target = self.comparator_target_output(&dimension, x, y, z, &props);
+                let cached =
+                    self.comparator_emitted_output(&dimension, x, y, z, props.get("powered") == Some(&"true"), &props);
+                if target != cached || (target > 0) != (props.get("powered") == Some(&"true")) {
+                    let due = self.world_tick.load(Ordering::Relaxed).max(1)
+                        + redstone::COMPARATOR_DELAY_TICKS;
+                    schedule_redstone_event(
+                        &dimension,
+                        x,
+                        y,
+                        z,
+                        due,
+                        ScheduledRedstoneEvent::ComparatorTick,
+                    );
+                }
                 self.enqueue_redstone_neighbors(&dimension, x, y, z);
                 None
             } else if base.ends_with("copper_bulb") {
@@ -1866,6 +2722,8 @@ impl PlayWorld {
                 } else {
                     None
                 }
+            } else if base == "minecraft:note_block" {
+                self.note_block_step(&dimension, x, y, z, name, &props, out)
             } else if redstone::is_powered_consumer(base)
                 || base.ends_with("_door")
                 || base.ends_with("_trapdoor")
@@ -2102,12 +2960,50 @@ impl PlayWorld {
             due
         };
         for (dimension, x, y, z, event) in due_events {
+            // 方块行为 `on_scheduled_tick` 分发入口：空注册表时 AtomicBool 早退。
+            if self.has_block_behaviors()
+                && let Some(_guard) = super::interact::BehaviorDispatchGuard::enter()
+                && let Some(state_id) = self.get_block_in(&dimension, x, y, z)
+                && let Some(base) = super::interact::behavior_context(
+                    self,
+                    &dimension,
+                    x,
+                    y,
+                    z,
+                    state_id,
+                    tick,
+                    tick ^ ((x as u64) << 32) ^ ((z as u64) << 16),
+                )
+            {
+                let payload = match event {
+                    ScheduledRedstoneEvent::TorchTick => 1,
+                    ScheduledRedstoneEvent::DispenserDispense => 2,
+                    ScheduledRedstoneEvent::ObserverTick => 3,
+                    ScheduledRedstoneEvent::ComparatorTick => 4,
+                    ScheduledRedstoneEvent::TargetDecay => 5,
+                };
+                let frames = self.dispatch_scheduled_tick(&ScheduledTickEvent {
+                    base,
+                    priority: 0,
+                    payload,
+                });
+                super::interact::broadcast_behavior_frames(self, &dimension, &frames);
+            }
             match event {
                 ScheduledRedstoneEvent::TorchTick => {
                     self.torch_block_tick(&dimension, x, y, z, tick, &mut out);
                 }
                 ScheduledRedstoneEvent::DispenserDispense => {
-                    self.dispenser_tick(&dimension, x, y, z);
+                    self.dispenser_tick(&dimension, x, y, z, &mut out);
+                }
+                ScheduledRedstoneEvent::ObserverTick => {
+                    self.observer_tick(&dimension, x, y, z, tick, &mut out);
+                }
+                ScheduledRedstoneEvent::ComparatorTick => {
+                    self.comparator_tick(&dimension, x, y, z, &mut out);
+                }
+                ScheduledRedstoneEvent::TargetDecay => {
+                    self.target_decay_tick(&dimension, x, y, z, &mut out);
                 }
             }
         }

@@ -14,16 +14,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use qexed_configuration::{ClientLocaleKey, client_locales, normalize_client_locale};
+use qexed_kernel::ServiceRegistry;
+use qexed_language::LanguageService;
 use uuid::Uuid;
 
 use crate::codec::{
     CodecError, ClientboundCodeOfConductPacket, decode_frame_serverbound,
 };
 use crate::conduct::{
-    AcceptedVersionStore, CodeOfConductProvider, ContentSource, ContentVersion, DEFAULT_LOCALE,
-    MemoryAcceptedVersionStore, MemoryCodeOfConductProvider, SelectedConduct,
-    normalize_lang, strip_formatting_codes, truncate_to_wire_limit,
-    version_decision, VersionDecision,
+    AcceptedVersionStore, CodeOfConductProvider, ConductLanguage, ContentSource, ContentVersion,
+    DEFAULT_LOCALE, MemoryAcceptedVersionStore, MemoryCodeOfConductProvider, SelectedConduct,
+    conduct_denied, conduct_title, conduct_version_notice, normalize_lang, strip_formatting_codes,
+    truncate_to_wire_limit, version_decision, VersionDecision,
 };
 use crate::config::ConductCoreConfig;
 use crate::hook::{CodeOfConductHooks, CodeOfConductRequest, HookOutcome, PlayerResponse};
@@ -113,6 +115,7 @@ pub struct CodeOfConductRuntime {
     sessions: Arc<RwLock<HashMap<Uuid, Session>>>,
     hooks: CodeOfConductHooks,
     translation: TranslationState,
+    language: Arc<RwLock<ConductLanguage>>,
 }
 
 impl std::fmt::Debug for CodeOfConductRuntime {
@@ -153,6 +156,7 @@ impl CodeOfConductRuntime {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             hooks: CodeOfConductHooks::new(),
             translation: TranslationState::new(),
+            language: Arc::new(RwLock::new(ConductLanguage::default())),
         }
     }
 
@@ -247,6 +251,42 @@ impl CodeOfConductRuntime {
     #[must_use]
     pub fn translation_state(&self) -> &TranslationState {
         &self.translation
+    }
+
+    /// 挂载内核服务注册表，供后续按需解析可选 `dyn LanguageService`。
+    pub fn set_language_services(&self, services: ServiceRegistry) {
+        *self.language.write().unwrap_or_else(|err| err.into_inner()) =
+            ConductLanguage::new(services);
+    }
+
+    /// 注入显式可选语言服务（测试/嵌入式宿主）。
+    pub fn set_language_service(&self, service: Option<Arc<dyn LanguageService>>) {
+        *self.language.write().unwrap_or_else(|err| err.into_inner()) =
+            ConductLanguage::with_service(service);
+    }
+
+    /// 按玩家客户端语言渲染准则标题（`conduct.title`）。
+    #[must_use]
+    pub fn title(&self, player: Uuid) -> String {
+        let locale = self.client_locale(player);
+        let lang = self.language.read().unwrap_or_else(|err| err.into_inner()).clone();
+        conduct_title(&lang, &locale)
+    }
+
+    /// 按玩家客户端语言渲染拒绝进入提示（`conduct.denied`）。
+    #[must_use]
+    pub fn denial_message(&self, player: Uuid) -> String {
+        let locale = self.client_locale(player);
+        let lang = self.language.read().unwrap_or_else(|err| err.into_inner()).clone();
+        conduct_denied(&lang, &locale)
+    }
+
+    /// 按玩家客户端语言渲染准则版本更新提示（`conduct.version_notice`）。
+    #[must_use]
+    pub fn version_notice(&self, player: Uuid, version: ContentVersion) -> String {
+        let locale = self.client_locale(player);
+        let lang = self.language.read().unwrap_or_else(|err| err.into_inner()).clone();
+        conduct_version_notice(&lang, &locale, version.raw())
     }
 
     /// 安装/移除外部翻译提供方；`None` 时严格按 Wiki 回退 `en_us`。

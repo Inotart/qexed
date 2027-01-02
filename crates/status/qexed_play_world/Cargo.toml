@@ -9,6 +9,7 @@ license.workspace = true
 edition.workspace = true
 
 [dependencies]
+qexed_block_behavior = { path = "../../block/qexed_block_behavior" }
 qexed_nbt.workspace = true
 qexed_packet.workspace = true
 qexed_play.workspace = true
@@ -209,6 +210,10 @@ path = "tests/world/redstone_p0_parity.rs"
 [[test]]
 name = "combat_hangings_creative_potions"
 path = "tests/world/combat_hangings_creative_potions.rs"
+
+[[test]]
+name = "block_behavior_wiring"
+path = "tests/world/block_behavior_wiring.rs"
 
 [lints]
 workspace = true

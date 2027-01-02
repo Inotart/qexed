@@ -127,5 +127,27 @@
   "qexed.crates.play.config.PlayConfig.hashed_seed": "Hashed world seed",
   "qexed.crates.play.config.PlayConfig.hashed_seed.desc": "Hashed world seed sent to the client (affects terrain rendering), default %{default}",
   "qexed.crates.play.config.PlayConfig.game_mode": "Default game mode",
-  "qexed.crates.play.config.PlayConfig.game_mode.desc": "Game mode assigned on join: 0 survival, 1 creative, 2 adventure, 3 spectator, default %{default}"
+  "qexed.crates.play.config.PlayConfig.game_mode.desc": "Game mode assigned on join: 0 survival, 1 creative, 2 adventure, 3 spectator, default %{default}",
+
+  "command.op.success": "Made %{player} a server operator",
+  "command.op.already": "%{player} is already an operator",
+  "command.op.unknown": "Unknown player `%{player}`",
+  "command.op.failed": "Failed to save ops: %{error}",
+  "command.deop.success": "Made %{player} no longer a server operator",
+  "command.deop.not_op": "%{player} is not a server operator",
+  "command.deop.unknown": "Unknown player `%{player}`",
+  "command.deop.failed": "Failed to save ops: %{error}",
+  "command.unknown": "Unknown command `%{command}`. Use /help for a list of commands.",
+  "command.usage": "Usage: %{usage}",
+  "command.help.title": "Command help",
+  "command.reload.success": "Reload complete",
+  "command.stop.success": "Stopping the server",
+  "chat.format": "<{name}> {message}",
+  "chat.rejected.empty": "Chat message must not be empty",
+  "chat.rejected.too_long": "Chat message is too long (max %{limit} characters)",
+  "chat.rejected.rate_limited": "You are sending messages too quickly (max %{limit} per %{window} seconds)",
+  "chat.rejected.signature": "Chat message rejected by signature policy",
+  "conduct.title": "Code of Conduct",
+  "conduct.denied": "You must accept the code of conduct to join this server.",
+  "conduct.version_notice": "The code of conduct has been updated (version %{version}). Please review and accept it."
 }

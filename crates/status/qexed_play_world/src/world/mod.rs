@@ -14,6 +14,9 @@ use std::sync::LockResult;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use qexed_block_behavior::{
+    BehaviorAction, BlockAddress, BlockBehaviorRegistry, CommandSource, OutputEvent, ScheduledTick,
+};
 use qexed_sdk_core::{
     BehaviorCtx, CommandBuffer, CoreCommand, CoreSdk, EntityState, RawId,
 };
@@ -449,6 +452,10 @@ impl Drop for BroadcastFlushGuard<'_> {
                 .broadcast_light_updates_now(&dimension, &updates);
         }
         self.world.flush_hanging_views();
+        // 方块行为计划刻由宿主在帧出口按当前 tick 排空；空注册表时仅一次原子读早退。
+        if self.world.has_block_behaviors() {
+            self.world.flush_block_behavior_ticks();
+        }
     }
 }
 
@@ -1308,6 +1315,18 @@ pub struct PlayWorld {
     player_effects: Vec<Mutex<HashMap<Uuid, EffectSet>>>,
     /// 宿主玩法事件钩子（预留给 `ExternalEvent` 桥接）。
     gameplay_hooks: Mutex<GameplayHooks>,
+    /// 方块行为插件注册表：空注册表时所有分发入口与计划刻排空零开销直通。
+    block_behavior_registry: RwLock<BlockBehaviorRegistry>,
+    /// 与注册表同步的非空快路径标志，避免热路径抢读锁。
+    block_behavior_active: AtomicBool,
+    /// 行为插件同步计划刻队列（`sequence` 由宿主入队时单调赋予）。
+    block_behavior_ticks: Mutex<Vec<ScheduledTick>>,
+    block_behavior_seq: AtomicU64,
+    /// 行为插件声明式输出/命令请求，由核心输出通道与命令树消费。
+    block_behavior_outputs: Mutex<Vec<OutputEvent>>,
+    block_behavior_commands: Mutex<Vec<(BlockAddress, String, CommandSource)>>,
+    /// 行为输出动作日志（宿主回放/测试观测用，仅记录 SetState 动作）。
+    block_behavior_actions: Mutex<Vec<BehaviorAction>>,
 }
 
 /// 管理目录：`QEXED_ROOT` 优先（Paper 兼容，op/whitelist/ban JSON 位于服务端根目录），
@@ -1449,6 +1468,8 @@ impl PlayWorld {
 
 
 mod core;
+mod block_behavior_bridge;
+pub use block_behavior_bridge::{actor_handle_for, item_slot_handle_for};
 pub mod snapshot_support;
 mod tick_living;
 mod admin;

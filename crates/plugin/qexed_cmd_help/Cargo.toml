@@ -11,6 +11,7 @@ edition.workspace = true
 [dependencies]
 qexed_cmd_api = { path = "../qexed_cmd_api" }
 qexed_kernel.workspace = true
+qexed_language.workspace = true
 qexed_sdk_core.workspace = true
 
 [lints]

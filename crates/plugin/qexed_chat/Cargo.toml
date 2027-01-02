@@ -11,6 +11,7 @@ edition.workspace = true
 [dependencies]
 qexed_config.workspace = true
 qexed_kernel.workspace = true
+qexed_language.workspace = true
 qexed_plugin.workspace = true
 qexed_play_world.workspace = true
 log.workspace = true

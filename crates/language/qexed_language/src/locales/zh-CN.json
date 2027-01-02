@@ -127,5 +127,27 @@
   "qexed.crates.play.config.PlayConfig.hashed_seed": "世界种子哈希",
   "qexed.crates.play.config.PlayConfig.hashed_seed.desc": "发送给客户端的世界种子哈希（影响地形渲染），默认 %{default}",
   "qexed.crates.play.config.PlayConfig.game_mode": "默认游戏模式",
-  "qexed.crates.play.config.PlayConfig.game_mode.desc": "进服时分配的游戏模式：0 生存 / 1 创造 / 2 冒险 / 3 旁观，默认 %{default}"
+  "qexed.crates.play.config.PlayConfig.game_mode.desc": "进服时分配的游戏模式：0 生存 / 1 创造 / 2 冒险 / 3 旁观，默认 %{default}",
+
+  "command.op.success": "已将 %{player} 设为服务器管理员",
+  "command.op.already": "%{player} 已是服务器管理员",
+  "command.op.unknown": "未知玩家 `%{player}`",
+  "command.op.failed": "保存 OP 列表失败：%{error}",
+  "command.deop.success": "已撤销 %{player} 的服务器管理员权限",
+  "command.deop.not_op": "%{player} 不是服务器管理员",
+  "command.deop.unknown": "未知玩家 `%{player}`",
+  "command.deop.failed": "保存 OP 列表失败：%{error}",
+  "command.unknown": "未知命令 `%{command}`。使用 /help 查看命令列表。",
+  "command.usage": "用法：%{usage}",
+  "command.help.title": "命令帮助",
+  "command.reload.success": "重载完成",
+  "command.stop.success": "正在关闭服务器",
+  "chat.format": "<{name}> {message}",
+  "chat.rejected.empty": "聊天消息不能为空",
+  "chat.rejected.too_long": "聊天消息过长（最多 %{limit} 个字符）",
+  "chat.rejected.rate_limited": "消息发送过快（每 %{window} 秒最多 %{limit} 条）",
+  "chat.rejected.signature": "聊天消息被签名策略拒绝",
+  "conduct.title": "行为准则",
+  "conduct.denied": "你必须接受行为准则才能加入此服务器。",
+  "conduct.version_notice": "行为准则已更新（版本 %{version}），请查看并接受。"
 }

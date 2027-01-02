@@ -9,9 +9,11 @@
 //!   对齐 `ServerData.acceptedCodeOfConduct` 的原版哈希口径，且可跨重启持久化。
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use qexed_configuration::DEFAULT_CLIENT_LOCALE;
+use qexed_kernel::ServiceRegistry;
+use qexed_language::LanguageService;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -325,6 +327,106 @@ pub fn version_decision(
         Some(version) if version == current => VersionDecision::UpToDate,
         _ => VersionDecision::MustShow,
     }
+}
+
+/// 准则提示文案的英文回退（无 `LanguageService` 或未知 key 时使用）。
+pub const CONDUCT_TITLE_FALLBACK: &str = "Code of Conduct";
+pub const CONDUCT_DENIED_FALLBACK: &str = "You must accept the code of conduct to join this server.";
+pub const CONDUCT_VERSION_NOTICE_FALLBACK: &str =
+    "The code of conduct has been updated (version %{version}). Please review and accept it.";
+
+/// 替换模板中的 `%{name}` 占位符（对齐 `qexed_language` 的插值口径）。
+fn interpolate(template: &str, key: &str, value: &str) -> String {
+    template.replace(&format!("%{{{key}}}"), value)
+}
+
+/// 可选语言服务句柄：持有内核服务注册表或显式注入的服务，
+/// 兼容 `qexed.language` 晚于本插件启用；缺失或未知 key 时回退英文文案。
+///
+/// 准则正文仍由 `<root>/codeofconduct/<lang>.txt` 提供，本类型只负责公共提示文案。
+#[derive(Clone, Default)]
+pub struct ConductLanguage {
+    services: Option<ServiceRegistry>,
+    service: Option<Arc<dyn LanguageService>>,
+}
+
+impl ConductLanguage {
+    /// 由插件服务注册表构造（启用期取一次，热路径按需解析可选服务）。
+    #[must_use]
+    pub fn new(services: ServiceRegistry) -> Self {
+        Self {
+            services: Some(services),
+            service: None,
+        }
+    }
+
+    /// 由显式可选语言服务构造（测试/嵌入式宿主）。
+    #[must_use]
+    pub fn with_service(service: Option<Arc<dyn LanguageService>>) -> Self {
+        Self {
+            services: None,
+            service,
+        }
+    }
+
+    /// 当前已注册的 `dyn LanguageService`（可选）。
+    #[must_use]
+    pub fn service(&self) -> Option<Arc<dyn LanguageService>> {
+        self.service
+            .clone()
+            .or_else(|| self.services.as_ref()?.get::<dyn LanguageService>())
+    }
+
+    /// 按语言查翻译；缺失服务或未知 key 时回退 `fallback`。
+    #[must_use]
+    pub fn t(&self, key: &str, locale: &str, fallback: &str) -> String {
+        match self.service() {
+            Some(service) => {
+                let text = service.t(key, locale);
+                if text == key {
+                    fallback.to_string()
+                } else {
+                    text
+                }
+            }
+            None => fallback.to_string(),
+        }
+    }
+
+    /// 按客户端身份查翻译；缺失服务或未知 key 时回退 `fallback`。
+    #[must_use]
+    pub fn t_for_client(&self, key: &str, client: &str, fallback: &str) -> String {
+        match self.service() {
+            Some(service) => {
+                let text = service.t_for_client(key, client);
+                if text == key {
+                    fallback.to_string()
+                } else {
+                    text
+                }
+            }
+            None => fallback.to_string(),
+        }
+    }
+}
+
+/// 准则标题（`conduct.title`）。
+#[must_use]
+pub fn conduct_title(lang: &ConductLanguage, locale: &str) -> String {
+    lang.t("conduct.title", locale, CONDUCT_TITLE_FALLBACK)
+}
+
+/// 拒绝进入 Play 的提示（`conduct.denied`）。
+#[must_use]
+pub fn conduct_denied(lang: &ConductLanguage, locale: &str) -> String {
+    lang.t("conduct.denied", locale, CONDUCT_DENIED_FALLBACK)
+}
+
+/// 准则版本更新提示（`conduct.version_notice`）。
+#[must_use]
+pub fn conduct_version_notice(lang: &ConductLanguage, locale: &str, version: u64) -> String {
+    let template = lang.t("conduct.version_notice", locale, CONDUCT_VERSION_NOTICE_FALLBACK);
+    interpolate(&template, "version", &version.to_string())
 }
 
 #[cfg(test)]

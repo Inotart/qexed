@@ -10,6 +10,7 @@ edition.workspace = true
 
 [dependencies]
 qexed_kernel.workspace = true
+qexed_language.workspace = true
 qexed_sdk_core.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

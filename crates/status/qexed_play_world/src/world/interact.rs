@@ -1,12 +1,93 @@
 //! 玩家动作、物品使用、桶/打火石与方块交互（`PlayWorld` 分片实现）。
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::sync::Mutex;
 
+use qexed_block_behavior::{
+    BehaviorContext, Direction as BehaviorDirection, Hand as BehaviorHand, PlaceSource, PlacedEvent,
+    UseEvent,
+};
+
 use super::*;
 use super::breaking::{dig_complete, tick_aligned_dig_duration};
+
+/// 方块行为分发重入上限：行为动作写回方块会再次进入 `set_block_in` 邻块分发，
+/// 达上限时跳过嵌套分发，防止无限递归与注册表读锁重入。
+const MAX_BEHAVIOR_DISPATCH_DEPTH: usize = 8;
+thread_local! {
+    static BEHAVIOR_DISPATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) struct BehaviorDispatchGuard;
+
+impl BehaviorDispatchGuard {
+    #[inline]
+    pub(super) fn enter() -> Option<Self> {
+        BEHAVIOR_DISPATCH_DEPTH.with(|depth| {
+            if depth.get() >= MAX_BEHAVIOR_DISPATCH_DEPTH {
+                return None;
+            }
+            depth.set(depth.get() + 1);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for BehaviorDispatchGuard {
+    fn drop(&mut self) {
+        BEHAVIOR_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// 核心签发 `BehaviorContext`：校验维度、世界高度与区块加载状态。
+#[inline]
+pub(super) fn behavior_context(
+    world: &PlayWorld,
+    dimension: &str,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    tick: u64,
+    seed: u64,
+) -> Option<BehaviorContext> {
+    let address = world.core_block_address(dimension, x, y, z)?;
+    Some(BehaviorContext {
+        address,
+        state_id,
+        tick,
+        seed,
+    })
+}
+
+/// 将方块行为分发产出的帧按维度广播给同维度在线玩家（与帧出口排空一致）。
+#[inline]
+pub(super) fn broadcast_behavior_frames(
+    world: &PlayWorld,
+    dimension: &str,
+    frames: &ReplyFrames,
+) {
+    if !frames.is_empty() {
+        world.broadcast_except_in(&Uuid::nil(), Some(dimension), frames);
+    }
+}
+
+/// 26.4.1 `Direction` 枚举顺序（`DOWN, UP, NORTH, SOUTH, WEST, EAST`）→ 行为方向。
+#[inline]
+pub(super) fn behavior_face(direction: u8) -> BehaviorDirection {
+    match direction {
+        0 => BehaviorDirection::Down,
+        1 => BehaviorDirection::Up,
+        2 => BehaviorDirection::North,
+        3 => BehaviorDirection::South,
+        4 => BehaviorDirection::West,
+        5 => BehaviorDirection::East,
+        _ => BehaviorDirection::Up,
+    }
+}
 
 #[path = "jukebox.rs"]
 mod jukebox;
@@ -679,11 +760,13 @@ impl PlayWorld {
             }
         }
         // 锁外执行实际方块变更与广播，避免重入 players 分片锁。
-        if let Some((bx, by, bz, _)) = creative_break
+        if let Some((bx, by, bz, prev_state)) = creative_break
             && self
                 .set_block_in(&dimension, bx, by, bz, AIR_STATE_ID as u32)
                 .is_some()
         {
+            // 创造破坏：与生存破坏共用方块行为 `on_broken` 分发入口。
+            self.dispatch_block_broken_for(uuid, &dimension, bx, by, bz, prev_state);
             let frame = (
                 PACKET_BLOCK_UPDATE,
                 block_update_payload((bx, by, bz), AIR_STATE_ID as u32),
@@ -1782,7 +1865,7 @@ impl PlayWorld {
                 }
             }
 
-        // 右键方块交互：工作台/熔炉/容器窗口优先打开，不触发放置。
+        // 方块行为 `on_use` 分发入口：空注册表时经 AtomicBool 零开销早退。
         let dimension = {
             let players = self.players.lock_shard(uuid);
             let Some(session) = players.get(uuid) else {
@@ -1790,6 +1873,38 @@ impl PlayWorld {
             };
             session.dimension.clone()
         };
+        if self.has_block_behaviors()
+            && let Some(_guard) = BehaviorDispatchGuard::enter() {
+                let tick = self.world_tick.load(Ordering::Relaxed);
+                let state = self
+                    .get_block_in(&dimension, x, y, z)
+                    .unwrap_or(u32::from(AIR_STATE_ID));
+                if let Some(base) = behavior_context(self, &dimension, x, y, z, state, tick, tick) {
+                    let actor = actor_handle_for(uuid);
+                    let held_slot = {
+                        let players = self.players.lock_shard(uuid);
+                        players
+                            .get(uuid)
+                            .map(|session| item_slot_handle_for(actor, session.inventory.selected_index()))
+                    };
+                    if let Some(held_slot) = held_slot {
+                        let frames = self.dispatch_block_use(&UseEvent {
+                            base,
+                            actor,
+                            hand: if hand == "main_hand" {
+                                BehaviorHand::Main
+                            } else {
+                                BehaviorHand::Off
+                            },
+                            face: behavior_face(direction),
+                            held_slot,
+                        });
+                        broadcast_behavior_frames(self, &dimension, &frames);
+                    }
+                }
+            }
+
+        // 右键方块交互：工作台/熔炉/容器窗口优先打开，不触发放置。
         // 调试棒右键：循环选中属性键的有效值（仅创造模式）。
         {
             let mut players = self.players.lock_shard(uuid);
@@ -2215,9 +2330,8 @@ impl PlayWorld {
         }
         if let Some(oriented) = oriented_opt
             && target_replaceable
-            && self
+            && let Some(previous_state_id) = self
                 .set_block_in(&dimension, tx, ty, tz, oriented)
-                .is_some()
         {
                 // 回读 set_block_in 后的实际状态：邻域连接（栅栏/墙/玻璃板/楼梯等）已由
                 // refresh_shape_neighbors 计算，避免把未连接的初始 predicted state 覆盖给客户端。
@@ -2276,6 +2390,22 @@ impl PlayWorld {
                 if !be_frames.is_empty() {
                     out.extend(be_frames.iter().cloned());
                     block_broadcast.extend(be_frames);
+                }
+                // 方块行为 `on_placed` 分发入口：空注册表时经 AtomicBool 零开销早退。
+                if self.has_block_behaviors()
+                    && let Some(_guard) = BehaviorDispatchGuard::enter()
+                {
+                    let tick = self.world_tick.load(Ordering::Relaxed);
+                    if let Some(base) =
+                        behavior_context(self, &dimension, tx, ty, tz, placed, tick, tick ^ ((tx as u64) << 32) ^ ((tz as u64) << 16))
+                    {
+                        let frames = self.dispatch_block_placed(&PlacedEvent {
+                            base,
+                            previous_state_id,
+                            source: PlaceSource::Player(actor_handle_for(uuid)),
+                        });
+                        broadcast_behavior_frames(self, &dimension, &frames);
+                    }
                 }
                 if survival {
                     let mut players = self.players.lock_shard(uuid);

@@ -16,6 +16,7 @@ use qexed_configuration::{
     ClientLocaleKey, ConfigurationHooks, client_locales,
 };
 use qexed_kernel::{KernelError, Plugin, PluginConfigRead, PluginContext, PluginManifest};
+use qexed_language::LanguageService;
 use qexed_plugin::HookRegistry;
 use uuid::Uuid;
 
@@ -161,6 +162,9 @@ impl Plugin for QexedCodeOfConductPlugin {
     fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
         let hooks: HookRegistry = (*ctx.require::<HookRegistry>()?).clone();
         let id = ctx.id().clone();
+        // 可选语言服务：缺失或晚于本插件启用时回退既有英文提示文案。
+        let _ = ctx.require::<dyn LanguageService>().ok();
+        self.runtime.set_language_services(ctx.services().clone());
 
         if self.initial_config.is_none()
             && let Some(config) = Self::cached_core_config(ctx)

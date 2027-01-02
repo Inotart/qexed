@@ -788,6 +788,42 @@ fn assert_no_chat(client: &mut Client779, message: &str) {
     );
 }
 
+/// 断言拒绝路径：只向发信人返回一条本地化拒绝提示帧，绝不广播聊天内容。
+///
+/// 修改原因：多语言服务接入后 `qexed_chat::default_chat_hook_with_language` 的
+/// 拒绝路径返回本地化提示，旧静默丢弃预期过期；新行为由
+/// `qexed_chat/tests/language.rs` 覆盖。此处精确断言提示文本，并显式校验
+/// 超长/限速消息不会以 `<name> text` 或 `[name] text` 形式广播。
+fn assert_rejected_chat(client: &mut Client779, sender: &str, message: &str, notice: &str) {
+    client.send_frame(&chat_payload(message));
+    let frames = client.collect_until_quiet(Duration::from_millis(140), Duration::from_millis(450));
+    let chats = system_chats(&frames);
+    assert_eq!(
+        chats,
+        vec![(notice.to_string(), false)],
+        "expected exactly one localized rejection notice for `{message}`, got {chats:?}"
+    );
+    assert!(
+        !chats.iter().any(|(text, _)| {
+            text.contains(&format!("<{sender}>"))
+                || text.contains(&format!("[{sender}]"))
+                || text.contains(message)
+        }),
+        "rejected message `{message}` must never be broadcast as chat content: {chats:?}"
+    );
+}
+
+/// 断言旁观者未收到被拒绝消息的广播帧。
+fn assert_observer_silent(client: &mut Client779, message: &str) {
+    let chats = system_chats(
+        &client.collect_until_quiet(Duration::from_millis(140), Duration::from_millis(450)),
+    );
+    assert!(
+        chats.is_empty(),
+        "rejected message `{message}` must never reach other players, got {chats:?}"
+    );
+}
+
 // ─────────────────────────── 真实进程 E2E 用例 ───────────────────────────
 
 #[test]
@@ -859,15 +895,46 @@ sign_policy = "allow_unsigned"
 "#;
     let (mut server, port) = start_server("config", Some(config), None);
     let mut alice = login_client(port, "ChatCfg");
+    let mut bob = login_client(port, "ChatCfgBob");
 
     assert_single_chat(&mut alice, "hello", "[ChatCfg] hello");
-    // 超长消息被 max_length 门禁丢弃，不消耗限速窗口。
-    assert_no_chat(&mut alice, "123456789");
+    assert_eq!(
+        system_chats(
+            &bob.collect_until_quiet(Duration::from_millis(160), Duration::from_millis(600))
+        ),
+        vec![("[ChatCfg] hello".to_string(), false)]
+    );
+
+    // 超长消息被 max_length 门禁拒绝，不消耗限速窗口。
+    // 修改原因：多语言服务接入后拒绝路径返回本地化提示，旧静默丢弃预期过期；
+    // 新行为由 qexed_chat/tests/language.rs 覆盖。
+    // 提示仅回给发信人，超长内容绝不广播为 `[ChatCfg] 123456789`，旁观者收不到任何帧。
+    assert_rejected_chat(
+        &mut alice,
+        "ChatCfg",
+        "123456789",
+        "Chat message is too long (max 8 characters)",
+    );
+    assert_observer_silent(&mut bob, "123456789");
+
     assert_single_chat(&mut alice, "world", "[ChatCfg] world");
-    // 10 秒内第 3 条被 rate_limit_per_10s 丢弃。
-    assert_no_chat(&mut alice, "again");
+    assert_eq!(
+        system_chats(
+            &bob.collect_until_quiet(Duration::from_millis(160), Duration::from_millis(600))
+        ),
+        vec![("[ChatCfg] world".to_string(), false)]
+    );
+    // 10 秒内第 3 条被 rate_limit_per_10s 拒绝：同样仅回本地化限速提示，不广播给旁观者。
+    assert_rejected_chat(
+        &mut alice,
+        "ChatCfg",
+        "again",
+        "You are sending messages too quickly (max 2 per 10 seconds)",
+    );
+    assert_observer_silent(&mut bob, "again");
 
     alice.stream.shutdown(std::net::Shutdown::Both).ok();
+    bob.stream.shutdown(std::net::Shutdown::Both).ok();
     server.stop_cleanly();
     let _ = std::fs::remove_dir_all(&server.root);
 }

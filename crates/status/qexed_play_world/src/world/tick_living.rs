@@ -1259,6 +1259,28 @@ impl PlayWorld {
             let impact = !alive || solid || hit_mob.is_some() || hit_player.is_some();
             if impact {
                 self.projectiles.remove(&p.dimension, p.entity_id);
+                // 26.4.1 `TargetBlock.onProjectileHit`：实心格命中按飞行主轴确定命中面，
+                // 箭按 20 tick、雪球/鸡蛋/末影珍珠按 8 tick 写 `power` 并调度衰减刻。
+                if solid || !alive {
+                    let face = if p.vy.abs() >= p.vx.abs() && p.vy.abs() >= p.vz.abs() {
+                        if p.vy > 0.0 { "up" } else { "down" }
+                    } else if p.vx.abs() >= p.vz.abs() {
+                        if p.vx > 0.0 { "east" } else { "west" }
+                    } else if p.vz < 0.0 {
+                        "north"
+                    } else {
+                        "south"
+                    };
+                    let _ = self.hit_target_at(
+                        &p.dimension,
+                        bx,
+                        by,
+                        bz,
+                        (p.x, p.y, p.z),
+                        face,
+                        p.kind == ProjectileKind::Arrow,
+                    );
+                }
                 near.push(
                     &p.dimension,
                     p.x,
@@ -3081,6 +3103,82 @@ mod p2_tests {
             frame_count(&drain_tick(&world, &dave, 2), PACKET_REMOVE_ENTITIES),
             0
         );
+    }
+
+    #[test]
+    fn projectile_impact_charges_target_block_signal() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let world = test_world(Menus::default());
+        let alice = Uuid::from_u128(9130);
+        place_viewer(&world, alice, OVERWORLD, 0, 0);
+        let target = world
+            .registry()
+            .block_state_id("minecraft:target[power=0]")
+            .unwrap();
+        world.set_block_in(OVERWORLD, 8, 64, 12, target);
+        world.set_block_in(OVERWORLD, 12, 64, 12, target);
+        let _ = world.tick_redstone_for(&alice, 1);
+
+        let arrow_id = world.projectiles.allocate_id();
+        let mut arrow = Projectile::launch(
+            arrow_id,
+            alice,
+            OVERWORLD,
+            ProjectileKind::Arrow,
+            8.5,
+            64.5,
+            11.0,
+            0.0,
+            0.0,
+        );
+        arrow.vx = 0.0;
+        arrow.vy = 0.0;
+        arrow.vz = 1.0;
+        world.projectiles.insert(arrow);
+        let _ = world.tick_projectiles_for(&alice, 1);
+        // 箭命中点 y=64.5、x=8.5，南面按 dx.max(dy)=0 得到满信号 power=15。
+        let powered = world
+            .registry()
+            .block_state_id("minecraft:target[power=15]")
+            .unwrap();
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 12), Some(powered));
+        // 箭 20 tick 衰减。
+        for tick in 2..=20 {
+            let _ = world.tick_redstone_for(&alice, tick);
+        }
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 12), Some(powered));
+        let _ = world.tick_redstone_for(&alice, 21);
+        assert_eq!(world.get_block_in(OVERWORLD, 8, 64, 12), Some(target));
+
+        // 雪球等其它弹丸命中为 8 tick 衰减且命中边缘按落点计算信号。
+        let ball_id = world.projectiles.allocate_id();
+        let mut ball = Projectile::launch(
+            ball_id,
+            alice,
+            OVERWORLD,
+            ProjectileKind::Snowball,
+            12.0,
+            64.5,
+            11.2,
+            0.0,
+            0.0,
+        );
+        ball.vx = 0.0;
+        ball.vy = 0.0;
+        ball.vz = 1.0;
+        world.projectiles.insert(ball);
+        let _ = world.tick_projectiles_for(&alice, 22);
+        let weak = world
+            .registry()
+            .block_state_id("minecraft:target[power=1]")
+            .unwrap();
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 64, 12), Some(weak));
+        for tick in 23..29 {
+            let _ = world.tick_redstone_for(&alice, tick);
+        }
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 64, 12), Some(weak));
+        let _ = world.tick_redstone_for(&alice, 29);
+        assert_eq!(world.get_block_in(OVERWORLD, 12, 64, 12), Some(target));
     }
 
     #[test]

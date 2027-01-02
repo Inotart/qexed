@@ -78,7 +78,7 @@ use qexed_brand::QexedBrandPlugin;
 use qexed_chat::QexedChatPlugin;
 use qexed_chat_console::QexedChatConsolePlugin;
 use qexed_chunk_reader::{ChunkReaderPlugin, manifest as chunk_reader_manifest};
-use qexed_cmd_api::{CallbackBroadcast, FileOpStorage, PluginInfo, ServerCommandContext};
+use qexed_cmd_api::{CallbackBroadcast, PluginInfo, ServerCommandContext};
 use qexed_cmd_help::HelpPlugin;
 use qexed_cmd_list::ListPlugin;
 use qexed_cmd_op::OpPlugin;
@@ -93,7 +93,7 @@ use qexed_hand::{ConnectionHooks, Hand};
 use qexed_kernel::primary::{InteractivePrimarySelector, PrimaryConfig};
 use qexed_language::ClientLocaleLookup;
 use qexed_perf_report::plugin::QexedPerfReportPlugin;
-use qexed_permission::QexedPermissionPlugin;
+use qexed_permission::{FilePermissionStore, PermissionRegistry, QexedPermissionPlugin};
 use qexed_play_plugin::PlayWorldPlugin;
 use qexed_plugin::{PluginManager, StaticLoader};
 use qexed_plugin_example::ExamplePlugin;
@@ -195,6 +195,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         log::info!("qexed_server velocity forwarding: modern");
     }
 
+    // ── 统一权限源：`qexed_permission` + 唯一 `ops.json` 后端 ──
+    // 预提供共享 `PermissionRegistry`，`QexedPermissionPlugin` 将复用它并注册默认 hook；
+    // `UnifiedPermissionService` 同时作为 `/op` 后端、世界 OP/命令门控桥与控制台门控源。
+    let permission_registry = Arc::new(PermissionRegistry::default());
+    let file_store = Arc::new(FilePermissionStore::open(config.root.join("ops.json"))
+        .map_err(|err| -> Box<dyn Error> { err.into() })?);
+    let unified_permission = Arc::new(rcon_commands::UnifiedPermissionService::new(
+        (*permission_registry).clone(),
+        file_store.clone(),
+    ));
+
     // ── 插件运行时：发现 / 加载 / 启用 ──
     // 注入核心客户端语言桥接，供 `LanguageService::t_for_client` 按客户端语言渲染。
     qexed_language::attach_client_locales(Arc::new(CoreClientLocales));
@@ -249,8 +260,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
     loader.register_builtin(QexedPerfReportPlugin::manifest(), || {
         Box::new(QexedPerfReportPlugin::new())
     })?;
-    loader.register_builtin(QexedPermissionPlugin::manifest(), || {
-        Box::new(QexedPermissionPlugin::new())
+    let permission_store = file_store.clone();
+    loader.register_builtin(QexedPermissionPlugin::manifest(), move || {
+        Box::new(QexedPermissionPlugin::new().with_store(permission_store.clone()))
     })?;
     loader.register_builtin(QexedCodeOfConductPlugin::manifest(), || {
         Box::new(QexedCodeOfConductPlugin::new())
@@ -278,7 +290,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // ── 命令上下文服务：必须在 load_all_with_io 之前注入内核服务表 ──
-    // 以主会话真实对象包装 `DefaultCommandState` 作为实时数据源；`ops.json` 落盘；
+    // 以主会话真实对象包装 `DefaultCommandState` 作为实时数据源；
+    // `/op` / `/deop` 经 `UnifiedPermissionService` → `qexed_permission` 统一读写 `ops.json`；
     // `/say` 经 PlayWorld 全服广播；`/reload` 重读 server.properties；
     // `/stop` 触发真实优雅关闭（send shutdown_tx）。
     let live_state = Arc::new(rcon_commands::LiveCommandState::new(
@@ -289,8 +302,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         started,
     ));
     let plugin_snapshot = live_state.plugins_cell();
-    let op_storage = FileOpStorage::open(config.root.join("ops.json"))
-        .map_err(|err| -> Box<dyn Error> { err.into() })?;
+    let op_storage = unified_permission.clone();
     let broadcast = Arc::new(CallbackBroadcast::new(|text: &str| {
         let line = format!("[Server] {text}");
         if let Some(world) = qexed_play_plugin::active_world() {
@@ -303,7 +315,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let command_context = Arc::new(
         ServerCommandContext::default()
             .with_state(live_state)
-            .with_op_storage(Arc::new(op_storage))
+            .with_backend(op_storage)
             .with_broadcast(broadcast)
             .with_reload(move || {
                 match load_server_properties(std::path::Path::new(&reload_root)) {
@@ -324,6 +336,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         .shared()
         .services()
         .provide(command_context)
+        .map_err(|err| -> Box<dyn Error> { err.into() })?;
+
+    manager
+        .shared()
+        .services()
+        .provide(permission_registry)
+        .map_err(|err| -> Box<dyn Error> { err.into() })?;
+    manager
+        .shared()
+        .services()
+        .provide(unified_permission.clone() as Arc<dyn qexed_cmd_api::PermissionBackend>)
         .map_err(|err| -> Box<dyn Error> { err.into() })?;
 
     // 单主接口询问使用可注入的 `InteractivePrimarySelector`；提示经 `LogLineWriter`
@@ -365,8 +388,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     // 钩子聚合表：既交给 Hand，也供 RCON 查询在线玩家。
     let hook_registry = manager.hooks();
-    // 把已登记的 custom_payload hook 同步到 779 原生 PlayWorld（若 PlayWorldPlugin 已启用）。
+    // 把已登记的 custom_payload hook 同步到 779 原生 PlayWorld（若 PlayWorldPlugin 已启用），
+    // 并注入统一权限桥，使玩家聊天命令门控 / OP 读写与 `/op` 共用同一 `qexed_permission` 源。
     if let Some(world) = qexed_play_plugin::active_world() {
+        world.set_permission_bridge(unified_permission.clone());
         hook_registry.bind_play_world(world);
     }
     let hooks: Arc<dyn ConnectionHooks> = Arc::new(hook_registry.clone());
@@ -400,6 +425,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         core: manager.core(),
         world: qexed_play_plugin::active_world(),
     });
+    command_handler.with_permission_registry(unified_permission.registry().clone());
     let console_task = console::spawn(
         command_handler.clone(),
         shutdown_tx.clone(),

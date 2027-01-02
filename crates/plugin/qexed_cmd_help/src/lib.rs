@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use qexed_cmd_api::ServerCommandContext;
+use qexed_cmd_api::{ServerCommandContext, current_command_client, interpolate};
 use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
+use qexed_language::LanguageService;
 use qexed_sdk_core::{CoreSdk, ServerCommand};
 
 /// 插件 id（与 `plugin.toml` 一致）。
@@ -32,12 +33,21 @@ impl HelpPlugin {
     pub fn command(core: &CoreSdk, api: Arc<ServerCommandContext>) -> ServerCommand {
         let core = core.clone();
         let candidates_core = core.clone();
-        ServerCommand::new(COMMAND_NAME, "Show command help", move |args| match args {
-            [] => api.help_text_from_core(&core),
-            [name] => api
-                .help_for(name, &core.server_commands())
-                .unwrap_or_else(|| format!("Unknown command `{name}`. Use /help for a list of commands.")),
-            _ => "Usage: /help [command]".to_string(),
+        ServerCommand::new(COMMAND_NAME, "Show command help", move |args| {
+            let client = current_command_client().unwrap_or_default();
+            match args {
+                [] => match api.help_title_for_client(&client) {
+                    Some(title) => format!("{title}\n{}", api.help_text_from_core(&core)),
+                    None => api.help_text_from_core(&core),
+                },
+                [name] => api
+                    .help_for(name, &core.server_commands())
+                    .unwrap_or_else(|| api.unknown_command_for_client(name, &client)),
+                _ => interpolate(
+                    &api.text_for_client("command.usage", &client, "Usage: /help [command]"),
+                    &[("usage", "/help [command]")],
+                ),
+            }
         })
         .with_usage("/help [command]")
         .with_arg_candidates(move |completed, _token, _players| {
@@ -57,6 +67,9 @@ impl Plugin for HelpPlugin {
     fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
         let core: Arc<CoreSdk> = ctx.require::<CoreSdk>()?;
         let api: Arc<ServerCommandContext> = ctx.require::<ServerCommandContext>()?;
+        // 可选语言服务：缺失或晚于本插件启用均安全回退原版英文帮助文案。
+        let _ = ctx.require::<dyn LanguageService>().ok();
+        api.attach_language_services(ctx.services().clone());
         let id = ctx.id().clone();
         core.register_server_command(&id, Self::command(&core, api))
             .map_err(|err| KernelError::Plugin(err.to_string()))?;
@@ -129,5 +142,60 @@ mod tests {
         assert!(core.server_commands().iter().any(|c| c.name == "help"));
         host.disable(&id).unwrap();
         assert_eq!(core.invoke_server_command("help", &[]), None);
+    }
+
+    #[test]
+    fn help_localizes_title_and_unknown_prompt_without_changing_command_list() {
+        use qexed_cmd_api::{CommandLanguage, set_command_executor};
+        use qexed_language::{ClientLocaleLookup, LocalLanguageService, QexedLanguagePlugin};
+
+        let zh_client = "11111111-1111-1111-1111-111111111111";
+        let mut host = qexed_kernel::PluginHost::new(std::env::temp_dir());
+        let service = Arc::new(LocalLanguageService::new());
+        let zh = zh_client.to_string();
+        service.attach_client_locales(Arc::new(move |client: &str| {
+            (client == zh).then(|| "zh_cn".to_string())
+        }) as Arc<dyn ClientLocaleLookup>);
+        let lang_id = host
+            .add_plugin(
+                QexedLanguagePlugin::manifest(),
+                Box::new(QexedLanguagePlugin::with_service(service)),
+            )
+            .unwrap();
+        host.enable(&lang_id).unwrap();
+
+        let core = CoreSdk::new();
+        core.register_server_command(
+            &PluginId::new("test.wiki"),
+            ServerCommand::new("wiki", "lookup wiki", |_| "ok".into()).with_usage("/wiki <term>"),
+        )
+        .unwrap();
+        let api = Arc::new(
+            ServerCommandContext::default()
+                .with_language(CommandLanguage::new(host.shared().services().clone())),
+        );
+        let cmd = HelpPlugin::command(&core, api);
+
+        let _guard = set_command_executor(zh_client);
+        let full = (cmd.handler)(&[]);
+        assert!(full.starts_with("命令帮助\n"), "{full}");
+        assert!(full.contains("System chat: /wiki <term>"), "{full}");
+        assert!(full.contains("System chat: /op <targets>"), "{full}");
+        for line in full.lines().skip(1) {
+            assert!(line.starts_with("System chat: /"), "{line}");
+        }
+        assert_eq!((cmd.handler)(&["WIKI"]), "System chat: /wiki <term> — lookup wiki");
+        assert_eq!(
+            (cmd.handler)(&["nope"]),
+            "未知命令 `nope`。使用 /help 查看命令列表。"
+        );
+        assert_eq!((cmd.handler)(&["a", "b"]), "用法：/help [command]");
+        drop(_guard);
+
+        // 控制台/无语言服务时原版英文与 System chat 格式零回归。
+        let plain = HelpPlugin::command(&core, Arc::new(ServerCommandContext::default()));
+        assert_eq!((plain.handler)(&["nope"]), "Unknown command `nope`. Use /help for a list of commands.");
+        assert_eq!((plain.handler)(&["a", "b"]), "Usage: /help [command]");
+        assert!((plain.handler)(&[]).lines().all(|line| line.starts_with("System chat: /")));
     }
 }

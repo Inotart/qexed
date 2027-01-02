@@ -1,12 +1,15 @@
 //! `qexed_cmd_op`：内建 `/op` 与 `/deop` 服务端命令插件（MIT）。
 //!
 //! OP 权限门与持久化由 `qexed.cmd.api` 的 [`ServerCommandContext`] 提供
-//! （`CommandState::online_players` + `OpStorage`，默认内存、可注入 `ops.json`）。
+//! （`CommandState::online_players` + `PermissionBackend`，生产环境由
+//! `qexed_permission` 的 `PermissionRegistry` / `PermissionHook` 与 `FilePermissionStore`
+//! 统一实现，与玩家聊天/控制台/RCON 命令门控共用同一 `ops.json` 与 OP level 0..4 语义）。
 
 use std::sync::Arc;
 
-use qexed_cmd_api::ServerCommandContext;
+use qexed_cmd_api::{ServerCommandContext, interpolate};
 use qexed_kernel::{KernelError, Plugin, PluginContext, PluginManifest};
+use qexed_language::LanguageService;
 use qexed_sdk_core::{CoreSdk, ServerCommand};
 
 /// 插件 id（与 `plugin.toml` 一致）。
@@ -36,7 +39,10 @@ impl OpPlugin {
         ServerCommand::new(OP_COMMAND_NAME, "Grant operator status to a player", move |args| {
             match args {
                 [name] => api.op_player(name),
-                _ => "Usage: /op <player>".to_string(),
+                _ => interpolate(
+                    &api.text_for_executor("command.usage", "Usage: /op <player>"),
+                    &[("usage", "/op <player>")],
+                ),
             }
         })
         .with_usage("/op <targets>")
@@ -55,7 +61,10 @@ impl OpPlugin {
         ServerCommand::new(DEOP_COMMAND_NAME, "Revoke operator status from a player", move |args| {
             match args {
                 [name] => api.deop_player(name),
-                _ => "Usage: /deop <player>".to_string(),
+                _ => interpolate(
+                    &api.text_for_executor("command.usage", "Usage: /deop <player>"),
+                    &[("usage", "/deop <player>")],
+                ),
             }
         })
         .with_usage("/deop <targets>")
@@ -73,6 +82,10 @@ impl Plugin for OpPlugin {
     fn on_register(&mut self, ctx: &mut PluginContext) -> Result<(), KernelError> {
         let core: Arc<CoreSdk> = ctx.require::<CoreSdk>()?;
         let api: Arc<ServerCommandContext> = ctx.require::<ServerCommandContext>()?;
+        // 可选语言服务：`qexed.language` 可能晚于本插件启用，故挂载服务注册表按需解析；
+        // 服务缺失或 key 未命中时 `CommandLanguage` 回退既有英文文案。
+        let _ = ctx.require::<dyn LanguageService>().ok();
+        api.attach_language_services(ctx.services().clone());
         let id = ctx.id().clone();
         core.register_server_command(&id, Self::op_command(api.clone()))
             .map_err(|err| KernelError::Plugin(err.to_string()))?;
@@ -154,5 +167,48 @@ mod tests {
         host.disable(&id).unwrap();
         assert_eq!(core.invoke_server_command("op", &["Steve"]), None);
         assert_eq!(core.invoke_server_command("deop", &["Steve"]), None);
+    }
+
+    #[test]
+    fn op_and_deop_handlers_localize_by_executor_client_language() {
+        use qexed_cmd_api::{CommandLanguage, set_command_executor};
+        use qexed_language::{ClientLocaleLookup, LocalLanguageService, QexedLanguagePlugin};
+
+        let zh_client = "11111111-1111-1111-1111-111111111111";
+        let mut host = qexed_kernel::PluginHost::new(std::env::temp_dir());
+        let service = Arc::new(LocalLanguageService::new());
+        let zh = zh_client.to_string();
+        service.attach_client_locales(Arc::new(move |client: &str| {
+            (client == zh).then(|| "zh_cn".to_string())
+        }) as Arc<dyn ClientLocaleLookup>);
+        let lang_id = host
+            .add_plugin(
+                QexedLanguagePlugin::manifest(),
+                Box::new(QexedLanguagePlugin::with_service(service)),
+            )
+            .unwrap();
+        host.enable(&lang_id).unwrap();
+
+        let state = DefaultCommandState::default().with_online_players(["Steve"]);
+        let api = Arc::new(
+            ServerCommandContext::default()
+                .with_state(Arc::new(state))
+                .with_language(CommandLanguage::new(host.shared().services().clone())),
+        );
+        let op = OpPlugin::op_command(api.clone());
+        let deop = OpPlugin::deop_command(api);
+
+        let _guard = set_command_executor(zh_client);
+        assert_eq!((op.handler)(&[]), "用法：/op <player>");
+        assert_eq!((op.handler)(&["Ghost"]), "未知玩家 `Ghost`");
+        assert_eq!((op.handler)(&["steve"]), "已将 Steve 设为服务器管理员");
+        assert_eq!((op.handler)(&["Steve"]), "Steve 已是服务器管理员");
+        assert_eq!((deop.handler)(&[]), "用法：/deop <player>");
+        assert_eq!((deop.handler)(&["steve"]), "已撤销 Steve 的服务器管理员权限");
+        drop(_guard);
+
+        // 无执行者（控制台）：回退英文，与原版一致。
+        assert_eq!((op.handler)(&["Ghost"]), "Unknown player `Ghost`");
+        assert_eq!((op.handler)(&[]), "Usage: /op <player>");
     }
 }

@@ -1,6 +1,7 @@
 //! PlayWorld 构造、后台工作线程与基础访问器（`PlayWorld` 分片实现，零行为变更）。
 
 use super::*;
+use qexed_block_behavior::{BlockBehavior, RegistryError};
 
 const DEBUG_EDITOR_SAVE_SUFFIX: &str = "_debug_editor";
 fn test_world_editor_enabled() -> bool {
@@ -275,6 +276,13 @@ online_players: AtomicUsize::new(0),
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
             gameplay_hooks: Mutex::new(GameplayHooks::default()),
+            block_behavior_registry: RwLock::new(BlockBehaviorRegistry::with_default()),
+            block_behavior_active: AtomicBool::new(false),
+            block_behavior_ticks: Mutex::new(Vec::new()),
+            block_behavior_seq: AtomicU64::new(1),
+            block_behavior_outputs: Mutex::new(Vec::new()),
+            block_behavior_commands: Mutex::new(Vec::new()),
+            block_behavior_actions: Mutex::new(Vec::new()),
         });
         // Folia 式多区域区块工作线程：共享单飞队列，不同区域并行生成/编码；
         // 线程均持 Weak，世界释放后自动退出。`QEXED_PLAY_CHUNK_WORKERS` 可显式控制并发。
@@ -539,6 +547,45 @@ online_players: AtomicUsize::new(0),
 
     pub fn registry(&self) -> &'static Registry {
         self.registry
+    }
+
+    /// 注册/顶替指定 `block_state_id` 集合上的方块行为（按 `plugin_id` 归属）。
+    /// 空注册表时宿主所有行为分发入口保持零开销直通。
+    pub fn register_block_behavior(
+        &self,
+        plugin_id: impl Into<String>,
+        state_ids: impl IntoIterator<Item = u32>,
+        behavior: Arc<dyn BlockBehavior>,
+    ) -> Result<(), RegistryError> {
+        let mut registry = self
+            .block_behavior_registry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.register(plugin_id, state_ids, behavior)?;
+        self.block_behavior_active
+            .store(!registry.registered_ids().is_empty(), Ordering::Release);
+        Ok(())
+    }
+
+    /// 按插件 ID 回滚其全部方块行为注册，返回受影响的 `state_id`（升序），
+    /// 自动恢复下层插件或核心默认行为。
+    pub fn unregister_block_behaviors(&self, plugin_id: &str) -> Vec<u32> {
+        let mut registry = self
+            .block_behavior_registry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let affected = registry.unregister_plugin(plugin_id);
+        self.block_behavior_active
+            .store(!registry.registered_ids().is_empty(), Ordering::Release);
+        affected
+    }
+
+    /// 已注册第三方行为的 `state_id` 列表（升序，诊断用）。
+    pub fn registered_block_behavior_ids(&self) -> Vec<u32> {
+        self.block_behavior_registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .registered_ids()
     }
 
     pub fn view_radius(&self) -> i32 {

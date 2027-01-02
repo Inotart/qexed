@@ -12,10 +12,11 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use qexed_kernel::{KernelError, Plugin, PluginContext, PluginId, PluginManifest};
+use qexed_language::LanguageService;
 use qexed_plugin::HookRegistry;
 
 use crate::config::{ChatConfig, CONFIG_NAME};
-use crate::hook::{default_chat_hook, ChatRateLimiter, SharedChatConfig};
+use crate::hook::{default_chat_hook_with_language, ChatLanguage, ChatRateLimiter, SharedChatConfig};
 
 /// 默认内建聊天插件（MIT）。
 pub struct QexedChatPlugin {
@@ -125,7 +126,10 @@ impl Plugin for QexedChatPlugin {
             ctx.request_config_read(CONFIG_NAME);
         }
 
-        let hook = default_chat_hook(self.config.clone(), event_limiter);
+        // 可选语言服务：`qexed.language` 可能晚于本插件启用，故挂载服务注册表按需解析。
+        let _ = ctx.require::<dyn LanguageService>().ok();
+        let language = ChatLanguage::new(ctx.services().clone());
+        let hook = default_chat_hook_with_language(self.config.clone(), event_limiter, Some(language));
         hooks.register_default_chat_hook(id.clone(), hook);
 
         let cleanup_hooks = hooks;

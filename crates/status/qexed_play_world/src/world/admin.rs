@@ -122,6 +122,14 @@ impl PlayWorld {
         Ok(())
     }
 
+    /// 注入宿主统一权限后端（`qexed_permission`），使 OP 判定与命令门控共用同一来源。
+    pub fn set_permission_bridge(&self, bridge: std::sync::Arc<dyn crate::admin::PermissionBridge>) {
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_permission_bridge(bridge);
+    }
+
     /// 设置/取消 OP（`uuid` 为 `None` 时按名字预授权）。返回状态是否变化。
     pub fn set_operator_for(&self, uuid: Option<Uuid>, name: &str, op: bool) -> bool {
         self.admin
@@ -191,6 +199,23 @@ impl PlayWorld {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_operator(uuid, &name)
+    }
+
+    /// 玩家聊天命令门控：注入统一权限后端时经 `PermissionHook` 判定；
+    /// 否则回退到 OP 身份判定（独立世界/测试）。控制台（`uuid.is_nil()`）始终放行。
+    pub(super) fn check_command_permission(&self, uuid: &Uuid, command: &str) -> bool {
+        if uuid.is_nil() {
+            return true;
+        }
+        let name = self
+            .players.lock_shard(uuid)
+            .get(uuid)
+            .map(|session| session.username.clone())
+            .unwrap_or_default();
+        self.admin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_command(uuid, &name, command)
     }
 
     pub(super) fn resolve_online_player(&self, name: &str) -> Option<(Uuid, String)> {
